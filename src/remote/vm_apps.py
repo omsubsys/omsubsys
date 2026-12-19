@@ -76,31 +76,28 @@ def chrome_window(window_class):
     )
 
 
+def active_monitor():
+    monitors = json.loads(subprocess.check_output(
+        ["hyprctl", "-j", "monitors"], stdin=subprocess.DEVNULL
+    ))
+    monitor = next((m for m in monitors if m.get("focused")), None)
+    if monitor is None:
+        monitor = next(iter(monitors), None)
+    if monitor is None:
+        raise RuntimeError("The VM has no active display")
+    return monitor
+
+
 def match_host_display(size):
-    # The headless VM has no Cocoa window to negotiate its display size. Set
-    # Hyprland's logical monitor size before launching an Xwayland application.
     if not re.fullmatch(r"[0-9]{3,4}x[0-9]{3,4}", size):
         raise ValueError("Invalid host display size")
     width, height = map(int, size.split("x"))
     if not (640 <= width <= 8192 and 480 <= height <= 8192):
         raise ValueError("Invalid host display size")
     desktop_environment()
-    def active_monitor():
-        monitors = json.loads(subprocess.check_output(
-            ["hyprctl", "-j", "monitors"], stdin=subprocess.DEVNULL
-        ))
-        monitor = next((m for m in monitors if m.get("focused")), None)
-        if monitor is None:
-            monitor = next(iter(monitors), None)
-        if monitor is None:
-            raise RuntimeError("The VM has no active display")
-        return monitor
-
     monitor = active_monitor()
-    # Omarchy's Lua-based Hyprland returns "unknown request" for the old
-    # `hyprctl keyword monitor` command (with exit status 0). Match logical
-    # points by scaling the VM's active framebuffer instead of requesting a
-    # mode the virtual GPU may not advertise.
+    # Scale the current mode because the virtual GPU may not offer the Mac's
+    # resolution. On Lua-based Hyprland, "keyword monitor" exits 0 even on error.
     scale = round(min(monitor["width"] / width, monitor["height"] / height), 4)
     if not 0.5 <= scale <= 4:
         raise RuntimeError("The VM display cannot match the host screen")
@@ -149,9 +146,7 @@ def chrome_entry(action, app_id, args, data_home):
                     SYSTEMD_RUN + [
                         CHROME_LAUNCHER,
                         "--ozone-platform=x11",
-                        # The viewer maps X11 pixels to Mac logical points.
-                        # Omarchy's HiDPI defaults otherwise double Chrome's UI
-                        # even when the guest monitor itself is at scale 1.
+                        # Guest HiDPI defaults can double Chrome's UI at monitor scale 1.
                         "--force-device-scale-factor=1",
                         "--user-data-dir=" + str(root / "profile"),
                         "--class=" + window_class,

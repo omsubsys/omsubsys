@@ -30,6 +30,27 @@ class VmDisplayTests(unittest.TestCase):
              'mode = "1920x1080", position = "auto", scale = 0.75 })'],
         )
 
+    def test_prefers_focused_monitor_and_falls_back_to_first(self):
+        first = {"name": "First", "width": 1440, "height": 900, "scale": 1}
+        second = {**first, "name": "Second"}
+        for focused, expected in [(True, "Second"), (False, "First")]:
+            monitors = json.dumps([first, {**second, "focused": focused}]).encode()
+            with self.subTest(focused=focused), patch.object(
+                vm_apps, "desktop_environment"
+            ), patch.object(
+                vm_apps.subprocess, "check_output", side_effect=[monitors, b"ok", monitors]
+            ) as command:
+                vm_apps.match_host_display("1440x900")
+                self.assertIn(f'output = "{expected}"', command.call_args_list[1].args[0][2])
+
+    def test_empty_monitor_list_stops_before_changing_display(self):
+        with patch.object(vm_apps, "desktop_environment"), patch.object(
+            vm_apps.subprocess, "check_output", return_value=b"[]"
+        ) as command:
+            with self.assertRaisesRegex(RuntimeError, "no active display"):
+                vm_apps.match_host_display("1440x900")
+            command.assert_called_once()
+
     def test_rejects_a_monitor_that_did_not_resize(self):
         monitor = [{"name": "Virtual-1", "focused": True, "width": 1920,
                     "height": 1080, "scale": 1}]

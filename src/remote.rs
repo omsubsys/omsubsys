@@ -62,18 +62,17 @@ fn ssh_with_display(p: &Host, args: &[&str], display: Option<(u32, u32)>) -> Com
     } else {
         remote.push_str(r#"exec "$agent" --desktop"#);
     }
-    if let (Host::LocalVm { .. }, Some((width, height))) = (p, display)
-        && args.first() == Some(&"open")
+    let args = if let (Host::LocalVm { .. }, Some((width, height)), ["open", rest @ ..]) =
+        (p, display, args)
     {
-        push_shell_arg(&mut remote, args[0]);
+        push_shell_arg(&mut remote, "open");
         push_shell_arg(&mut remote, &format!("--host-display={width}x{height}"));
-        for arg in &args[1..] {
-            push_shell_arg(&mut remote, arg);
-        }
+        rest
     } else {
-        for arg in args {
-            push_shell_arg(&mut remote, arg);
-        }
+        args
+    };
+    for arg in args {
+        push_shell_arg(&mut remote, arg);
     }
     cmd.arg(remote);
     cmd
@@ -547,6 +546,11 @@ pub fn stream(p: &Host, token: &str, xid: u32, app: &App) -> Result<WindowStream
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn remote_shell(command: &Command) -> &str {
+        command.get_args().last().unwrap().to_str().unwrap()
+    }
+
     #[test]
     fn catalogue_preserves_names_and_rejects_broken_records() {
         assert_eq!(
@@ -563,33 +567,26 @@ mod tests {
         let vm = Host::parse("vm://guest:2222").unwrap();
         let args = ["open", "token", "app.desktop"];
         let command = ssh_with_display(&vm, &args, Some((1440, 900)));
-        let shell = command.get_args().last().unwrap().to_str().unwrap();
-        assert!(shell.ends_with(" 'open' '--host-display=1440x900' 'token' 'app.desktop'"));
+        assert!(
+            remote_shell(&command)
+                .ends_with(" 'open' '--host-display=1440x900' 'token' 'app.desktop'")
+        );
+        let no_size = ssh_with_display(&vm, &args, None);
+        assert!(remote_shell(&no_size).ends_with(" 'open' 'token' 'app.desktop'"));
         let attach = ssh_with_display(
             &vm,
             &["attach-app", "token", "1", "app.desktop"],
             Some((1440, 900)),
         );
-        assert!(
-            attach
-                .get_args()
-                .last()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .ends_with(" 'attach-app' 'token' '1' 'app.desktop'")
-        );
+        assert!(remote_shell(&attach).ends_with(" 'attach-app' 'token' '1' 'app.desktop'"));
         let ssh_host = Host::parse("studio").unwrap();
         let regular = ssh_with_display(&ssh_host, &args, Some((1440, 900)));
-        assert!(
-            !regular
-                .get_args()
-                .last()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("--host-display=")
-        );
+        assert!(remote_shell(&regular).ends_with(" 'open' 'token' 'app.desktop'"));
+        assert!(!remote_shell(&regular).contains("--host-display="));
+        let list = ssh_with_display(&vm, &["list"], Some((1440, 900)));
+        let list_shell = remote_shell(&list);
+        assert!(list_shell.contains(VM_XWAYLAND_CHECK));
+        assert!(list_shell.ends_with(" 'list'"));
     }
 
     #[test]
