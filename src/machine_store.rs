@@ -72,7 +72,6 @@ pub struct HostSpecs {
 impl HostSpecs {
     pub fn detect(vm_root: &Path) -> Self {
         let memory = objc2_foundation::NSProcessInfo::processInfo().physicalMemory();
-        // shortcut: parses `df`, swap for statvfs if libc ever becomes a dependency.
         let free_kib = vm_root
             .ancestors()
             .find(|path| path.exists())
@@ -182,13 +181,10 @@ impl Machine {
     }
 
     pub fn vm_storage(&self, root: &Path) -> Result<Option<PathBuf>, String> {
-        let MachineConnection::Vm {
-            workspace, port, ..
-        } = &self.connection
-        else {
+        let MachineConnection::Vm { port, .. } = &self.connection else {
             return Err("Select a VM first.".into());
         };
-        let Some(path) = vm_workspace(root, workspace.as_deref())? else {
+        let Some(path) = self.vm_workspace(root)? else {
             return Ok(None);
         };
         initialize_workspace(&path, *port)
@@ -197,21 +193,13 @@ impl Machine {
     }
 
     pub fn guest_password_file(&self, root: &Path) -> Option<PathBuf> {
-        let MachineConnection::Vm { workspace, .. } = &self.connection else {
-            return None;
-        };
-        let path = vm_workspace(root, workspace.as_deref())
-            .ok()??
-            .join("shell/guest-password");
+        let path = self.vm_workspace(root).ok()??.join("shell/guest-password");
         let metadata = fs::symlink_metadata(&path).ok()?;
         (metadata.is_file() && metadata.permissions().mode() & 0o077 == 0).then_some(path)
     }
 
     pub fn remove_vm_storage(&self, root: &Path) -> Result<(), String> {
-        let MachineConnection::Vm { workspace, .. } = &self.connection else {
-            return Ok(());
-        };
-        let Some(path) = vm_workspace(root, workspace.as_deref())? else {
+        let Some(path) = self.vm_workspace(root)? else {
             return Ok(());
         };
         match fs::symlink_metadata(&path) {
@@ -222,16 +210,20 @@ impl Machine {
             Err(error) => Err(format!("Could not inspect the VM disk. {error}")),
         }
     }
-}
 
-fn vm_workspace(root: &Path, workspace: Option<&str>) -> Result<Option<PathBuf>, String> {
-    let Some(workspace) = workspace else {
-        return Ok(None);
-    };
-    if workspace.len() != 32 || !workspace.bytes().all(|byte| byte.is_ascii_hexdigit()) {
-        return Err("Invalid VM workspace ID.".into());
+    fn vm_workspace(&self, root: &Path) -> Result<Option<PathBuf>, String> {
+        let MachineConnection::Vm {
+            workspace: Some(workspace),
+            ..
+        } = &self.connection
+        else {
+            return Ok(None);
+        };
+        if workspace.len() != 32 || !workspace.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            return Err("Invalid VM workspace ID.".into());
+        }
+        Ok(Some(root.join(workspace)))
     }
-    Ok(Some(root.join(workspace)))
 }
 
 fn initialize_workspace(path: &Path, port: u16) -> io::Result<()> {
@@ -418,6 +410,33 @@ mod tests {
         assert!(saved[3].vm_storage(&vm_root).unwrap().unwrap().exists());
 
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn workspace_operations_distinguish_remote_legacy_and_invalid_profiles() {
+        let root =
+            std::env::temp_dir().join(format!("launchpad-machines-{}", remote::token().unwrap()));
+        let remote = Machine::from_host(&Host::parse("studio").unwrap());
+        assert_eq!(remote.vm_storage(&root), Err("Select a VM first.".into()));
+        assert_eq!(remote.guest_password_file(&root), None);
+        assert_eq!(remote.remove_vm_storage(&root), Ok(()));
+
+        let mut vm = Machine::from_host(&Host::parse("vm://guest:2222").unwrap());
+        assert_eq!(vm.vm_storage(&root), Ok(None));
+        assert_eq!(vm.guest_password_file(&root), None);
+        assert_eq!(vm.remove_vm_storage(&root), Ok(()));
+
+        let MachineConnection::Vm { workspace, .. } = &mut vm.connection else {
+            panic!("expected a VM profile");
+        };
+        *workspace = Some("invalid-workspace-id".into());
+        assert_eq!(vm.vm_storage(&root), Err("Invalid VM workspace ID.".into()));
+        assert_eq!(vm.guest_password_file(&root), None);
+        assert_eq!(
+            vm.remove_vm_storage(&root),
+            Err("Invalid VM workspace ID.".into())
+        );
+        assert!(!root.exists());
     }
 
     #[test]

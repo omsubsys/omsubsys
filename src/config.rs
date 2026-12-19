@@ -40,13 +40,7 @@ impl Host {
         if let Some(address) = target.strip_prefix("vm://") {
             let (user, port) = address.rsplit_once(':').ok_or("Expected vm://user:port")?;
             let port: u16 = port.parse().map_err(|_| "Invalid VM SSH port")?;
-            if port == 0
-                || user.is_empty()
-                || user.starts_with('-')
-                || !user
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
-            {
+            if port == 0 || !valid_ssh_component(user, b"_-.") {
                 return Err("Invalid VM account or port".into());
             }
             return Ok(Self::LocalVm {
@@ -55,14 +49,8 @@ impl Host {
                 port,
             });
         }
-        let valid = |s: &str| {
-            !s.is_empty()
-                && !s.starts_with('-')
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"._-:".contains(&b))
-        };
         let (user, host) = target.split_once('@').unwrap_or(("local", target));
-        if !valid(user) || !valid(host) {
+        if !valid_ssh_component(user, b"._-:") || !valid_ssh_component(host, b"._-:") {
             return Err(format!(
                 "Enter one SSH alias, user@host or vm://user:port in {FILE}."
             ));
@@ -213,13 +201,21 @@ impl Host {
     }
 }
 
-pub fn write_atomic(path: &std::path::Path, contents: &[u8]) -> std::io::Result<()> {
+fn valid_ssh_component(value: &str, punctuation: &[u8]) -> bool {
+    !value.is_empty()
+        && !value.starts_with('-')
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+}
+
+pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     use std::{io::Write, os::unix::fs::OpenOptionsExt};
 
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| std::path::Path::new("."));
+        .unwrap_or_else(|| Path::new("."));
     fs::create_dir_all(parent)?;
     let scratch = parent.join(format!(".omsubsys-{}", crate::remote::token()?));
     let mut file = fs::OpenOptions::new()
@@ -275,6 +271,30 @@ mod tests {
         }
         for bad in ["", "-F", "user@", "@host", "two\nlines", "a@b@c", "ssh box"] {
             assert!(Host::parse(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn vm_and_ssh_destinations_keep_their_own_syntax_and_diagnostics() {
+        let vm = Host::parse(" vm://.guest_1-a:02222\n").unwrap();
+        assert!(matches!(
+            vm,
+            Host::LocalVm { target, user, port }
+                if target == "vm://.guest_1-a:02222" && user == ".guest_1-a" && port == 2222
+        ));
+        let ssh = Host::parse(" .guest_1-a@fd00::1\n").unwrap();
+        assert_eq!(ssh.name(), ".guest_1-a@fd00::1");
+        for (raw, error) in [
+            ("vm://guest", "Expected vm://user:port"),
+            ("vm://guest:abc", "Invalid VM SSH port"),
+            ("vm://guest:0", "Invalid VM account or port"),
+            ("vm://guest:extra:22", "Invalid VM account or port"),
+            (
+                "guest@-host",
+                "Enter one SSH alias, user@host or vm://user:port in omarchy-launchpad.local.",
+            ),
+        ] {
+            assert_eq!(Host::parse(raw).unwrap_err(), error, "{raw}");
         }
     }
 }
