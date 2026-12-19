@@ -229,6 +229,17 @@ mod ui {
                 .filter_map(|view| view.downcast::<NSTextField>().ok())
                 .any(|label| !label.isHidden() && label.stringValue().to_string().contains(message))
         };
+        let has_field_label = |title: &str| {
+            subviews
+                .iter()
+                .filter_map(|view| view.downcast::<NSTextField>().ok())
+                .any(|field| {
+                    !field.isEditable()
+                        && !field.isHidden()
+                        && field.stringValue().to_string() == title
+                })
+        };
+        assert!(has_field_label("Guest username"));
         assert!(has_visible_text("VM status: Stopped"));
         assert!(has_visible_text("Access: Automatic setup"));
         assert_no_text_button_overlap();
@@ -267,6 +278,7 @@ while :; do sleep 0.1; done
                 })
                 .unwrap();
             assert!(!progress.isHidden());
+            assert!(!has_field_label("Guest username"));
             assert!(has_visible_text("VM status: Starting"));
             assert!(has_visible_text("Starting your VM"));
             assert!(!start.isEnabled());
@@ -282,6 +294,7 @@ while :; do sleep 0.1; done
         unsafe { remove.performClick(None) };
         assert_eq!(table.numberOfRows(), 1, "removal requires confirmation");
         assert!(vm_dir.exists());
+        assert!(!has_field_label("Guest username"));
         assert!(has_visible_text("permanently delete its disk"));
         let cancel = button("Cancel");
         assert!(!cancel.isHidden());
@@ -322,6 +335,8 @@ while :; do sleep 0.1; done
             unsafe { add.performClick(None) };
             let save = button("Save Machine");
             assert!(!save.isHidden());
+            assert_eq!(save.keyEquivalent().to_string(), "\r");
+            assert!(has_field_label("SSH destination"));
             let editor = input.currentEditor().expect("Add Remote focuses the input");
             editor.setString(&text(destination));
             assert!(scroll.isHidden());
@@ -330,6 +345,7 @@ while :; do sleep 0.1; done
             assert!(!back.isHidden());
             assert_no_text_button_overlap();
             unsafe { save.performClick(None) };
+            assert!(!has_field_label("SSH destination"));
             assert!(!button("Connect").isHidden());
             assert!(has_visible_text(
                 "SSH machine saved. Connect to load its apps."
@@ -402,6 +418,7 @@ while :; do sleep 0.1; done
                 "the default review keeps advanced fields collapsed"
             );
             assert_no_text_button_overlap();
+            assert!(!has_field_label("VM name"));
             let customize = button("Customize settings…");
             unsafe { customize.performClick(None) };
             assert_eq!(panel.contentView().unwrap().frame().size.height, 540.);
@@ -410,12 +427,16 @@ while :; do sleep 0.1; done
                 .find_map(|view| view.downcast::<NSSecureTextField>().ok())
                 .unwrap();
             assert!(!password.isHidden());
+            for label in ["VM name", "Guest username", "Guest password (optional)"] {
+                assert!(has_field_label(label), "Missing {label}");
+            }
             assert_no_text_button_overlap();
             password.setStringValue(&text("discard-me"));
             input.setStringValue(&text("Test VM"));
             unsafe { customize.performClick(None) };
             assert!(has_visible_text("Test VM"));
             assert!(password.isHidden());
+            assert!(!has_field_label("Guest password (optional)"));
             unsafe { customize.performClick(None) };
             assert_eq!(password.stringValue().to_string(), "discard-me");
             assert_eq!(input.stringValue().to_string(), "Test VM");

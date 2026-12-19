@@ -1,4 +1,3 @@
-//! Lays out each Manage Machines page and keeps controls in step with state.
 use super::{
     Machines, NewMachine,
     connect::Operation,
@@ -12,6 +11,10 @@ use crate::{
     remote,
 };
 use objc2_app_kit::*;
+
+fn set_return_key(button: &NSButton, active: bool) {
+    button.setKeyEquivalent(&text(if active { "\r" } else { "" }));
+}
 
 impl Machines {
     fn layout_screen(&self, detail: bool, creating_vm: bool, vm: bool, busy: bool) {
@@ -130,7 +133,7 @@ impl Machines {
             rect(28., 59., 464., 22.)
         };
         self.feedback.setFrame(feedback_frame);
-        self.footer_rule.setHidden(empty || !detail);
+        self.footer_rule.setHidden(!detail);
         self.operation_title.setHidden(!busy || !detail);
         self.operation_title.setFrame(rect(28., 175., 464., 24.));
         self.progress.setFrame(if detail {
@@ -143,6 +146,14 @@ impl Machines {
         } else {
             rect(28., 222., 464., 45.)
         });
+        self.layout_fields(vm);
+        self.layout_actions(detail);
+    }
+
+    fn layout_fields(&self, vm: bool) {
+        let editing = self.editing.is_some();
+        let creating_vm = self.editing == Some(NewMachine::Vm);
+        let advanced = creating_vm && self.editing_vm_options;
         let input_y = if advanced {
             322.
         } else if editing {
@@ -163,37 +174,32 @@ impl Machines {
             slider.setFrame(rect(x, 203., 144., 24.));
             value.setFrame(rect(x, 180., 144., 18.));
         }
-        let label_frames = [
-            rect(28., input_y + 32., 464., 18.),
-            rect(28., 287., 220., 18.),
-            rect(272., 287., 220., 18.),
-        ];
+        let input_title = match self.editing {
+            Some(NewMachine::Vm) => "VM name",
+            Some(NewMachine::Remote) => "SSH destination",
+            None => "Guest username",
+        };
         let labels = [
-            if creating_vm {
-                "VM name"
-            } else if editing {
-                "SSH destination"
-            } else {
-                "Guest username"
-            },
-            "Guest username",
-            "Guest password (optional)",
+            (
+                input_title,
+                self.input.isHidden(),
+                rect(28., input_y + 32., 464., 18.),
+            ),
+            (
+                "Guest username",
+                self.guest_user.isHidden(),
+                rect(28., 287., 220., 18.),
+            ),
+            (
+                "Guest password (optional)",
+                self.guest_password.isHidden(),
+                rect(272., 287., 220., 18.),
+            ),
         ];
-        for (index, label) in self.field_labels.iter().enumerate() {
-            label.setHidden(match index {
-                0 => {
-                    !detail
-                        || busy
-                        || self.confirming_removal
-                        || (!editing && !vm)
-                        || (creating_vm && !advanced)
-                }
-                _ => !advanced,
-            });
-            if let Some((frame, title)) = label_frames.get(index).zip(labels.get(index)) {
-                label.setFrame(*frame);
-                label.setStringValue(&text(title));
-            }
+        for (label, (title, hidden, frame)) in self.field_labels.iter().zip(labels) {
+            label.setHidden(hidden);
+            label.setFrame(frame);
+            label.setStringValue(&text(title));
         }
         self.vm_identity.setHidden(!creating_vm || advanced);
         self.vm_identity.setFrame(rect(28., 211., 464., 24.));
@@ -224,12 +230,16 @@ impl Machines {
         } else {
             rect(28., 232., 464., 48.)
         });
+    }
+
+    fn layout_actions(&self, detail: bool) {
         let primary = rect(306., 20., 186., 34.);
-        self.open_vm.setFrame(if detail {
+        let connection = if detail {
             primary
         } else {
             rect(260., 20., 232., 36.)
-        });
+        };
+        self.open_vm.setFrame(connection);
         self.setup_vm.setFrame(rect(340., 169., 152., 34.));
         self.install.setFrame(rect(138., 20., 154., 34.));
         self.cancel.setFrame(primary);
@@ -246,11 +256,7 @@ impl Machines {
             color(MUTED)
         };
         self.remove.setContentTintColor(Some(&removal_color));
-        self.connect.setFrame(if detail {
-            primary
-        } else {
-            rect(260., 20., 232., 36.)
-        });
+        self.connect.setFrame(connection);
         self.save.setFrame(primary);
     }
 
@@ -259,30 +265,22 @@ impl Machines {
         let selected = self.selected();
         let editing = self.editing.is_some();
         let show_details = self.details || editing;
-        let heading = if editing {
-            if self.editing == Some(NewMachine::Vm) {
-                "Create an Omarchy VM"
-            } else {
-                "Add a remote machine"
-            }
-            .to_owned()
-        } else if show_details {
-            selected.as_ref().map_or_else(
-                || "Machine settings".to_owned(),
-                |machine| machine.name.clone(),
-            )
-        } else if self.table.numberOfRows() == 0 {
-            "Set up omsubsys".to_owned()
-        } else {
-            "Your machines".to_owned()
+        let onboarding = !show_details && self.table.numberOfRows() == 0;
+        let heading = match self.editing {
+            Some(NewMachine::Vm) => "Create an Omarchy VM",
+            Some(NewMachine::Remote) => "Add a remote machine",
+            None if show_details => selected
+                .as_ref()
+                .map_or("Machine settings", |m| m.name.as_str()),
+            None if onboarding => "Set up omsubsys",
+            None => "Your machines",
         };
-        self.title.setStringValue(&text(&heading));
+        self.title.setStringValue(&text(heading));
         self.title.setHidden(false);
         self.back_button.setHidden(!show_details);
         self.back_button.setEnabled(idle);
         self.back_button
             .setKeyEquivalent(&text(if show_details { "\u{1b}" } else { "" }));
-        self.scroll.setHidden(show_details);
         self.add_remote.setHidden(show_details);
         self.create_vm.setHidden(show_details);
         let creating_vm = self.editing == Some(NewMachine::Vm);
@@ -300,29 +298,16 @@ impl Machines {
         let vm_setup_needed = selected
             .as_ref()
             .is_some_and(|machine| self.vm_setup_needed(machine));
-        let start_primary =
-            !editing && matches!(vm_state, Some(VmState::Stopped | VmState::Starting));
+        let start_primary = matches!(vm_state, Some(VmState::Stopped | VmState::Starting));
         self.details_button
             .setHidden(show_details || selected.is_none());
         self.details_button.setEnabled(idle);
-        self.add_remote
-            .setEnabled(idle && self.load_error.is_none());
-        self.create_vm
-            .setEnabled(idle && self.load_error.is_none() && vm_supported());
-        let onboarding = !show_details && self.table.numberOfRows() == 0;
-        self.create_vm
-            .setKeyEquivalent(&text(if onboarding && self.create_vm.isEnabled() {
-                "\r"
-            } else {
-                ""
-            }));
-        self.add_remote.setKeyEquivalent(&text(
-            if onboarding && !vm_supported() && self.add_remote.isEnabled() {
-                "\r"
-            } else {
-                ""
-            },
-        ));
+        let can_add = idle && self.load_error.is_none();
+        let supports_vm = vm_supported();
+        self.add_remote.setEnabled(can_add);
+        self.create_vm.setEnabled(can_add && supports_vm);
+        set_return_key(&self.create_vm, onboarding && can_add && supports_vm);
+        set_return_key(&self.add_remote, onboarding && can_add && !supports_vm);
         self.input.setHidden(
             !show_details
                 || busy
@@ -341,19 +326,16 @@ impl Machines {
             value.setHidden(!advanced);
         }
         self.table.setEnabled(idle && !editing);
-        self.save.setHidden(!show_details || !editing);
-        self.save
-            .setKeyEquivalent(&text(if editing && idle { "\r" } else { "" }));
+        self.save.setHidden(!editing);
+        set_return_key(&self.save, editing && idle);
         self.cancel.setHidden(!self.confirming_removal);
-        self.cancel
-            .setKeyEquivalent(&text(if self.confirming_removal { "\r" } else { "" }));
+        set_return_key(&self.cancel, self.confirming_removal);
         self.save.setEnabled(idle);
         self.guest_user.setEnabled(idle);
         self.guest_password.setEnabled(idle);
         self.open_vm
             .setHidden(!start_primary || self.confirming_removal);
-        let can_start =
-            usable && start_primary && vm_state == Some(VmState::Stopped) && vm_supported();
+        let can_start = usable && vm_state == Some(VmState::Stopped) && supports_vm;
         self.open_vm.setEnabled(can_start);
         self.open_vm
             .setTitle(&text(if vm_state == Some(VmState::Starting) {
@@ -361,25 +343,13 @@ impl Machines {
             } else {
                 "Start VM"
             }));
-        self.open_vm
-            .setKeyEquivalent(&text(if can_start { "\r" } else { "" }));
-        self.setup_vm.setHidden(
-            !show_details
-                || editing
-                || busy
-                || !vm_setup_needed
-                || start_primary
-                || self.confirming_removal,
-        );
-        self.setup_vm.setEnabled(usable && vm_supported());
-        self.install.setHidden(
-            !show_details
-                || editing
-                || busy
-                || !remote
-                || !remote::can_install_agent()
-                || self.confirming_removal,
-        );
+        set_return_key(&self.open_vm, can_start);
+        let show_setup = show_details && !editing && !busy && !self.confirming_removal;
+        self.setup_vm
+            .setHidden(!show_setup || !vm_setup_needed || start_primary);
+        self.setup_vm.setEnabled(usable && supports_vm);
+        self.install
+            .setHidden(!show_setup || !remote || !remote::can_install_agent());
         self.install.setEnabled(usable);
         let show_connect = !editing
             && selected.is_some()
@@ -396,8 +366,7 @@ impl Machines {
         }));
         self.connect.setHidden(!show_connect);
         self.connect.setEnabled(show_connect && usable);
-        self.connect
-            .setKeyEquivalent(&text(if show_connect && usable { "\r" } else { "" }));
+        set_return_key(&self.connect, show_connect && usable);
         self.remove
             .setEnabled(idle && !editing && selected.is_some() && self.load_error.is_none());
 
@@ -452,7 +421,7 @@ impl Machines {
             Some(NewMachine::Vm) => {
                 "omsubsys will generate a guest password. You can set your own in Customize settings."
             }
-            None if start_primary && !vm_supported() => {
+            None if start_primary && !supports_vm => {
                 "Starting a local VM requires Apple silicon and macOS 15 or newer."
             }
             None if vm_state == Some(VmState::External) && vm_setup_needed => {
@@ -479,7 +448,7 @@ impl Machines {
         if !editing
             && !busy
             && matches!(selected.as_ref().map(|machine| &machine.connection),
-                Some(MachineConnection::Vm { user, .. }) if vm_supported() && user.is_empty())
+                Some(MachineConnection::Vm { user, .. }) if supports_vm && user.is_empty())
         {
             let username = mac_guest_username();
             if !username.is_empty() {
@@ -494,12 +463,11 @@ impl Machines {
         self.layout_screen(show_details, creating_vm, vm, busy);
         self.hint.setStringValue(&text(&hint));
         self.hint.setToolTip(Some(&text(&hint)));
-        self.save
-            .setTitle(&text(if self.editing == Some(NewMachine::Vm) {
-                "Create and start VM"
-            } else {
-                "Save Machine"
-            }));
+        self.save.setTitle(&text(if creating_vm {
+            "Create and start VM"
+        } else {
+            "Save Machine"
+        }));
         self.window.recalculateKeyViewLoop();
     }
 }
