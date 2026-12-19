@@ -500,15 +500,7 @@ impl Launcher {
     }
     fn filter(&mut self) {
         self.query = self.search.stringValue().to_string();
-        let needle = self.query.trim().to_lowercase();
-        let matches: Vec<_> = self
-            .apps
-            .iter()
-            .filter(|a| {
-                a.name.to_lowercase().contains(&needle) || a.id.to_lowercase().contains(&needle)
-            })
-            .cloned()
-            .collect();
+        let (matches, message) = matching_apps(&self.apps, &self.query);
         let count = matches.len();
         *self.rows.ivars().borrow_mut() = matches;
         self.table.reloadData();
@@ -517,12 +509,6 @@ impl Launcher {
                 .selectRowIndexes_byExtendingSelection(&NSIndexSet::indexSetWithIndex(0), false);
         }
         self.open.setEnabled(count > 0);
-        let message = match (count, needle.is_empty()) {
-            (0, true) => "No desktop apps found on this host.".into(),
-            (0, false) => "No matching apps. Try another search.".into(),
-            (1, _) => "1 application".into(),
-            _ => format!("{count} applications"),
-        };
         self.set_status(&message);
     }
     pub fn selection(&mut self) -> Option<App> {
@@ -543,8 +529,68 @@ impl Launcher {
         self.status.setToolTip(Some(&NSString::from_str(e)))
     }
 }
+
 impl Drop for Launcher {
     fn drop(&mut self) {
         self.window.orderOut(None);
+    }
+}
+
+fn matching_apps(apps: &[App], query: &str) -> (Vec<App>, String) {
+    let needle = query.trim().to_lowercase();
+    let matches: Vec<_> = apps
+        .iter()
+        .filter(|app| {
+            app.name.to_lowercase().contains(&needle) || app.id.to_lowercase().contains(&needle)
+        })
+        .cloned()
+        .collect();
+
+    let message = match (matches.len(), needle.is_empty()) {
+        (0, true) => "No desktop apps found on this host.".into(),
+        (0, false) => "No matching apps. Try another search.".into(),
+        (1, _) => "1 application".into(),
+        (count, _) => format!("{count} applications"),
+    };
+    (matches, message)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn app(id: &str, name: &str) -> App {
+        App {
+            id: id.into(),
+            name: name.into(),
+            icon: None,
+        }
+    }
+
+    #[test]
+    fn search_matches_names_and_ids_in_catalogue_order() {
+        let apps = [
+            app("z.desktop", "Text Editor"),
+            app("browser.desktop", "Browser"),
+            app("org.Edit.desktop", "Notes"),
+        ];
+        let (matches, message) = matching_apps(&apps, "  eDiT  ");
+        assert_eq!(matches, [apps[0].clone(), apps[2].clone()]);
+        assert_eq!(message, "2 applications");
+        assert_eq!(matching_apps(&apps, "NOTES").1, "1 application");
+    }
+
+    #[test]
+    fn search_distinguishes_an_empty_catalogue_from_a_miss() {
+        let apps = [app("a", "Alpha"), app("b", "Beta")];
+        assert_eq!(matching_apps(&apps, " \t ").0, apps);
+        assert_eq!(
+            matching_apps(&[], " ").1,
+            "No desktop apps found on this host."
+        );
+        assert_eq!(
+            matching_apps(&apps, "xyz").1,
+            "No matching apps. Try another search."
+        );
     }
 }
