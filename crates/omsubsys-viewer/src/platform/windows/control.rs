@@ -10,30 +10,41 @@
 
 use crate::control::{
     AttachAttempt, ControlBackend, ControlError, EndpointRecord, ErrorCode, ExistingDecision,
-    HelloInfo, Message, Notification, PROTOCOL_VERSION, ProtocolError, ReopenResult, Reply,
-    Request, decide_existing, endpoint_relative_paths, read_envelope, server_handshake,
-    write_envelope,
+    HandshakeError, HelloInfo, Message, Notification, PROTOCOL_VERSION, ProtocolError,
+    ReopenResult, Reply, Request, constant_time_eq, decide_existing, endpoint_relative_path,
+    read_envelope, server_handshake, write_envelope,
 };
 use crate::taskbar::ViewerIdentity;
 use omsubsys_windows::{
-    AppData, PipeClient, PipeConnection, PipeServer, SecretString, protect_secret, random_token,
-    unprotect_secret,
+    AppData, NamedMutex, PipeClient, PipeConnection, PipeEndpoint, PipeServer, SecretString,
+    protect_secret, random_token, unprotect_secret,
 };
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::sync::Condvar;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, WAIT_TIMEOUT};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, WaitForSingleObject,
 };
+use zeroize::Zeroize;
 
 const PIPE_PREFIX: &str = "omsubsys-ctl";
 const PRODUCT: &str = "omsubsys";
 const ERROR_PIPE_BUSY: i32 = 231;
+/// Upper bound for one launcher/viewer critical section (probe/publish/cleanup).
+const LOCK_TIMEOUT: Duration = Duration::from_secs(15);
+/// Maximum concurrent pipe handler threads before new connections are closed.
+/// Keeping this well below the 255 pipe instance limit ensures the accept
+/// loop can always rebind its single pending listener and a saturated pipe
+/// fails closed promptly instead of hanging reopen requests.
+const MAX_CONCURRENT_HANDLERS: usize = 32;
+/// Maximum size of an encrypted endpoint payload read from AppData.
+const MAX_ENDPOINT_FILE_BYTES: usize = 64 * 1024;
 
 /// Result of a successful launch request sent to an existing viewer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -63,6 +74,13 @@ enum LoadedEndpoint {
         record: EndpointRecord,
         token: SecretString,
     },
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct StoredEndpoint {
+    record: EndpointRecord,
+    token: String,
 }
 
 fn app_data() -> Result<AppData, ControlError> {
@@ -98,145 +116,199 @@ fn is_valid_token(token: &str) -> bool {
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
+fn app_lock_name(identity: &ViewerIdentity) -> String {
+    format!(r"Local\omsubsys-ctl-lock-{}", identity.key())
+}
+
+fn acquire_app_lock(identity: &ViewerIdentity) -> Result<NamedMutex, ControlError> {
+    NamedMutex::acquire(&app_lock_name(identity), LOCK_TIMEOUT).map_err(|error| {
+        if error.kind() == io::ErrorKind::TimedOut {
+            ControlError::Timeout
+        } else {
+            ControlError::Io(format!("failed to acquire app control lock: {error}"))
+        }
+    })
+}
+
 fn load_stored(identity: &ViewerIdentity) -> LoadedEndpoint {
     let Ok(app_data) = app_data() else {
         return LoadedEndpoint::Invalid;
     };
-    let (metadata_relative, token_relative) = endpoint_relative_paths(identity);
-    let metadata = match app_data.read_file(&metadata_relative) {
+    let relative = endpoint_relative_path(identity);
+    let protected = match app_data.read_file(&relative) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return LoadedEndpoint::Missing,
         Err(_) => return LoadedEndpoint::Invalid,
     };
-    let record = match EndpointRecord::decode_json(&metadata) {
-        Ok(record) => record,
-        Err(_) => return LoadedEndpoint::Invalid,
-    };
-    if record.machine_identity != identity.machine_identity || record.app_id != identity.app_id {
+    if protected.is_empty() || protected.len() > MAX_ENDPOINT_FILE_BYTES {
         return LoadedEndpoint::Invalid;
     }
-    let protected = match app_data.read_file(&token_relative) {
-        Ok(bytes) => bytes,
-        Err(_) => return LoadedEndpoint::Invalid,
-    };
     let secret = match unprotect_secret(&protected) {
         Ok(secret) => secret,
         Err(_) => return LoadedEndpoint::Invalid,
     };
-    let Ok(token) = std::str::from_utf8(secret.expose_secret()) else {
-        return LoadedEndpoint::Invalid;
+    let mut stored: StoredEndpoint = match serde_json::from_slice(secret.expose_secret()) {
+        Ok(stored) => stored,
+        Err(_) => return LoadedEndpoint::Invalid,
     };
-    if !is_valid_token(token) {
-        return LoadedEndpoint::Invalid;
-    }
-    LoadedEndpoint::Valid {
-        record,
-        token: SecretString::new(token.to_owned()),
-    }
+    let result = (|| {
+        stored.record.validate().ok()?;
+        if stored.record.machine_identity != identity.machine_identity
+            || stored.record.app_id != identity.app_id
+        {
+            return None;
+        }
+        let token = stored.token.clone();
+        if !is_valid_token(&token) {
+            return None;
+        }
+        Some(LoadedEndpoint::Valid {
+            record: stored.record.clone(),
+            token: SecretString::new(token),
+        })
+    })();
+    stored.token.zeroize();
+    result.unwrap_or(LoadedEndpoint::Invalid)
 }
 
-fn remove_relative(app_data: &AppData, relative: &str) {
-    let path = app_data.root().join(relative);
+fn remove_endpoint_file(identity: &ViewerIdentity) -> bool {
+    let Ok(app_data) = app_data() else {
+        return false;
+    };
+    let path = app_data.root().join(endpoint_relative_path(identity));
     match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(_) => {}
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+        Err(_) => false,
     }
 }
 
-/// Removes endpoint metadata and token files for this app, ignoring missing
-/// files. Used for stale cleanup and graceful viewer shutdown.
+/// Removes stale endpoint metadata for this app if it is invalid or owned by a
+/// dead process. A live owner's endpoint file is never removed by this helper.
+/// Callers that already hold the per-app lock should use the locked variant.
 pub fn cleanup_endpoint_files(identity: &ViewerIdentity) {
-    let Ok(app_data) = app_data() else {
+    let Ok(_lock) = acquire_app_lock(identity) else {
         return;
     };
-    let (metadata_relative, token_relative) = endpoint_relative_paths(identity);
-    remove_relative(&app_data, &metadata_relative);
-    remove_relative(&app_data, &token_relative);
+    cleanup_stale_endpoint_locked(identity);
 }
 
-fn cleanup_if_owned(identity: &ViewerIdentity, pid: u32) {
-    let Ok(app_data) = app_data() else {
-        return;
-    };
-    let (metadata_relative, token_relative) = endpoint_relative_paths(identity);
-    match app_data.read_file(&metadata_relative) {
-        Ok(bytes) => {
-            if let Ok(record) = EndpointRecord::decode_json(&bytes)
-                && record.pid == pid
-            {
-                remove_relative(&app_data, &metadata_relative);
-                remove_relative(&app_data, &token_relative);
+fn cleanup_stale_endpoint_locked(identity: &ViewerIdentity) {
+    match load_stored(identity) {
+        LoadedEndpoint::Missing => {}
+        LoadedEndpoint::Invalid => {
+            remove_endpoint_file(identity);
+        }
+        LoadedEndpoint::Valid { record, token } => {
+            drop(token);
+            if !process_alive(record.pid) {
+                remove_endpoint_file(identity);
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            remove_relative(&app_data, &token_relative);
-        }
-        Err(_) => {}
     }
 }
 
-/// Publishes endpoint metadata and its DPAPI-protected token under owner-only
-/// AppData files.
-pub fn store_endpoint(
+fn cleanup_if_owned_locked(identity: &ViewerIdentity, pid: u32, token: &SecretString) {
+    match load_stored(identity) {
+        LoadedEndpoint::Valid {
+            record,
+            token: stored_token,
+        } => {
+            if record.pid == pid
+                && constant_time_eq(stored_token.expose_secret(), token.expose_secret())
+            {
+                remove_endpoint_file(identity);
+            }
+        }
+        LoadedEndpoint::Missing | LoadedEndpoint::Invalid => {}
+    }
+}
+
+fn store_endpoint_locked(
     identity: &ViewerIdentity,
     record: &EndpointRecord,
     token: &SecretString,
 ) -> Result<(), ControlError> {
     identity.validate().map_err(ControlError::Protocol)?;
     record.validate().map_err(ControlError::Protocol)?;
-    let app_data = app_data()?;
-    let (metadata_relative, token_relative) = endpoint_relative_paths(identity);
-    let metadata = record.encode_json().map_err(ControlError::Protocol)?;
-    let protected = protect_secret(token.as_bytes())
-        .map_err(|error| ControlError::Io(format!("failed to protect endpoint token: {error}")))?;
-    app_data
-        .write_file(&token_relative, &protected)
-        .map_err(|error| ControlError::Io(format!("failed to write endpoint token: {error}")))?;
-    if let Err(error) = app_data.write_file(&metadata_relative, &metadata) {
-        remove_relative(&app_data, &token_relative);
-        return Err(ControlError::Io(format!(
-            "failed to write endpoint metadata: {error}"
-        )));
+    if record.machine_identity != identity.machine_identity || record.app_id != identity.app_id {
+        return Err(ControlError::Protocol(
+            "endpoint record does not match app identity".into(),
+        ));
     }
+    if !is_valid_token(token.expose_secret()) {
+        return Err(ControlError::Protocol(
+            "endpoint token must be 64 lowercase hex characters".into(),
+        ));
+    }
+    let app_data = app_data()?;
+    let mut stored = StoredEndpoint {
+        record: record.clone(),
+        token: token.expose_secret().to_owned(),
+    };
+    let mut inner = serde_json::to_vec(&stored)
+        .map_err(|error| ControlError::Protocol(format!("failed to encode endpoint: {error}")))?;
+    let protected = protect_secret(&inner);
+    inner.zeroize();
+    stored.token.zeroize();
+    let protected = protected.map_err(|error| {
+        ControlError::Io(format!("failed to protect endpoint payload: {error}"))
+    })?;
+    app_data
+        .write_file(endpoint_relative_path(identity), &protected)
+        .map_err(|error| ControlError::Io(format!("failed to write endpoint: {error}")))?;
     Ok(())
 }
 
-/// Public endpoint lookup used by the launcher and tests. Returns `None` when
-/// metadata is absent or corrupt (corrupt entries are cleaned up).
+/// Publishes the single atomically written, DPAPI-protected endpoint payload
+/// (metadata + per-run token) under owner-only AppData. Intended for tests and
+/// tooling; the viewer publishes under the per-app lock in `ControlServer::start`.
+pub fn store_endpoint(
+    identity: &ViewerIdentity,
+    record: &EndpointRecord,
+    token: &SecretString,
+) -> Result<(), ControlError> {
+    let _lock = acquire_app_lock(identity)?;
+    store_endpoint_locked(identity, record, token)
+}
+
+/// Read-only public endpoint lookup. Returns `None` when metadata is absent or
+/// corrupt/cannot be decrypted; stale cleanup happens only under the per-app
+/// lock in `reopen_existing`/`ControlServer`.
 pub fn load_endpoint(
     identity: &ViewerIdentity,
 ) -> Result<Option<(EndpointRecord, SecretString)>, ControlError> {
     identity.validate().map_err(ControlError::Protocol)?;
     match load_stored(identity) {
-        LoadedEndpoint::Missing => {
-            cleanup_endpoint_files(identity);
-            Ok(None)
-        }
-        LoadedEndpoint::Invalid => {
-            cleanup_endpoint_files(identity);
-            Ok(None)
-        }
         LoadedEndpoint::Valid { record, token } => Ok(Some((record, token))),
+        LoadedEndpoint::Missing | LoadedEndpoint::Invalid => Ok(None),
     }
 }
 
 fn connect_pipe(name: &str) -> Result<PipeConnection, io::Error> {
-    let mut last_error = None;
-    for _ in 0..6 {
+    let mut busy_retries = 0u32;
+    let mut missing_retries = 0u32;
+    loop {
         match PipeClient::connect(name) {
             Ok(connection) => return Ok(connection),
             Err(error) => {
                 let busy = error.raw_os_error() == Some(ERROR_PIPE_BUSY);
-                last_error = Some(error);
-                if !busy {
-                    break;
+                let transient_missing = matches!(error.raw_os_error(), Some(2) | Some(3));
+                if busy && busy_retries < 20 {
+                    busy_retries += 1;
+                    let _ = PipeClient::wait_for_available(name, 50);
+                    thread::sleep(Duration::from_millis(5));
+                    continue;
                 }
-                thread::sleep(Duration::from_millis(20));
+                if transient_missing && missing_retries < 20 {
+                    missing_retries += 1;
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                return Err(error);
             }
         }
     }
-    Err(last_error.unwrap_or_else(|| io::Error::other("pipe connection failed")))
 }
 
 fn reply_from_connection(
@@ -277,6 +349,9 @@ fn probe_endpoint(
         std::process::id(),
         Some(identity),
     ) {
+        Ok(info) if info.viewer_pid != record.pid => AttachAttempt::HandshakeFailed(
+            HandshakeError::InvalidResponse("viewer pid does not match endpoint".into()),
+        ),
         Ok(_) => match reply_from_connection(&mut connection, Request::Reopen { window }) {
             Ok(Reply::Reopened { windows, restored }) => {
                 AttachAttempt::Reopened(ReopenResult { windows, restored })
@@ -290,18 +365,14 @@ fn probe_endpoint(
     }
 }
 
-/// Attempts to reopen an existing viewer for `identity`, cleaning stale
-/// metadata/token files. Returns `Ok(None)` when no live owner exists and the
-/// caller may spawn a viewer; `Err` means an existing owner is present but did
-/// not complete the request (do not spawn a duplicate).
-pub fn reopen_existing(
+fn reopen_existing_locked(
     identity: &ViewerIdentity,
     window: Option<u64>,
 ) -> Result<Option<(EndpointRecord, ReopenResult)>, ControlError> {
-    identity.validate().map_err(ControlError::Protocol)?;
     let (record, token) = match load_stored(identity) {
-        LoadedEndpoint::Missing | LoadedEndpoint::Invalid => {
-            cleanup_endpoint_files(identity);
+        LoadedEndpoint::Missing => return Ok(None),
+        LoadedEndpoint::Invalid => {
+            remove_endpoint_file(identity);
             return Ok(None);
         }
         LoadedEndpoint::Valid { record, token } => (record, token),
@@ -309,7 +380,7 @@ pub fn reopen_existing(
     let attempt = probe_endpoint(identity, &record, &token, window);
     match decide_existing(attempt) {
         ExistingDecision::Spawn => {
-            cleanup_endpoint_files(identity);
+            remove_endpoint_file(identity);
             Ok(None)
         }
         ExistingDecision::Reopened(result) => Ok(Some((record, result))),
@@ -317,9 +388,26 @@ pub fn reopen_existing(
     }
 }
 
-/// Single-instance launcher entry point: if a live viewer for `identity`
-/// exists it is reopened (existing window restored) and `spawn` is never
-/// called; otherwise stale metadata is removed and `spawn` runs once.
+/// Attempts to reopen an existing viewer for `identity` under the cross-process
+/// per-app lock, cleaning stale metadata only when the endpoint is absent,
+/// corrupt, dead or has no reachable pipe. Returns `Ok(None)` when no live
+/// owner exists and the caller may spawn a viewer; `Err` means a connected
+/// owner could not complete the request (do not delete its files or spawn a
+/// duplicate).
+pub fn reopen_existing(
+    identity: &ViewerIdentity,
+    window: Option<u64>,
+) -> Result<Option<(EndpointRecord, ReopenResult)>, ControlError> {
+    identity.validate().map_err(ControlError::Protocol)?;
+    let _lock = acquire_app_lock(identity)?;
+    reopen_existing_locked(identity, window)
+}
+
+/// Single-instance launcher entry point: under the per-app lock it reopens a
+/// live viewer if present (never calling `spawn`) or cleans stale metadata and
+/// runs `spawn` once. Concurrent launches serialize on the lock; any duplicate
+/// viewer process that still starts exits as `AlreadyRunning` in
+/// `ControlServer::start` because only one owner can publish the endpoint.
 pub fn launch_or_reopen<F>(
     identity: &ViewerIdentity,
     window: Option<u64>,
@@ -328,7 +416,10 @@ pub fn launch_or_reopen<F>(
 where
     F: FnOnce(&ViewerIdentity) -> Result<u32, String>,
 {
-    if let Some((record, result)) = reopen_existing(identity, window)? {
+    identity.validate().map_err(ControlError::Protocol)?;
+    let lock = acquire_app_lock(identity)?;
+    if let Some((record, result)) = reopen_existing_locked(identity, window)? {
+        drop(lock);
         return Ok(LaunchOutcome::Reopened {
             viewer_pid: record.pid,
             windows: result.windows,
@@ -336,6 +427,7 @@ where
         });
     }
     let pid = spawn(identity).map_err(ControlError::Io)?;
+    drop(lock);
     Ok(LaunchOutcome::Spawned { pid })
 }
 
@@ -372,9 +464,22 @@ struct ServerShared {
     pid: u32,
     backend: Arc<dyn ControlBackend>,
     stop: AtomicBool,
+    active_connections: AtomicUsize,
     hub: Mutex<Vec<Sender<Notification>>>,
     subscriber_count: Mutex<usize>,
     subscriber_done: Condvar,
+}
+
+struct HandlerGuard {
+    shared: Arc<ServerShared>,
+}
+
+impl Drop for HandlerGuard {
+    fn drop(&mut self) {
+        self.shared
+            .active_connections
+            .fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 struct SubscriberGuard {
@@ -464,14 +569,6 @@ fn handle_connection(mut connection: PipeConnection, shared: Arc<ServerShared>) 
             continue;
         }
         if matches!(request, Request::Subscribe) {
-            if !send_connection_reply(
-                &mut connection,
-                Reply::Subscribed {
-                    viewer_pid: shared.pid,
-                },
-            ) {
-                return;
-            }
             let (sender, receiver) = mpsc::channel();
             shared.subscribe(sender);
             {
@@ -484,6 +581,16 @@ fn handle_connection(mut connection: PipeConnection, shared: Arc<ServerShared>) 
             let _guard = SubscriberGuard {
                 shared: Arc::clone(&shared),
             };
+            // Register before acknowledging so notifications cannot race the
+            // Subscribed reply.
+            if !send_connection_reply(
+                &mut connection,
+                Reply::Subscribed {
+                    viewer_pid: shared.pid,
+                },
+            ) {
+                return;
+            }
             loop {
                 match receiver.recv_timeout(Duration::from_millis(100)) {
                     Ok(notification) => {
@@ -513,66 +620,113 @@ fn handle_connection(mut connection: PipeConnection, shared: Arc<ServerShared>) 
     }
 }
 
-fn accept_loop(mut listener: PipeServer, shared: Arc<ServerShared>) {
+fn bind_next_with_retry(
+    endpoint: &PipeEndpoint,
+    shared: &Arc<ServerShared>,
+    mut backoff: Duration,
+) -> Option<PipeServer> {
     loop {
-        let next = match listener.next_instance() {
-            Ok(next) => next,
-            Err(_) => break,
-        };
-        let accepted = listener.accept();
-        listener = next;
-        match accepted {
+        if shared.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        match endpoint.bind_next() {
+            Ok(listener) => return Some(listener),
+            Err(_) => {
+                thread::sleep(backoff);
+                backoff = (backoff * 2).min(Duration::from_millis(250));
+            }
+        }
+    }
+}
+
+fn accept_loop(mut listener: PipeServer, endpoint: PipeEndpoint, shared: Arc<ServerShared>) {
+    loop {
+        if shared.stop.load(Ordering::SeqCst) {
+            break;
+        }
+        match listener.accept() {
             Ok(connection) => {
                 if shared.stop.load(Ordering::SeqCst) {
                     drop(connection);
                     break;
                 }
-                let connection_shared = Arc::clone(&shared);
-                let _ = thread::Builder::new()
-                    .name("omsubsys-control-client".into())
-                    .spawn(move || handle_connection(connection, connection_shared));
+                let current = shared.active_connections.fetch_add(1, Ordering::SeqCst);
+                if current >= MAX_CONCURRENT_HANDLERS {
+                    shared.active_connections.fetch_sub(1, Ordering::SeqCst);
+                    drop(connection);
+                } else {
+                    let guard = HandlerGuard {
+                        shared: Arc::clone(&shared),
+                    };
+                    let connection_shared = Arc::clone(&shared);
+                    let _ = thread::Builder::new()
+                        .name("omsubsys-control-client".into())
+                        .spawn(move || {
+                            let _guard = guard;
+                            handle_connection(connection, connection_shared);
+                        });
+                }
+                // Bind the next single pending listening instance only after
+                // accept returned; never pre-create a chain of instances.
+                let Some(next) = bind_next_with_retry(&endpoint, &shared, Duration::from_millis(5))
+                else {
+                    break;
+                };
+                listener = next;
             }
             Err(_) => {
                 if shared.stop.load(Ordering::SeqCst) {
                     break;
                 }
                 thread::sleep(Duration::from_millis(10));
+                let Some(next) = bind_next_with_retry(&endpoint, &shared, Duration::from_millis(5))
+                else {
+                    break;
+                };
+                listener = next;
             }
         }
     }
 }
 
 /// Viewer-side control server. Drop or [`ControlServer::shutdown`] broadcasts
-/// exit to subscribers, wakes the accept loop and removes metadata/token files.
+/// exit to subscribers, wakes the accept loop and removes this instance's
+/// endpoint file.
 pub struct ControlServer {
     shared: Arc<ServerShared>,
-    pipe_name: String,
+    endpoint: PipeEndpoint,
     identity: ViewerIdentity,
     pid: u32,
     accept_thread: Option<JoinHandle<()>>,
 }
 
 impl ControlServer {
-    /// Starts the viewer endpoint. If a live viewer for the same identity is
-    /// already published, sends it a reopen request and returns
-    /// `ControlError::AlreadyRunning` instead of overwriting its endpoint.
+    /// Starts the viewer endpoint under the per-app cross-process lock. If a
+    /// live viewer for the same identity is already published, sends it a
+    /// reopen request and returns `ControlError::AlreadyRunning` instead of
+    /// overwriting its endpoint. Publishing the endpoint (single DPAPI payload
+    /// with token) happens atomically under that lock, so only one owner can
+    /// publish per app identity.
     pub fn start(
         identity: ViewerIdentity,
         backend: Arc<dyn ControlBackend>,
     ) -> Result<Self, ControlError> {
         identity.validate().map_err(ControlError::Protocol)?;
-        if let Some((record, _)) = reopen_existing(&identity, None)? {
+        let _lock = acquire_app_lock(&identity)?;
+        if let Some((record, _)) = reopen_existing_locked(&identity, None)? {
             return Err(ControlError::AlreadyRunning { pid: record.pid });
         }
         let pid = std::process::id();
         let token = random_token().map_err(|error| ControlError::Io(error.to_string()))?;
-        let pipe = PipeServer::new_shared(PIPE_PREFIX)
+        let endpoint = PipeEndpoint::new_shared(PIPE_PREFIX)
             .map_err(|error| ControlError::Io(format!("failed to create control pipe: {error}")))?;
-        let pipe_name = pipe.name().to_owned();
-        let record = EndpointRecord::new(pipe_name.clone(), pid, &identity)
+        let listener = endpoint
+            .bind_first()
+            .map_err(|error| ControlError::Io(format!("failed to bind control pipe: {error}")))?;
+        let record = EndpointRecord::new(endpoint.name().to_owned(), pid, &identity)
             .map_err(ControlError::Protocol)?;
-        if let Err(error) = store_endpoint(&identity, &record, &token) {
-            cleanup_endpoint_files(&identity);
+        if let Err(error) = store_endpoint_locked(&identity, &record, &token) {
+            let _ = remove_endpoint_file(&identity);
             return Err(error);
         }
         let shared = Arc::new(ServerShared {
@@ -581,18 +735,20 @@ impl ControlServer {
             pid,
             backend,
             stop: AtomicBool::new(false),
+            active_connections: AtomicUsize::new(0),
             hub: Mutex::new(Vec::new()),
             subscriber_count: Mutex::new(0),
             subscriber_done: Condvar::new(),
         });
         let thread_shared = Arc::clone(&shared);
+        let thread_endpoint = endpoint.clone();
         let accept_thread = match thread::Builder::new()
             .name("omsubsys-control-accept".into())
-            .spawn(move || accept_loop(pipe, thread_shared))
+            .spawn(move || accept_loop(listener, thread_endpoint, thread_shared))
         {
             Ok(handle) => handle,
             Err(error) => {
-                cleanup_endpoint_files(&identity);
+                cleanup_if_owned_locked(&identity, pid, &shared.token);
                 return Err(ControlError::Io(format!(
                     "failed to start control thread: {error}"
                 )));
@@ -600,7 +756,7 @@ impl ControlServer {
         };
         Ok(Self {
             shared,
-            pipe_name,
+            endpoint,
             identity,
             pid,
             accept_thread: Some(accept_thread),
@@ -608,7 +764,7 @@ impl ControlServer {
     }
 
     pub fn pipe_name(&self) -> &str {
-        &self.pipe_name
+        self.endpoint.name()
     }
 
     pub fn pid(&self) -> u32 {
@@ -629,28 +785,30 @@ impl ControlServer {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared
             .broadcast(Notification::ViewerExited { exit_code: None });
-        // Wake the blocking ConnectNamedPipe with same-user dummy clients;
-        // the accept loop sees `stop` and exits without spawning a handler.
-        // There may be more than one queued listener instance, so keep
-        // connecting until the accept thread reports finished.
-        for _ in 0..200 {
-            if handle.is_finished() {
-                break;
-            }
-            let _ = PipeClient::connect(&self.pipe_name);
+        // Wake the single pending ConnectNamedPipe with a same-user dummy
+        // client; the accept loop sees `stop` and exits without spawning a
+        // handler. The join is bounded and falls back to detaching the thread
+        // (which observes `stop` on its next retry) rather than hanging.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !handle.is_finished() && Instant::now() < deadline {
+            let _ = PipeClient::connect(self.endpoint.name());
             thread::sleep(Duration::from_millis(5));
         }
-        let _ = handle.join();
+        if handle.is_finished() {
+            let _ = handle.join();
+        } else {
+            drop(handle);
+        }
         // Give subscriber handlers a short bounded window to flush the exit
         // notification before the process tears down.
-        let deadline = std::time::Instant::now() + Duration::from_millis(250);
+        let deadline = Instant::now() + Duration::from_millis(250);
         let mut count = self
             .shared
             .subscriber_count
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         while *count > 0 {
-            let now = std::time::Instant::now();
+            let now = Instant::now();
             if now >= deadline {
                 break;
             }
@@ -662,7 +820,9 @@ impl ControlServer {
             count = guard;
         }
         drop(count);
-        cleanup_if_owned(&self.identity, self.pid);
+        if let Ok(_lock) = acquire_app_lock(&self.identity) {
+            cleanup_if_owned_locked(&self.identity, self.pid, &self.shared.token);
+        }
     }
 
     /// Stops the server and removes this viewer's endpoint metadata.

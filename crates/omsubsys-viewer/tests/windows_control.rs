@@ -7,7 +7,7 @@
 
 use omsubsys_viewer::control::{
     ControlBackend, ControlError, EndpointRecord, ErrorReport, PROTOCOL_VERSION, ReopenResult,
-    Reply, Request, ViewerStatus, endpoint_relative_paths,
+    Reply, Request, ViewerStatus, endpoint_relative_path,
 };
 use omsubsys_viewer::platform::windows::control::{
     ControlConnection, ControlServer, LaunchOutcome, cleanup_endpoint_files, launch_or_reopen,
@@ -221,7 +221,6 @@ fn control_handshake_reopen_subscribe_and_single_instance_dedup() {
         .expect("connect subscriber")
         .subscribe()
         .expect("subscribe");
-    thread::sleep(Duration::from_millis(50));
     server.notifier().close_detached(Some(5));
     let mut subscription = subscriber;
     assert_eq!(
@@ -287,10 +286,10 @@ fn pipe_handshake_rejects_wrong_token_and_wrong_peer_sid() {
 }
 
 #[test]
-fn stale_endpoint_metadata_and_orphan_tokens_are_cleaned_up() {
+fn stale_endpoint_metadata_is_cleaned_up() {
     let identity = unique_identity("stale");
     let app_data = AppData::open("omsubsys").expect("app data");
-    let (metadata_relative, token_relative) = endpoint_relative_paths(&identity);
+    let endpoint_relative = endpoint_relative_path(&identity);
 
     // Case 1: dead PID with an unreachable pipe.
     let mut exited = std::process::Command::new("cmd")
@@ -314,8 +313,7 @@ fn stale_endpoint_metadata_and_orphan_tokens_are_cleaned_up() {
     assert_eq!(outcome, LaunchOutcome::Spawned { pid: 100 });
     assert_eq!(spawned.load(Ordering::SeqCst), 1);
     assert!(load_endpoint(&identity).expect("lookup").is_none());
-    assert!(app_data.read_file(&metadata_relative).is_err());
-    assert!(app_data.read_file(&token_relative).is_err());
+    assert!(app_data.read_file(&endpoint_relative).is_err());
 
     // Case 2: metadata claims this live process but the pipe does not exist.
     let alive_record =
@@ -330,16 +328,118 @@ fn stale_endpoint_metadata_and_orphan_tokens_are_cleaned_up() {
     assert_eq!(spawned.load(Ordering::SeqCst), 2);
     assert!(load_endpoint(&identity).expect("lookup").is_none());
 
-    // Case 3: corrupt metadata is removed and treated as stale.
+    // Case 3: corrupt endpoint payload is removed and treated as stale.
     app_data
-        .write_file(&metadata_relative, b"not valid json")
-        .expect("write corrupt metadata");
-    app_data
-        .write_file(&token_relative, b"orphan token")
-        .expect("write orphan token");
+        .write_file(&endpoint_relative, b"not valid protected endpoint")
+        .expect("write corrupt endpoint");
+    assert!(load_endpoint(&identity).expect("lookup").is_none());
     assert!(reopen_existing(&identity, None).expect("reopen").is_none());
-    assert!(app_data.read_file(&metadata_relative).is_err());
-    assert!(app_data.read_file(&token_relative).is_err());
+    assert!(app_data.read_file(&endpoint_relative).is_err());
+}
+
+#[test]
+fn shutdown_removes_only_its_own_endpoint_instance() {
+    let identity = unique_identity("owned-cleanup");
+    let (server, _backend) = start_test_server(&identity);
+    let mut exited = std::process::Command::new("cmd")
+        .args(["/C", "exit", "0"])
+        .spawn()
+        .expect("spawn short-lived process");
+    let dead_pid = exited.id();
+    let _ = exited.wait();
+    let foreign_record = EndpointRecord::new(
+        format!(r"\\.\pipe\omsubsys-ctl-{}", "b".repeat(64)),
+        dead_pid,
+        &identity,
+    )
+    .expect("record");
+    let foreign_token = random_token().expect("token");
+    store_endpoint(&identity, &foreign_record, &foreign_token).expect("overwrite endpoint");
+    server.shutdown();
+    // The stale file belonged to a different endpoint instance, so shutdown
+    // must not delete it just because metadata was present.
+    let (left_record, left_token) = load_endpoint(&identity)
+        .expect("lookup")
+        .expect("foreign endpoint file retained");
+    assert_eq!(left_record, foreign_record);
+    assert_eq!(left_token.expose_secret(), foreign_token.expose_secret());
+    cleanup_endpoint_files(&identity);
+    assert!(load_endpoint(&identity).expect("lookup").is_none());
+}
+
+#[test]
+fn concurrent_launches_publish_a_single_owner() {
+    let identity = unique_identity("concurrent");
+    let backend = FakeBackend::new();
+    let barrier = Arc::new(std::sync::Barrier::new(2));
+    let mut handles = Vec::new();
+    for _ in 0..2 {
+        let identity = identity.clone();
+        let backend = backend.clone();
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            ControlServer::start(identity, backend)
+        }));
+    }
+    let results: Vec<Result<ControlServer, ControlError>> = handles
+        .into_iter()
+        .map(|handle| handle.join().expect("start thread"))
+        .collect();
+    let ok_count = results.iter().filter(|result| result.is_ok()).count();
+    let already_count = results
+        .iter()
+        .filter(|result| {
+            matches!(
+                result,
+                Err(ControlError::AlreadyRunning { pid }) if *pid == std::process::id()
+            )
+        })
+        .count();
+    assert_eq!(ok_count, 1, "exactly one owner may publish the endpoint");
+    assert_eq!(
+        already_count, 1,
+        "the other start must report AlreadyRunning"
+    );
+    for server in results.into_iter().flatten() {
+        server.shutdown();
+    }
+    assert!(load_endpoint(&identity).expect("lookup").is_none());
+}
+
+#[test]
+fn pipe_accept_loop_handles_concurrent_clients_and_idle_connection() {
+    let identity = unique_identity("stress");
+    let (server, _backend) = start_test_server(&identity);
+    let (record, token) = load_endpoint(&identity).expect("lookup").expect("endpoint");
+
+    // An idle raw client occupies one handler slot without handshaking; it
+    // must not block other clients or shutdown.
+    let idle = PipeClient::connect(&record.pipe_name).expect("idle client");
+    let barrier = Arc::new(std::sync::Barrier::new(12));
+    let mut handles = Vec::new();
+    for _ in 0..12 {
+        let record = record.clone();
+        let token = SecretString::new(token.expose_secret().to_owned());
+        let barrier = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            barrier.wait();
+            let mut client = ControlConnection::connect(&record, &token).expect("connect");
+            assert_eq!(client.ping().expect("ping").windows, 2);
+            assert_eq!(client.reopen(Some(1)).expect("reopen").windows, 2);
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("client thread");
+    }
+    let started = Instant::now();
+    server.shutdown();
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "shutdown must stay bounded with an idle same-user connection"
+    );
+    drop(idle);
+    cleanup_endpoint_files(&identity);
 }
 
 #[test]

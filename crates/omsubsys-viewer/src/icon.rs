@@ -10,9 +10,12 @@
 //!
 //! PNG, ICO and BMP are conversion candidates (decoded on Windows through WIC
 //! or native icon resources); XPM and any payload that fails conversion use
-//! [`fallback_raster`] instead. Host tests cover validation, cache entry
-//! encoding and the fallback raster; real HICON rendering must be validated on
-//! Windows hardware.
+//! [`fallback_raster`] instead. Validation in this module is structural and
+//! header-only (it bounds signatures, dimensions and headers); actual payload
+//! decoding happens in WIC/native icon conversion on Windows, and any decode
+//! failure falls back to the generated raster. Host tests cover validation,
+//! cache entry encoding and the fallback raster; real HICON rendering must be
+//! validated on Windows hardware.
 
 use omsubsys_core::host::Host;
 use omsubsys_core::platform::Platform;
@@ -207,7 +210,7 @@ fn validate_bmp(bytes: &[u8]) -> Result<(), IconError> {
             read_u32_le(bytes, 22).unwrap_or(0) as i32,
         )
     };
-    if width <= 0 || height == 0 || width > 4096 || height.abs() > 4096 {
+    if width <= 0 || height == 0 || width > 4096 || height.unsigned_abs() > 4096 {
         return Err(IconError::InvalidBmp("dimensions out of range".into()));
     }
     Ok(())

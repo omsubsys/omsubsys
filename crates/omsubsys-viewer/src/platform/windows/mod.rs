@@ -161,27 +161,19 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
     let job = JobGuard::create()?;
     let child_owner: Arc<dyn ChildProcessOwner> = Arc::new(job.handle());
     let mut model = ViewerModel::new();
-    let mut backends: HashMap<StreamId, Box<dyn StreamBackend>> = HashMap::new();
+    let mut synthetic_config: Option<SyntheticOptions> = None;
 
     if options.synthetic {
         let stream = StreamId::new(1);
         model.expect_stream(stream);
-        let synthetic_options = SyntheticOptions {
+        synthetic_config = Some(SyntheticOptions {
             stream,
             windows: options.synthetic_windows,
             frames: options.synthetic_frames,
             frame_size: options.frame_size,
             interval: RunOptions::SYNTHETIC_INTERVAL,
             hide_cycle: options.hide_cycle,
-        };
-        let mut backend = SyntheticBackend::new(synthetic_options);
-        // On start failure dropping `job` closes the kill-on-close handle
-        // and terminates any child processes.
-        backend.start(BackendContext::with_children(
-            sink.clone(),
-            child_owner.clone(),
-        ))?;
-        backends.insert(stream, Box::new(backend));
+        });
     }
 
     let effective_identity = match &options.identity {
@@ -206,7 +198,7 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
     let host: HostRef = Rc::new(RefCell::new(HostInner {
         model,
         windows: HashMap::new(),
-        backends,
+        backends: HashMap::new(),
         events: receiver,
         control_events,
         control: None,
@@ -232,7 +224,7 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
             }
             Err(ControlError::AlreadyRunning { .. }) => {
                 // The existing owner received the reopen request; do not
-                // create a duplicate viewer process.
+                // create a duplicate viewer process or start a backend.
                 teardown(&host);
                 return Ok(());
             }
@@ -241,6 +233,21 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
                 return Err(format!("failed to start control channel: {error}"));
             }
         }
+    }
+
+    // Start backends only after this process owns the single-instance control
+    // endpoint so a duplicate launch exits before spawning remote children.
+    if let Some(synthetic_options) = synthetic_config {
+        let stream = synthetic_options.stream;
+        let mut backend = SyntheticBackend::new(synthetic_options);
+        if let Err(error) = backend.start(BackendContext::with_children(
+            sink.clone(),
+            child_owner.clone(),
+        )) {
+            teardown(&host);
+            return Err(error);
+        }
+        host.borrow_mut().backends.insert(stream, Box::new(backend));
     }
 
     // Settle start-up. With no streams or pending backends this emits Exit

@@ -141,53 +141,70 @@ must use `BackendContext::children` for its SSH/bridge processes.
   delegates to it and `IconCache::store_catalogue` writes valid payloads to
   owner-only AppData (`icons/<machine-key>/<app-key>.bin`) atomically. The
   cache records the validated format, supports invalidation and removes corrupt
-  entries on load. On Windows, `platform/windows/icon.rs` converts validated
-  PNG/BMP through WIC and ICO through `CreateIconFromResourceEx` (with WIC
-  fallback), and applies the resulting `HICON` via `WM_SETICON` for both
-  `ICON_BIG` and `ICON_SMALL`. When the cache is missing, the payload is
-  corrupt, or the format cannot be converted (for example XPM), a
-  deterministic rounded-tile raster placeholder is generated through GDI, so
-  icon creation never fails.
-- **Control channel:** the viewer publishes `control/<app-key>.json` (versioned
-  `EndpointRecord`: pipe name, PID, machine/app identity) and
-  `control/<app-key>.token` (DPAPI-protected 256-bit per-run token) under its
-  owner-only `%LOCALAPPDATA%\omsubsys` AppData directory. The pipe uses
-  `omsubsys-windows`' current-user DACL, `PIPE_REJECT_REMOTE_CLIENTS`, peer SID
-  validation via impersonation, and a multi-instance unguessable name so
-  request handlers and subscribers run concurrently. Every connection completes
-  a constant-time token `Hello`/`HelloAccepted` handshake; a wrong token or
-  wrong user SID is rejected and disconnected. Framing is a 4-byte big-endian
-  length + JSON `Envelope { version: 1, message }` capped at 64 KiB. Messages
-  cover launch requests, open/reopen (restore a specific or primary window),
-  close-detach, error reporting, ping/status, subscribe, close-detached and
-  viewer-exited notifications; tokens are redacted in `Debug`, zeroized on drop
-  and the serialized payload buffer is zeroized after use.
-- **Single instance and cleanup:** `reopen_existing` loads endpoint metadata,
-  checks the PID is alive (never kills processes), connects and handshakes,
-  then sends `Reopen`; stale/corrupt metadata, dead PIDs, missing pipes, orphan
-  tokens and handshake failures remove the metadata/token files so the launcher
-  can spawn. `launch_or_reopen` only runs its spawn closure when no live owner
-  responded; ambiguous existing-owner failures are reported instead of risking a
-  duplicate process. The viewer's `ControlServer::start` also probes an existing
-  live endpoint and returns `AlreadyRunning` after sending it a reopen request,
-  so directly launching a second viewer restores the existing one and exits.
-  Graceful viewer shutdown broadcasts `ViewerExited` to subscribers, wakes the
-  accept loop, joins it and removes only metadata owned by its own PID.
-- **Lifecycle integration:** viewer startup sets up the taskbar context and
-  control server; the UI loop drains control events on the same wake message
-  used by stream events. `Reopen` restores/activates the selected window with
-  `ShowWindow` + `SetForegroundWindow`, `CloseDetach` runs the existing
-  close-to-detach model path, and `DetachWindow` broadcasts close-detach
-  notifications. `ControlState` in `control.rs` models launcher lifecycle,
-  reopen counts, duplicate launches and reported errors for tests and future UI.
+  entries on load. Portable validation is structural/header-only (signatures,
+  bounded dimensions and headers); actual decoding happens on Windows, where
+  `platform/windows/icon.rs` converts PNG/BMP through WIC and ICO through
+  `CreateIconFromResourceEx` (with WIC fallback), and applies the resulting
+  `HICON` via `WM_SETICON` for both `ICON_BIG` and `ICON_SMALL`. When the
+  cache is missing, the payload is corrupt, or conversion fails (for example
+  XPM or an invalid compressed stream), a deterministic rounded-tile raster
+  placeholder is generated through GDI, so icon creation never fails.
+- **Control channel:** the viewer publishes one atomically written, DPAPI-
+  protected endpoint payload at `control/<app-key>.endpoint` under its
+  owner-only `%LOCALAPPDATA%\omsubsys` AppData directory, containing the
+  versioned `EndpointRecord` (pipe name, PID, machine/app identity) and the
+  per-run 256-bit token together so metadata and token can never be mixed from
+  different instances. The pipe uses `omsubsys-windows`' current-user DACL,
+  `PIPE_REJECT_REMOTE_CLIENTS`, peer SID validation via impersonation, and a
+  single pending multi-instance listener: the accept loop binds the next
+  listening instance only after `accept` returns, retries transient bind
+  failures with backoff, and caps concurrent handler threads at 32 (overflow
+  connections are closed immediately; shutdown joins are bounded). `PipeEndpoint`
+  plus `PipeClient::wait_for_available`/retry handle `ERROR_PIPE_BUSY` and brief
+  listener-recreation windows. Every connection completes a constant-time token
+  `Hello`/`HelloAccepted` handshake; a wrong token or wrong user SID is rejected
+  and disconnected. Framing is a 4-byte big-endian length + JSON
+  `Envelope { version: 1, message }` capped at 64 KiB; partial frame buffers and
+  serialized token payloads are zeroized on error/drop. Messages cover launch
+  requests, open/reopen (restore a specific or primary window), close-detach,
+  error reporting, ping/status, subscribe, close-detached and viewer-exited
+  notifications.
+- **Single instance and cleanup:** `omsubsys-windows::NamedMutex` provides a
+  current-user-only `Local\` named mutex (kernel-released on process exit); the
+  viewer/launcher hold a per-app lock around probe, publish and cleanup so only
+  one viewer per app identity can publish. `reopen_existing` loads the endpoint
+  under that lock, verifies the PID is alive (never kills processes), connects,
+  checks the accepted `HelloInfo.viewer_pid` matches the record, then sends
+  `Reopen`. Stale/corrupt metadata, dead PIDs and missing pipes are cleaned up
+  so the launcher can spawn; a connected live owner that fails handshake or
+  reopen is reported as an error without deleting its endpoint or spawning a
+  duplicate. `launch_or_reopen` holds the lock through probe and spawn and never
+  runs its spawn closure when a live owner responded; concurrent launcher/viewer
+  starts serialize on the lock and only one owner publishes, with the other
+  viewer returning `AlreadyRunning` after reopening the owner. Graceful shutdown
+  broadcasts `ViewerExited`, wakes the single pending listener with a same-user
+  dummy connection, joins with a bounded fallback, and removes the endpoint file
+  only if its PID and token still match this instance.
+- **Lifecycle integration:** viewer startup configures the taskbar context and
+  starts the control server before any stream backend, so a duplicate launch
+  exits as `AlreadyRunning` without opening a duplicate backend or windows. The
+  UI loop drains control events on the same wake message used by stream events.
+  `Reopen` restores/activates the selected window with `ShowWindow` +
+  `SetForegroundWindow`, `CloseDetach` runs the existing close-to-detach model
+  path, and `DetachWindow` broadcasts close-detach notifications. `ControlState`
+  in `control.rs` models launcher lifecycle, reopen counts, duplicate launches
+  and reported errors for tests and future UI.
 
 Host tests cover framing, token handshake acceptance/rejection, identity
-derivation, reopen target selection, stale-endpoint decisions, state transitions,
-icon format validation/cache encoding and the fallback raster. Windows-only
-tests live in `tests/windows_control.rs` and cover pipe wrong-token and
-wrong-SID rejection, single-instance dedup, reopen requests and subscription
-notifications, stale metadata/orphan token cleanup, taskbar AUMID distinctness,
-plus an ignored interactive synthetic-viewer end-to-end test.
+derivation, reopen target selection, stale-endpoint decisions (including
+reporting connected-owner handshake failures instead of spawning), state
+transitions, icon format validation/cache encoding and the fallback raster.
+Windows-only tests live in `tests/windows_control.rs` and cover pipe wrong-token
+and wrong-SID rejection, single-instance dedup, reopen requests and subscription
+notifications, stale metadata cleanup and owner-only shutdown cleanup,
+concurrent launch publish serialization, concurrent/idle-client accept-loop
+stress, taskbar AUMID distinctness, plus an ignored interactive synthetic-viewer
+end-to-end test.
 
 ## Running on Windows
 
@@ -303,9 +320,10 @@ validation still required:
    from the launcher restores the right window without a duplicate process.
    Run the non-ignored tests in `tests/windows_control.rs` on hosted Windows and
    the `#[ignore]` `synthetic_viewer_reopen_and_dedup_end_to_end` test on
-   interactive hardware; verify wrong-token/wrong-SID rejection, stale
-   metadata cleanup after killing a viewer and exit notifications to a
-   subscriber.
+   interactive hardware; verify wrong-token/wrong-SID rejection, named-mutex
+   concurrent start/cleanup serialization, bounded accept-loop shutdown with idle
+   clients, stale metadata cleanup after killing a viewer and exit notifications
+   to a subscriber.
 6. Once OMS-11 plugs in the real backend: run
    `omsubsys-viewer.exe --synthetic` (or a real remote app), note the viewer
    PID and the `ssh`/bridge child PIDs in Task Manager or `wmic process get

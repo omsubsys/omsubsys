@@ -808,13 +808,11 @@ impl EndpointRecord {
     }
 }
 
-/// Relative AppData paths for the endpoint metadata and DPAPI token files.
-pub fn endpoint_relative_paths(identity: &ViewerIdentity) -> (String, String) {
+/// Relative AppData path for the single atomically published, DPAPI-protected
+/// endpoint payload (metadata + per-run token).
+pub fn endpoint_relative_path(identity: &ViewerIdentity) -> String {
     let key = identity.key();
-    (
-        format!("control/{key}.json"),
-        format!("control/{key}.token"),
-    )
+    format!("control/{key}.endpoint")
 }
 
 /// Result of a completed reopen request.
@@ -855,9 +853,9 @@ pub fn decide_existing(attempt: AttachAttempt) -> ExistingDecision {
         AttachAttempt::NoEndpoint
         | AttachAttempt::InvalidMetadata
         | AttachAttempt::ProcessGone
-        | AttachAttempt::ConnectFailed { not_found: true }
-        | AttachAttempt::HandshakeFailed(_) => ExistingDecision::Spawn,
+        | AttachAttempt::ConnectFailed { not_found: true } => ExistingDecision::Spawn,
         AttachAttempt::Reopened(result) => ExistingDecision::Reopened(result),
+        AttachAttempt::HandshakeFailed(error) => ExistingDecision::ReportError(error.into()),
         AttachAttempt::ConnectFailed { not_found: false } => ExistingDecision::ReportError(
             ControlError::Io("existing viewer pipe did not accept a connection".into()),
         ),
@@ -1333,11 +1331,8 @@ mod tests {
     fn endpoint_metadata_validates_and_rejects_tampering() {
         let id = identity();
         assert_eq!(
-            endpoint_relative_paths(&id),
-            (
-                format!("control/{}.json", id.key()),
-                format!("control/{}.token", id.key())
-            )
+            endpoint_relative_path(&id),
+            format!("control/{}.endpoint", id.key())
         );
         let pipe_name = format!(r"\\.\pipe\omsubsys-ctl-{}", "a".repeat(64));
         let record = EndpointRecord::new(pipe_name.clone(), 1234, &id).expect("record");
@@ -1393,12 +1388,18 @@ mod tests {
             decide_existing(AttachAttempt::ConnectFailed { not_found: true }),
             ExistingDecision::Spawn
         );
-        assert_eq!(
+        assert!(matches!(
             decide_existing(AttachAttempt::HandshakeFailed(
                 HandshakeError::AuthenticationFailed
             )),
-            ExistingDecision::Spawn
-        );
+            ExistingDecision::ReportError(ControlError::AuthenticationFailed)
+        ));
+        assert!(matches!(
+            decide_existing(AttachAttempt::HandshakeFailed(HandshakeError::Rejected(
+                RejectReason::ProtocolMismatch
+            ))),
+            ExistingDecision::ReportError(ControlError::Rejected(_))
+        ));
         assert_eq!(
             decide_existing(AttachAttempt::Reopened(reopened.clone())),
             ExistingDecision::Reopened(reopened)

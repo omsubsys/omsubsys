@@ -54,14 +54,21 @@ one library so neither UI reimplements or weakens them.
   (including failures); any failure or mismatch disconnects and rejects with
   `PermissionDenied` (fail closed). `PipeClient::connect` opens the client end
   with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so the server can
-  verify identity without gaining full impersonation rights. `PipeServer::new_shared`
-  creates the first instance of a multi-client pipe (`FILE_FLAG_FIRST_PIPE_INSTANCE`,
-  max 255 instances) and `PipeServer::next_instance` creates additional listening
-  instances with the same random name and peer-SID expectation for concurrent
-  accept handlers; every instance applies the same DACL and identity check.
-  The optional `test-support` feature exposes
-  `PipeServer::new_with_expected_sid_for_test` for integration tests that need
-  to exercise the peer-identity rejection path.
+  verify identity without gaining full impersonation rights. `PipeEndpoint::new_shared`
+  describes one random multi-client pipe name and peer-SID expectation; the
+  accept loop calls `bind_first` once, blocks in `PipeServer::accept`, and only
+  after it returns binds the next single pending listening instance with
+  `bind_next` (retrying transient failures with backoff). Every instance applies
+  the same current-user DACL and peer identity check. `PipeClient::wait_for_available`
+  wraps `WaitNamedPipeW` for bounded `ERROR_PIPE_BUSY` retries. The optional
+  `test-support` feature exposes `PipeServer::new_with_expected_sid_for_test`
+  for integration tests that need to exercise the peer-identity rejection path.
+- **Named mutex (`lock`)** — `NamedMutex::acquire(name, timeout)` opens/creates
+  a `Local\...` mutex with a current-user-only protected DACL and waits with a
+  bounded timeout (`TimedOut` on expiry). Dropping the guard calls
+  `ReleaseMutex`; the kernel releases ownership automatically if the process
+  exits, so there are no stale lock files. Used by the viewer control channel to
+  serialize single-instance probe, publish and cleanup across processes.
 - **Process launch (`process`)** — `ProcessSpec` starts with
   `Environment::sanitized()`, an allowlist that drops credential variables
   (`*_TOKEN`, `*_SECRET`, `AWS_*`, `SSH_AUTH_SOCK`, passwords, etc.).

@@ -1,8 +1,11 @@
 //! Per-run named pipes restricted to the current user.
 //!
 //! A server uses a fresh 256-bit random pipe name, `FILE_FLAG_FIRST_PIPE_INSTANCE`,
-//! a current-user-only protected DACL, `PIPE_REJECT_REMOTE_CLIENTS`, and a
-//! single instance. The unguessable name prevents guessing/squatting, but
+//! a current-user-only protected DACL, and `PIPE_REJECT_REMOTE_CLIENTS`.
+//! [PipeEndpoint] describes one shared pipe name and peer-SID expectation so a
+//! server loop can bind the first instance, accept one client, and only then
+//! bind the next instance (one pending listening instance at a time). The
+//! unguessable name prevents guessing/squatting, but
 //! authorization relies on the DACL plus peer identity validation: after a
 //! client connects, the server calls `ImpersonateNamedPipeClient`, reads the
 //! impersonation thread token's user SID with `OpenThreadToken`, compares it
@@ -34,46 +37,13 @@ impl PipeServer {
         Self::create(name)
     }
 
-    /// Create a multi-client pipe server with a random name.
+    /// Create the first instance of a multi-client pipe with a random name.
     ///
     /// The first instance keeps `FILE_FLAG_FIRST_PIPE_INSTANCE` to prevent
-    /// squatting. Call [`PipeServer::next_instance`] before accepting to keep
-    /// another listening instance available for concurrent clients while a
-    /// handler is busy. Every instance still enforces the current-user DACL
-    /// and the post-connect peer SID check.
+    /// squatting. Use [`PipeEndpoint`] directly when an accept loop needs to
+    /// bind the next listening instance after each accept.
     pub fn new_shared(prefix: &str) -> io::Result<Self> {
-        validate_pipe_prefix(prefix)?;
-        let token = crate::random_token()?;
-        let name = format_pipe_name(prefix, token.expose_secret());
-        #[cfg(windows)]
-        {
-            create_pipe_config(name, None, PIPE_UNLIMITED_INSTANCES, true)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = name;
-            Err(crate::unsupported("named pipes"))
-        }
-    }
-
-    /// Create another listening instance with the same name and peer check.
-    ///
-    /// Used with [`PipeServer::new_shared`] so an accept loop can spawn a
-    /// handler per client while staying responsive to new connections.
-    pub fn next_instance(&self) -> io::Result<Self> {
-        #[cfg(windows)]
-        {
-            create_pipe_config(
-                self.name.clone(),
-                Some(self.expected_sid.as_str()),
-                PIPE_UNLIMITED_INSTANCES,
-                false,
-            )
-        }
-        #[cfg(not(windows))]
-        {
-            Err(crate::unsupported("named pipes"))
-        }
+        PipeEndpoint::new_shared(prefix)?.bind_first()
     }
 
     /// The full pipe path clients pass to [`PipeClient::connect`].
@@ -118,6 +88,81 @@ impl PipeServer {
         let token = crate::random_token()?;
         let name = format_pipe_name(prefix, token.expose_secret());
         create_pipe_config(name, Some(expected_sid), 1, true)
+    }
+}
+
+/// Shared name and peer-SID expectation for a multi-client pipe.
+///
+/// The accept loop binds the first instance with [`PipeEndpoint::bind_first`],
+/// blocks in [`PipeServer::accept`], and only after it returns binds the next
+/// single pending listening instance with [`PipeEndpoint::bind_next`]. This
+/// keeps one documented pending listener at a time and avoids relying on
+/// unspecified pairing between pre-created instances. Each instance enforces
+/// the current-user DACL and peer-SID check.
+#[derive(Clone)]
+pub struct PipeEndpoint {
+    name: String,
+    #[cfg(windows)]
+    expected_sid: String,
+}
+
+impl PipeEndpoint {
+    /// Generates a random this-user multi-client pipe endpoint.
+    pub fn new_shared(prefix: &str) -> io::Result<Self> {
+        validate_pipe_prefix(prefix)?;
+        let token = crate::random_token()?;
+        let name = format_pipe_name(prefix, token.expose_secret());
+        #[cfg(windows)]
+        {
+            let expected_sid = crate::acl::current_user_sid()?;
+            Ok(Self { name, expected_sid })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+
+    /// Full pipe path clients connect to.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Binds the first listening instance (`FILE_FLAG_FIRST_PIPE_INSTANCE`).
+    pub fn bind_first(&self) -> io::Result<PipeServer> {
+        validate_pipe_name(&self.name)?;
+        #[cfg(windows)]
+        {
+            create_pipe_config(
+                self.name.clone(),
+                Some(self.expected_sid.as_str()),
+                PIPE_UNLIMITED_INSTANCES,
+                true,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+
+    /// Binds the next listening instance with the same name and peer check.
+    pub fn bind_next(&self) -> io::Result<PipeServer> {
+        validate_pipe_name(&self.name)?;
+        #[cfg(windows)]
+        {
+            create_pipe_config(
+                self.name.clone(),
+                Some(self.expected_sid.as_str()),
+                PIPE_UNLIMITED_INSTANCES,
+                false,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Err(crate::unsupported("named pipes"))
+        }
     }
 }
 
@@ -186,6 +231,27 @@ impl PipeClient {
         #[cfg(not(windows))]
         {
             let _ = name;
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+
+    /// Waits up to `timeout_ms` for a named-pipe instance to become available
+    /// (`WaitNamedPipeW`). Useful after a connect fails with `ERROR_PIPE_BUSY`.
+    pub fn wait_for_available(name: &str, timeout_ms: u32) -> io::Result<()> {
+        validate_pipe_name(name)?;
+        #[cfg(windows)]
+        {
+            use crate::sys::{last_error, wide_with_nul};
+            use windows_sys::Win32::System::Pipes::WaitNamedPipeW;
+
+            let wide = wide_with_nul(std::ffi::OsStr::new(name))?;
+            // SAFETY: `wide` is a NUL-terminated UTF-16 pipe name.
+            let ok = unsafe { WaitNamedPipeW(wide.as_ptr(), timeout_ms) };
+            if ok == 0 { Err(last_error()) } else { Ok(()) }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = timeout_ms;
             Err(crate::unsupported("named pipes"))
         }
     }

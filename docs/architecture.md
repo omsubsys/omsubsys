@@ -164,9 +164,15 @@ where possible and gates Win32 code behind `cfg(windows)`:
 
 The viewer's control channel is a versioned, length-prefixed JSON protocol over
 a per-run unguessable current-user named pipe. The viewer publishes PID, pipe
-name and machine/app identity plus a DPAPI-protected token in owner-only AppData
-files, and requires a constant-time token handshake after the pipe layer has
-verified the client's user SID. Launcher single-instance launch/reopen probes
-the live endpoint, cleans stale metadata/tokens/PIDs that do not respond, and
-only spawns when no live owner exists. See `crates/omsubsys-viewer/README.md`
-for the message set and Windows hardware validation still required.
+name and machine/app identity plus a DPAPI-protected token together in one
+atomically written, owner-only AppData endpoint payload, and requires a
+constant-time token handshake after the pipe layer has verified the client's
+user SID. A current-user named mutex (`omsubsys-windows::NamedMutex`) serializes
+single-instance probe, publish and cleanup across processes; only one owner can
+publish per app identity, live owners that reject a handshake are reported
+rather than deleted, and cleanup removes only the endpoint owned by the same
+PID and token. The accept loop keeps one pending listening instance at a time
+and bounds concurrent handler threads. Launcher single-instance launch/reopen
+probes the live endpoint, cleans stale dead/invalid metadata, and only spawns
+when no live owner exists. See `crates/omsubsys-viewer/README.md` for the
+message set and Windows hardware validation still required.

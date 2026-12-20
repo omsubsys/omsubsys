@@ -235,13 +235,29 @@ fn process_exists(pid: u32) -> Result<bool, String> {
 #[test]
 #[ignore = "requires an interactive Windows desktop session; run on Windows hardware"]
 fn synthetic_viewer_opens_multiple_windows_and_exits() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let identity = omsubsys_viewer::taskbar::ViewerIdentity::new(
+        format!("interactive-test-machine-{}-{unique}", std::process::id()),
+        "interactive-multi-window.desktop",
+        Some("Interactive Multi Window".into()),
+    )
+    .expect("valid identity");
     let options = RunOptions {
         synthetic: true,
         synthetic_windows: 2,
         synthetic_frames: 20,
         frame_size: PixelSize::new(320, 180),
         hide_cycle: true,
-        identity: None,
+        identity: Some(identity.clone()),
     };
     run(&options).expect("synthetic viewer run");
+    // A graceful run must have removed its single-instance endpoint metadata.
+    assert!(
+        omsubsys_viewer::platform::windows::control::load_endpoint(&identity)
+            .expect("endpoint lookup")
+            .is_none()
+    );
 }
