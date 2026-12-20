@@ -156,8 +156,10 @@ where possible and gates Win32 code behind `cfg(windows)`:
   `HostModel`, runs core catalogue -> open/watch, opens one `WindowStream` per
   discovered X11 window, maps bridge title/frame/hidden/remap/destroy/disconnect
   states into `StreamEvent`/`ViewerAction`, keeps resize settling/control
-  ordering in the shared core `WindowStream`, and detaches local SSH connections
-  without closing the remote app. The Windows layer
+  ordering in the shared core `WindowStream`, enforces the 32-stream launch cap
+  (refusing extras with one non-fatal error) and rolls back pending expectations
+  when backend start fails, and detaches local SSH connections without closing
+  the remote app. The Windows layer
   (`platform/windows/{mod,window,renderer,dpi,job,taskbar,icon,control}.rs`)
   creates Win32/Direct2D windows, applies per-app AppUserModelIDs and window
   icons, converts cached icons to HICON, runs the current-user control pipe

@@ -32,6 +32,12 @@ use std::time::{Duration, Instant};
 
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(40);
+/// Maximum simultaneously presented window streams per launch, matching the
+/// macOS viewer (`src/viewer_app.rs`).
+pub const MAX_WINDOW_STREAMS: usize = 32;
+/// Non-fatal report emitted once when a launch discovers extra windows beyond
+/// [`MAX_WINDOW_STREAMS`].
+pub const WINDOW_LIMIT_MESSAGE: &str = "Window limit reached for this launch.";
 const LAUNCH_STAGE: &str = "launch";
 const CATALOGUE_STAGE: &str = "catalogue";
 const STREAM_STAGE: &str = "stream";
@@ -165,6 +171,23 @@ fn legacy_host_from_identity(machine_identity: &str) -> Result<Host, String> {
             "Saved machine “{machine_identity}” was not found. Add the machine in omsubsys and try again."
         )
     })
+}
+
+/// Registers `stream` as expected, starts `backend`, and rolls the pending
+/// expectation back if start-up fails so a failed start does not leave the
+/// viewer alive or make control `Launch` look like a duplicate owner.
+pub fn start_registered_backend(
+    model: &mut ViewerModel,
+    backend: &mut dyn StreamBackend,
+    stream: StreamId,
+    context: BackendContext,
+) -> Result<(), String> {
+    model.expect_stream(stream);
+    if let Err(error) = backend.start(context) {
+        model.cancel_pending_stream(stream);
+        return Err(error);
+    }
+    Ok(())
 }
 
 /// Options for one direct x11-bridge backend launch.
@@ -306,6 +329,7 @@ fn run_direct(
         windows: HashMap::new(),
         next_window: 0,
         had_window: false,
+        limit_reported: false,
     };
     let end = session.run(&platform, &options, &sink, &control);
     // Dropping the watch task and every window stream closes local SSH
@@ -332,6 +356,7 @@ struct SessionState {
     windows: HashMap<WindowId, WindowRuntime>,
     next_window: u64,
     had_window: bool,
+    limit_reported: bool,
 }
 
 impl SessionState {
@@ -579,6 +604,19 @@ impl SessionState {
             if self.windows.values().any(|window| window.xid == xid) {
                 continue;
             }
+            if self.windows.len() >= MAX_WINDOW_STREAMS {
+                // Mirror the macOS viewer cap: keep existing windows running,
+                // refuse extra window streams and report the limit once.
+                if !self.limit_reported {
+                    self.limit_reported = true;
+                    sink.send(StreamEvent::Error {
+                        stream: options.stream,
+                        stage: LAUNCH_STAGE.to_owned(),
+                        message: WINDOW_LIMIT_MESSAGE.to_owned(),
+                    });
+                }
+                continue;
+            }
             let runtime = remote::stream_endpoint(
                 platform.as_ref(),
                 &options.target.endpoint,
@@ -709,5 +747,41 @@ fn wait_task<T: Send + 'static>(
             Err(mpsc::RecvTimeoutError::Timeout) => {}
             Err(mpsc::RecvTimeoutError::Disconnected) => return WaitOutcome::Cancelled,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lifecycle::ViewerAction;
+
+    struct FailingBackend;
+
+    impl StreamBackend for FailingBackend {
+        fn start(&mut self, _context: BackendContext) -> Result<(), String> {
+            Err("simulated backend thread start failure".into())
+        }
+
+        fn command(&mut self, _command: StreamCommand) {}
+
+        fn shutdown(&mut self) {}
+    }
+
+    #[test]
+    fn failed_backend_start_rolls_back_pending_stream() {
+        let mut model = ViewerModel::new();
+        let stream = StreamId::new(1);
+        let (sink, _receiver) = EventSink::channel();
+        let mut backend = FailingBackend;
+        let error =
+            start_registered_backend(&mut model, &mut backend, stream, BackendContext::new(sink))
+                .expect_err("start must fail");
+        assert!(error.contains("thread start failure"));
+        assert_eq!(model.pending_stream_count(), 0);
+        assert_eq!(model.active_stream_count(), 0);
+        assert_eq!(model.window_count(), 0);
+        assert!(!launch_is_duplicate(&model, 0));
+        assert_eq!(model.settle(), vec![ViewerAction::Exit]);
+        assert!(model.is_finished());
     }
 }

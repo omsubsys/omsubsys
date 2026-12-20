@@ -182,6 +182,19 @@ impl ViewerModel {
         self.closed_streams.contains(&stream)
     }
 
+    /// Rolls back an expected stream whose backend failed to start.
+    ///
+    /// Removes the pending expectation and remembers the id as closed so a
+    /// failed start can neither hold the viewer alive nor make a control
+    /// `Launch` look like a duplicate owner. Returns whether it was pending.
+    pub fn cancel_pending_stream(&mut self, stream: StreamId) -> bool {
+        if !self.pending_streams.remove(&stream) {
+            return false;
+        }
+        self.closed_streams.insert(stream);
+        true
+    }
+
     /// Emits `Exit` when nothing is expected, attached or open. Call once
     /// after registering expected streams and starting backends. Also call it
     /// from the host if backends fail to start so the viewer does not linger.
@@ -433,6 +446,22 @@ mod tests {
             }]
         );
         assert_eq!(model.window_count(), 1);
+    }
+
+    #[test]
+    fn failed_start_can_roll_back_pending_stream_and_settle_cleanly() {
+        let mut model = ViewerModel::new();
+        model.expect_stream(StreamId::new(1));
+        assert_eq!(model.pending_stream_count(), 1);
+        assert!(model.settle().is_empty());
+        assert!(model.cancel_pending_stream(StreamId::new(1)));
+        assert_eq!(model.pending_stream_count(), 0);
+        assert_eq!(model.active_stream_count(), 0);
+        assert_eq!(model.settle(), vec![ViewerAction::Exit]);
+        assert!(model.is_stream_closed(StreamId::new(1)));
+        // The failed id stays closed and cannot be cancelled or re-armed.
+        assert!(!model.cancel_pending_stream(StreamId::new(1)));
+        assert!(model.is_stream_closed(StreamId::new(1)));
     }
 
     #[test]

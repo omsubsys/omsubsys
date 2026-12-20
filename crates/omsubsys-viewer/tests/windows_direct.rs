@@ -65,6 +65,13 @@ fn direct_backend_captures_fixture_window_and_detaches_cleanly() {
     };
     let platform =
         Arc::new(WindowsSshPlatform::with_options(options).expect("create Windows SSH platform"));
+    struct RemoveAppDataOnDrop(PathBuf);
+    impl Drop for RemoveAppDataOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _cleanup = RemoveAppDataOnDrop(platform.root().to_path_buf());
     let target = resolve_launch_target(
         platform.as_ref(),
         &format!("ssh:{alias}"),
@@ -110,6 +117,8 @@ fn direct_backend_captures_fixture_window_and_detaches_cleanly() {
     };
     backend.command(StreamCommand::DetachStream { stream });
     backend.shutdown();
+    drop(backend);
+    drop(_cleanup);
     assert!(
         capturable,
         "fixture launch reported no capturable window frame (builder may lack X11 or the agent)"

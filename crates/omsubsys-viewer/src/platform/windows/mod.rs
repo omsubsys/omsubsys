@@ -15,7 +15,9 @@ pub mod renderer;
 pub mod taskbar;
 mod window;
 
-use crate::backend::{DirectBackend, DirectOptions, LaunchTarget, resolve_launch_target};
+use crate::backend::{
+    DirectBackend, DirectOptions, LaunchTarget, resolve_launch_target, start_registered_backend,
+};
 use crate::cli::RunOptions;
 use crate::control::{
     ControlBackend, ControlError, ControlState, ErrorCode, ErrorReport, LifecycleEvent, Reply,
@@ -392,9 +394,13 @@ fn start_direct_backend(inner: &mut HostInner) -> Result<StreamId, String> {
         .clone()
         .ok_or_else(|| "launch target is not configured".to_owned())?;
     let stream = inner.allocate_stream_id();
-    inner.model.expect_stream(stream);
     let mut backend = DirectBackend::new(platform, DirectOptions::new(stream, target));
-    backend.start(BackendContext::new(inner.event_sink.clone()))?;
+    start_registered_backend(
+        &mut inner.model,
+        &mut backend,
+        stream,
+        BackendContext::new(inner.event_sink.clone()),
+    )?;
     inner.backends.insert(stream, Box::new(backend));
     Ok(stream)
 }
@@ -510,18 +516,30 @@ fn handle_control_event(host: &HostRef, request: Request) -> Result<Reply, Contr
                             .to_owned(),
                     )
                 };
-                match launch {
-                    Ok(_) => inner.control_state.apply(LifecycleEvent::Opened {
-                        viewer_pid: std::process::id(),
-                    }),
+                let mut launch_error = None;
+                let settle_actions = match launch {
+                    Ok(_) => {
+                        inner.control_state.apply(LifecycleEvent::Opened {
+                            viewer_pid: std::process::id(),
+                        });
+                        Vec::new()
+                    }
                     Err(message) => {
                         let report = ErrorReport::sanitized("launch", &message);
                         inner.record_error(report.clone());
-                        return Err(ControlError::ServerError {
-                            code: ErrorCode::LaunchFailed,
-                            message: report.message,
-                        });
+                        launch_error = Some(report.message);
+                        inner.model.settle()
                     }
+                };
+                if !settle_actions.is_empty() {
+                    drop(inner);
+                    execute_actions(host, settle_actions);
+                }
+                if let Some(message) = launch_error {
+                    return Err(ControlError::ServerError {
+                        code: ErrorCode::LaunchFailed,
+                        message,
+                    });
                 }
             }
             Ok(Reply::LaunchAccepted {
@@ -779,6 +797,33 @@ pub(crate) fn teardown(host: &HostRef) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::control::Request;
+    use crate::lifecycle::{StreamEvent, WindowId};
+
+    fn test_host(model: ViewerModel, identity: Option<ViewerIdentity>) -> HostRef {
+        let (sender, receiver) = mpsc::channel();
+        let (control_sender, control_events) = mpsc::channel();
+        let _ = control_sender;
+        let sink = EventSink::new(sender, || {});
+        Rc::new(RefCell::new(HostInner {
+            model,
+            windows: HashMap::new(),
+            backends: HashMap::new(),
+            events: receiver,
+            event_sink: sink,
+            control_events,
+            control: None,
+            control_notifier: None,
+            control_state: ControlState::new(),
+            identity,
+            taskbar: None,
+            job: None,
+            launch_platform: None,
+            launch_target: None,
+            next_stream_id: 0,
+            finished: false,
+        }))
+    }
 
     #[test]
     fn default_options_have_no_synthetic_stream() {
@@ -787,5 +832,72 @@ mod tests {
             crate::geometry::PixelSize::new(640, 360),
             RunOptions::default().frame_size
         );
+    }
+
+    #[test]
+    fn control_launch_duplicate_restores_existing_owner_without_new_backend() {
+        let mut model = ViewerModel::new();
+        model.expect_stream(StreamId::new(1));
+        model.handle(StreamEvent::WindowCreated {
+            stream: StreamId::new(1),
+            window: WindowId::new(10),
+            title: "Owner".into(),
+            mapped: true,
+        });
+        let identity =
+            ViewerIdentity::new("studio", "paint.desktop", Some("Paint".into())).unwrap();
+        let host = test_host(model, Some(identity));
+        let reply = handle_control_event(
+            &host,
+            Request::Launch {
+                machine_identity: "studio".into(),
+                app_id: "paint.desktop".into(),
+                app_name: Some("Paint".into()),
+            },
+        )
+        .expect("duplicate launch accepted");
+        assert!(matches!(
+            reply,
+            Reply::LaunchAccepted {
+                duplicate: true,
+                windows: 1,
+                ..
+            }
+        ));
+        let inner = host.borrow();
+        assert_eq!(inner.control_state.launch_duplicates(), 1);
+        assert_eq!(inner.model.window_count(), 1);
+        assert_eq!(inner.model.pending_stream_count(), 0);
+        assert!(inner.backends.is_empty());
+        assert_eq!(inner.next_stream_id, 0);
+    }
+
+    #[test]
+    fn control_launch_without_target_reports_error_and_does_not_stay_alive() {
+        let identity =
+            ViewerIdentity::new("studio", "paint.desktop", Some("Paint".into())).unwrap();
+        let host = test_host(ViewerModel::new(), Some(identity));
+        let error = handle_control_event(
+            &host,
+            Request::Launch {
+                machine_identity: "studio".into(),
+                app_id: "paint.desktop".into(),
+                app_name: Some("Paint".into()),
+            },
+        )
+        .expect_err("launch must fail without a target");
+        assert!(matches!(
+            error,
+            ControlError::ServerError {
+                code: ErrorCode::LaunchFailed,
+                ..
+            }
+        ));
+        let inner = host.borrow();
+        assert_eq!(inner.model.pending_stream_count(), 0);
+        assert_eq!(inner.model.active_stream_count(), 0);
+        assert_eq!(inner.model.window_count(), 0);
+        assert!(inner.finished);
+        assert_eq!(inner.control_state.error_count(), 1);
     }
 }

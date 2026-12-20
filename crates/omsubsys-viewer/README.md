@@ -138,13 +138,23 @@ kill-on-close Job Object with console suppression. Portable tests inject a fake
   terminates its SSH child tree, and a viewer crash closes the per-child job
   handles. Closing the last host window on the viewer therefore detaches
   locally and a fresh viewer launch/reopen reattaches to the still-running app.
-- **Failures:** launch phases use distinct stages (`catalogue`, `launch`,
-  `stream`), preserve the bounded SSH stderr diagnostics from the core task
-  and are sanitized to the control protocol's single-line limits before
-  `StreamEvent::Error`/`ControlState`/`Notification::ErrorReported`. A
-  synchronous control `Launch` failure also returns `ErrorCode::LaunchFailed`.
-  Duplicate `Launch` requests target the existing owner and restore its first
-  window instead of spawning a second backend/process.
+- **Window cap:** each launch presents at most 32 window streams
+  (`MAX_WINDOW_STREAMS`), matching `src/viewer_app.rs` on macOS. Extra
+  discovered X11 windows are refused without disturbing the 32 active windows;
+  the limit is reported once as a non-fatal `launch` error
+  (`Window limit reached for this launch.`) through `StreamEvent::Error` and the
+  normal `ReportError`/`ErrorReported` path.
+- **Failures and launch rollback:** launch phases use distinct stages
+  (`catalogue`, `launch`, `stream`), preserve the bounded SSH stderr diagnostics
+  from the core task and are sanitized to the control protocol's single-line
+  limits before `StreamEvent::Error`/`ControlState`/`Notification::ErrorReported`.
+  If a backend thread fails to start, the pending stream expectation is rolled
+  back (`ViewerModel::cancel_pending_stream`) and the model is settled, so a
+  failed launch cannot leave a windowless viewer alive or make later `Launch`
+  requests look like a duplicate owner. A synchronous control `Launch` failure
+  also returns `ErrorCode::LaunchFailed`. Duplicate `Launch` requests target the
+  existing owner and restore its first window instead of spawning a second
+  backend/process.
 
 ### Backend seam contract
 
@@ -340,7 +350,10 @@ Covered by host tests:
   frames/titles, hide/remap/destroy, latest-frame and resize-settle behaviour,
   close-to-detach and reopen, sibling window detach, dropped-connection error
   and ghost-window cleanup, catalogue/open/no-window launch failures, duplicate
-  launch targeting the existing owner and sanitized error notifications.
+  launch targeting the existing owner, the 32-window cap, watch disconnects
+  after windows exist, live-resize suppression and sanitized error
+  notifications. Host unit tests also cover failed-start rollback and the
+  Windows control `Launch` duplicate/error branches.
 
 Compile checks for the Windows host and Windows integration tests:
 

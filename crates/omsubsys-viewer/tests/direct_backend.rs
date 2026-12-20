@@ -10,7 +10,8 @@ use omsubsys_core::{
     platform::{ChildPipes, ProcessHandle},
 };
 use omsubsys_viewer::backend::{
-    DirectBackend, DirectOptions, LaunchTarget, resolve_launch_target, saved_machines_path,
+    DirectBackend, DirectOptions, LaunchTarget, MAX_WINDOW_STREAMS, WINDOW_LIMIT_MESSAGE,
+    resolve_launch_target, saved_machines_path,
 };
 use omsubsys_viewer::control::{ErrorReport, Notification};
 use omsubsys_viewer::geometry::PixelSize;
@@ -236,6 +237,7 @@ enum EngineCommand {
 enum WatchCommand {
     AddWindow(u32),
     Finish,
+    Disconnect,
     ClientClosed,
 }
 
@@ -317,6 +319,13 @@ impl FakeRemote {
         let watchers = self.active_watches.lock().unwrap().clone();
         for watcher in watchers {
             let _ = watcher.send(WatchCommand::Finish);
+        }
+    }
+
+    fn disconnect_watch(&self) {
+        let watchers = self.active_watches.lock().unwrap().clone();
+        for watcher in watchers {
+            let _ = watcher.send(WatchCommand::Disconnect);
         }
     }
 
@@ -540,6 +549,13 @@ fn spawn_watch(remote: &Arc<FakeRemote>, args: &[String]) -> io::Result<ChildPip
                     let mut exit = exit_engine.lock().unwrap();
                     if exit.is_none() {
                         *exit = Some(Some(0));
+                    }
+                    break;
+                }
+                Ok(WatchCommand::Disconnect) => {
+                    let mut exit = exit_engine.lock().unwrap();
+                    if exit.is_none() {
+                        *exit = Some(Some(255));
                     }
                     break;
                 }
@@ -1175,6 +1191,48 @@ fn viewport_updates_reach_ordered_resize_after_settle_and_latest_frame_wins() {
                 }
             )
     }));
+
+    // While the host reports a live resize the settled resize is suppressed
+    // even after the settle interval has elapsed.
+    harness.backend.command(StreamCommand::SyncViewport {
+        stream: harness.stream,
+        window,
+        size: PixelSize::new(640, 360),
+        live_resize: true,
+    });
+    thread::sleep(Duration::from_millis(180));
+    assert!(
+        !remote.observed_controls().iter().any(|(_, message)| {
+            matches!(
+                message,
+                Message::Resize {
+                    width: 640,
+                    height: 360
+                }
+            )
+        }),
+        "live resize must suppress settled resize messages"
+    );
+    harness.backend.command(StreamCommand::SyncViewport {
+        stream: harness.stream,
+        window,
+        size: PixelSize::new(640, 360),
+        live_resize: false,
+    });
+    assert!(
+        wait_until(Duration::from_secs(2), || {
+            remote.observed_controls().iter().any(|(_, message)| {
+                matches!(
+                    message,
+                    Message::Resize {
+                        width: 640,
+                        height: 360
+                    }
+                )
+            })
+        }),
+        "settled resize was not released after live resize ended"
+    );
 }
 
 #[test]
@@ -1512,6 +1570,100 @@ fn duplicate_launch_targets_the_existing_owner_without_spawning_another() {
     );
     let sanitized = ErrorReport::sanitized("launch", "bad\nline\r\u{0007}");
     sanitized.validate().expect("sanitized report validates");
+}
+
+#[test]
+fn watch_connection_dropping_after_windows_exist_reports_error_and_cleans_ghosts() {
+    let (platform, remote) = new_platform();
+    remote.set_catalogue(&[("paint.desktop", "Paint")]);
+    remote.add_window(801, WindowScript::new("Watch One", 1, 1, [1, 2, 3, 255]));
+    remote.add_window(802, WindowScript::new("Watch Two", 1, 1, [4, 5, 6, 255]));
+    let target = paint_target(&platform, "paint.desktop", "Paint");
+    let mut harness = Harness::start(Arc::clone(&platform), StreamId::new(41), target);
+    harness.pump_until(Duration::from_secs(3), |harness| {
+        harness.model.window_count() == 2
+            && harness
+                .model
+                .windows()
+                .all(|(_, window)| window.frame_sequence() >= 1)
+    });
+    let windows: Vec<WindowId> = harness.model.windows().map(|(id, _)| id).collect();
+    remote.disconnect_watch();
+    harness.pump_until(Duration::from_secs(3), |harness| {
+        harness.model.is_finished()
+    });
+
+    let error = harness.events.iter().find_map(|event| match event {
+        StreamEvent::Error { stage, message, .. } => Some((stage.clone(), message.clone())),
+        _ => None,
+    });
+    let (stage, message) = error.expect("watch disconnect error event");
+    assert_eq!(stage, "stream");
+    assert!(message.contains("Lost connection to Paint"));
+    for window in &windows {
+        assert!(
+            harness
+                .actions
+                .contains(&ViewerAction::DestroyWindow { window: *window })
+        );
+    }
+    assert!(harness.actions.contains(&ViewerAction::ReleaseStream {
+        stream: harness.stream
+    }));
+    assert!(harness.actions.contains(&ViewerAction::Exit));
+    assert_eq!(harness.model.window_count(), 0);
+    assert_eq!(harness.model.pending_stream_count(), 0);
+    assert!(wait_until(Duration::from_secs(2), || {
+        remote.active_connection_count() == 0
+    }));
+}
+
+#[test]
+fn launch_caps_window_streams_at_32_and_reports_extra_windows_once() {
+    let (platform, remote) = new_platform();
+    remote.set_catalogue(&[("paint.desktop", "Paint")]);
+    for index in 0..(MAX_WINDOW_STREAMS as u32 + 1) {
+        let xid = 1000 + index;
+        remote.add_window(
+            xid,
+            WindowScript::new(&format!("Window {xid}"), 1, 1, [10, 20, 30, 255]),
+        );
+    }
+    let target = paint_target(&platform, "paint.desktop", "Paint");
+    let mut harness = Harness::start(Arc::clone(&platform), StreamId::new(43), target);
+    harness.pump_until(Duration::from_secs(3), |harness| {
+        harness.model.window_count() == MAX_WINDOW_STREAMS
+            && harness.model.windows().all(|(_, window)| window.frame_sequence() >= 1)
+            && harness.events.iter().any(|event| {
+                matches!(event, StreamEvent::Error { message, .. } if message == WINDOW_LIMIT_MESSAGE)
+            })
+    });
+    assert_eq!(harness.model.window_count(), MAX_WINDOW_STREAMS);
+    assert_eq!(harness.model.active_stream_count(), 1);
+    assert!(!harness.model.is_finished());
+    let attach = remote.attach_requests.lock().unwrap().clone();
+    assert_eq!(attach.len(), MAX_WINDOW_STREAMS);
+    assert!(!attach.contains(&(1000 + MAX_WINDOW_STREAMS as u32)));
+    let limit_errors = harness
+        .events
+        .iter()
+        .filter(|event| {
+            matches!(event, StreamEvent::Error { stage, message, .. }
+                if stage == "launch" && message == WINDOW_LIMIT_MESSAGE)
+        })
+        .count();
+    assert_eq!(limit_errors, 1);
+    assert!(harness.actions.iter().any(|action| matches!(
+        action,
+        ViewerAction::ReportError { stage, message }
+            if stage == "launch" && message == WINDOW_LIMIT_MESSAGE
+    )));
+    let presentations = harness
+        .actions
+        .iter()
+        .filter(|action| matches!(action, ViewerAction::PresentFrame { .. }))
+        .count();
+    assert_eq!(presentations, MAX_WINDOW_STREAMS);
 }
 
 #[test]
