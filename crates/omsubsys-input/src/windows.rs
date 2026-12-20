@@ -11,7 +11,9 @@
 //! `InputEngine::text_input`.
 
 use crate::engine::{InputEngine, InputResult};
-use crate::keys::{ModifierState, compose_dead, dead_spacing, normalize_dead};
+use crate::keys::{
+    ModifierState, compose_dead, dead_char_from_vk_to_char, dead_spacing, normalize_dead,
+};
 use crate::layout::{KeyboardLayout, RawTranslation};
 use crate::state::KeyEvent;
 use std::cell::Cell;
@@ -165,7 +167,7 @@ impl KeyboardLayout for Win32Layout {
                             self.hkl,
                         )
                     };
-                    char::from_u32(mapped & 0x7fff)
+                    dead_char_from_vk_to_char(mapped)
                 })
                 .map(normalize_dead);
             self.pending_dead.set(dead);

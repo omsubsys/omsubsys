@@ -33,6 +33,9 @@ pub struct HeldKey {
     pub emitted: bool,
     /// Shift requirement of a printable character key while it is held.
     pub char_shift: Option<bool>,
+    /// True for named navigation/function/keypad keys whose Shift state
+    /// follows host Shift rather than an inherited synthetic character Shift.
+    pub uses_host_shift: bool,
 }
 
 impl HeldKey {
@@ -42,6 +45,7 @@ impl HeldKey {
             keysym: 0,
             emitted: false,
             char_shift: None,
+            uses_host_shift: false,
         }
     }
 }
@@ -203,12 +207,14 @@ mod tests {
                 keysym: 0xff55,
                 emitted: true,
                 char_shift: None,
+                uses_host_shift: true,
             },
             HeldKey {
                 physical: KeyEvent::new(0x41, 0x1e, false),
                 keysym: u32::from('a'),
                 emitted: true,
                 char_shift: Some(false),
+                uses_host_shift: false,
             },
             HeldKey::suppressed(KeyEvent::new(0x42, 0x30, false)),
         ];

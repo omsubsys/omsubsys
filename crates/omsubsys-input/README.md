@@ -187,6 +187,13 @@ held modifier state. On overflow, no newly requested modifier is committed.
   table (for example `´` + `e` -> `é`, invalid `´` + `b` -> `´b`, `´` + space
   -> spacing `´`). Composed non-ASCII text is reported as
   `UnsupportedInput::Character` and never sent.
+- Compose-table limitation: the shared table covers only common Latin-1
+  combinations for acute, grave, circumflex, diaeresis, tilde, cedilla and ring
+  accents listed in `keys.rs` (`compose_dead`). It is not a full Unicode
+  normalization or layout database; other dead-key/Unicode combinations fall
+  back to spacing accent + base and are rejected atomically if any resulting
+  character is outside ASCII printable. They are never sent as wrong plain
+  ASCII.
 - `Win32Layout` calls `ToUnicodeEx` with flag bit 2 (`0x04`, keyboard state is
   not changed; Windows 10 1607+) so the shared kernel dead-key buffer is never
   mutated and cannot leak across windows, tests or processes. It tracks the
@@ -198,16 +205,38 @@ held modifier state. On overflow, no newly requested modifier is committed.
 - `RawTranslation::DeadLayout` tells the engine the layout owns pending dead
   state. The next character translation that returns `Text` yields the final
   composed text and clears the engine's layout-dead flag.
-- Deterministic clearing: any non-character key handled by the engine
-  (navigation, function, keypad, modifier or lock key), any modifier-state
-  change in `set_modifiers`, an unknown/untranslatable key (`RawTranslation::None`),
-  IME activation, `text_input`, `set_layout`, focus loss, window hide, detach,
-  protocol error, queue overflow and `reset()` call `KeyboardLayout::clear_dead_key`
-  and clear engine pending dead state. Pressing a modifier key/modifier-state
-  change between a dead key and the next character therefore cancels the dead
-  key deterministically rather than leaking it into a later key. Stateful
-  `RawTranslation::DeadLayout` layouts are covered by host tests with a custom
-  layout tracking `clear_dead_key` calls.
+- Pending dead state survives **Shift and Caps Lock only** changes: Shift
+  press/release/Caps Lock key events and `set_modifiers` changes that alter
+  only `shift`/`caps_lock` keep pending dead state so the next character
+  translation sees the updated case/modifiers. For example German dead acute +
+  Shift down + `E` composes `É` (reported unsupported, no plain `e` sent);
+  dead acute + Caps Lock + `E` likewise composes `É`; releasing Shift still
+  leaves the dead key pending. `Win32Layout` composes the next key using the
+  shifted keyboard state and the same compose table.
+- Deterministic clearing: non-character keys (navigation, function, keypad,
+  and Ctrl/Alt/AltGr/Meta/Super/NumLock/Scroll lock modifiers and locks),
+  any `set_modifiers` change touching Ctrl/Alt/AltGr/Meta/Super/NumLock, a
+  shortcut key translation, an unknown/untranslatable key
+  (`RawTranslation::None`), IME activation, `text_input`, `set_layout`, focus
+  loss, window hide, detach, protocol error, queue overflow and `reset()` call
+  `KeyboardLayout::clear_dead_key` and clear engine pending dead state.
+  Shortcut translation ignores Caps Lock (`without_shortcuts` clears
+  `caps_lock`) so `Ctrl+A` with Caps Lock on sends `Control_L + a`, not
+  `Control_L + Shift_L + a`; explicit host Shift is retained for Ctrl+Shift+A.
+  Dead acute + Ctrl+C cancels pending dead whether Ctrl changed or was already
+  held, and sends normal Ctrl+C.
+- Shift rollover tracks named navigation/function/keypad keys in the same held
+  stack (they use host Shift rather than a stale synthetic character Shift).
+  Caps Lock `a` held while holding Left then Right and releasing Left emits no
+  Shift down while Right is held, and restores Shift only after Right releases.
+- Stateful `RawTranslation::DeadLayout` layouts are covered by host tests with
+  a custom layout tracking `clear_dead_key` calls; clearing is tested for
+  navigation, Shift/CapsLock preservation, Ctrl/modifier/lock clearing,
+  space/invalid pair/next char/unknown, focus loss, hide, detach, protocol
+  error, reset, IME, committed text, layout replacement and queue overflow.
+- The Windows `MapVirtualKeyExW` dead-accent fallback rejects `0`/invalid
+  mappings in a host-tested helper (`dead_char_from_vk_to_char`) instead of
+  storing NUL in pending dead state.
 
 ## IME limitation
 
@@ -260,6 +289,12 @@ and backend seam:
 - After every handler call `engine.drain()` and send each `Input` through the
   OMS-11 window stream (`WindowStream::send_input` / control channel), logging
   `Err(UnsupportedInput)` rather than forcing it into the protocol.
+- `TranslateMessage` caveat for OMS-11: do not call `TranslateMessage` on key
+  messages already handled by `map_windows_key_event`, and do not mix its
+  `WM_CHAR` output with engine key events. `TranslateMessage` also interacts
+  with the Windows keyboard/dead-key buffer and would duplicate text or disturb
+  the state-preserving `ToUnicodeEx` path; only route committed IME result
+  strings (or an explicit fallback) through `text_input`/`map_windows_text`.
 - On detach/close/protocol error -> call `detach()` or `protocol_error()`,
   drain and attempt to send the release batch (including `ReleaseAll`), then
   tear down the stream. On hide/unmap -> `window_hidden()`; on remap/show ->
@@ -283,19 +318,24 @@ Covered on the host:
   printable normalises, navigation/function/keypad/modifier tables, dead-key
   composition, fixture uniqueness, aspect-fit/letterbox/clamp/DPI mapping,
   queue coalescing/bounds/priority releases and release ordering.
-- `tests/mapping_matrix.rs` (23 tests): the full US/UK/German/French matrix
+- `tests/mapping_matrix.rs` (24 tests): the full US/UK/German/French matrix
   above including shifted chars, Caps Lock, AltGr, dead keys, layout switch,
   rollover Shift state (holding unshifted `1` while pressing `A`, Caps Lock
   `a` while pressing `1`, overlapping French `&`/`a`, character-to-navigation
-  rollover), scancode matching, fixture pending dead clearing on
-  navigation/modifier/lock/space/invalid-pair/next-char/unknown/focus-loss,
-  stateful `RawTranslation::DeadLayout` layouts with explicit clear tracking,
-  shortcuts/explicit modifiers, navigation/function/keypad keys, duplicate
-  key/auto-repeat handling, IME suppression/atomic text commit, unsupported
-  detection, pointer click/drag/letterbox/wheel/sub-notch accumulation,
-  motion coalescing around ordered batches, queue overflow with priority
-  releases and uncommitted modifier state, reset clearing the view, and
-  focus-loss/hide/detach/protocol-error release transitions.
+  and overlapping Left/Right named-key rollover), dead-key survival across
+  Shift/CapsLock changes (`dead acute + Shift + E` -> `É` rejected, Caps Lock
+  composition, Shift release, Ctrl+C and non-preserving modifier clears),
+  Caps Lock shortcut case, scancode matching, fixture pending dead clearing on
+  navigation/non-preserving modifier/lock/space/invalid-pair/next-char/unknown/focus-loss,
+  stateful `RawTranslation::DeadLayout` layouts with explicit clear tracking
+  across all clear paths, shortcuts/explicit modifiers,
+  navigation/function/keypad keys, duplicate key/auto-repeat handling, IME
+  suppression/atomic text commit, unsupported detection, pointer
+  click/drag/letterbox/wheel/sub-notch accumulation, motion coalescing around
+  ordered batches, queue overflow with priority releases and uncommitted
+  modifier state, reset clearing the view, and focus-loss/hide/detach/protocol-error
+  release transitions. Unit tests (20) include the `MapVirtualKeyExW`
+  zero/invalid fallback helper.
 
 Windows cross-checks (compile-check the Win32 adapter and fixture tests):
 

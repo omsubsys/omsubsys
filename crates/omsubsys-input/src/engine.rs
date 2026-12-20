@@ -3,6 +3,7 @@
 use crate::keys::{
     GuestModifiers, KeyStroke, ModifierState, char_to_stroke, compose_dead, dead_spacing,
     is_lock_vkey, is_modifier_vkey, keysym_for_vkey, keysyms, normalize_dead,
+    preserves_pending_dead_key,
 };
 use crate::layout::{KeyboardLayout, RawTranslation};
 use crate::pointer::{
@@ -216,13 +217,18 @@ impl<L: KeyboardLayout> InputEngine<L> {
         }
     }
 
-    /// Shift requirement of the latest held character key, otherwise the
-    /// host Shift state. This stack rule restores the right Shift state when a
-    /// rollover key is released after another key with a different requirement.
+    /// Shift requirement of the latest visible held key: a character key
+    /// contributes its character Shift requirement, a named navigation/
+    /// function/keypad key contributes host Shift, and suppressed entries are
+    /// skipped. This stack rule restores the right Shift state when a rollover
+    /// key is released after another key with a different requirement.
     fn desired_shift_for(&self, host_shift: bool) -> bool {
         for key in self.state.held_keys.iter().rev() {
             if let Some(required) = key.char_shift {
                 return required;
+            }
+            if key.uses_host_shift {
+                return host_shift;
             }
         }
         host_shift
@@ -269,14 +275,15 @@ impl<L: KeyboardLayout> InputEngine<L> {
     /// Updates host modifier state and emits explicit guest modifier presses
     /// or releases. Duplicate states emit nothing.
     ///
-    /// A modifier-state change cancels pending dead-key composition: pressing
-    /// a modifier key between a dead key and the next character is a
-    /// non-character transition and must not let the dead key leak into a later
-    /// unrelated key. State is committed only after the event batch is queued
-    /// so an overflow release batch reflects the previously held modifiers.
+    /// Shift and Caps Lock changes preserve pending dead-key composition so the
+    /// next character composes with updated case (for example dead acute +
+    /// Shift + E -> composed `É`). Ctrl, Alt, AltGr, Meta/Super and Num Lock
+    /// changes are non-character transitions and cancel pending dead state.
+    /// State is committed only after the event batch is queued so an overflow
+    /// release batch reflects the previously held modifiers.
     pub fn set_modifiers(&mut self, modifiers: ModifierState) -> InputResult {
         self.ready()?;
-        if self.state.modifiers != modifiers {
+        if !self.state.modifiers.preserves_pending_dead(modifiers) {
             self.cancel_pending_dead();
         }
         let targets = modifiers.guest_targets();
@@ -329,7 +336,9 @@ impl<L: KeyboardLayout> InputEngine<L> {
             return Ok(());
         }
         if is_modifier_vkey(event.vkey) || is_lock_vkey(event.vkey) {
-            self.cancel_pending_dead();
+            if !preserves_pending_dead_key(event.vkey) {
+                self.cancel_pending_dead();
+            }
             return Ok(());
         }
         if let Some(keysym) = keysym_for_vkey(event.vkey, event.extended) {
@@ -385,7 +394,9 @@ impl<L: KeyboardLayout> InputEngine<L> {
     pub fn key_up(&mut self, event: KeyEvent) -> InputResult {
         self.ready()?;
         if is_modifier_vkey(event.vkey) || is_lock_vkey(event.vkey) {
-            self.cancel_pending_dead();
+            if !preserves_pending_dead_key(event.vkey) {
+                self.cancel_pending_dead();
+            }
             return Ok(());
         }
         let Some(index) = self
@@ -429,6 +440,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
             keysym,
             emitted: true,
             char_shift: None,
+            uses_host_shift: true,
         });
         Ok(())
     }
@@ -479,6 +491,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
                 keysym: stroke.keysym,
                 emitted: false,
                 char_shift: None,
+                uses_host_shift: false,
             });
             return Ok(());
         }
@@ -496,6 +509,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
             keysym: stroke.keysym,
             emitted: true,
             char_shift: Some(stroke.shift),
+            uses_host_shift: false,
         });
         Ok(())
     }

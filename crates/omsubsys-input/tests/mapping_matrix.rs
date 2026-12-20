@@ -12,6 +12,7 @@ use omsubsys_input::{
 };
 use omsubsys_viewer::geometry::Dpi;
 use std::cell::Cell;
+use std::rc::Rc;
 use x11_bridge_protocol::messages::Input;
 
 fn key(keysym: u32, pressed: bool) -> Input {
@@ -182,6 +183,41 @@ fn shortcuts_keep_explicit_modifier_key_events() {
     assert_eq!(
         engine.drain(),
         vec![key(u32::from('z'), true), key(u32::from('z'), false)]
+    );
+
+    // Caps Lock must not turn Ctrl+A into Ctrl+Shift+a: shortcuts clear the
+    // Caps Lock synthetic case, while explicit host Shift is retained.
+    let mut engine = new_engine(LayoutFixture::us());
+    engine
+        .set_modifiers(ModifierState {
+            control: true,
+            caps_lock: true,
+            ..ModifierState::default()
+        })
+        .unwrap();
+    assert_eq!(engine.drain(), vec![key(0xffe3, true)]);
+    tap(&mut engine, vk::A, 0x1e, false);
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('a'), true), key(u32::from('a'), false)]
+    );
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    assert_eq!(engine.drain(), vec![key(0xffe3, false)]);
+
+    let mut engine = new_engine(LayoutFixture::us());
+    engine
+        .set_modifiers(ModifierState {
+            shift: true,
+            control: true,
+            caps_lock: true,
+            ..ModifierState::default()
+        })
+        .unwrap();
+    assert_eq!(engine.drain(), vec![key(0xffe1, true), key(0xffe3, true)]);
+    tap(&mut engine, vk::A, 0x1e, false);
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('a'), true), key(u32::from('a'), false)]
     );
 }
 
@@ -1095,6 +1131,38 @@ fn rollover_new_stroke_shift_wins_and_key_up_restores() {
         engine.drain(),
         vec![key(u32::from('a'), false), key(0xffe1, false)]
     );
+
+    // Named keys stay visible to the Shift rollover stack: overlapping
+    // Left/Right keys do not inherit the older Caps Lock character Shift, and
+    // releasing Left while Right is held emits no synthetic Shift down.
+    let mut engine = new_engine(LayoutFixture::us());
+    engine
+        .set_modifiers(ModifierState {
+            caps_lock: true,
+            ..ModifierState::default()
+        })
+        .unwrap();
+    let va = KeyEvent::new(vk::A, 0x1e, false);
+    let left = KeyEvent::new(vk::LEFT, 0x4b, true);
+    let right = KeyEvent::new(vk::RIGHT, 0x4d, true);
+    engine.key_down(va).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![key(0xffe1, true), key(u32::from('a'), true)]
+    );
+    engine.key_down(left).unwrap();
+    assert_eq!(engine.drain(), vec![key(0xffe1, false), key(0xff51, true)]);
+    engine.key_down(right).unwrap();
+    assert_eq!(engine.drain(), vec![key(0xff53, true)]);
+    engine.key_up(left).unwrap();
+    assert_eq!(engine.drain(), vec![key(0xff51, false)]);
+    engine.key_up(right).unwrap();
+    assert_eq!(engine.drain(), vec![key(0xff53, false), key(0xffe1, true)]);
+    engine.key_up(va).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('a'), false), key(0xffe1, false)]
+    );
 }
 
 #[test]
@@ -1122,39 +1190,47 @@ fn fixture_pending_dead_clears_on_non_character_keys_and_space() {
     assert_eq!(engine.drain(), vec![key(0xff51, true), key(0xff51, false)]);
     check_e_types_normally(&mut engine);
 
-    // Dead key then modifier key event.
+    // Dead key then Shift/CapsLock modifier key events preserve pending dead;
+    // a non-preserving modifier key (Ctrl) clears it.
     let mut engine = new_engine(LayoutFixture::german());
     engine.key_down(dead).unwrap();
     engine.key_up(dead).unwrap();
     let shift = KeyEvent::new(vk::SHIFT, 0x2a, false);
     engine.key_down(shift).unwrap();
-    assert_eq!(engine.state().pending_dead(), None);
+    assert_eq!(engine.state().pending_dead(), Some('´'));
     engine.key_up(shift).unwrap();
+    assert_eq!(engine.state().pending_dead(), Some('´'));
+    let caps = KeyEvent::new(vk::CAPITAL, 0x3a, false);
+    engine.key_down(caps).unwrap();
+    engine.key_up(caps).unwrap();
+    assert_eq!(engine.state().pending_dead(), Some('´'));
+    let control = KeyEvent::new(vk::CONTROL, 0x1d, false);
+    engine.key_down(control).unwrap();
+    assert_eq!(engine.state().pending_dead(), None);
+    engine.key_up(control).unwrap();
     assert!(engine.drain().is_empty());
     check_e_types_normally(&mut engine);
 
-    // Dead key then modifier-state change (set_modifiers).
+    // Dead key then Shift-only modifier-state changes preserve pending dead so
+    // the next character can compose with updated case; Ctrl change cancels.
     let mut engine = new_engine(LayoutFixture::german());
     engine.key_down(dead).unwrap();
     engine.key_up(dead).unwrap();
     engine
         .set_modifiers(modifiers_only(true, false, false, false))
         .unwrap();
-    assert_eq!(engine.state().pending_dead(), None);
+    assert_eq!(engine.state().pending_dead(), Some('´'));
     assert_eq!(engine.drain(), vec![key(0xffe1, true)]);
     engine.set_modifiers(ModifierState::default()).unwrap();
+    assert_eq!(engine.state().pending_dead(), Some('´'));
     assert_eq!(engine.drain(), vec![key(0xffe1, false)]);
-    check_e_types_normally(&mut engine);
-
-    // Dead key then lock key.
-    let mut engine = new_engine(LayoutFixture::german());
-    engine.key_down(dead).unwrap();
-    engine.key_up(dead).unwrap();
-    let caps = KeyEvent::new(vk::CAPITAL, 0x3a, false);
-    engine.key_down(caps).unwrap();
+    engine
+        .set_modifiers(modifiers_only(false, true, false, false))
+        .unwrap();
     assert_eq!(engine.state().pending_dead(), None);
-    engine.key_up(caps).unwrap();
-    assert!(engine.drain().is_empty());
+    assert_eq!(engine.drain(), vec![key(0xffe3, true)]);
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    assert_eq!(engine.drain(), vec![key(0xffe3, false)]);
     check_e_types_normally(&mut engine);
 
     // Dead key then space composes to a spacing accent (unsupported, not sent).
@@ -1218,21 +1294,210 @@ fn fixture_pending_dead_clears_on_non_character_keys_and_space() {
     check_e_types_normally(&mut engine);
 }
 
+#[test]
+fn dead_key_survives_shift_and_caps_lock_changes() {
+    let dead = KeyEvent::new(vk::OEM_6, 0x1b, false);
+    let e = KeyEvent::new(vk::E, 0x12, false);
+    let press_dead = |engine: &mut FixtureInputEngine| {
+        engine.key_down(dead).unwrap();
+        engine.key_up(dead).unwrap();
+        assert_eq!(engine.state().pending_dead(), Some('´'));
+        assert!(engine.drain().is_empty());
+    };
+
+    // Dead acute + Shift down + E composes uppercase É (unsupported); plain
+    // lowercase 'e' is never sent.
+    let mut engine = new_engine(LayoutFixture::german());
+    press_dead(&mut engine);
+    engine
+        .set_modifiers(modifiers_only(true, false, false, false))
+        .unwrap();
+    assert_eq!(engine.state().pending_dead(), Some('´'));
+    assert_eq!(engine.drain(), vec![key(0xffe1, true)]);
+    assert_eq!(engine.key_down(e), Err(UnsupportedInput::Character('É')));
+    assert_eq!(engine.state().pending_dead(), None);
+    assert!(engine.drain().is_empty());
+    assert_eq!(engine.key_up(e), Ok(()));
+    assert!(engine.drain().is_empty());
+    // The following E with Shift still held is an ordinary uppercase E.
+    engine.key_down(e).unwrap();
+    engine.key_up(e).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('e'), true), key(u32::from('e'), false)]
+    );
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    assert_eq!(engine.drain(), vec![key(0xffe1, false)]);
+
+    // Dead acute + Caps Lock + E composes uppercase É (unsupported).
+    let mut engine = new_engine(LayoutFixture::german());
+    press_dead(&mut engine);
+    engine
+        .set_modifiers(ModifierState {
+            caps_lock: true,
+            ..ModifierState::default()
+        })
+        .unwrap();
+    assert_eq!(engine.state().pending_dead(), Some('´'));
+    assert!(engine.drain().is_empty());
+    assert_eq!(engine.key_down(e), Err(UnsupportedInput::Character('É')));
+    assert!(engine.drain().is_empty());
+    engine.key_up(e).unwrap();
+    engine.key_down(e).unwrap();
+    engine.key_up(e).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![
+            key(0xffe1, true),
+            key(u32::from('e'), true),
+            key(u32::from('e'), false),
+            key(0xffe1, false),
+        ]
+    );
+
+    // Dead acute then Shift press and release still preserves pending dead.
+    let mut engine = new_engine(LayoutFixture::german());
+    press_dead(&mut engine);
+    engine
+        .set_modifiers(modifiers_only(true, false, false, false))
+        .unwrap();
+    assert_eq!(engine.drain(), vec![key(0xffe1, true)]);
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    assert_eq!(engine.state().pending_dead(), Some('´'));
+    assert_eq!(engine.drain(), vec![key(0xffe1, false)]);
+    assert_eq!(engine.key_down(e), Err(UnsupportedInput::Character('é')));
+    assert!(engine.drain().is_empty());
+    engine.key_up(e).unwrap();
+    engine.key_down(e).unwrap();
+    engine.key_up(e).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('e'), true), key(u32::from('e'), false)]
+    );
+
+    // Dead acute + Shift/CapsLock modifier key events alone keep pending dead.
+    let mut engine = new_engine(LayoutFixture::german());
+    press_dead(&mut engine);
+    let shift = KeyEvent::new(vk::SHIFT, 0x2a, false);
+    engine.key_down(shift).unwrap();
+    engine.key_up(shift).unwrap();
+    let caps = KeyEvent::new(vk::CAPITAL, 0x3a, false);
+    engine.key_down(caps).unwrap();
+    engine.key_up(caps).unwrap();
+    assert_eq!(engine.state().pending_dead(), Some('´'));
+    assert!(engine.drain().is_empty());
+
+    // Dead acute + Ctrl+C clears pending dead on the control change/shortcut.
+    let mut engine = new_engine(LayoutFixture::german());
+    press_dead(&mut engine);
+    engine
+        .set_modifiers(modifiers_only(false, true, false, false))
+        .unwrap();
+    assert_eq!(engine.state().pending_dead(), None);
+    assert_eq!(engine.drain(), vec![key(0xffe3, true)]);
+    let c = KeyEvent::new(vk::C, 0x2e, false);
+    engine.key_down(c).unwrap();
+    engine.key_up(c).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('c'), true), key(u32::from('c'), false)]
+    );
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    engine.drain();
+    engine.key_down(e).unwrap();
+    engine.key_up(e).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('e'), true), key(u32::from('e'), false)]
+    );
+
+    // Ctrl held before the dead key: Ctrl+C itself (no modifier change) is a
+    // shortcut and cancels pending dead without sending a composed character.
+    let mut engine = new_engine(LayoutFixture::german());
+    engine
+        .set_modifiers(modifiers_only(false, true, false, false))
+        .unwrap();
+    engine.drain();
+    press_dead(&mut engine);
+    assert_eq!(engine.state().pending_dead(), Some('´'));
+    engine.key_down(c).unwrap();
+    assert_eq!(engine.state().pending_dead(), None);
+    assert_eq!(engine.drain(), vec![key(u32::from('c'), true)]);
+    engine.key_up(c).unwrap();
+    assert_eq!(engine.drain(), vec![key(u32::from('c'), false)]);
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    engine.drain();
+    engine.key_down(e).unwrap();
+    engine.key_up(e).unwrap();
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('e'), true), key(u32::from('e'), false)]
+    );
+
+    // Ctrl, Alt, AltGr, Meta/Super and Num Lock changes cancel pending dead.
+    for mods in [
+        modifiers_only(false, true, false, false),
+        modifiers_only(false, false, true, false),
+        ModifierState {
+            alt_gr: true,
+            ..ModifierState::default()
+        },
+        modifiers_only(false, false, false, true),
+        ModifierState {
+            num_lock: true,
+            ..ModifierState::default()
+        },
+    ] {
+        let mut engine = new_engine(LayoutFixture::german());
+        press_dead(&mut engine);
+        engine.set_modifiers(mods).unwrap();
+        assert_eq!(engine.state().pending_dead(), None, "{mods:?}");
+        engine.drain();
+    }
+
+    // Non-preserving modifier/lock key events cancel pending dead.
+    for vkey in [
+        vk::CONTROL,
+        vk::LCONTROL,
+        vk::RCONTROL,
+        vk::MENU,
+        vk::LMENU,
+        vk::RMENU,
+        vk::LWIN,
+        vk::RWIN,
+        vk::NUMLOCK,
+        vk::SCROLL,
+    ] {
+        let mut engine = new_engine(LayoutFixture::german());
+        press_dead(&mut engine);
+        let event = KeyEvent::new(vkey, 0x1d, false);
+        engine.key_down(event).unwrap();
+        assert_eq!(engine.state().pending_dead(), None, "vkey=0x{vkey:02x}");
+        engine.key_up(event).unwrap();
+        engine.drain();
+    }
+}
+
+#[derive(Clone)]
 struct StatefulDeadLayout {
-    pending: Cell<Option<char>>,
-    clears: Cell<u32>,
+    pending: Rc<Cell<Option<char>>>,
+    clears: Rc<Cell<u32>>,
 }
 
 impl StatefulDeadLayout {
     fn new() -> Self {
         Self {
-            pending: Cell::new(None),
-            clears: Cell::new(0),
+            pending: Rc::new(Cell::new(None)),
+            clears: Rc::new(Cell::new(0)),
         }
     }
 
     fn clears(&self) -> u32 {
         self.clears.get()
+    }
+
+    fn clears_handle(&self) -> Rc<Cell<u32>> {
+        Rc::clone(&self.clears)
     }
 }
 
@@ -1302,32 +1567,54 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     assert_eq!(engine.drain(), vec![key(0xff51, true), key(0xff51, false)]);
     check_e(&mut engine);
 
-    // Modifier key event clears layout dead state.
+    // Shift/CapsLock key events preserve layout dead state; Ctrl key clears it.
     let mut engine = fresh();
     press_dead(&mut engine);
     let shift = KeyEvent::new(vk::SHIFT, 0x2a, false);
     engine.key_down(shift).unwrap();
     engine.key_up(shift).unwrap();
+    let caps = KeyEvent::new(vk::CAPITAL, 0x3a, false);
+    engine.key_down(caps).unwrap();
+    engine.key_up(caps).unwrap();
+    assert_eq!(engine.layout().clears(), 0);
+    assert!(engine.state().layout_dead_pending());
+    let control = KeyEvent::new(vk::CONTROL, 0x1d, false);
+    engine.key_down(control).unwrap();
     assert_eq!(engine.layout().clears(), 1);
+    engine.key_up(control).unwrap();
     check_e(&mut engine);
 
-    // Modifier state change clears layout dead state.
+    // Shift-only modifier changes preserve layout dead state; Ctrl change clears.
     let mut engine = fresh();
     press_dead(&mut engine);
     engine
         .set_modifiers(modifiers_only(true, false, false, false))
+        .unwrap();
+    assert_eq!(engine.layout().clears(), 0);
+    assert!(engine.state().layout_dead_pending());
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    assert_eq!(engine.layout().clears(), 0);
+    assert!(engine.state().layout_dead_pending());
+    engine.drain();
+    engine
+        .set_modifiers(modifiers_only(false, true, false, false))
         .unwrap();
     assert_eq!(engine.layout().clears(), 1);
     engine.set_modifiers(ModifierState::default()).unwrap();
     engine.drain();
     check_e(&mut engine);
 
-    // Lock key clears layout dead state.
+    // Caps Lock key preserves layout dead state; Num Lock clears it.
     let mut engine = fresh();
     press_dead(&mut engine);
     let caps = KeyEvent::new(vk::CAPITAL, 0x3a, false);
     engine.key_down(caps).unwrap();
     engine.key_up(caps).unwrap();
+    assert_eq!(engine.layout().clears(), 0);
+    assert!(engine.state().layout_dead_pending());
+    let numlock = KeyEvent::new(vk::NUMLOCK, 0x45, false);
+    engine.key_down(numlock).unwrap();
+    engine.key_up(numlock).unwrap();
     assert_eq!(engine.layout().clears(), 1);
     check_e(&mut engine);
 
@@ -1386,6 +1673,106 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     assert!(engine.drain().contains(&Input::ReleaseAll));
     engine.focus_gained();
     check_e(&mut engine);
+
+    // Window hide clears layout dead state and resumes after show.
+    let mut engine = fresh();
+    press_dead(&mut engine);
+    engine.window_hidden().unwrap();
+    assert_eq!(engine.layout().clears(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    assert!(engine.drain().contains(&Input::ReleaseAll));
+    engine.window_shown();
+    check_e(&mut engine);
+
+    // Detach clears layout dead state.
+    let mut engine = fresh();
+    press_dead(&mut engine);
+    engine.detach().unwrap();
+    assert_eq!(engine.layout().clears(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    assert!(engine.drain().contains(&Input::ReleaseAll));
+    engine.reset();
+    engine.focus_gained();
+    check_e(&mut engine);
+
+    // Protocol error clears layout dead state.
+    let mut engine = fresh();
+    press_dead(&mut engine);
+    engine.protocol_error().unwrap();
+    assert_eq!(engine.layout().clears(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    assert!(engine.drain().contains(&Input::ReleaseAll));
+    engine.reset();
+    engine.focus_gained();
+    check_e(&mut engine);
+
+    // Reset clears layout dead state.
+    let mut engine = fresh();
+    press_dead(&mut engine);
+    engine.reset();
+    assert_eq!(engine.layout().clears(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    engine.focus_gained();
+    check_e(&mut engine);
+
+    // IME composition activation clears layout dead state.
+    let mut engine = fresh();
+    press_dead(&mut engine);
+    engine.set_ime_composing(true);
+    assert_eq!(engine.layout().clears(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    engine.set_ime_composing(false);
+    check_e(&mut engine);
+
+    // Committed text input clears layout dead state before typing.
+    let mut engine = fresh();
+    press_dead(&mut engine);
+    engine.text_input("e").unwrap();
+    assert_eq!(engine.layout().clears(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    assert_eq!(
+        engine.drain(),
+        vec![key(u32::from('e'), true), key(u32::from('e'), false)]
+    );
+
+    // Replacing the active layout clears the old layout's pending dead state.
+    let old_layout = StatefulDeadLayout::new();
+    let old_clears = old_layout.clears_handle();
+    let mut engine = InputEngine::new(old_layout, 64);
+    engine.focus_gained();
+    press_dead(&mut engine);
+    engine.set_layout(StatefulDeadLayout::new());
+    assert_eq!(old_clears.get(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    check_e(&mut engine);
+
+    // Overflow releases held input and clears layout dead state.
+    let layout = StatefulDeadLayout::new();
+    let clears = layout.clears_handle();
+    let mut engine = InputEngine::new(layout, 4);
+    engine.set_view(
+        PixelSize::new(320, 200),
+        ViewMetrics::new(PixelSize::new(320, 200), Dpi::STANDARD),
+    );
+    engine.focus_gained();
+    press_dead(&mut engine);
+    engine
+        .pointer_button(10, 10, PointerButton::Left, true)
+        .unwrap();
+    engine
+        .pointer_button(10, 10, PointerButton::Right, true)
+        .unwrap();
+    engine
+        .pointer_button(10, 10, PointerButton::Middle, true)
+        .unwrap();
+    assert_eq!(engine.queue_len(), 4);
+    assert_eq!(
+        engine.pointer_wheel(10, 10, 0, 120),
+        Err(UnsupportedInput::QueueOverflow)
+    );
+    assert_eq!(clears.get(), 1);
+    assert!(!engine.state().layout_dead_pending());
+    assert!(engine.drain().contains(&Input::ReleaseAll));
 }
 
 #[test]

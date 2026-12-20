@@ -199,14 +199,33 @@ impl ModifierState {
     }
 
     /// Modifier snapshot used to translate a shortcut key's base character.
+    ///
+    /// Caps Lock is cleared so Ctrl+A with Caps Lock on sends `Ctrl+a`, not
+    /// `Ctrl+Shift+a`; explicit host Shift is retained so Ctrl+Shift+A still
+    /// carries Shift.
     pub fn without_shortcuts(self) -> Self {
         Self {
             control: false,
             alt: false,
             alt_gr: false,
             meta: false,
+            caps_lock: false,
             ..self
         }
+    }
+
+    /// True when a modifier-state change should preserve pending dead state.
+    ///
+    /// Only Shift and Caps Lock changes preserve pending dead-key composition
+    /// so the next character can compose with updated case. Ctrl, Alt, AltGr,
+    /// Meta/Super and Num Lock changes are non-character transitions and cancel
+    /// pending dead state.
+    pub fn preserves_pending_dead(self, next: Self) -> bool {
+        self.control == next.control
+            && self.alt == next.alt
+            && self.alt_gr == next.alt_gr
+            && self.meta == next.meta
+            && self.num_lock == next.num_lock
     }
 
     /// Explicit guest modifier targets emitted for this host state.
@@ -238,6 +257,31 @@ pub struct GuestModifiers {
 pub struct KeyStroke {
     pub keysym: u32,
     pub shift: bool,
+}
+
+/// True for modifier/lock keys that preserve pending dead-key state when
+/// pressed or released: Shift variants and Caps Lock.
+///
+/// Ctrl, Alt, AltGr, Windows/Super and other lock keys cancel pending dead
+/// state because they are non-character transitions.
+pub fn preserves_pending_dead_key(vkey: u16) -> bool {
+    matches!(vkey, vk::SHIFT | vk::LSHIFT | vk::RSHIFT | vk::CAPITAL)
+}
+
+/// Converts a `MapVirtualKeyExW(MAPVK_VK_TO_CHAR)` result into a dead accent.
+///
+/// Returns `None` for zero/invalid mappings instead of poisoning pending dead
+/// state with NUL. The high dead-key flag bit is masked off and combining
+/// accents are normalised to their spacing form.
+pub fn dead_char_from_vk_to_char(mapped: u32) -> Option<char> {
+    if mapped == 0 {
+        return None;
+    }
+    let code = mapped & 0x7fff;
+    if code == 0 {
+        return None;
+    }
+    char::from_u32(code).map(normalize_dead)
 }
 
 /// Returns the X11 modifier/lock keysym for a Windows modifier virtual key.
@@ -527,6 +571,71 @@ mod tests {
         assert!(shortcut.is_shortcut());
         assert!(!shortcut.without_shortcuts().control);
         assert!(!shortcut.without_shortcuts().alt);
+        let caps_shortcut = ModifierState {
+            shift: true,
+            control: true,
+            caps_lock: true,
+            ..ModifierState::default()
+        }
+        .without_shortcuts();
+        assert!(caps_shortcut.shift);
+        assert!(!caps_shortcut.caps_lock);
+
+        let base = ModifierState::default();
+        assert!(base.preserves_pending_dead(ModifierState {
+            shift: true,
+            ..base
+        }));
+        assert!(base.preserves_pending_dead(ModifierState {
+            caps_lock: true,
+            ..base
+        }));
+        for cancelling in [
+            ModifierState {
+                control: true,
+                ..base
+            },
+            ModifierState { alt: true, ..base },
+            ModifierState {
+                alt_gr: true,
+                ..base
+            },
+            ModifierState { meta: true, ..base },
+            ModifierState {
+                num_lock: true,
+                ..base
+            },
+        ] {
+            assert!(!base.preserves_pending_dead(cancelling));
+        }
+        for preserving in [vk::SHIFT, vk::LSHIFT, vk::RSHIFT, vk::CAPITAL] {
+            assert!(preserves_pending_dead_key(preserving));
+        }
+        for cancelling in [
+            vk::CONTROL,
+            vk::LCONTROL,
+            vk::RCONTROL,
+            vk::MENU,
+            vk::LMENU,
+            vk::RMENU,
+            vk::LWIN,
+            vk::RWIN,
+            vk::NUMLOCK,
+            vk::SCROLL,
+        ] {
+            assert!(!preserves_pending_dead_key(cancelling));
+        }
+    }
+
+    #[test]
+    fn virtual_key_fallback_rejects_zero_and_normalises_dead_chars() {
+        assert_eq!(dead_char_from_vk_to_char(0), None);
+        assert_eq!(dead_char_from_vk_to_char(0x8000), None);
+        assert_eq!(dead_char_from_vk_to_char(0x0000_00b4), Some('´'));
+        assert_eq!(dead_char_from_vk_to_char(0x8000_00b4), Some('´'));
+        assert_eq!(dead_char_from_vk_to_char(0x0000_005e), Some('^'));
+        assert_eq!(dead_char_from_vk_to_char(0x0000_0301), Some('´'));
+        assert_eq!(dead_char_from_vk_to_char(0x0000_0308), Some('¨'));
     }
 
     #[test]
