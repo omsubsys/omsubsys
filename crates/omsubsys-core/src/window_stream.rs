@@ -1,9 +1,4 @@
-use super::Task;
-use omsubsys::{
-    client::{self, Event},
-    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, Input, MAX_CLIPBOARD},
-    protocol::MAX_PAYLOAD,
-};
+use crate::transport::Task;
 use std::{
     cell::{Cell, RefCell},
     io::{self, BufReader},
@@ -14,6 +9,11 @@ use std::{
     },
     thread,
     time::{Duration, Instant},
+};
+use x11_bridge_protocol::{
+    client::{self, Event},
+    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, Input, MAX_CLIPBOARD},
+    protocol::MAX_PAYLOAD,
 };
 
 const RESIZE_SETTLE: Duration = Duration::from_millis(100);
@@ -161,7 +161,7 @@ pub struct WindowStream {
 }
 
 impl WindowStream {
-    pub(super) fn start(command: Command) -> Result<Self, String> {
+    pub fn start(command: Command) -> Result<Self, String> {
         let updates = Arc::new(Mutex::new(Update::default()));
         let state = updates.clone();
         let (sender, controls) = mpsc::sync_channel::<Control>(64);
@@ -255,8 +255,8 @@ impl WindowStream {
         self.with_delivery(|delivery| delivery.send_input(inputs));
     }
 
-    /// Offer Mac text for X11 clients to paste. A full queue drops it; the
-    /// next focus change offers the pasteboard again.
+    /// Offer local text for X11 clients to paste. A full queue drops it; the
+    /// next focus change offers the clipboard again.
     pub fn send_clipboard(&self, text: String) {
         // Oversized text would fail validation and end control delivery.
         if text.len() > MAX_CLIPBOARD {
@@ -277,7 +277,7 @@ impl WindowStream {
     }
 
     pub fn detach(&self) {
-        // AppKit can retain the view after the viewer has closed.
+        // A UI layer can retain the view after the viewer has closed.
         drop(self.connection.borrow_mut().take());
     }
 
@@ -392,7 +392,18 @@ mod tests {
     #[test]
     fn focus_release_clears_motion_and_saturation_ends_the_stream() {
         let (sender, controls) = mpsc::sync_channel(1);
-        let task = Task::spawn(Command::new("/bin/cat"), |mut stdout, _stdin| {
+        fn idle_command() -> Command {
+            if cfg!(windows) {
+                let mut command = Command::new("cmd");
+                command.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+                command
+            } else {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "cat"]);
+                command
+            }
+        }
+        let task = Task::spawn(idle_command(), |mut stdout, _stdin| {
             io::copy(&mut stdout, &mut io::sink()).map(|_| ())
         })
         .unwrap();

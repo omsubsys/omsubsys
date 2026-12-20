@@ -7,7 +7,7 @@ import unittest
 from unittest.mock import patch
 
 spec = importlib.util.spec_from_file_location(
-    "vm_apps", Path(__file__).resolve().parents[1] / "src/remote/vm_apps.py"
+    "vm_apps", Path(__file__).resolve().parents[1] / "crates/omsubsys-core/src/remote/vm_apps.py"
 )
 vm_apps = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(vm_apps)

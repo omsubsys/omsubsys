@@ -1,0 +1,60 @@
+//! Plain-text clipboard focus state kept free of any UI toolkit.
+#[derive(Default)]
+pub struct ClipboardSync {
+    /// Newest X11 copy not yet written to the local pasteboard.
+    remote: Option<String>,
+    /// Pasteboard change count last offered to or written from the remote.
+    seen: Option<isize>,
+}
+
+impl ClipboardSync {
+    /// On becoming key. True when the local pasteboard changed since last seen;
+    /// that copy is newer than any X11 copy received before focus.
+    pub fn focus(&mut self, change_count: isize) -> bool {
+        let changed = self.seen.replace(change_count) != Some(change_count);
+        if changed {
+            self.remote = None;
+        }
+        changed
+    }
+
+    /// On resigning key. Text to write, unless the pasteboard already holds it.
+    pub fn take_remote(&mut self, current: Option<&str>) -> Option<String> {
+        self.remote
+            .take()
+            .filter(|text| current != Some(text.as_str()))
+    }
+
+    /// Record text copied by an X11 client.
+    pub fn receive(&mut self, text: String) {
+        self.remote = Some(text);
+    }
+
+    /// Record the pasteboard change count after writing remote text.
+    pub fn written(&mut self, change_count: isize) {
+        self.seen = Some(change_count);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pasteboard_sync_skips_echoes_and_stale_remote_copies() {
+        let mut sync = ClipboardSync::default();
+        assert!(sync.focus(1));
+        assert!(!sync.focus(1));
+
+        sync.remote = Some("linux".into());
+        assert_eq!(sync.take_remote(Some("mac")), Some("linux".into()));
+        assert_eq!(sync.take_remote(Some("mac")), None);
+        sync.remote = Some("same".into());
+        assert_eq!(sync.take_remote(Some("same")), None);
+
+        // A local copy made while unfocused beats an older X11 copy.
+        sync.remote = Some("stale".into());
+        assert!(sync.focus(2));
+        assert_eq!(sync.take_remote(Some("mac")), None);
+    }
+}

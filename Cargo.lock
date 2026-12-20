@@ -305,6 +305,16 @@ dependencies = [
  "objc2",
  "objc2-app-kit",
  "objc2-foundation",
+ "omsubsys-core",
+ "serde",
+ "serde_json",
+ "x11-bridge-protocol",
+]
+
+[[package]]
+name = "omsubsys-core"
+version = "0.1.0"
+dependencies = [
  "serde",
  "serde_json",
  "x11-bridge-protocol",

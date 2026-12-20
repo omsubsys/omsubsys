@@ -2,7 +2,7 @@
 use super::{Machines, NewMachine, text};
 use crate::{
     config::Host,
-    machine_store::{self, HostSpecs, Machine, MachineConnection, VmSpecs},
+    machine_store::{self, HostSpecs, HostSpecsExt, Machine, MachineConnection, VmSpecs},
 };
 use objc2::DefinedClass;
 use objc2_foundation::{NSString, NSUserName};

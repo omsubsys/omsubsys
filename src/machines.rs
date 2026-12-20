@@ -176,7 +176,10 @@ impl Machines {
             .saved
             .iter()
             .find(|machine| machine.matches(host))?
-            .guest_password_file(&self.vm_data_directory.join("VMs"))
+            .guest_password_file(
+                crate::config::platform(),
+                &self.vm_data_directory.join("VMs"),
+            )
     }
 
     fn selected(&self) -> Option<Machine> {

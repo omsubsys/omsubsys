@@ -3,7 +3,7 @@ use super::{
     factory_manifest, install_runtime, is_digest, prepare_factory, runtime_command, vm_script,
 };
 use crate::{
-    config::{self, Host},
+    config::{self, Host, HostExt},
     remote,
 };
 use serde::Deserialize;

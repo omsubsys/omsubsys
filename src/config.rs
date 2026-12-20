@@ -1,5 +1,10 @@
+//! macOS platform adapter: paths, SSH invocation, randomness and atomic writes.
+pub use omsubsys_core::host::Host;
+use omsubsys_core::platform::{Platform, SshMode};
 use std::{
     env, fs,
+    fs::Metadata,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
     process::Command,
 };
@@ -8,9 +13,6 @@ use std::{
 pub fn playground() -> bool {
     env::var_os("OMSUBSYS_PLAYGROUND").is_some()
 }
-
-// Keep the existing on-disk profile so upgrades find saved machines and VM disks.
-const FILE: &str = "omarchy-launchpad.local";
 
 pub fn directory() -> PathBuf {
     PathBuf::from(env::var_os("HOME").expect("HOME must exist"))
@@ -24,106 +26,99 @@ pub fn vm_ssh_directory() -> PathBuf {
         .join(".ssh/seams-vm")
 }
 
-#[derive(Clone, Debug)]
-pub enum Host {
-    Ssh(String),
-    LocalVm {
-        target: String,
-        user: String,
-        port: u16,
-    },
+pub fn host_path() -> PathBuf {
+    env::var_os("OMSUBSYS_CONFIG")
+        .or_else(|| env::var_os("OMARCHY_LAUNCHPAD_CONFIG"))
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            // Both target/debug/omsubsys and dist/omsubsys.app live below the checkout.
+            let exe = env::current_exe().ok();
+            exe.as_deref()
+                .and_then(|p| {
+                    p.ancestors().find(|dir| {
+                        dir.join("Cargo.toml").is_file()
+                            && dir.join(omsubsys_core::host::TARGET_FILE).is_file()
+                    })
+                })
+                .map(|dir| dir.join(omsubsys_core::host::TARGET_FILE))
+                .unwrap_or_else(|| directory().join(omsubsys_core::host::TARGET_FILE))
+        })
 }
 
-impl Host {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        let target = raw.trim();
-        if let Some(address) = target.strip_prefix("vm://") {
-            let (user, port) = address.rsplit_once(':').ok_or("Expected vm://user:port")?;
-            let port: u16 = port.parse().map_err(|_| "Invalid VM SSH port")?;
-            if port == 0 || !valid_ssh_component(user, b"_-.") {
-                return Err("Invalid VM account or port".into());
-            }
-            return Ok(Self::LocalVm {
-                target: target.into(),
-                user: user.into(),
-                port,
-            });
+pub struct MacPlatform;
+
+pub static MAC_PLATFORM: MacPlatform = MacPlatform;
+
+pub fn platform() -> &'static MacPlatform {
+    &MAC_PLATFORM
+}
+
+pub fn write_atomic(path: &Path, contents: &[u8]) -> io::Result<()> {
+    platform().write_atomic(path, contents)
+}
+
+impl Platform for MacPlatform {
+    fn token(&self) -> io::Result<String> {
+        let mut bytes = [0; 16];
+        fs::File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+        Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
+    fn ssh_command(&self, host: &Host, mode: SshMode) -> Command {
+        self.ssh(
+            host,
+            matches!(mode, SshMode::Probe),
+            matches!(mode, SshMode::Tty),
+        )
+    }
+
+    fn config_path(&self) -> PathBuf {
+        host_path()
+    }
+
+    fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let parent = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        fs::create_dir_all(parent)?;
+        let scratch = parent.join(format!(".omsubsys-{}", self.token()?));
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&scratch)?;
+        let result = file
+            .write_all(contents)
+            .and_then(|_| fs::rename(&scratch, path));
+        if result.is_err() {
+            let _ = fs::remove_file(scratch);
         }
-        let (user, host) = target.split_once('@').unwrap_or(("local", target));
-        if !valid_ssh_component(user, b"._-:") || !valid_ssh_component(host, b"._-:") {
-            return Err(format!(
-                "Enter one SSH alias, user@host or vm://user:port in {FILE}."
-            ));
-        }
-        Ok(Self::Ssh(target.into()))
+        result
     }
 
-    pub fn path() -> PathBuf {
-        env::var_os("OMSUBSYS_CONFIG")
-            .or_else(|| env::var_os("OMARCHY_LAUNCHPAD_CONFIG"))
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                // Both target/debug/omsubsys and dist/omsubsys.app live below the checkout.
-                let exe = env::current_exe().ok();
-                exe.as_deref()
-                    .and_then(|p| {
-                        p.ancestors().find(|dir| {
-                            dir.join("Cargo.toml").is_file() && dir.join(FILE).is_file()
-                        })
-                    })
-                    .map(|dir| dir.join(FILE))
-                    .unwrap_or_else(|| directory().join(FILE))
-            })
+    fn create_private_dir(&self, path: &Path) -> io::Result<()> {
+        use std::os::unix::fs::DirBuilderExt;
+        fs::DirBuilder::new().mode(0o700).create(path)
     }
 
-    pub fn save_to(&self, path: &Path) -> std::io::Result<()> {
-        write_atomic(path, format!("{}\n", self.name()).as_bytes())
+    fn private_file(&self, metadata: &Metadata) -> bool {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o077 == 0
     }
+}
 
-    pub fn save(&self) -> std::io::Result<()> {
-        self.save_to(&Self::path())
-    }
-
-    pub fn load() -> Result<Self, String> {
-        Self::load_from(&Self::path())
-    }
-
-    pub fn load_from(path: &Path) -> Result<Self, String> {
-        let value = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
-        if value.trim().is_empty() {
-            return Err("No machine selected.".into());
-        }
-        Self::parse(&value)
-    }
-
-    pub fn name(&self) -> &str {
-        match self {
-            Self::Ssh(name) => name,
-            Self::LocalVm { target, .. } => target,
-        }
-    }
-
-    pub fn ssh_command(&self) -> Command {
-        self.ssh(false, false)
-    }
-
-    pub fn reachability_command(&self) -> Command {
-        self.ssh(true, false)
-    }
-
-    #[cfg(target_os = "macos")]
-    pub fn terminal_command(&self) -> Command {
-        self.ssh(false, true)
-    }
-
-    fn ssh(&self, probe: bool, tty: bool) -> Command {
+impl MacPlatform {
+    fn ssh(&self, host: &Host, probe: bool, tty: bool) -> Command {
         #[cfg(test)]
         if playground() {
             let mut cmd = Command::new("/bin/sh");
             cmd.args([
                 "-c",
                 include_str!("../tests/native/transport.sh"),
-                self.name(),
+                host.name(),
             ]);
             if probe {
                 cmd.arg("true");
@@ -131,8 +126,8 @@ impl Host {
             return cmd;
         }
         let mut cmd = Command::new("/usr/bin/ssh");
-        let destination = match self {
-            Self::LocalVm { user, port, .. } => {
+        let destination = match host {
+            Host::LocalVm { user, port, .. } => {
                 let keys = vm_ssh_directory();
                 cmd.args(["-F", "/dev/null", "-p", &port.to_string(), "-l", user])
                     .arg("-i")
@@ -150,10 +145,10 @@ impl Host {
                     ]);
                 "127.0.0.1"
             }
-            Self::Ssh(host) => host,
+            Host::Ssh(host) => host,
         };
         #[cfg(test)]
-        if matches!(self, Self::Ssh(_))
+        if matches!(host, Host::Ssh(_))
             && let Some(path) = env::var_os("OMSUBSYS_FIXTURE_SSH_CONFIG")
         {
             let path = PathBuf::from(path);
@@ -172,7 +167,7 @@ impl Host {
                 "-oConnectTimeout=3",
             ]);
         } else {
-            if matches!(self, Self::Ssh(_)) {
+            if matches!(host, Host::Ssh(_)) {
                 cmd.args([
                     "-oControlMaster=auto",
                     "-oControlPersist=120",
@@ -201,42 +196,56 @@ impl Host {
     }
 }
 
-fn valid_ssh_component(value: &str, punctuation: &[u8]) -> bool {
-    !value.is_empty()
-        && !value.starts_with('-')
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || punctuation.contains(&byte))
+/// macOS host helpers layered over the platform adapter and core [`Host`].
+pub trait HostExt {
+    fn path() -> PathBuf;
+    fn load() -> Result<Self, String>
+    where
+        Self: Sized;
+    fn save(&self) -> io::Result<()>;
+    fn save_to(&self, path: &Path) -> io::Result<()>;
+    fn ssh_command(&self) -> Command;
+    #[allow(dead_code, reason = "platform facade for probe commands")]
+    fn reachability_command(&self) -> Command;
+    fn terminal_command(&self) -> Command;
 }
 
-pub fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
-    use std::{io::Write, os::unix::fs::OpenOptionsExt};
-
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    fs::create_dir_all(parent)?;
-    let scratch = parent.join(format!(".omsubsys-{}", crate::remote::token()?));
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&scratch)?;
-    let result = file
-        .write_all(contents)
-        .and_then(|_| fs::rename(&scratch, path));
-    if result.is_err() {
-        let _ = fs::remove_file(scratch);
+impl HostExt for Host {
+    fn path() -> PathBuf {
+        host_path()
     }
-    result
+
+    fn load() -> Result<Self, String> {
+        Self::load_from(&host_path())
+    }
+
+    fn save(&self) -> io::Result<()> {
+        self.save_to(&Self::path())
+    }
+
+    fn save_to(&self, path: &Path) -> io::Result<()> {
+        write_atomic(path, format!("{}\n", self.name()).as_bytes())
+    }
+
+    fn ssh_command(&self) -> Command {
+        platform().ssh_command(self, SshMode::Interactive)
+    }
+
+    fn reachability_command(&self) -> Command {
+        platform().ssh_command(self, SshMode::Probe)
+    }
+
+    fn terminal_command(&self) -> Command {
+        platform().ssh_command(self, SshMode::Tty)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn vm_destinations_use_only_the_local_port_and_dedicated_identity() {
+    fn vm_ssh_command_uses_only_the_local_port_and_dedicated_identity() {
         let host = Host::parse("vm://guest:2222\n").unwrap();
         let cmd = host.ssh_command();
         let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
@@ -251,50 +260,5 @@ mod tests {
             vm_ssh_directory().join("known_hosts").to_string_lossy()
         );
         assert!(args.windows(2).any(|pair| pair == ["-o", &known_hosts]));
-        for invalid in [
-            "vm://",
-            "vm://:22",
-            "vm://-bad:22",
-            "vm://a@elsewhere:22",
-            "vm://guest:0",
-            "vm://guest:65536",
-            "vm://guest:22\n-oProxyCommand",
-        ] {
-            assert!(Host::parse(invalid).is_err(), "{invalid}");
-        }
-    }
-
-    #[test]
-    fn destination_is_one_ssh_operand() {
-        for good in ["studio\n", "user@box", "user@fd00::1"] {
-            assert!(Host::parse(good).is_ok());
-        }
-        for bad in ["", "-F", "user@", "@host", "two\nlines", "a@b@c", "ssh box"] {
-            assert!(Host::parse(bad).is_err());
-        }
-    }
-
-    #[test]
-    fn vm_and_ssh_destinations_keep_their_own_syntax_and_diagnostics() {
-        let vm = Host::parse(" vm://.guest_1-a:02222\n").unwrap();
-        assert!(matches!(
-            vm,
-            Host::LocalVm { target, user, port }
-                if target == "vm://.guest_1-a:02222" && user == ".guest_1-a" && port == 2222
-        ));
-        let ssh = Host::parse(" .guest_1-a@fd00::1\n").unwrap();
-        assert_eq!(ssh.name(), ".guest_1-a@fd00::1");
-        for (raw, error) in [
-            ("vm://guest", "Expected vm://user:port"),
-            ("vm://guest:abc", "Invalid VM SSH port"),
-            ("vm://guest:0", "Invalid VM account or port"),
-            ("vm://guest:extra:22", "Invalid VM account or port"),
-            (
-                "guest@-host",
-                "Enter one SSH alias, user@host or vm://user:port in omarchy-launchpad.local.",
-            ),
-        ] {
-            assert_eq!(Host::parse(raw).unwrap_err(), error, "{raw}");
-        }
     }
 }

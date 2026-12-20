@@ -9,14 +9,14 @@ debug:
 	cargo build --locked --bin omsubsys
 	rust-lldb target/debug/omsubsys
 test:
-	cargo test --locked
+	cargo test --workspace --locked
 test-fast:
-	cargo test --locked --offline --lib --bins
+	cargo test --workspace --locked --offline --lib --bins
 	python3 -m unittest discover -s tests -p 'test_*.py'
 test-ui:
 	./scripts/agent-ui test
 check:
-	cargo fmt --check
-	cargo clippy --locked --all-targets -- -D warnings
+	cargo fmt --all -- --check
+	cargo clippy --workspace --locked --all-targets -- -D warnings
 dmg: build
 	hdiutil create -volname omsubsys -srcfolder dist/omsubsys.app -ov -format UDZO dist/omsubsys.dmg

@@ -1,7 +1,7 @@
 //! Local VM runtime: preparing, starting, polling and first-time setup.
 use super::{Machines, connect::Operation};
 use crate::{
-    config::Host,
+    config::{self, Host},
     machine_store::{Machine, MachineConnection, VmSpecs},
     remote::{self},
     vm_run::{self, VmRun},
@@ -37,7 +37,7 @@ impl Machines {
             return;
         }
         let result = machine
-            .vm_storage(&self.vm_data_directory.join("VMs"))
+            .vm_storage(config::platform(), &self.vm_data_directory.join("VMs"))
             .and_then(|workspace| {
                 let workspace = workspace.ok_or("Automatic setup requires a new VM workspace.")?;
                 Ok((workspace, machine.host()?))
@@ -82,7 +82,7 @@ impl Machines {
         if !self.details {
             self.show_selected_details();
         }
-        match machine.vm_storage(&self.vm_data_directory.join("VMs")) {
+        match machine.vm_storage(config::platform(), &self.vm_data_directory.join("VMs")) {
             Ok(Some(workspace)) if workspace.join("shell/disk.img").is_file() => {}
             Ok(Some(_)) => {
                 match self.selected_host() {
@@ -143,7 +143,7 @@ impl Machines {
         for (port, machine) in runtime.queued {
             let specs = vm_specs(&machine);
             let result = machine
-                .vm_storage(&self.vm_data_directory.join("VMs"))
+                .vm_storage(config::platform(), &self.vm_data_directory.join("VMs"))
                 .and_then(|workspace| {
                     let workspace = workspace.ok_or("Missing VM workspace.")?;
                     VmRun::start(&helper, &machine.name, &workspace, port, &specs)
