@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = [".", "crates/omsubsys-core", "crates/omsubsys-vm-contract"]
+members = [".", "crates/omsubsys-core", "crates/omsubsys-vm-contract", "crates/omsubsys-windows"]
 
 [package]
 name = "omsubsys"

@@ -1,0 +1,90 @@
+# omsubsys-windows
+
+Shared Windows security primitives for the omsubsys launcher and viewer. The
+crate keeps app-data ACLs, DPAPI, named pipes and isolated process creation in
+one library so neither UI reimplements or weakens them.
+
+## Public surface
+
+- **App data (`appdata`)** — `AppData::open(product)` resolves
+  `FOLDERID_LocalAppData` through `SHGetKnownFolderPath` and creates
+  `%LOCALAPPDATA%\<product>` with an owner-only protected DACL. `ensure_dir`,
+  `write_file` (atomic temp file + `MoveFileExW`), and `read_file` reject path
+  traversal; directory creation, file creation and protection reject reparse
+  points. Files and directories get explicit ACEs only for the current user and
+  LOCAL SYSTEM (`D:P(A;...;FA;;;SY)(A;...;FA;;;<sid>)`); inherited
+  Users/Everyone/Authenticated Users access is removed.
+  `protect_ssh_private_key(path)` tightens an existing regular SSH key file to
+  that same owner-only DACL.
+- **Secrets (`secret`)** — `Secret` and `SecretString` redact `Debug` output and
+  zeroize memory on drop. `protect_secret` / `unprotect_secret` use per-user
+  DPAPI (`CryptProtectData` / `CryptUnprotectData`) with
+  `CRYPTPROTECT_UI_FORBIDDEN` and no machine scope; DPAPI output buffers are
+  zeroed before `LocalFree`. `write_protected_secret` /
+  `read_protected_secret` combine DPAPI with owner-only atomic files, and
+  `generate_secret` produces random VM/sudo secrets.
+- **Randomness (`random`)** — `random_bytes` uses `BCryptGenRandom` with
+  `BCRYPT_USE_SYSTEM_PREFERRED_RNG`; `random_token` returns a 256-bit token as
+  64 lowercase hex characters in a redacted `SecretString`.
+- **Named pipes (`pipe`)** — `PipeServer::new(prefix)` creates a single-instance
+  pipe named `\\.\pipe\<prefix>-<random token>` with
+  `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and a protected
+  current-user-only DACL. `accept` waits for a client, resolves the client
+  process token's user SID, and disconnects/rejects with `PermissionDenied` if
+  it does not match the current user. `PipeClient::connect` opens the client end
+  with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so the server can
+  verify identity without gaining full impersonation rights.
+- **Process launch (`process`)** — `ProcessSpec` starts with
+  `Environment::sanitized()`, an allowlist that drops credential variables
+  (`*_TOKEN`, `*_SECRET`, `AWS_*`, `SSH_AUTH_SOCK`, passwords, etc.).
+  `spawn` calls `CreateProcessW` with `CREATE_NO_WINDOW`,
+  `CREATE_UNICODE_ENVIRONMENT`, `bInheritHandles = FALSE`, a suspended start
+  followed by assignment to a kill-on-close Job Object, then resume. Secrets
+  must not be passed as arguments; `Environment`'s `Debug` omits values and
+  `Secret`/`SecretString` `Debug` is redacted.
+
+## Security properties and threat boundaries
+
+- **Defends against:** other local users reading app data, SSH keys, DPAPI
+  blobs or named pipes; pipe squatting; unauthenticated remote pipe clients;
+  another local user connecting to a pipe; parent credential environment
+  leaking into helper/viewer children; leaking handles into children; process
+  trees outliving the launcher; accidental path traversal under LocalAppData;
+  accidental secret exposure through `Debug` output or arguments.
+- **Does not defend against:** a compromised process running as the same user
+  (it can read that user's DPAPI blobs and same-user pipes by design), malware
+  with administrator/SYSTEM rights, malicious code injected into the launcher
+  or viewer, or plaintext already present in caller-owned buffers. DPAPI is
+  per-user/per-machine; losing the user profile or resetting credentials can
+  make blobs unrecoverable. `Environment::sanitized` intentionally keeps
+  non-secret system variables such as `PATH` and `SystemRoot`.
+- **Non-goals:** app-level message authentication inside the pipe protocol,
+  sandboxing the child into a lower-privilege token/AppContainer, antivirus or
+  code-integrity policy.
+
+## Verification status
+
+Host tests (macOS) cover portable logic: path/product validation, environment
+allowlist and encoding, Windows command-line quoting and NUL rejection, `Debug`
+redaction, and off-Windows `Unsupported` errors. Both
+`x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` targets are
+compile-checked (including clippy and test code); their Windows-gated tests are
+not executed on the macOS authoring host.
+
+The Windows-gated tests in this crate are **compile-verified but not
+runtime-verified on the authoring host**. They cover `FOLDERID_LocalAppData`
+resolution and ACL inspection, atomic private file writes, SSH key ACL
+tightening, DPAPI round-trip/tamper rejection, token uniqueness, named pipe
+current-user round-trip and mismatched-identity rejection, and sanitized child
+environment launch. They must run on Windows CI/hardware before relying on
+runtime behavior.
+
+Still pending Windows runtime coverage:
+
+- A real second Windows user connecting to a pipe (requires a second local
+  account; the test suite covers the identity-mismatch rejection path with an
+  injected expected SID).
+- Job Object kill-on-close behavior on abnormal launcher termination.
+- Windows integration wiring in the actual launcher/viewer binaries, which are
+  being built separately; both roles must import these primitives rather than
+  reimplementing ACLs, DPAPI, pipes or process setup.

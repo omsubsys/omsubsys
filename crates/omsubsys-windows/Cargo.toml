@@ -1,0 +1,24 @@
+[package]
+name = "omsubsys-windows"
+version = "0.1.0"
+edition = "2024"
+description = "Windows-native app-data, credential, named-pipe and process-security primitives for omsubsys"
+license = "MIT"
+
+[dependencies]
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+    "Win32_UI_Shell",
+] }

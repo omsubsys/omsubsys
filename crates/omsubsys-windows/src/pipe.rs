@@ -1,0 +1,400 @@
+//! Per-run named pipes restricted to the current user.
+//!
+//! A server uses a fresh 256-bit random pipe name, `FILE_FLAG_FIRST_PIPE_INSTANCE`,
+//! a current-user-only protected DACL, `PIPE_REJECT_REMOTE_CLIENTS`, and a
+//! single instance. After a client connects, the server resolves the client
+//! process token's user SID and rejects any identity other than its own.
+
+use std::io::{self, Read, Write};
+
+/// A listening named pipe server with a unique per-run name.
+pub struct PipeServer {
+    name: String,
+    #[cfg(windows)]
+    handle: crate::sys::OwnedHandle,
+    #[cfg(windows)]
+    expected_sid: String,
+}
+
+impl PipeServer {
+    /// Create a current-user-only pipe with a random name: `\\.\pipe\<prefix>-<token>`.
+    pub fn new(prefix: &str) -> io::Result<Self> {
+        validate_pipe_prefix(prefix)?;
+        let token = crate::random_token()?;
+        let name = format_pipe_name(prefix, token.expose_secret());
+        Self::create(name)
+    }
+
+    /// The full pipe path clients pass to [`PipeClient::connect`].
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// Wait for one client and validate that it runs as the current user.
+    ///
+    /// On identity mismatch the connection is disconnected and closed and
+    /// [`io::ErrorKind::PermissionDenied`] is returned.
+    pub fn accept(self) -> io::Result<PipeConnection> {
+        #[cfg(windows)]
+        {
+            accept_windows(self)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = self;
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+
+    #[cfg(windows)]
+    fn create(name: String) -> io::Result<Self> {
+        create_pipe(name, None)
+    }
+
+    #[cfg(not(windows))]
+    fn create(_name: String) -> io::Result<Self> {
+        Err(crate::unsupported("named pipes"))
+    }
+
+    #[cfg(all(test, windows))]
+    fn new_with_expected_sid_for_test(prefix: &str, expected_sid: &str) -> io::Result<Self> {
+        validate_pipe_prefix(prefix)?;
+        let token = crate::random_token()?;
+        let name = format_pipe_name(prefix, token.expose_secret());
+        create_pipe(name, Some(expected_sid))
+    }
+}
+
+/// A connection returned by [`PipeServer::accept`] or [`PipeClient::connect`].
+pub struct PipeConnection {
+    #[cfg(windows)]
+    file: std::fs::File,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+impl Read for PipeConnection {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            self.file.read(buffer)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = buffer;
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+}
+
+impl Write for PipeConnection {
+    fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        {
+            self.file.write(buffer)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = buffer;
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            self.file.flush()
+        }
+        #[cfg(not(windows))]
+        {
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+}
+
+/// Client end of an omsubsys named pipe.
+pub struct PipeClient;
+
+impl PipeClient {
+    /// Connect to a pipe created by [`PipeServer`].
+    ///
+    /// The handle is opened with identification-level impersonation so the
+    /// server can verify the client's user without gaining full impersonation
+    /// rights.
+    pub fn connect(name: &str) -> io::Result<PipeConnection> {
+        validate_pipe_name(name)?;
+        #[cfg(windows)]
+        {
+            connect_windows(name)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+}
+
+fn validate_pipe_prefix(prefix: &str) -> io::Result<()> {
+    let valid = !prefix.is_empty()
+        && prefix.len() <= 48
+        && prefix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pipe prefix must be 1-48 ASCII letters, digits, '-', '_' or '.'",
+        ));
+    }
+    Ok(())
+}
+
+fn format_pipe_name(prefix: &str, token: &str) -> String {
+    format!(r"\\.\pipe\{prefix}-{token}")
+}
+
+fn validate_pipe_name(name: &str) -> io::Result<()> {
+    let Some(suffix) = name.strip_prefix(r"\\.\pipe\") else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pipe name must start with \\\\.\\pipe\\",
+        ));
+    };
+    let valid = !suffix.is_empty()
+        && name.len() <= 200
+        && suffix
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
+    if !valid {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "pipe name contains invalid characters",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn create_pipe(name: String, expected_override: Option<&str>) -> io::Result<PipeServer> {
+    use crate::acl::{SecurityDescriptor, current_user_sid, pipe_sddl};
+    use crate::sys::{OwnedHandle, last_error, wide_with_nul};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_ACCESS_DUPLEX,
+    };
+    use windows_sys::Win32::System::Pipes::{
+        CreateNamedPipeW, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT,
+    };
+
+    let owner_sid = current_user_sid()?;
+    let expected_sid = expected_override
+        .map(str::to_owned)
+        .unwrap_or_else(|| owner_sid.clone());
+    let descriptor = SecurityDescriptor::from_sddl(&pipe_sddl(&owner_sid))?;
+    let attributes = descriptor.attributes();
+    let wide = wide_with_nul(std::ffi::OsStr::new(&name))?;
+    // SAFETY: `wide` is NUL-terminated and `attributes` holds a live security
+    // descriptor for the call. FIRST_PIPE_INSTANCE prevents squatting a name.
+    let handle = unsafe {
+        CreateNamedPipeW(
+            wide.as_ptr(),
+            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
+            1,
+            4096,
+            4096,
+            0,
+            &attributes,
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(last_error());
+    }
+    Ok(PipeServer {
+        name,
+        handle: OwnedHandle::new(handle),
+        expected_sid,
+    })
+}
+
+#[cfg(windows)]
+fn accept_windows(server: PipeServer) -> io::Result<PipeConnection> {
+    use crate::sys::last_error;
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::{CloseHandle, ERROR_PIPE_CONNECTED};
+    use windows_sys::Win32::System::Pipes::{ConnectNamedPipe, DisconnectNamedPipe};
+
+    let PipeServer {
+        name: _,
+        handle,
+        expected_sid,
+    } = server;
+    let raw = handle.into_raw();
+    // SAFETY: `raw` is a valid listening named pipe handle.
+    let ok = unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) };
+    if ok == 0 {
+        let error = last_error();
+        if error.raw_os_error() != Some(ERROR_PIPE_CONNECTED as i32) {
+            // SAFETY: `raw` is owned by us and was not handed to std::fs::File.
+            unsafe {
+                CloseHandle(raw);
+            }
+            return Err(error);
+        }
+    }
+    let actual_sid = crate::acl::client_process_sid(raw);
+    let valid = matches!(&actual_sid, Ok(sid) if sid == &expected_sid);
+    if !valid {
+        // SAFETY: `raw` is still owned by us; disconnect the rejected client
+        // and close the server handle.
+        unsafe {
+            DisconnectNamedPipe(raw);
+            CloseHandle(raw);
+        }
+        return match actual_sid {
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "named pipe client is not the current user",
+            )),
+            Err(error) => Err(error),
+        };
+    }
+    // SAFETY: `raw` is a connected pipe handle and ownership moves into File.
+    let file = unsafe { std::fs::File::from_raw_handle(raw as RawHandle) };
+    Ok(PipeConnection { file })
+}
+
+#[cfg(windows)]
+fn connect_windows(name: &str) -> io::Result<PipeConnection> {
+    use crate::sys::{last_error, wide_with_nul};
+    use std::os::windows::io::{FromRawHandle, RawHandle};
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_GENERIC_READ, FILE_GENERIC_WRITE, OPEN_EXISTING, SECURITY_IDENTIFICATION,
+        SECURITY_SQOS_PRESENT,
+    };
+
+    let wide = wide_with_nul(std::ffi::OsStr::new(name))?;
+    // SAFETY: `wide` is NUL-terminated. SQOS_IDENTIFICATION limits how much
+    // the server can impersonate this client.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            FILE_GENERIC_READ | FILE_GENERIC_WRITE,
+            0,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+        return Err(last_error());
+    }
+    // SAFETY: `handle` is a connected pipe handle and ownership moves into File.
+    let file = unsafe { std::fs::File::from_raw_handle(handle as RawHandle) };
+    Ok(PipeConnection { file })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pipe_names_and_prefixes_are_validated() {
+        assert_eq!(
+            format_pipe_name("omsubsys", "abc"),
+            r"\\.\pipe\omsubsys-abc"
+        );
+        for good in ["omsubsys", "omsubsys-test_1.v2"] {
+            assert!(validate_pipe_prefix(good).is_ok(), "{good}");
+        }
+        for bad in ["", "a b", "a/b", "a\\b", "a:b", &"a".repeat(49)] {
+            assert!(validate_pipe_prefix(bad).is_err(), "{bad}");
+        }
+        assert!(validate_pipe_name(r"\\.\pipe\omsubsys-abc").is_ok());
+        for bad in [
+            "",
+            "omsubsys-abc",
+            r"\\.\pipe\\",
+            r"\\.\pipe\a\b",
+            r"\\.\pipe\has space",
+        ] {
+            assert!(validate_pipe_name(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn pipes_are_unsupported_off_windows() {
+        assert_eq!(
+            PipeServer::new("omsubsys").err().unwrap().kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            PipeClient::connect(r"\\.\pipe\omsubsys-abc")
+                .err()
+                .unwrap()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+    }
+
+    #[cfg(windows)]
+    mod windows {
+        use super::*;
+        use std::io::ErrorKind;
+        use std::thread;
+
+        #[test]
+        fn per_run_pipe_names_are_unique() {
+            let first = PipeServer::new("omsubsys-test").unwrap();
+            let second = PipeServer::new("omsubsys-test").unwrap();
+            assert_ne!(first.name(), second.name());
+            assert!(first.name().starts_with(r"\\.\pipe\omsubsys-test-"));
+            assert_eq!(first.name().len(), r"\\.\pipe\omsubsys-test-".len() + 64);
+        }
+
+        #[test]
+        fn current_user_client_is_accepted_and_round_trips() {
+            let server = PipeServer::new("omsubsys-test").unwrap();
+            let name = server.name().to_owned();
+            let client = thread::spawn(move || {
+                let mut connection = PipeClient::connect(&name).unwrap();
+                connection.write_all(b"hello").unwrap();
+                let mut buffer = [0u8; 5];
+                connection.read_exact(&mut buffer).unwrap();
+                assert_eq!(&buffer, b"world");
+            });
+            let mut connection = server.accept().unwrap();
+            let mut buffer = [0u8; 5];
+            connection.read_exact(&mut buffer).unwrap();
+            assert_eq!(&buffer, b"hello");
+            connection.write_all(b"world").unwrap();
+            client.join().unwrap();
+        }
+
+        #[test]
+        fn mismatched_peer_identity_is_rejected() {
+            // Allow the current user through the pipe DACL but demand a
+            // different token user SID; the post-connect identity check must
+            // reject and disconnect the client.
+            let server =
+                PipeServer::new_with_expected_sid_for_test("omsubsys-test", "S-1-5-18").unwrap();
+            let name = server.name().to_owned();
+            let client = thread::spawn(move || {
+                if let Ok(mut connection) = PipeClient::connect(&name) {
+                    let _ = connection.write_all(b"untrusted");
+                }
+            });
+            let result = server.accept();
+            assert!(
+                matches!(&result, Err(error) if error.kind() == ErrorKind::PermissionDenied),
+                "expected PermissionDenied, got {:?}",
+                result.err().map(|error| error.kind())
+            );
+            client.join().unwrap();
+        }
+    }
+}
