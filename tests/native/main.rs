@@ -1,5 +1,6 @@
 //! Opt-in AppKit/SSH integration test. The fixture script supplies isolated SSH trust.
 #![allow(dead_code, unused_imports)]
+#[cfg(unix)]
 #[path = "../../src/config.rs"]
 mod config;
 #[cfg(target_os = "macos")]
@@ -17,6 +18,7 @@ mod machine_store;
 #[cfg(target_os = "macos")]
 #[path = "../../src/machines.rs"]
 mod machines;
+#[cfg(unix)]
 #[path = "../../src/remote.rs"]
 mod remote;
 #[cfg(target_os = "macos")]

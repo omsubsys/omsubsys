@@ -55,7 +55,9 @@ impl Platform for TestPlatform {
             options.mode(0o600);
         }
         let mut file = options.open(&scratch)?;
-        let result = file.write_all(contents).and_then(|()| {
+        let written = file.write_all(contents);
+        drop(file);
+        let result = written.and_then(|()| {
             #[cfg(not(unix))]
             let _ = fs::remove_file(path);
             fs::rename(&scratch, path)

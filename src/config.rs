@@ -106,7 +106,7 @@ impl Platform for MacPlatform {
 
     fn private_file(&self, metadata: &Metadata) -> bool {
         use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o077 == 0
+        metadata.is_file() && metadata.permissions().mode() & 0o077 == 0
     }
 }
 
