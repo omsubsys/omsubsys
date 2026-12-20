@@ -33,8 +33,8 @@ cross-checks for `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc`.
 | Module | Responsibility |
 | --- | --- |
 | `manifest` | `VerifiedManifest`, `ManifestPolicy`, `fetch_verified_manifest`, `parse_verified_manifest`, `select_image`, `select_image_for_host`, `select_host_image`, `native_host_architecture`. |
-| `transport` | `Transport` trait, `HttpResponse`, `TransportError`, `parse_content_range`, and production `HttpTransport` (ureq pinned to `=2.12.1`, `native-tls` feature: SChannel on Windows, Security.framework on macOS, HTTPS-only, no gzip decoding, connect/response/read timeouts, no total-transfer timeout). |
-| `cache` | `BaseImageCache` layout/locks, `install`, `activate_verified`, `verify_base`, `cleanup_stale_partials`, `DownloadOptions`, `Progress`, `CancelToken`, `SpaceProbe`. |
+| `transport` | `Transport` trait, `HttpResponse`, `TransportError`, `parse_content_range`, and production `HttpTransport` (ureq pinned to `=2.12.1` with `native-tls` feature and an explicitly installed OS TLS connector: SChannel on Windows, Security.framework on macOS; HTTPS-only including redirects; no gzip/deflate decoding; 15 s connect timeout and 30 s per-read timeout; no total-transfer timeout; TLS handshake/certificate failures are permanent; URL query secrets redacted from errors). |
+| `cache` | `BaseImageCache` layout/locks, `install`, `activate_verified` / `activate_verified_cancellable` / `verify_base` / `verify_base_cancellable`, `cleanup_stale_partials`, `DownloadOptions`, `Progress`, `CancelToken`, `SpaceProbe`. |
 | `registry` | `ImageRegistry`, `InstalledImage`, `UpdateState`, atomic persistence of installed version/SHA-256/path metadata. |
 | `space` | `SpaceProbe` trait, `SystemSpaceProbe` (`statvfs` on Unix, `GetDiskFreeSpaceExW` on Windows). |
 | `retry` | `RetryPolicy`, bounded exponential backoff, transient HTTP status classification, cancellation-aware sleep. |
@@ -51,13 +51,15 @@ use omsubsys_vm_image::{
     RetryPolicy, SystemSpaceProbe, fetch_verified_manifest,
 };
 
+// Fallible: explicitly initializes the OS native-tls connector.
+let transport = HttpTransport::new()?;
 let trusted = TrustedKeys::from_json(trusted_keys_json)?;
 let policy = ManifestPolicy {
     minimum_image_version: Some("2026.12.0".into()),
     ..ManifestPolicy::default()
 };
 let verified = fetch_verified_manifest(
-    &HttpTransport::new(),
+    &transport,
     "https://images.example/omarchy/manifest.json",
     &trusted,
     &policy,
@@ -70,9 +72,12 @@ let base = verified.select_for_host(Architecture::X86_64)?;
 
 let cache = BaseImageCache::open(app_data_root.join("vm-image"))?;
 let cancel = CancelToken::new();
+// DownloadOptions::default() also enforces base.architecture == host
+// architecture in install; set require_host_architecture = false only for
+// explicit cross-architecture tooling/tests.
 let outcome = cache.install(
     &base,
-    &HttpTransport::new(),
+    &transport,
     &SystemSpaceProbe,
     &DownloadOptions::default(),
     &cancel,
@@ -125,9 +130,13 @@ preserved.
 
 `BaseImageCache::install(base, transport, space, options, cancel)`:
 
-1. Validates `BaseImageRef` and checks `base.size_bytes <=
-   options.max_download_bytes` (default `MAX_IMAGE_SIZE_BYTES`, 512 GiB from
-   the contract, failing with `ExceedsMaximumSize` before any network access).
+1. Validates `BaseImageRef`. When `options.require_host_architecture` is true
+   (the default), rejects `base.architecture` that differs from
+   `native_host_architecture()` with `WrongArchitecture` before any lock/network
+   access; tests and cross-architecture tooling can opt out by setting it to
+   `false`. Checks `base.size_bytes <= options.max_download_bytes` (default
+   `MAX_IMAGE_SIZE_BYTES`, 512 GiB from the contract, failing with
+   `ExceedsMaximumSize` before any network access).
 2. Acquires the per-digest lock and checks whether the immutable destination
    already exists. If it does, its exact size and SHA-256 are re-verified and it
    is reused (`InstallOutcome { reused: true }`); a corrupt destination fails
@@ -142,10 +151,12 @@ preserved.
    available }` without touching the network.
 5. Sends `Range: bytes=<partial_len>-` when resuming:
    - `206 Partial Content` appends at the validated `Content-Range` start,
-     rejecting mismatched starts, totals or lengths.
+     rejecting missing/malformed headers, mismatched starts (all `Http {
+     status: Some(206) }`) and mismatched totals (`SizeMismatch`).
    - `200 OK` (server ignored Range) truncates the staging file and restarts
      from zero without corrupting the result.
-   - `416` with a non-empty partial discards it and retries from zero.
+   - `416` with a non-empty partial discards it, resets the retry progress
+     budget and retries from zero.
    - Transient transport errors, timeouts and HTTP `408`/`425`/`429`/`5xx` are
      retried with bounded exponential backoff from the last durable byte.
    - Premature EOF is treated as an interruption; the partial is kept and the
@@ -158,15 +169,25 @@ preserved.
    production `SystemSpaceProbe` uses `statvfs` on Unix and
    `GetDiskFreeSpaceExW` on Windows. `DownloadOptions::disk_headroom_bytes` is
    always kept free.
-7. Cancellation is checked before requests, before/after reads and during
-   retry backoff via `CancelToken` (`cancel()` / `is_cancelled()`). A cancelled
-   install returns `Cancelled`, keeps the durable `.part` for resume and never
-   activates an image. Cancellation is cooperative: a thread blocked inside a
-   socket read returns when the read completes, errors or hits the 30 s read
-   timeout.
+7. Cancellation via `CancelToken` (`cancel()` / `is_cancelled()`) is checked
+   at entry (before even reusing an existing base or a full-length partial),
+   while waiting for the per-digest lock (try-lock polling every 5 ms, plus
+   immediately after acquisition), before requests, after a response is
+   received, before mutating/truncating the staging file, before and after
+   reads, after the final read returns EOF (before `Complete`), after download
+   completion before metadata/hash/activation/registry record, during
+   `sha256_file_cancellable` between every 64 KiB hash chunk, and inside
+   `activate_verified_cancellable` / `activate_locked` immediately before the
+   atomic hard_link. A cancelled install returns `Cancelled`, keeps the durable
+   `.part` (including a verified full-length partial) for resume, and never
+   links/activates a base or records an install. Cancellation is cooperative:
+   a thread blocked inside a socket read returns when the read completes,
+   errors or hits the 30 s read timeout.
 8. After the body reaches exactly `size_bytes`, the staging file is synced,
    its size and SHA-256 are verified streaming, and corrupt/oversized data is
-   removed before returning `SizeMismatch` or `ChecksumMismatch`.
+   removed before returning `SizeMismatch` or `ChecksumMismatch`. Once the
+   pre-hard_link cancellation check passes, activation and registry recording
+   complete as one committed operation.
 
 `DownloadOptions::progress: Option<ProgressCallback>` receives `Progress {
 downloaded, total, resumed_from, rate_bytes_per_sec }` at the start of each
@@ -175,21 +196,25 @@ fetched during this `install` call divided by elapsed time.
 
 ## Verification and atomic activation
 
-`activate_verified(base, policy)` / `install` verify exact size and SHA-256
-before activation. Activation creates the immutable destination atomically
-with a same-filesystem `hard_link(staging, destination)` (which fails with
-`AlreadyExists` instead of replacing an existing file) followed by removing
-the staging name. The destination appears fully written and verified in one
-step; a partial is never visible under `base/`, and a concurrent creator is
-re-verified and either reused (`ActivationPolicy::ReuseExisting`) or reported
-as `AlreadyActivated` (`ActivationPolicy::RejectExisting`) with the existing
-file left untouched. If activation fails after the file is linked, removing the
-staging name is best-effort and stale cleanup handles a leftover name later.
+`activate_verified(base, policy)` / `activate_verified_cancellable(base, policy,
+cancel)` / `install` verify exact size and SHA-256 before activation, checking
+cancellation between hash chunks and immediately before linking. Activation
+creates the immutable destination atomically with a same-filesystem
+`hard_link(staging, destination)` (which fails with `AlreadyExists` instead of
+replacing an existing file) followed by removing the staging name. The
+destination appears fully written and verified in one step; a partial is never
+visible under `base/`, and a concurrent creator is re-verified and either
+reused (`ActivationPolicy::ReuseExisting`) or reported as `AlreadyActivated`
+(`ActivationPolicy::RejectExisting`) with the existing file left untouched.
+Cancelled activation/install leaves the verified staging `.part` recoverable
+and never creates the base link. If removing the staging name fails after a
+successful link, stale cleanup handles the leftover name later.
 
-`cache.verify_base(base)` re-verifies the activated immutable base (exact size
-and SHA-256) and returns `NotActivated` or `CachedImageCorrupt` on failure.
-OMS-23 should call this before creating a per-VM differencing disk. The base is
-never opened for writing by this crate.
+`cache.verify_base(base)` (and `verify_base_cancellable`) re-verifies the
+activated immutable base (exact size and SHA-256, cancellable between 64 KiB
+chunks) and returns `NotActivated`, `CachedImageCorrupt`, or `Cancelled` on
+failure. OMS-23 should call this before creating a per-VM differencing disk.
+The base is never opened for writing by this crate.
 
 ## Concurrency and locking model
 
@@ -220,11 +245,11 @@ All failures surface as `ImageError` (implements `Display` + `Error`):
 | `InvalidManifest(String)` | Manifest JSON/schema/field/URL/compatibility validation failure. |
 | `InvalidSignature` | Ed25519 signature over canonical manifest bytes did not verify (tampered manifest). |
 | `UnknownKey(String)` | Manifest `key_id` is not in the trusted key set (fail closed). |
-| `WrongArchitecture { requested, host }` | Requested image architecture differs from the native Windows host architecture; selection fails before any download/activation. |
+| `WrongArchitecture { requested, host }` | Requested image architecture differs from the native host architecture: manifest selection (`select_for_host`) or `install` with `require_host_architecture` (default) rejects it before any download or activation. |
 | `UnsupportedArchitecture(String)` | Host architecture is not one of the contract values. |
 | `ManifestPolicyViolation(String)` | Validly signed manifest rejected by anti-rollback minimum version, revoked version/hash or policy size cap. |
 | `InvalidBaseImage(String)` | `BaseImageRef` or SHA-256 path input failed contract validation. |
-| `Http { status, message }` | Unexpected HTTP status (`Some`) or non-retryable transport error (`None`). |
+| `Http { status, message }` | Unexpected HTTP status (`Some`, including malformed/mismatched 206 `Content-Range`) or non-retryable transport error (`None`, including TLS handshake/certificate failures); messages redact URL query strings. |
 | `Io(String)` | Local filesystem or space-probe I/O failure. |
 | `ChecksumMismatch { expected, actual }` | Downloaded bytes have the wrong SHA-256; corrupt staging file removed, nothing activated. |
 | `SizeMismatch { expected, actual }` | Content-Length/body/partial size disagrees with the manifest; nothing activated. |
@@ -253,7 +278,9 @@ All failures surface as `ImageError` (implements `Display` + `Error`):
   512 GiB when `None`).
 
 `DownloadOptions::max_download_bytes` is a second cap enforced before network
-access and defaults to `MAX_IMAGE_SIZE_BYTES`.
+access and defaults to `MAX_IMAGE_SIZE_BYTES`. `DownloadOptions` also carries
+`require_host_architecture` (default `true`), enforced at the start of
+`install`.
 
 **Trusted key distribution and rotation.** `TrustedKeys` from the contract
 crate is the root of trust. Production trust stores are shipped/updated with
@@ -266,6 +293,27 @@ update (or releasing a newer client), revoke affected images via
 are not self-expiring in schema v1. **Fixture keys
 (`fixture-test-only-manifest-key`) are public test data and must never appear
 in a production trust store.**
+
+## Transport and TLS
+
+`HttpTransport::new()` returns `Result<HttpTransport, ImageError>` because it
+explicitly builds and installs an operating-system `native-tls`
+`TlsConnector` (SChannel on Windows, Security.framework on macOS) into ureq.
+ureq's `native-tls` feature is only an adapter; without `tls_connector(...)`
+HTTPS fails at runtime with "no TLS backend configured", so this crate always
+installs the connector and returns `Err(ImageError::Http)` if connector
+initialization fails. The agent enables `https_only(true)` (checked by ureq on
+the initial URL and every redirect target, so redirects cannot downgrade to
+HTTP), disables gzip/brotli features so byte ranges and `Content-Length` are
+not transformed, sets a 15 s connect timeout and a 30 s per-read timeout, and
+has no total-transfer timeout for multi-GiB images. TLS handshake, certificate
+and hostname failures are classified as `TransportError::Permanent` and are not
+retried, while TCP connection failures, DNS failures, timeouts and protocol
+errors remain transient. Error descriptions omit the failing URL and replace
+any URL query string with `?<redacted>`, so signed CDN/manifest URL tokens do
+not leak into logs or `ImageError` text. `HttpTransport::for_local_tests()` is
+compiled only under `#[cfg(test)]` for the plain-HTTP localhost binding test;
+production code always uses the HTTPS-only constructor.
 
 ## How OMS-23/24/25 consume this crate
 
@@ -301,9 +349,10 @@ Hosted Windows CI (`x86_64-pc-windows-msvc`, `aarch64-pc-windows-msvc`) runs
 the portable tests and cross-checks this crate. Still pending on real Windows
 hardware (`windows-hardware.yml`, self-hosted Windows 11 Pro with Hyper-V):
 
-- Real HTTPS CDN download through SChannel/native-tls (including certificate
-  failures, proxy behaviour and redirect limits) and multi-GiB transfer/rate
-  behaviour with the ureq timeouts.
+- Real HTTPS CDN download through the explicitly configured SChannel/native-tls
+  connector (including real certificate/hostname failures, proxy behaviour,
+  redirect handling and no HTTP downgrade) and multi-GiB transfer/rate
+  behaviour with the 15 s connect / 30 s per-read timeouts.
 - `GetDiskFreeSpaceExW` on the actual AppData volume and correct headroom
   behaviour near a full volume; UNC/network paths are not a supported cache
   location.
@@ -329,8 +378,9 @@ cargo clippy -p omsubsys-vm-image --all-targets --locked --target x86_64-pc-wind
 cargo clippy -p omsubsys-vm-image --all-targets --locked --target aarch64-pc-windows-msvc -- -D warnings
 ```
 
-Integration tests (`tests/manifest.rs`, `tests/download.rs`, `tests/cache.rs`)
-spin up a local `TcpListener` HTTP server with no internet access and cover:
+Integration tests (`tests/manifest.rs`, `tests/download.rs`,
+`tests/cache.rs`, `tests/cancellation.rs`) spin up a local `TcpListener` HTTP
+server with no internet access and cover:
 fixture manifest signature/architecture selection; tampered/unknown-key/malformed
 manifests; policy anti-rollback/revocation/size cap; manifest fetch retries,
 cancellation, size limit and invalid signature; resume across mid-response
@@ -338,7 +388,17 @@ drops; servers ignoring Range; oversized garbage partials; checksum mismatch;
 wrong Content-Length and oversized bodies; truncated bodies and retry
 exhaustion; network loss leaving a recoverable partial; cancellation with
 progress events and resume; insufficient disk space before and during download;
-transient/non-transient HTTP statuses; maximum download size; corrupt cache and
-strict activation; corrupt staged files; concurrent callers sharing one base;
-concurrent different-digest registry updates; installed version/update state
-and retention of old bases; and age/lock-aware stale partial cleanup.
+transient/non-transient HTTP statuses; maximum download size; malformed and
+mismatched 206 `Content-Range` responses; 416 restart with a reset retry budget;
+full-length partial verification/activation without network access; corrupt
+cache and strict activation; corrupt staged files; wrong-architecture install
+enforcement; concurrent callers sharing one base; concurrent different-digest
+registry updates; installed version/update state and retention of old bases;
+and age/lock-aware stale partial cleanup. Cancellation tests cover cancelling
+during digest lock wait, full-partial hashing, existing-base verification,
+after the final chunk/post-download before activation, after the final EOF
+read, and in `activate_verified_cancellable` (entry/hash), asserting
+`Cancelled`, a preserved recoverable partial where applicable, and no activated
+base or registry record. Unit tests also prove the HTTPS transport sends a TLS
+ClientHello to a local listener and classifies the handshake failure as
+permanent (not "no TLS backend"), and test URL query redaction.

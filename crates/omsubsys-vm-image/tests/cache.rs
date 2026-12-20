@@ -545,8 +545,49 @@ fn invalid_signature_and_wrong_architecture_prevent_activation() {
         }
     );
 
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_server = requests.clone();
+    let server_image = image.clone();
+    let server = LocalServer::start(move |request, mut stream| {
+        requests_server.fetch_add(1, Ordering::SeqCst);
+        serve_ranged(&request, &mut stream, &server_image);
+    });
+    let wrong_base = verified.select_image(mismatched).unwrap();
+    let mut enforce_options = default_options();
+    enforce_options.require_host_architecture = true;
+    assert_eq!(
+        cache
+            .install(
+                &wrong_base,
+                &server.transport(),
+                &FixedSpace::new(u64::MAX),
+                &enforce_options,
+                &CancelToken::new(),
+            )
+            .unwrap_err(),
+        ImageError::WrongArchitecture {
+            requested: mismatched,
+            host,
+        }
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+
     assert_eq!(fs::read_dir(cache.base_dir()).unwrap().count(), 0);
     assert_eq!(fs::read_dir(cache.staging_dir()).unwrap().count(), 0);
     assert!(cache.registry().unwrap().installed().is_empty());
     assert!(!cache.registry_path().exists());
+
+    // The matching host architecture is accepted with enforcement enabled.
+    let host_base = verified.select_image(host).unwrap();
+    let outcome = cache
+        .install(
+            &host_base,
+            &server.transport(),
+            &FixedSpace::new(u64::MAX),
+            &enforce_options,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(requests.load(Ordering::SeqCst), 1);
+    assert_eq!(fs::read(&outcome.path).unwrap(), image);
 }

@@ -28,6 +28,7 @@ use omsubsys_vm_contract::{BaseImageRef, MAX_IMAGE_SIZE_BYTES, base_image_file_n
 
 use crate::cancel::CancelToken;
 use crate::error::ImageError;
+use crate::manifest::native_host_architecture;
 use crate::registry::{ImageRegistry, InstalledImage, REGISTRY_FILE_NAME, now_unix_secs};
 use crate::retry::{RetryPolicy, is_transient_status, sleep_cancellable};
 use crate::space::SpaceProbe;
@@ -75,6 +76,10 @@ pub struct DownloadOptions {
     /// Hard cap on the manifest image size accepted for download; defaults to
     /// the contract maximum (`MAX_IMAGE_SIZE_BYTES`).
     pub max_download_bytes: u64,
+    /// Require `base.architecture` to match [`native_host_architecture()`]
+    /// before downloading/activating (defaults to `true`). Set to `false`
+    /// only for explicit cross-architecture tooling/tests.
+    pub require_host_architecture: bool,
 }
 
 impl Default for DownloadOptions {
@@ -86,6 +91,7 @@ impl Default for DownloadOptions {
             space_check_interval_bytes: DEFAULT_SPACE_CHECK_INTERVAL_BYTES,
             buffer_bytes: DEFAULT_BUFFER_BYTES,
             max_download_bytes: MAX_IMAGE_SIZE_BYTES,
+            require_host_architecture: true,
         }
     }
 }
@@ -102,6 +108,7 @@ impl fmt::Debug for DownloadOptions {
             )
             .field("buffer_bytes", &self.buffer_bytes)
             .field("max_download_bytes", &self.max_download_bytes)
+            .field("require_host_architecture", &self.require_host_architecture)
             .finish()
     }
 }
@@ -275,6 +282,54 @@ impl BaseImageCache {
         Ok(DigestLock { file })
     }
 
+    /// Acquire the exclusive per-digest lock, polling with short sleeps and
+    /// returning [`ImageError::Cancelled`] if `cancel` is set while waiting or
+    /// immediately after the lock is granted. Used by install/activation so a
+    /// cancellation during lock wait never proceeds to verification/linking.
+    pub fn acquire_digest_lock_cancellable(
+        &self,
+        sha256: &str,
+        cancel: &CancelToken,
+    ) -> Result<DigestLock, ImageError> {
+        check_cancel(cancel)?;
+        let _ = base_image_file_name(sha256)
+            .map_err(|error| ImageError::InvalidBaseImage(error.to_string()))?;
+        self.ensure_layout()?;
+        let path = self.lock_path(sha256);
+        let file = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(|error| {
+                ImageError::Io(format!("opening image lock {}: {error}", path.display()))
+            })?;
+        loop {
+            check_cancel(cancel)?;
+            match file.try_lock() {
+                Ok(()) => {
+                    if cancel.is_cancelled() {
+                        let _ = file.unlock();
+                        return Err(ImageError::Cancelled);
+                    }
+                    return Ok(DigestLock { file });
+                }
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if cancel.is_cancelled() {
+                        return Err(ImageError::Cancelled);
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::Error(error)) => {
+                    return Err(ImageError::Io(format!(
+                        "locking image lock {}: {error}",
+                        path.display()
+                    )));
+                }
+            }
+        }
+    }
+
     fn lock_registry(&self) -> Result<File, ImageError> {
         self.ensure_layout()?;
         let path = self.registry_lock_path();
@@ -326,12 +381,25 @@ impl BaseImageCache {
     /// [`ImageError::CachedImageCorrupt`] on mismatch or
     /// [`ImageError::NotActivated`] when absent.
     pub fn verify_base(&self, base: &BaseImageRef) -> Result<PathBuf, ImageError> {
+        self.verify_base_cancellable(base, &CancelToken::new())
+    }
+
+    /// Cancellation-aware variant of [`Self::verify_base`]: hashing checks
+    /// `cancel` between 64 KiB chunks and returns [`ImageError::Cancelled`]
+    /// without modifying the base file.
+    pub fn verify_base_cancellable(
+        &self,
+        base: &BaseImageRef,
+        cancel: &CancelToken,
+    ) -> Result<PathBuf, ImageError> {
+        check_cancel(cancel)?;
         base.validate()
             .map_err(|error| ImageError::InvalidBaseImage(error.to_string()))?;
         let path = self.base_path(&base.sha256)?;
         match fs::metadata(&path) {
             Ok(_) => {
-                verify_existing_base(&path, base)?;
+                verify_existing_base(&path, base, cancel)?;
+                check_cancel(cancel)?;
                 Ok(path)
             }
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -365,22 +433,38 @@ impl BaseImageCache {
         options: &DownloadOptions,
         cancel: &CancelToken,
     ) -> Result<InstallOutcome, ImageError> {
+        check_cancel(cancel)?;
         base.validate()
             .map_err(|error| ImageError::InvalidBaseImage(error.to_string()))?;
+        if options.require_host_architecture {
+            let host = native_host_architecture().ok_or_else(|| {
+                ImageError::UnsupportedArchitecture(std::env::consts::ARCH.to_owned())
+            })?;
+            if base.architecture != host {
+                return Err(ImageError::WrongArchitecture {
+                    requested: base.architecture,
+                    host,
+                });
+            }
+        }
         if base.size_bytes > options.max_download_bytes {
             return Err(ImageError::ExceedsMaximumSize {
                 size_bytes: base.size_bytes,
                 max_bytes: options.max_download_bytes,
             });
         }
+        check_cancel(cancel)?;
         self.ensure_layout()?;
-        let digest_lock = self.acquire_digest_lock(&base.sha256)?;
+        let digest_lock = self.acquire_digest_lock_cancellable(&base.sha256, cancel)?;
+        check_cancel(cancel)?;
         let destination = self.base_path(&base.sha256)?;
 
         if destination.exists() {
-            verify_existing_base(&destination, base)?;
+            verify_existing_base(&destination, base, cancel)?;
+            check_cancel(cancel)?;
             let staging = self.staging_path(&base.sha256)?;
             let _ = remove_file_if_exists(&staging);
+            check_cancel(cancel)?;
             let _ = self.record_install(base, &destination)?;
             drop(digest_lock);
             return Ok(InstallOutcome {
@@ -398,7 +482,9 @@ impl BaseImageCache {
         }
 
         if partial_len == base.size_bytes {
-            let actual = sha256_file(&staging)?;
+            check_cancel(cancel)?;
+            let actual = sha256_file_cancellable(&staging, cancel)?;
+            check_cancel(cancel)?;
             if actual != base.sha256 {
                 let _ = remove_file_if_exists(&staging);
                 return Err(ImageError::ChecksumMismatch {
@@ -406,7 +492,8 @@ impl BaseImageCache {
                     actual,
                 });
             }
-            let activation = self.activate_locked(base, ActivationPolicy::ReuseExisting)?;
+            check_cancel(cancel)?;
+            let activation = self.activate_locked(base, ActivationPolicy::ReuseExisting, cancel)?;
             self.record_install(base, &activation.path)?;
             drop(digest_lock);
             return Ok(InstallOutcome {
@@ -416,10 +503,7 @@ impl BaseImageCache {
             });
         }
 
-        if cancel.is_cancelled() {
-            return Err(ImageError::Cancelled);
-        }
-
+        check_cancel(cancel)?;
         let probe_path = self.staging_dir();
         let available = space.available_bytes(&probe_path)?;
         let required = base
@@ -440,9 +524,7 @@ impl BaseImageCache {
         let mut failures = 0u32;
 
         loop {
-            if cancel.is_cancelled() {
-                return Err(ImageError::Cancelled);
-            }
+            check_cancel(cancel)?;
             match self.run_attempt(
                 base,
                 &staging,
@@ -454,12 +536,16 @@ impl BaseImageCache {
                 &mut tracker,
                 &mut buffer,
             ) {
-                Ok(Attempt::Complete) => break,
+                Ok(Attempt::Complete) => {
+                    check_cancel(cancel)?;
+                    break;
+                }
                 Ok(Attempt::Retry {
                     message,
                     current_len,
+                    reset_budget,
                 }) => {
-                    if current_len > best_len {
+                    if reset_budget || current_len > best_len {
                         best_len = current_len;
                         failures = 0;
                     } else {
@@ -480,12 +566,14 @@ impl BaseImageCache {
             }
         }
 
+        check_cancel(cancel)?;
         let metadata = fs::metadata(&staging).map_err(|error| {
             ImageError::Io(format!(
                 "reading staging metadata {}: {error}",
                 staging.display()
             ))
         })?;
+        check_cancel(cancel)?;
         if metadata.len() != base.size_bytes {
             let actual = metadata.len();
             let _ = remove_file_if_exists(&staging);
@@ -494,7 +582,9 @@ impl BaseImageCache {
                 actual,
             });
         }
-        let actual = sha256_file(&staging)?;
+        check_cancel(cancel)?;
+        let actual = sha256_file_cancellable(&staging, cancel)?;
+        check_cancel(cancel)?;
         if actual != base.sha256 {
             let _ = remove_file_if_exists(&staging);
             return Err(ImageError::ChecksumMismatch {
@@ -502,8 +592,10 @@ impl BaseImageCache {
                 actual,
             });
         }
-
-        let activation = self.activate_locked(base, ActivationPolicy::ReuseExisting)?;
+        check_cancel(cancel)?;
+        // `activate_locked` checks cancellation immediately before the atomic
+        // hard_link; once linked, activation + registry recording complete.
+        let activation = self.activate_locked(base, ActivationPolicy::ReuseExisting, cancel)?;
         self.record_install(base, &activation.path)?;
         drop(digest_lock);
         Ok(InstallOutcome {
@@ -521,17 +613,36 @@ impl BaseImageCache {
         base: &BaseImageRef,
         policy: ActivationPolicy,
     ) -> Result<Activation, ImageError> {
+        self.activate_verified_cancellable(base, policy, &CancelToken::new())
+    }
+
+    /// Cancellation-aware variant of [`Self::activate_verified`]. Cancellation
+    /// is checked at entry, while waiting for the digest lock, between hash
+    /// chunks, and immediately before the atomic hard_link; it returns
+    /// [`ImageError::Cancelled`] without linking/activating or removing the
+    /// verified staging partial.
+    pub fn activate_verified_cancellable(
+        &self,
+        base: &BaseImageRef,
+        policy: ActivationPolicy,
+        cancel: &CancelToken,
+    ) -> Result<Activation, ImageError> {
+        check_cancel(cancel)?;
         base.validate()
             .map_err(|error| ImageError::InvalidBaseImage(error.to_string()))?;
+        check_cancel(cancel)?;
         self.ensure_layout()?;
-        let _lock = self.acquire_digest_lock(&base.sha256)?;
+        let _lock = self.acquire_digest_lock_cancellable(&base.sha256, cancel)?;
+        check_cancel(cancel)?;
         let destination = self.base_path(&base.sha256)?;
         if destination.exists() {
-            verify_existing_base(&destination, base)?;
+            verify_existing_base(&destination, base, cancel)?;
+            check_cancel(cancel)?;
             return match policy {
                 ActivationPolicy::RejectExisting => Err(ImageError::AlreadyActivated(destination)),
                 ActivationPolicy::ReuseExisting => {
                     let staging = self.staging_path(&base.sha256)?;
+                    check_cancel(cancel)?;
                     let _ = remove_file_if_exists(&staging);
                     Ok(Activation {
                         path: destination,
@@ -553,6 +664,7 @@ impl BaseImageCache {
                 )));
             }
         };
+        check_cancel(cancel)?;
         if metadata.len() != base.size_bytes {
             let actual = metadata.len();
             let _ = remove_file_if_exists(&staging);
@@ -561,7 +673,9 @@ impl BaseImageCache {
                 actual,
             });
         }
-        let actual = sha256_file(&staging)?;
+        check_cancel(cancel)?;
+        let actual = sha256_file_cancellable(&staging, cancel)?;
+        check_cancel(cancel)?;
         if actual != base.sha256 {
             let _ = remove_file_if_exists(&staging);
             return Err(ImageError::ChecksumMismatch {
@@ -569,23 +683,30 @@ impl BaseImageCache {
                 actual,
             });
         }
-        self.activate_locked(base, policy)
+        check_cancel(cancel)?;
+        self.activate_locked(base, policy, cancel)
     }
 
     /// Activate the already-verified staging file. Caller must hold the digest
-    /// lock and have verified the staging file.
+    /// lock and have verified the staging file. Cancellation is checked before
+    /// any verification/link so a cancelled call returns `Cancelled` and
+    /// leaves the staging partial unnamed as a base.
     fn activate_locked(
         &self,
         base: &BaseImageRef,
         policy: ActivationPolicy,
+        cancel: &CancelToken,
     ) -> Result<Activation, ImageError> {
+        check_cancel(cancel)?;
         let destination = self.base_path(&base.sha256)?;
         let staging = self.staging_path(&base.sha256)?;
         if destination.exists() {
-            verify_existing_base(&destination, base)?;
+            verify_existing_base(&destination, base, cancel)?;
+            check_cancel(cancel)?;
             return match policy {
                 ActivationPolicy::RejectExisting => Err(ImageError::AlreadyActivated(destination)),
                 ActivationPolicy::ReuseExisting => {
+                    check_cancel(cancel)?;
                     let _ = remove_file_if_exists(&staging);
                     Ok(Activation {
                         path: destination,
@@ -594,6 +715,7 @@ impl BaseImageCache {
                 }
             };
         }
+        check_cancel(cancel)?;
         match fs::hard_link(&staging, &destination) {
             Ok(()) => {
                 let _ = remove_file_if_exists(&staging);
@@ -603,12 +725,14 @@ impl BaseImageCache {
                 })
             }
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-                verify_existing_base(&destination, base)?;
+                verify_existing_base(&destination, base, cancel)?;
+                check_cancel(cancel)?;
                 match policy {
                     ActivationPolicy::RejectExisting => {
                         Err(ImageError::AlreadyActivated(destination))
                     }
                     ActivationPolicy::ReuseExisting => {
+                        check_cancel(cancel)?;
                         let _ = remove_file_if_exists(&staging);
                         Ok(Activation {
                             path: destination,
@@ -748,6 +872,7 @@ impl BaseImageCache {
         tracker: &mut ProgressTracker,
         buffer: &mut [u8],
     ) -> Result<Attempt, ImageError> {
+        check_cancel(cancel)?;
         let expected = base.size_bytes;
         let mut partial_len = file_len_opt(staging)?;
         if partial_len > expected {
@@ -757,9 +882,7 @@ impl BaseImageCache {
         if partial_len == expected {
             return Ok(Attempt::Complete);
         }
-        if cancel.is_cancelled() {
-            return Err(ImageError::Cancelled);
-        }
+        check_cancel(cancel)?;
         let range = if partial_len > 0 {
             Some(partial_len)
         } else {
@@ -771,6 +894,7 @@ impl BaseImageCache {
                 return Ok(Attempt::Retry {
                     message: error.to_string(),
                     current_len: partial_len,
+                    reset_budget: false,
                 });
             }
             Err(error) => {
@@ -780,6 +904,7 @@ impl BaseImageCache {
                 });
             }
         };
+        check_cancel(cancel)?;
         let status = response.status;
         let content_length = response.content_length;
         let content_range = response.content_range;
@@ -787,6 +912,7 @@ impl BaseImageCache {
 
         let (mut file, current_len_start, resumed_from) = match status {
             200 => {
+                check_cancel(cancel)?;
                 if let Some(length) = content_length
                     && length != expected
                 {
@@ -804,6 +930,7 @@ impl BaseImageCache {
                 (file, 0u64, 0u64)
             }
             206 => {
+                check_cancel(cancel)?;
                 let Some(requested_start) = range else {
                     return Err(ImageError::Http {
                         status: Some(206),
@@ -877,16 +1004,21 @@ impl BaseImageCache {
                 (file, requested_start, requested_start)
             }
             416 if partial_len > 0 => {
+                check_cancel(cancel)?;
                 remove_file_if_exists(staging)?;
                 return Ok(Attempt::Retry {
                     message: "HTTP 416 Range Not Satisfiable; restarting from zero".into(),
                     current_len: 0,
+                    // The partial was discarded; reset the retry progress
+                    // budget so the restart is not treated as stale.
+                    reset_budget: true,
                 });
             }
             status if is_transient_status(status) => {
                 return Ok(Attempt::Retry {
                     message: format!("HTTP {status}"),
                     current_len: partial_len,
+                    reset_budget: false,
                 });
             }
             status => {
@@ -915,6 +1047,10 @@ impl BaseImageCache {
             }
             let read = match body.read(buffer) {
                 Ok(0) => {
+                    if cancel.is_cancelled() {
+                        let _ = file.sync_data();
+                        return Err(ImageError::Cancelled);
+                    }
                     if current_len == expected {
                         file.sync_all().map_err(|error| {
                             ImageError::Io(format!(
@@ -922,6 +1058,9 @@ impl BaseImageCache {
                                 staging.display()
                             ))
                         })?;
+                        if cancel.is_cancelled() {
+                            return Err(ImageError::Cancelled);
+                        }
                         return Ok(Attempt::Complete);
                     }
                     let _ = file.sync_data();
@@ -930,15 +1069,20 @@ impl BaseImageCache {
                             "connection closed after {current_len} of {expected} bytes"
                         ),
                         current_len,
+                        reset_budget: false,
                     });
                 }
                 Ok(read) => read,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => {
                     let _ = file.sync_data();
+                    if cancel.is_cancelled() {
+                        return Err(ImageError::Cancelled);
+                    }
                     return Ok(Attempt::Retry {
                         message: format!("download interrupted: {error}"),
                         current_len,
+                        reset_budget: false,
                     });
                 }
             };
@@ -996,7 +1140,11 @@ impl BaseImageCache {
 
 enum Attempt {
     Complete,
-    Retry { message: String, current_len: u64 },
+    Retry {
+        message: String,
+        current_len: u64,
+        reset_budget: bool,
+    },
 }
 
 struct ProgressTracker {
@@ -1043,13 +1191,27 @@ fn remove_file_if_exists(path: &Path) -> Result<(), ImageError> {
     }
 }
 
-fn verify_existing_base(path: &Path, base: &BaseImageRef) -> Result<(), ImageError> {
+fn check_cancel(cancel: &CancelToken) -> Result<(), ImageError> {
+    if cancel.is_cancelled() {
+        Err(ImageError::Cancelled)
+    } else {
+        Ok(())
+    }
+}
+
+fn verify_existing_base(
+    path: &Path,
+    base: &BaseImageRef,
+    cancel: &CancelToken,
+) -> Result<(), ImageError> {
+    check_cancel(cancel)?;
     let metadata = fs::metadata(path).map_err(|error| {
         ImageError::Io(format!(
             "reading base image metadata {}: {error}",
             path.display()
         ))
     })?;
+    check_cancel(cancel)?;
     if !metadata.is_file() {
         return Err(ImageError::CachedImageCorrupt {
             path: path.to_path_buf(),
@@ -1066,7 +1228,8 @@ fn verify_existing_base(path: &Path, base: &BaseImageRef) -> Result<(), ImageErr
             ),
         });
     }
-    let actual = sha256_file(path)?;
+    let actual = sha256_file_cancellable(path, cancel)?;
+    check_cancel(cancel)?;
     if actual != base.sha256 {
         return Err(ImageError::CachedImageCorrupt {
             path: path.to_path_buf(),
@@ -1076,22 +1239,32 @@ fn verify_existing_base(path: &Path, base: &BaseImageRef) -> Result<(), ImageErr
     Ok(())
 }
 
-pub(crate) fn sha256_file(path: &Path) -> Result<String, ImageError> {
+/// Streaming SHA-256 of a file, checking cancellation before opening and
+/// between 64 KiB chunks. On cancellation returns [`ImageError::Cancelled`]
+/// immediately and never modifies or deletes the file.
+pub(crate) fn sha256_file_cancellable(
+    path: &Path,
+    cancel: &CancelToken,
+) -> Result<String, ImageError> {
     use sha2::{Digest, Sha256};
 
+    check_cancel(cancel)?;
     let mut file = File::open(path)
         .map_err(|error| ImageError::Io(format!("opening {}: {error}", path.display())))?;
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        check_cancel(cancel)?;
         let read = file
             .read(&mut buffer)
             .map_err(|error| ImageError::Io(format!("reading {}: {error}", path.display())))?;
         if read == 0 {
             break;
         }
+        check_cancel(cancel)?;
         hasher.update(&buffer[..read]);
     }
+    check_cancel(cancel)?;
     let digest = hasher.finalize();
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut encoded = String::with_capacity(64);

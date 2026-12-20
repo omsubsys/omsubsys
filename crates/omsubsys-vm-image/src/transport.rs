@@ -1,12 +1,17 @@
-//! HTTP transport abstraction and production ureq/rustls implementation.
+//! HTTP transport abstraction and production ureq/native-tls implementation.
 //!
 //! The downloader and manifest fetcher only depend on the [`Transport`] trait,
 //! so tests can drive a local `TcpListener` HTTP server while production uses
-//! HTTPS-only [`HttpTransport`].
+//! the HTTPS-only [`HttpTransport`] backed by `ureq` 2.12.1 with an explicitly
+//! configured `native-tls` connector (SChannel on Windows,
+//! Security.framework on macOS).
 
 use std::fmt;
 use std::io::{self, Read};
+use std::sync::Arc;
 use std::time::Duration;
+
+use crate::error::ImageError;
 
 /// A parsed HTTP `Content-Range` byte range (`bytes <start>-<end>/<total>`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,8 +113,15 @@ pub trait Transport: Send + Sync {
     fn get(&self, url: &str, range_start: Option<u64>) -> Result<HttpResponse, TransportError>;
 }
 
-/// HTTPS-only production transport backed by ureq with rustls and
-/// webpki-roots.
+/// HTTPS-only production transport backed by ureq with the operating system's
+/// native TLS stack (SChannel on Windows, Security.framework on macOS).
+///
+/// `https_only(true)` is checked by ureq on every request and every redirect
+/// target, so a redirect cannot downgrade to plain HTTP. TLS handshake,
+/// certificate and hostname failures are reported as permanent
+/// [`TransportError::Permanent`] errors and are not retried. Error messages
+/// omit URL query strings so signed download/manifest URLs cannot leak query
+/// secrets through logs or [`ImageError`] displays.
 pub struct HttpTransport {
     agent: ureq::Agent,
 }
@@ -122,32 +134,45 @@ impl fmt::Debug for HttpTransport {
 
 impl Default for HttpTransport {
     fn default() -> Self {
-        Self::new()
+        Self::new().expect("initializing the operating system TLS connector")
     }
 }
 
 impl HttpTransport {
-    /// Build the production HTTPS-only transport with bounded connect and
-    /// read timeouts (no total-transfer timeout, so multi-GiB images can
-    /// stream while a stalled server still fails).
-    pub fn new() -> Self {
+    /// Build the production HTTPS-only transport.
+    ///
+    /// This explicitly constructs an operating-system `native-tls` connector
+    /// (SChannel on Windows, Security.framework on macOS); ureq's `native-tls`
+    /// feature is only an adapter and HTTPS fails at runtime unless a
+    /// connector is installed. The agent enforces `https_only` for initial and
+    /// redirected requests, uses a 15 s connect timeout and a 30 s per-read
+    /// timeout, and has no total-transfer timeout so multi-GiB images can
+    /// stream while a stalled server still fails.
+    pub fn new() -> Result<Self, ImageError> {
         Self::build(true)
     }
 
-    fn build(https_only: bool) -> Self {
+    fn build(https_only: bool) -> Result<Self, ImageError> {
+        let tls_connector =
+            ureq::native_tls::TlsConnector::new().map_err(|error| ImageError::Http {
+                status: None,
+                message: format!("initializing system TLS connector failed: {error}"),
+            })?;
         let agent = ureq::AgentBuilder::new()
             .https_only(https_only)
+            .tls_connector(Arc::new(tls_connector))
             .user_agent("omsubsys-vm-image/0.1")
             .timeout_connect(Duration::from_secs(15))
             .timeout_read(Duration::from_secs(30))
+            .redirects(10)
             .build();
-        Self { agent }
+        Ok(Self { agent })
     }
 
     /// Plain-HTTP transport for localhost integration tests of the ureq
     /// binding itself. Never used for production manifest/image URLs.
     #[cfg(test)]
-    pub(crate) fn for_local_tests() -> Self {
+    pub(crate) fn for_local_tests() -> Result<Self, ImageError> {
         Self::build(false)
     }
 }
@@ -181,17 +206,31 @@ impl Transport for HttpTransport {
 fn map_ureq_transport(error: ureq::Transport) -> TransportError {
     use ureq::ErrorKind;
 
+    let source = std::error::Error::source(&error);
+    let is_tls_failure = error
+        .message()
+        .is_some_and(|message| message.contains("native_tls"))
+        || source.is_some_and(|source| source.downcast_ref::<ureq::native_tls::Error>().is_some());
+    let description = || describe_transport(&error);
+
     match error.kind() {
         ErrorKind::InvalidUrl
         | ErrorKind::UnknownScheme
         | ErrorKind::InsecureRequestHttpsOnly
         | ErrorKind::TooManyRedirects
         | ErrorKind::InvalidProxyUrl
-        | ErrorKind::ProxyUnauthorized => TransportError::Permanent(error.to_string()),
-        ErrorKind::BadStatus | ErrorKind::BadHeader => TransportError::Protocol(error.to_string()),
+        | ErrorKind::ProxyUnauthorized => TransportError::Permanent(description()),
+        // ureq reports both plain TCP connect failures and native-tls
+        // handshake/certificate/hostname failures as ConnectionFailed; only
+        // the TLS failures are permanent (a refused TCP connection or DNS
+        // failure remains retryable).
+        ErrorKind::ConnectionFailed if is_tls_failure => {
+            TransportError::Permanent(format!("TLS handshake failed: {}", description()))
+        }
+        ErrorKind::BadStatus | ErrorKind::BadHeader => TransportError::Protocol(description()),
         ErrorKind::Io => {
-            if let Some(io_error) = std::error::Error::source(&error)
-                .and_then(|source| source.downcast_ref::<io::Error>())
+            if let Some(source) = source
+                && let Some(io_error) = source.downcast_ref::<io::Error>()
                 && matches!(
                     io_error.kind(),
                     io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
@@ -199,10 +238,52 @@ fn map_ureq_transport(error: ureq::Transport) -> TransportError {
             {
                 return TransportError::Timeout;
             }
-            TransportError::Io(error.to_string())
+            TransportError::Io(description())
         }
-        _ => TransportError::Io(error.to_string()),
+        _ => TransportError::Io(description()),
     }
+}
+
+fn describe_transport(error: &ureq::Transport) -> String {
+    let mut description = error.kind().to_string();
+    if let Some(message) = error.message() {
+        description.push_str(": ");
+        description.push_str(message);
+    }
+    if let Some(source) = std::error::Error::source(error) {
+        description.push_str(": ");
+        description.push_str(&source.to_string());
+    }
+    // Deliberately omit `error.url()` and redact any URL query strings that
+    // may appear in messages/sources (e.g. redirect locations) so signed URL
+    // tokens never leak into errors.
+    redact_url_queries(&description)
+}
+
+/// Replace URL query strings in an error description with `?<redacted>`.
+pub(crate) fn redact_url_queries(text: &str) -> String {
+    text.split_inclusive(char::is_whitespace)
+        .map(|chunk| {
+            let body_len = chunk.trim_end().len();
+            let (body, whitespace) = chunk.split_at(body_len);
+            if !body.contains("://") {
+                return chunk.to_owned();
+            }
+            let Some(query_start) = body.find('?') else {
+                return chunk.to_owned();
+            };
+            let (prefix, rest) = body.split_at(query_start);
+            let trailing: String = rest
+                .chars()
+                .rev()
+                .take_while(|ch| matches!(ch, '"' | '\'' | ')' | ']' | '>' | ','))
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            format!("{prefix}?<redacted>{trailing}{whitespace}")
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -279,7 +360,7 @@ mod tests {
             }
         });
 
-        let transport = HttpTransport::for_local_tests();
+        let transport = HttpTransport::for_local_tests().unwrap();
         let url = format!("http://{addr}/image");
         let mut response = transport.get(&url, None).unwrap();
         assert_eq!(response.status, 200);
@@ -297,8 +378,75 @@ mod tests {
         server.join().unwrap();
 
         let error = HttpTransport::new()
+            .unwrap()
             .get(&format!("http://{addr}/image"), None)
             .unwrap_err();
+        assert!(matches!(error, TransportError::Permanent(_)));
         assert!(!error.is_transient());
+    }
+
+    #[test]
+    fn https_transport_attempts_tls_handshake_and_reports_failure_permanently() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        stream.set_nonblocking(false).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(5)))
+                            .unwrap();
+                        let mut hello = [0u8; 16];
+                        let read = stream.read(&mut hello).unwrap_or(0);
+                        let prefix = hello[..read.min(2)].to_vec();
+                        // Drop the connection without completing the TLS handshake.
+                        return (read, prefix);
+                    }
+                    Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                        if std::time::Instant::now() >= deadline {
+                            return (0, Vec::new());
+                        }
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => return (0, Vec::new()),
+                }
+            }
+        });
+        let transport = HttpTransport::new().unwrap();
+        let error = transport
+            .get(&format!("https://{addr}/image?token=top-secret"), None)
+            .unwrap_err();
+        let (read, prefix) = server.join().unwrap();
+        assert!(
+            read > 0,
+            "client must send a TLS ClientHello to the server; error: {error:?}"
+        );
+        assert_eq!(prefix.first(), Some(&0x16), "TLS handshake record byte");
+        match error {
+            TransportError::Permanent(message) => {
+                assert!(message.contains("TLS"), "unexpected message: {message}");
+                assert!(!message.contains("top-secret"), "query leaked: {message}");
+                assert!(
+                    !message.contains("no TLS backend"),
+                    "TLS backend missing: {message}"
+                );
+            }
+            other => panic!("expected permanent TLS failure, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn url_query_secrets_are_redacted_from_error_text() {
+        let redacted = redact_url_queries(
+            "bad redirect: https://cdn.example/path/file.vhdx?token=secret&expires=1, retry",
+        );
+        assert_eq!(
+            redacted,
+            "bad redirect: https://cdn.example/path/file.vhdx?<redacted>, retry"
+        );
+        assert_eq!(redact_url_queries("plain message"), "plain message");
     }
 }

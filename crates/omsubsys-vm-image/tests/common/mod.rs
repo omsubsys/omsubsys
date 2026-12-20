@@ -125,6 +125,7 @@ pub fn default_options() -> omsubsys_vm_image::DownloadOptions {
         },
         disk_headroom_bytes: 0,
         space_check_interval_bytes: 1,
+        require_host_architecture: false,
         ..omsubsys_vm_image::DownloadOptions::default()
     }
 }

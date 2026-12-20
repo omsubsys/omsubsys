@@ -658,3 +658,188 @@ fn system_space_probe_reports_free_space_for_cache_root() {
     let available = SystemSpaceProbe.available_bytes(temp.path()).unwrap();
     assert!(available > 0);
 }
+
+#[test]
+fn malformed_and_mismatched_content_range_responses_are_rejected() {
+    #[derive(Clone, Copy, Debug)]
+    enum BadRange {
+        Missing,
+        Malformed,
+        StartMismatch,
+        TotalMismatch,
+    }
+
+    let temp = TempDir::new();
+    let image = deterministic_bytes(64 * 1024 + 33, 83);
+    let base = base_for(&image);
+    let cache = BaseImageCache::open(temp.cache_root()).unwrap();
+    let staging = cache.staging_path(&base.sha256).unwrap();
+    let half = image.len() / 2;
+    std::fs::write(&staging, &image[..half]).unwrap();
+    let len = image.len() as u64;
+    let half_u = half as u64;
+    let last = len - 1;
+
+    for bad in [
+        BadRange::Missing,
+        BadRange::Malformed,
+        BadRange::StartMismatch,
+        BadRange::TotalMismatch,
+    ] {
+        let server = LocalServer::start(move |request, mut stream| {
+            assert_eq!(request.range, Some(half_u), "case {bad:?}");
+            match bad {
+                BadRange::Missing => {
+                    write_head(&mut stream, 206, Some(len - half_u), None);
+                }
+                BadRange::Malformed => {
+                    write_head(&mut stream, 206, None, Some("bytes nope/xyz"));
+                }
+                BadRange::StartMismatch => {
+                    let header = format!("bytes 0-{last}/{len}");
+                    write_head(&mut stream, 206, None, Some(&header));
+                }
+                BadRange::TotalMismatch => {
+                    let header = format!("bytes {half_u}-{last}/{}", len + 1);
+                    write_head(&mut stream, 206, None, Some(&header));
+                }
+            }
+        });
+        let error = cache
+            .install(
+                &base,
+                &server.transport(),
+                &FixedSpace::new(u64::MAX),
+                &default_options(),
+                &CancelToken::new(),
+            )
+            .unwrap_err();
+        match bad {
+            BadRange::TotalMismatch => assert_eq!(
+                error,
+                ImageError::SizeMismatch {
+                    expected: base.size_bytes,
+                    actual: base.size_bytes + 1,
+                },
+                "case {bad:?}"
+            ),
+            _ => assert!(
+                matches!(
+                    error,
+                    ImageError::Http {
+                        status: Some(206),
+                        ..
+                    }
+                ),
+                "case {bad:?}: {error:?}"
+            ),
+        }
+        assert_eq!(std::fs::read(&staging).unwrap(), image[..half]);
+        assert!(!cache.base_path(&base.sha256).unwrap().exists());
+    }
+}
+
+#[test]
+fn http_416_discards_partial_and_restarts_with_reset_retry_budget() {
+    let temp = TempDir::new();
+    let image = deterministic_bytes(80 * 1024 + 15, 89);
+    let base = base_for(&image);
+    let cache = BaseImageCache::open(temp.cache_root()).unwrap();
+    let staging = cache.staging_path(&base.sha256).unwrap();
+    let half = image.len() / 2;
+    std::fs::write(&staging, vec![0xAB; half]).unwrap();
+    let ranges = Arc::new(Mutex::new(Vec::new()));
+    let ranges_server = ranges.clone();
+    let server_image = image.clone();
+    let server = LocalServer::start(move |request, mut stream| {
+        ranges_server.lock().unwrap().push(request.range);
+        if request.range.is_some() {
+            write_head(&mut stream, 416, Some(0), None);
+        } else {
+            serve_ranged(&request, &mut stream, &server_image);
+        }
+    });
+    let mut options = default_options();
+    // With only one attempt allowed, the 416 restart must reset the retry
+    // budget instead of immediately exhausting retries.
+    options.retry.max_attempts = 1;
+    let outcome = cache
+        .install(
+            &base,
+            &server.transport(),
+            &FixedSpace::new(u64::MAX),
+            &options,
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), image);
+    assert!(!staging.exists());
+    assert_eq!(
+        *ranges.lock().unwrap(),
+        vec![Some(half as u64), None],
+        "range request followed by restart from zero"
+    );
+}
+
+#[test]
+fn full_length_partial_is_verified_and_activated_without_network() {
+    let temp = TempDir::new();
+    let image = deterministic_bytes(48 * 1024 + 7, 97);
+    let base = base_for(&image);
+    let cache = BaseImageCache::open(temp.cache_root()).unwrap();
+    let staging = cache.staging_path(&base.sha256).unwrap();
+    std::fs::write(&staging, &image).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_server = requests.clone();
+    let server_image = image.clone();
+    let server = LocalServer::start(move |request, mut stream| {
+        requests_server.fetch_add(1, Ordering::SeqCst);
+        serve_ranged(&request, &mut stream, &server_image);
+    });
+    let outcome = cache
+        .install(
+            &base,
+            &server.transport(),
+            &FixedSpace::new(u64::MAX),
+            &default_options(),
+            &CancelToken::new(),
+        )
+        .unwrap();
+    assert!(!outcome.reused);
+    assert_eq!(std::fs::read(&outcome.path).unwrap(), image);
+    assert!(!staging.exists());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    assert_eq!(cache.verify_base(&base).unwrap(), outcome.path);
+
+    let temp = TempDir::new();
+    let cache = BaseImageCache::open(temp.cache_root()).unwrap();
+    let staging = cache.staging_path(&base.sha256).unwrap();
+    let mut corrupt = image.clone();
+    corrupt[10] ^= 0xFF;
+    std::fs::write(&staging, &corrupt).unwrap();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_server = requests.clone();
+    let server = LocalServer::start(move |request, mut stream| {
+        requests_server.fetch_add(1, Ordering::SeqCst);
+        serve_ranged(&request, &mut stream, &image);
+    });
+    let error = cache
+        .install(
+            &base,
+            &server.transport(),
+            &FixedSpace::new(u64::MAX),
+            &default_options(),
+            &CancelToken::new(),
+        )
+        .unwrap_err();
+    assert_eq!(
+        error,
+        ImageError::ChecksumMismatch {
+            expected: base.sha256.clone(),
+            actual: sha256_hex(&corrupt),
+        }
+    );
+    assert!(!staging.exists());
+    assert!(!cache.base_path(&base.sha256).unwrap().exists());
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+}
