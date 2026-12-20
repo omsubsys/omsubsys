@@ -27,7 +27,7 @@ boundary in one place:
 | `probe` | `probe_host() -> Result<HostSnapshot, ProbeError>`, implemented with real Windows APIs behind `#[cfg(windows)]`. Off Windows it returns `ProbeError::UnsupportedPlatform`. |
 | `helper` | Fixed CLI parser, `HelperCommand`, `HelperOperations` trait, `execute_helper`/`run_helper_cli`, structured exit codes and `HelperExitStatus` decoding. |
 | `uac` | `build_uac_launch(path, HelperCommand)` pure construction/validation and `UacLaunch::launch()` using `ShellExecuteExW("runas")` on Windows. |
-| `windows_ops` | `#[cfg(windows)]` elevated operations: DISM API feature enable, fixed service start, and adding the interactive session user to the localized built-in Hyper-V Administrators group by SID. |
+| `windows_ops` | `#[cfg(windows)]` elevated operations: runtime-loaded DISM API feature enable (`LoadLibraryW("dismapi.dll")` + `GetProcAddress`), fixed service start, and adding the interactive session user to the localized built-in Hyper-V Administrators group by SID. |
 
 The binary `omsubsys-hyperv-helper` is a thin wrapper around
 `run_native_helper(std::env::args_os().skip(1))`.
@@ -168,10 +168,21 @@ distinct `SetupErrorCode`s. Failure mapping (also in
 
 ### `--enable-hyperv` details
 
-* Links against the Windows SDK DISM import library via
-  `#[link(name = "dismapi")]` (`dismapi.lib`; DLL `dismapi.dll`). The helper
-  build fails at link time if the SDK import library is absent rather than
-  silently dropping the DISM calls.
+* Loads `dismapi.dll` at runtime with `LoadLibraryW` and resolves the seven
+  fixed exports (`DismInitialize`, `DismShutdown`, `DismOpenSession`,
+  `DismCloseSession`, `DismGetFeatureInfo`, `DismEnableFeature`, `DismDelete`)
+  via `GetProcAddress`. There is **no** `#[link(name = "dismapi")]` directive and
+  no `dismapi.lib` / Windows SDK import-library requirement; the helper links
+  without SDK DISM libraries on standard Windows build images and GitHub-hosted
+  runners.
+* The resolved function table is cached in a process-lifetime `OnceLock`; the
+  `HMODULE` is deliberately kept loaded for process exit so function pointers
+  stay valid for all calls. If symbol resolution partially fails during load,
+  the module is freed before returning an error.
+* Missing DLL or missing export fails closed as
+  `HelperError::EnableFailed` with a structured message; `LoadLibraryW`
+  `ERROR_ACCESS_DENIED` maps to `HelperError::PolicyBlocked`. No panic or
+  silent fallback occurs.
 * Opens a DISM online-image session for `DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}`.
 * Checks the three required features through `DismGetFeatureInfo`; if all are
   installed the operation is an idempotent no-op apart from starting services.
@@ -262,18 +273,23 @@ off-Windows `UnsupportedPlatform`.
 Both `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` are compile-checked
 with all targets and clippy `-D warnings`. Stub-linker verification with
 `cargo rustc -p omsubsys-hyperv-setup --bin omsubsys-hyperv-helper --target
-x86_64-pc-windows-msvc --locked -- --print link-args` confirms `dismapi.lib`,
-`/MANIFEST:EMBED` and `/MANIFESTINPUT:...hyperv-helper.manifest` are passed to
-`link.exe`; execution stops only because `link.exe` is unavailable on the macOS
-host. The `#[cfg(windows)]` probe/helper tests are compile-verified only, with
-hardware-dependent tests marked `#[ignore]`; the new local-group membership
-probe test is non-ignored and will run on Windows CI.
+x86_64-pc-windows-msvc --locked -- --print link-args` confirms `dismapi.lib`
+is **absent** from the linker arguments while `/MANIFEST:EMBED` and
+`/MANIFESTINPUT:...hyperv-helper.manifest` remain present; execution stops only
+because `link.exe` is unavailable on the macOS host. The `#[cfg(windows)]`
+probe/helper tests are compile-verified only, with hardware-dependent tests
+marked `#[ignore]`; the local-group membership probe test and the
+`dismapi_dll_loads_at_runtime_and_exports_resolve` runtime loader test are
+non-ignored and run on Windows CI.
 
-**None of the real Windows probe, DISM enable, UAC launch, service start, group
-membership or reboot/sign-out transitions have been executed on the macOS
-authoring host.** They require Windows 11 Pro/Enterprise hardware (the
+**None of the real Windows probe, elevated DISM enable, UAC launch, service
+start, group membership or reboot/sign-out transitions have been executed on the
+macOS authoring host.** They require Windows 11 Pro/Enterprise hardware (the
 self-hosted `windows-hardware` workflow) and still need validation for:
 
+* runtime `LoadLibraryW("dismapi.dll")` + `GetProcAddress` resolution on real
+  Windows x64/ARM64 runners, including graceful missing-DLL/missing-export
+  error paths;
 * WMI `Win32_OptionalFeature` queries as a standard (non-elevated) user,
   including non-English Windows and both x64 and ARM64, and missing-row ->
   `Unknown` behavior;
@@ -282,8 +298,8 @@ self-hosted `windows-hardware` workflow) and still need validation for:
 * registry pending-reboot/policy keys and their read permissions after DISM
   feature enable and Windows Update; confirm whether registry read errors should
   stay fail-open or become fail-closed;
-* actual `link.exe` link with `dismapi.lib` (Windows SDK import library) and
-  embedded manifest validation for the helper binary;
+* actual `link.exe` link (with no `dismapi.lib`) and embedded manifest validation
+  for the helper binary on GitHub-hosted Windows runners;
 * DISM `DismEnableFeature` behaviour and HRESULT/restart reporting for
   `Microsoft-Hyper-V` on Windows 11 Pro/Enterprise;
 * `ShellExecuteExW("runas")` UAC prompt, cancellation, exit code propagation and

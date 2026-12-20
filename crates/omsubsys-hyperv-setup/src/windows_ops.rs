@@ -52,11 +52,16 @@ fn hresult_text(hr: i32) -> String {
     format!("HRESULT 0x{:08x}", hr as u32)
 }
 
-#[allow(non_snake_case)]
 mod dism_ffi {
     use std::ffi::c_void;
+    use std::sync::OnceLock;
 
-    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Foundation::{
+        ERROR_ACCESS_DENIED, FARPROC, FreeLibrary, HANDLE, HMODULE,
+    };
+    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+
+    use crate::helper::HelperError;
 
     #[repr(C)]
     pub(super) struct DismFeatureInfo {
@@ -69,90 +74,176 @@ mod dism_ffi {
         pub custom_property_count: u32,
     }
 
-    // Windows SDK import library `dismapi.lib` (DLL `dismapi.dll`), linked
-    // against the declarations below.
-    #[link(name = "dismapi")]
-    unsafe extern "system" {
-        pub(super) fn DismInitialize(
-            log_level: i32,
-            log_file_path: *const u16,
-            scratch_directory: *const u16,
-        ) -> i32;
-        pub(super) fn DismShutdown() -> i32;
-        pub(super) fn DismOpenSession(
-            image_path: *const u16,
-            windows_directory: *const u16,
-            system_drive: *const u16,
-            session: *mut u32,
-        ) -> i32;
-        pub(super) fn DismCloseSession(session: u32) -> i32;
-        pub(super) fn DismGetFeatureInfo(
-            session: u32,
-            feature_name: *const u16,
-            identifier: *const u16,
-            package_identifier: i32,
-            feature_info: *mut *mut DismFeatureInfo,
-        ) -> i32;
-        pub(super) fn DismEnableFeature(
-            session: u32,
-            feature_name: *const u16,
-            identifier: *const u16,
-            package_identifier: i32,
-            limit_access: i32,
-            source_paths: *const *const u16,
-            source_path_count: u32,
-            enable_all: i32,
-            cancel_event: HANDLE,
-            progress: *const c_void,
-            user_data: *mut c_void,
-        ) -> i32;
-        pub(super) fn DismDelete(dism_structure: *mut c_void) -> i32;
+    pub(super) type DismInitializeFn =
+        unsafe extern "system" fn(i32, *const u16, *const u16) -> i32;
+    pub(super) type DismShutdownFn = unsafe extern "system" fn() -> i32;
+    pub(super) type DismOpenSessionFn =
+        unsafe extern "system" fn(*const u16, *const u16, *const u16, *mut u32) -> i32;
+    pub(super) type DismCloseSessionFn = unsafe extern "system" fn(u32) -> i32;
+    pub(super) type DismGetFeatureInfoFn = unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        i32,
+        *mut *mut DismFeatureInfo,
+    ) -> i32;
+    pub(super) type DismEnableFeatureFn = unsafe extern "system" fn(
+        u32,
+        *const u16,
+        *const u16,
+        i32,
+        i32,
+        *const *const u16,
+        u32,
+        i32,
+        HANDLE,
+        *const c_void,
+        *mut c_void,
+    ) -> i32;
+    pub(super) type DismDeleteFn = unsafe extern "system" fn(*mut c_void) -> i32;
+
+    /// Runtime-resolved `dismapi.dll` entry points.
+    ///
+    /// The module handle is kept loaded for the whole process lifetime (the
+    /// `OnceLock` value is never dropped/freed), so every function pointer is
+    /// valid whenever it is called. This avoids any `dismapi.lib` link-time
+    /// dependency, which standard Windows build images may not provide.
+    pub(super) struct DismApi {
+        _library: HMODULE,
+        pub(super) initialize: DismInitializeFn,
+        pub(super) shutdown: DismShutdownFn,
+        pub(super) open_session: DismOpenSessionFn,
+        pub(super) close_session: DismCloseSessionFn,
+        pub(super) get_feature_info: DismGetFeatureInfoFn,
+        pub(super) enable_feature: DismEnableFeatureFn,
+        pub(super) delete: DismDeleteFn,
+    }
+
+    // SAFETY: `HMODULE` is a process-wide module handle kept loaded until
+    // process exit; all function pointers are plain code addresses from that
+    // module and the DISM API functions are safe to call across threads.
+    unsafe impl Send for DismApi {}
+    unsafe impl Sync for DismApi {}
+
+    fn load_symbol<T: Copy>(module: HMODULE, name: &'static [u8]) -> Result<T, String> {
+        debug_assert_eq!(name.last(), Some(&0));
+        // SAFETY: `module` is a live module handle and `name` is a static
+        // NUL-terminated ASCII symbol name.
+        let symbol: FARPROC = unsafe { GetProcAddress(module, name.as_ptr()) };
+        let Some(symbol) = symbol else {
+            let readable = String::from_utf8_lossy(&name[..name.len().saturating_sub(1)]);
+            return Err(format!(
+                "dismapi.dll is missing required export `{readable}`"
+            ));
+        };
+        if size_of::<T>() != size_of::<FARPROC>() {
+            return Err("dismapi.dll symbol pointer size mismatch".to_owned());
+        }
+        // SAFETY: Callers only instantiate `T` with the exact
+        // `unsafe extern "system" fn(...)` signature documented for the named
+        // DISM export, and `symbol` is a non-null code pointer from the loaded
+        // module whose size was checked above.
+        Ok(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&symbol) })
+    }
+
+    fn load_api() -> Result<DismApi, HelperError> {
+        let library_name = super::wide_nul("dismapi.dll");
+        // SAFETY: `library_name` is NUL-terminated; LoadLibraryW searches the
+        // standard Windows DLL search path for the OS-provided DISM API DLL.
+        let module = unsafe { LoadLibraryW(library_name.as_ptr()) };
+        if module.is_null() {
+            let error = super::last_os_error();
+            let message = format!(
+                "could not load dismapi.dll (Windows DISM servicing API unavailable or blocked): {error}"
+            );
+            if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
+                return Err(HelperError::PolicyBlocked(message));
+            }
+            return Err(HelperError::EnableFailed(message));
+        }
+        let resolved = (|| -> Result<DismApi, String> {
+            Ok(DismApi {
+                _library: module,
+                initialize: load_symbol(module, b"DismInitialize\0")?,
+                shutdown: load_symbol(module, b"DismShutdown\0")?,
+                open_session: load_symbol(module, b"DismOpenSession\0")?,
+                close_session: load_symbol(module, b"DismCloseSession\0")?,
+                get_feature_info: load_symbol(module, b"DismGetFeatureInfo\0")?,
+                enable_feature: load_symbol(module, b"DismEnableFeature\0")?,
+                delete: load_symbol(module, b"DismDelete\0")?,
+            })
+        })();
+        match resolved {
+            Ok(api) => Ok(api),
+            Err(message) => {
+                // SAFETY: `module` was loaded above and has not been published.
+                unsafe {
+                    FreeLibrary(module);
+                }
+                Err(HelperError::EnableFailed(message))
+            }
+        }
+    }
+
+    /// Load and cache the DISM API for the process lifetime.
+    pub(super) fn api() -> Result<&'static DismApi, HelperError> {
+        static DISM_API: OnceLock<Result<DismApi, HelperError>> = OnceLock::new();
+        match DISM_API.get_or_init(load_api) {
+            Ok(api) => Ok(api),
+            Err(error) => Err(error.clone()),
+        }
     }
 }
 
-struct DismShutdownGuard;
+struct DismShutdownGuard {
+    api: &'static dism_ffi::DismApi,
+}
 
 impl Drop for DismShutdownGuard {
     fn drop(&mut self) {
-        // SAFETY: Matches a successful DismInitialize call in this process.
+        // SAFETY: Matches a successful DismInitialize call in this process;
+        // `self.api` is retained for the process lifetime.
         unsafe {
-            dism_ffi::DismShutdown();
+            (self.api.shutdown)();
         }
     }
 }
 
 struct DismSession {
     session: u32,
+    api: &'static dism_ffi::DismApi,
     _shutdown: DismShutdownGuard,
 }
 
 impl Drop for DismSession {
     fn drop(&mut self) {
-        // SAFETY: `self.session` was returned by DismOpenSession.
+        // SAFETY: `self.session` was returned by DismOpenSession and
+        // `self.api` is retained for the process lifetime.
         unsafe {
-            dism_ffi::DismCloseSession(self.session);
+            (self.api.close_session)(self.session);
         }
     }
 }
 
 fn open_dism_session() -> Result<DismSession, HelperError> {
+    let api = dism_ffi::api()?;
     // DismLogErrorsWarningsInfo = 2; default log/scratch paths keep the
     // helper free of caller-controlled paths.
-    // SAFETY: Null log/scratch paths select Windows defaults.
-    let hr = unsafe { dism_ffi::DismInitialize(2, ptr::null(), ptr::null()) };
+    // SAFETY: Null log/scratch paths select Windows defaults and `api` is the
+    // process-lifetime resolved function table.
+    let hr = unsafe { (api.initialize)(2, ptr::null(), ptr::null()) };
     if hr != 0 {
         return Err(HelperError::EnableFailed(format!(
             "DismInitialize failed: {}",
             hresult_text(hr)
         )));
     }
-    let shutdown = DismShutdownGuard;
+    let shutdown = DismShutdownGuard { api };
     let online = wide_nul(ONLINE_IMAGE);
     let mut session = 0u32;
-    // SAFETY: `online` is NUL-terminated and `session` is a valid out pointer.
-    let hr = unsafe {
-        dism_ffi::DismOpenSession(online.as_ptr(), ptr::null(), ptr::null(), &mut session)
-    };
+    // SAFETY: `online` is NUL-terminated, `session` is a valid out pointer and
+    // `api` is the process-lifetime resolved function table.
+    let hr = unsafe { (api.open_session)(online.as_ptr(), ptr::null(), ptr::null(), &mut session) };
     if hr != 0 {
         return Err(HelperError::EnableFailed(format!(
             "DismOpenSession failed: {}",
@@ -161,6 +252,7 @@ fn open_dism_session() -> Result<DismSession, HelperError> {
     }
     Ok(DismSession {
         session,
+        api,
         _shutdown: shutdown,
     })
 }
@@ -168,10 +260,11 @@ fn open_dism_session() -> Result<DismSession, HelperError> {
 fn dism_feature(session: &DismSession, name: &str) -> Result<(i32, i32), i32> {
     let feature_name = wide_nul(name);
     let mut info: *mut dism_ffi::DismFeatureInfo = ptr::null_mut();
-    // SAFETY: `feature_name` is NUL-terminated and `info` is a valid out
-    // pointer. The returned structure is released with DismDelete below.
+    // SAFETY: `feature_name` is NUL-terminated, `info` is a valid out pointer
+    // and `session.api` is the process-lifetime resolved function table. The
+    // returned structure is released with DismDelete below.
     let hr = unsafe {
-        dism_ffi::DismGetFeatureInfo(
+        (session.api.get_feature_info)(
             session.session,
             feature_name.as_ptr(),
             ptr::null(),
@@ -183,7 +276,7 @@ fn dism_feature(session: &DismSession, name: &str) -> Result<(i32, i32), i32> {
         if !info.is_null() {
             // SAFETY: `info` was allocated by DismGetFeatureInfo.
             unsafe {
-                dism_ffi::DismDelete(info.cast());
+                (session.api.delete)(info.cast());
             }
         }
         return Err(hr);
@@ -192,7 +285,7 @@ fn dism_feature(session: &DismSession, name: &str) -> Result<(i32, i32), i32> {
     let snapshot = unsafe { ((*info).feature_state, (*info).restart_required) };
     // SAFETY: `info` was allocated by DismGetFeatureInfo.
     unsafe {
-        dism_ffi::DismDelete(info.cast());
+        (session.api.delete)(info.cast());
     }
     Ok(snapshot)
 }
@@ -216,9 +309,10 @@ fn enable_hyperv_native() -> Result<EnableOutcome, HelperError> {
     let feature = wide_nul(HYPERV_PARENT_FEATURE);
     // EnableAll = TRUE (1) so Hyper-V dependencies are enabled atomically.
     // SAFETY: `feature` is NUL-terminated; remaining optional pointers are null
-    // and `session.session` is valid.
+    // and `session.session` and `session.api` are valid for the process
+    // lifetime.
     let hr = unsafe {
-        dism_ffi::DismEnableFeature(
+        (session.api.enable_feature)(
             session.session,
             feature.as_ptr(),
             ptr::null(),
@@ -513,6 +607,22 @@ mod tests {
     #[test]
     fn dism_reboot_hresult_matches_win32_3010() {
         assert_eq!(HRESULT_REBOOT_REQUIRED, 0x8007_0BC2_u32 as i32);
+    }
+
+    #[test]
+    fn dismapi_dll_loads_at_runtime_and_exports_resolve() {
+        // No link-time import library is used; this exercises LoadLibraryW and
+        // GetProcAddress on real Windows without requiring elevation.
+        let api = dism_ffi::api().expect("dismapi.dll and its exports resolve at runtime");
+        let _ = (
+            api.initialize,
+            api.shutdown,
+            api.open_session,
+            api.close_session,
+            api.get_feature_info,
+            api.enable_feature,
+            api.delete,
+        );
     }
 
     #[test]
