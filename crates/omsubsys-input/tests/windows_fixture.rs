@@ -11,7 +11,7 @@
 
 use omsubsys_input::{
     InputEngine, KeyEvent, KeyOutput, KeyboardLayout, LayoutFixture, ModifierState, PixelSize,
-    PointerButton, ViewMetrics, Win32Layout, vk, windows_modifier_state,
+    PointerButton, ViewMetrics, Win32Layout, map_windows_key_event, vk, windows_modifier_state,
 };
 use omsubsys_viewer::geometry::Dpi;
 use std::collections::HashMap;
@@ -188,7 +188,7 @@ fn type_text_with_layout(
     client.send_events(&engine.drain());
 }
 
-fn fixture_scenarios() -> Option<(FixtureClient, InputEngine<LayoutFixture>, LayoutFixture)> {
+fn fixture_connection() -> Option<FixtureClient> {
     let Ok(addr) = std::env::var(FIXTURE_ADDR_ENV) else {
         println!(
             "skipping Linux input fixture test: set {FIXTURE_ADDR_ENV}=host:port with \
@@ -196,9 +196,14 @@ fn fixture_scenarios() -> Option<(FixtureClient, InputEngine<LayoutFixture>, Lay
         );
         return None;
     };
+    Some(FixtureClient::connect(&addr))
+}
+
+fn fixture_scenarios() -> Option<(FixtureClient, InputEngine<LayoutFixture>, LayoutFixture)> {
+    let client = fixture_connection()?;
     let fixture = LayoutFixture::us();
     let engine = fixture_engine(fixture.clone());
-    Some((FixtureClient::connect(&addr), engine, fixture))
+    Some((client, engine, fixture))
 }
 
 #[test]
@@ -208,8 +213,33 @@ fn win32_layout_adapter_is_callable() {
     let layout = Win32Layout::active();
     let _ = layout.hkl();
     let _ = layout.translate(0x1e, vk::A, ModifierState::default());
+    layout.clear_dead_key();
+    assert_eq!(layout.pending_dead(), None);
     let state = windows_modifier_state();
     let _ = (state.shift, state.control, state.alt, state.caps_lock);
+}
+
+#[test]
+fn win32_layout_adapter_types_space_at_linux_fixture() {
+    let Some(mut client) = fixture_connection() else {
+        return;
+    };
+    client.reset();
+    let mut engine: InputEngine<Win32Layout> = InputEngine::new(Win32Layout::active(), 256);
+    engine.set_view(
+        PixelSize::new(320, 200),
+        ViewMetrics::new(PixelSize::new(320, 200), Dpi::STANDARD),
+    );
+    engine.focus_gained();
+    engine.set_modifiers(ModifierState::default()).unwrap();
+    map_windows_key_event(&mut engine, vk::SPACE, 0x39, false, true).unwrap();
+    client.send_events(&engine.drain());
+    map_windows_key_event(&mut engine, vk::SPACE, 0x39, false, false).unwrap();
+    client.send_events(&engine.drain());
+    assert_eq!(client.text(), " ");
+    let observed = client.observed();
+    assert_eq!(observed.int("held_keys"), 0);
+    assert_eq!(observed.int("x11_keys_down"), 0);
 }
 
 #[test]

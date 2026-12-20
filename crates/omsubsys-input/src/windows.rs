@@ -1,16 +1,20 @@
-//! Windows layout API adapter and viewer message hooks.
+//! Windows layout API adapter and viewer message helper APIs.
 //!
-//! The viewer calls `map_windows_key_event` from `WM_KEYDOWN`/`WM_KEYUP` and
-//! `WM_SYSKEYDOWN`/`WM_SYSKEYUP`, updates pointer state from `WM_MOUSEMOVE`,
-//! `WM_*BUTTON*` and `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`, and feeds focus,
-//! visibility, detach and protocol-error transitions into `InputEngine`.
-//! Full IME composition is detected with `ImmGetContext` and suppressed;
-//! committed result strings can be sent through `InputEngine::text_input`.
+//! The viewer (OMS-11 wiring) calls `map_windows_key_event` from
+//! `WM_KEYDOWN`/`WM_KEYUP` and `WM_SYSKEYDOWN`/`WM_SYSKEYUP`, updates pointer
+//! state from `WM_MOUSEMOVE`, `WM_*BUTTON*` and
+//! `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`, and feeds focus, visibility, detach and
+//! protocol-error transitions into `InputEngine`. This crate only provides the
+//! helpers and adapter; the actual window procedure wiring belongs to
+//! OMS-11. Full IME composition is detected with `ImmGetContext` and
+//! suppressed; committed result strings can be sent through
+//! `InputEngine::text_input`.
 
 use crate::engine::{InputEngine, InputResult};
-use crate::keys::ModifierState;
+use crate::keys::{ModifierState, compose_dead, dead_spacing, normalize_dead};
 use crate::layout::{KeyboardLayout, RawTranslation};
 use crate::state::KeyEvent;
+use std::cell::Cell;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::Input::Ime::{
     GCS_COMPSTR, ImmGetCompositionStringW, ImmGetContext, ImmGetOpenStatus, ImmReleaseContext,
@@ -21,10 +25,20 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT,
 };
 
+/// `ToUnicodeEx` flag bit 2: do not change keyboard state (Windows 10 1607+).
+///
+/// Using this flag prevents `ToUnicodeEx` from mutating the kernel/shared
+/// dead-key buffer. `Win32Layout` tracks the pending dead key explicitly in
+/// `pending_dead` instead, so windows, tests and other processes cannot leak
+/// dead state into later translations.
+const TO_UNICODE_NO_STATE_CHANGE: u32 = 0x04;
+
 /// Windows keyboard layout backed by an `HKL` and `ToUnicodeEx`.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct Win32Layout {
     hkl: HKL,
+    /// Explicit pending dead-key spacing accent (for example `´` or `^`).
+    pending_dead: Cell<Option<char>>,
 }
 
 impl Win32Layout {
@@ -36,16 +50,24 @@ impl Win32Layout {
     pub fn active() -> Self {
         // SAFETY: GetKeyboardLayout(0) queries the current thread's layout.
         let hkl = unsafe { GetKeyboardLayout(0) };
-        Self { hkl }
+        Self::from_hkl(hkl)
     }
 
     /// Wraps an `HKL` received from `WM_INPUTLANGCHANGE` or `GetKeyboardLayout`.
-    pub const fn from_hkl(hkl: HKL) -> Self {
-        Self { hkl }
+    pub fn from_hkl(hkl: HKL) -> Self {
+        Self {
+            hkl,
+            pending_dead: Cell::new(None),
+        }
     }
 
-    pub const fn hkl(self) -> HKL {
+    pub const fn hkl(&self) -> HKL {
         self.hkl
+    }
+
+    /// Pending dead-key spacing accent owned by this adapter, if any.
+    pub fn pending_dead(&self) -> Option<char> {
+        self.pending_dead.get()
     }
 }
 
@@ -90,8 +112,9 @@ impl KeyboardLayout for Win32Layout {
         };
         let mut buffer = [0u16; 8];
         // SAFETY: `state`, `buffer` and their lengths are valid for the call;
-        // `self.hkl` is an HKL owned by the OS. Flag 0 lets the layout compose
-        // dead keys across calls, matching Windows text input semantics.
+        // `self.hkl` is an HKL owned by the OS. TO_UNICODE_NO_STATE_CHANGE
+        // keeps dead keys out of the shared kernel keyboard buffer; this
+        // adapter tracks the pending dead accent itself.
         let written = unsafe {
             ToUnicodeEx(
                 u32::from(vkey),
@@ -99,18 +122,64 @@ impl KeyboardLayout for Win32Layout {
                 state.as_ptr(),
                 buffer.as_mut_ptr(),
                 buffer.len() as i32,
-                0,
+                TO_UNICODE_NO_STATE_CHANGE,
                 self.hkl,
             )
         };
         if written > 0 {
             let len = usize::try_from(written).unwrap_or(0).min(buffer.len());
-            RawTranslation::Text(String::from_utf16_lossy(&buffer[..len]))
+            let text = String::from_utf16_lossy(&buffer[..len]);
+            if let Some(dead) = self.pending_dead.take() {
+                let mut chars = text.chars();
+                if let Some(first) = chars.next() {
+                    let mut composed = String::new();
+                    if let Some(combined) = compose_dead(dead, first) {
+                        composed.push(combined);
+                    } else {
+                        composed.push(dead_spacing(dead));
+                        composed.push(first);
+                    }
+                    composed.extend(chars);
+                    RawTranslation::Text(composed)
+                } else {
+                    RawTranslation::Text(dead_spacing(dead).to_string())
+                }
+            } else {
+                RawTranslation::Text(text)
+            }
         } else if written < 0 {
+            // ToUnicodeEx writes the spacing version of the dead accent into
+            // `buffer` when possible; fall back to MapVirtualKeyExW for
+            // layouts that leave the buffer empty.
+            let dead = buffer
+                .iter()
+                .copied()
+                .find(|unit| *unit != 0)
+                .and_then(|unit| char::from_u32(u32::from(unit)))
+                .or_else(|| {
+                    // SAFETY: MapVirtualKeyExW is a pure layout query.
+                    let mapped = unsafe {
+                        MapVirtualKeyExW(
+                            u32::from(vkey),
+                            windows_sys::Win32::UI::Input::KeyboardAndMouse::MAPVK_VK_TO_CHAR,
+                            self.hkl,
+                        )
+                    };
+                    char::from_u32(mapped & 0x7fff)
+                })
+                .map(normalize_dead);
+            self.pending_dead.set(dead);
             RawTranslation::DeadLayout
         } else {
+            // No translation: clear any pending dead accent so a dead key
+            // followed by a non-character key cannot leak into a later key.
+            self.pending_dead.set(None);
             RawTranslation::None
         }
+    }
+
+    fn clear_dead_key(&self) {
+        self.pending_dead.set(None);
     }
 }
 

@@ -3,21 +3,28 @@
 Windows keyboard, pointer and held-input mapping for omsubsys viewer windows
 (OMS-12). The crate is a platform-neutral input engine with injectable layout
 and geometry seams. Windows-only code adds the `ToUnicodeEx` layout adapter,
-modifier snapshot, IME detection and `WndProc` message hooks. The native
-viewer host (`omsubsys-viewer`) is unchanged; OMS-11/13 wire this API into its
-window procedure and stream backend.
+modifier snapshot, IME detection and message-helper APIs intended for a viewer
+`WndProc`. The native viewer host (`omsubsys-viewer`) is unchanged and this
+crate ships no window procedure wiring; OMS-11/13 wire these helpers into the
+viewer and stream backend.
 
 ## Architecture
 
 | Path | Responsibility |
 | --- | --- |
 | `src/keys.rs` | Windows `vk::*` constants, X11 `keysyms::*`, navigation/function/keypad/modifier mapping (`keysym_for_vkey`, `modifier_keysym`), printable character normalisation (`char_to_stroke`), `ModifierState`/`GuestModifiers`, dead-key compose table. |
-| `src/layout.rs` | `KeyboardLayout` seam (`RawTranslation`), deterministic `LayoutFixture` tables for US, UK, German (QWERTZ) and French (AZERTY), and `FixtureInputEngine`. |
+| `src/layout.rs` | `KeyboardLayout` seam (`RawTranslation`, `clear_dead_key`), deterministic `LayoutFixture` tables for US, UK, German (QWERTZ) and French (AZERTY) matched by both virtual key and scancode, and `FixtureInputEngine`. |
 | `src/pointer.rs` | `PointerMapper` built on `omsubsys_viewer::geometry::{ViewMetrics, aspect_fit, map_dest_to_source}`, `PointerButton`, wheel constants, aspect-fit/letterbox/clamp mapping. |
 | `src/queue.rs` | Bounded ordered `InputQueue`: removes tail motion coalescing, one pending motion slot, atomic key/button/wheel batches, priority synthetic releases, overflow latch. |
-| `src/state.rs` | `InputState`/`HeldKey`/`KeyEvent` tracker for focus, visibility, detach/fault/IME flags, explicit guest modifiers, held keys/buttons and ordered synthetic release batches. Re-exports `KeyEvent`. |
-| `src/engine.rs` | `InputEngine<L>`: key down/up, modifier diffing, dead keys, IME suppression, committed text, pointer motion/buttons/wheel, focus/visibility/detach/protocol-error transitions, queue drain/reset. |
-| `src/windows.rs` | `#[cfg(windows)]`: `Win32Layout` (`GetKeyboardLayout`, `ToUnicodeEx`), `windows_modifier_state` (`GetKeyState`), `map_windows_key_event`, `map_windows_text`, `detect_ime_state` (IMM `ImmGetContext`/`ImmGetOpenStatus`/`GCS_COMPSTR`). |
+| `src/state.rs` | `InputState`/`HeldKey`/`KeyEvent` tracker for focus, visibility, detach/fault/IME flags, explicit guest modifiers, held keys/buttons, fixture/layout pending dead state and ordered synthetic release batches. Re-exports `KeyEvent`. |
+| `src/engine.rs` | `InputEngine<L>`: key down/up, rollover Shift stack, modifier diffing, dead-key clearing, IME suppression, committed text, pointer motion/buttons/wheel, focus/visibility/detach/protocol-error transitions, queue drain/reset. |
+| `src/windows.rs` | `#[cfg(windows)]`: `Win32Layout` (`GetKeyboardLayout`, state-preserving `ToUnicodeEx` flag `0x04`, explicit pending dead-key tracking), `windows_modifier_state` (`GetKeyState`), `map_windows_key_event`, `map_windows_text`, `detect_ime_state` (IMM `ImmGetContext`/`ImmGetOpenStatus`/`GCS_COMPSTR`). These are helper APIs; the viewer `WndProc` is still OMS-11 work. |
+
+Relation to core keys: `omsubsys-core::keys::keysym` maps one Mac/character
+string to X11 keysyms for the macOS app. This crate's `char_to_stroke`
+normalises Windows layout characters to US level-zero base keysyms plus
+explicit Shift, and owns layout/AltGr/dead-key/rollover state. They are
+related key tables for different host layers and do not replace each other.
 
 Bridge contract: `x11-bridge-protocol::messages::Input` has `Motion { x, y }`,
 `Button { button, pressed }`, `Key { keysym, pressed }` and `ReleaseAll`. The
@@ -31,7 +38,12 @@ buttons above 5.
 Fixtures are deterministic test data, not a replacement for validating the
 real Windows layouts on hardware. The host suite
 (`cargo test -p omsubsys-input`) runs every row on macOS. Each fixture table
-defines base, Shift, AltGr and Shift+AltGr levels plus dead keys.
+defines base, Shift, AltGr and Shift+AltGr levels plus dead keys, and fixture
+translation requires both the virtual key and the physical scancode to match
+so dropped scancodes are caught by tests. The Windows-only fixture scenario
+uses `LayoutFixture` for deterministic text; real `Win32Layout` layout
+translation still needs Windows runtime validation (only a Win32 space smoke
+scenario is included in the fixture harness).
 
 | Layout fixture | Key/physical example | Host output | Bridge input (keysym as decimal/char) |
 | --- | --- | --- | --- |
@@ -160,9 +172,42 @@ pending motion:
 Transitions are idempotent (a repeated focus loss or detach emits nothing).
 `window_shown()` and `focus_gained()` resume input after hide/focus loss;
 `detach()` is terminal and `protocol_error()` blocks input until
-`reset()`, which returns a fresh unfocused, visible engine for a new connection.
-Caps Lock / layout changes should call `set_modifiers` again after focus gain
-because host modifier state is reset on release.
+`reset()`, which clears layout dead-key state, drops the installed
+`PointerMapper` view (call `set_view` again) and returns a fresh unfocused,
+visible engine for a new connection. Caps Lock / layout changes should call
+`set_modifiers` again after focus gain because host modifier state is reset on
+release. `set_modifiers` commits its host/guest modifier state only after the
+event batch is queued, so an overflow release batch describes the previously
+held modifier state. On overflow, no newly requested modifier is committed.
+
+## Dead-key handling
+
+- Fixture layouts return `RawTranslation::Dead(accent)`; the engine stores the
+  pending accent and composes the next character through the shared Latin-1
+  table (for example `´` + `e` -> `é`, invalid `´` + `b` -> `´b`, `´` + space
+  -> spacing `´`). Composed non-ASCII text is reported as
+  `UnsupportedInput::Character` and never sent.
+- `Win32Layout` calls `ToUnicodeEx` with flag bit 2 (`0x04`, keyboard state is
+  not changed; Windows 10 1607+) so the shared kernel dead-key buffer is never
+  mutated and cannot leak across windows, tests or processes. It tracks the
+  pending dead accent explicitly in `Win32Layout.pending_dead` (spacing accent
+  read from the `ToUnicodeEx` buffer with a `MapVirtualKeyExW` fallback),
+  returns `RawTranslation::DeadLayout`, and composes the next character key
+  itself through the same compose table (`´` + `e` -> `é`, invalid pair ->
+  spacing accent + base, space -> spacing accent).
+- `RawTranslation::DeadLayout` tells the engine the layout owns pending dead
+  state. The next character translation that returns `Text` yields the final
+  composed text and clears the engine's layout-dead flag.
+- Deterministic clearing: any non-character key handled by the engine
+  (navigation, function, keypad, modifier or lock key), any modifier-state
+  change in `set_modifiers`, an unknown/untranslatable key (`RawTranslation::None`),
+  IME activation, `text_input`, `set_layout`, focus loss, window hide, detach,
+  protocol error, queue overflow and `reset()` call `KeyboardLayout::clear_dead_key`
+  and clear engine pending dead state. Pressing a modifier key/modifier-state
+  change between a dead key and the next character therefore cancels the dead
+  key deterministically rather than leaking it into a later key. Stateful
+  `RawTranslation::DeadLayout` layouts are covered by host tests with a custom
+  layout tracking `clear_dead_key` calls.
 
 ## IME limitation
 
@@ -176,13 +221,16 @@ composition keys. When composition commits, clear the flag and send the final
 which accepts ASCII printable text and rejects unsupported text atomically
 instead of sending partial/wrong input. Normal Latin layout dead keys are
 supported through the active layout (`ToUnicodeEx` on Windows; fixture compose
-table on the host); composed characters outside ASCII printable are reported
-unsupported and never sent as raw scancodes.
+table on the host) with the deterministic clearing rules above; composed
+characters outside ASCII printable are reported unsupported and never sent as
+raw scancodes.
 
 ## Viewer integration notes (OMS-11 / OMS-13)
 
-`omsubsys-viewer` was not modified. Recommended wiring in its `WndProc` and
-backend seam:
+`omsubsys-viewer` was not modified and no `WndProc` hooks are implemented in
+this crate. The `windows.rs` functions are helper APIs only; actual viewer
+window-procedure wiring belongs to OMS-11. Recommended wiring in its `WndProc`
+and backend seam:
 
 - Store `InputEngine<Win32Layout>` per host window (UI thread only).
 - `WM_SETFOCUS` -> `focus_gained()` (optionally sync `set_modifiers` from
@@ -235,13 +283,19 @@ Covered on the host:
   printable normalises, navigation/function/keypad/modifier tables, dead-key
   composition, fixture uniqueness, aspect-fit/letterbox/clamp/DPI mapping,
   queue coalescing/bounds/priority releases and release ordering.
-- `tests/mapping_matrix.rs` (18 tests): the full US/UK/German/French matrix
+- `tests/mapping_matrix.rs` (23 tests): the full US/UK/German/French matrix
   above including shifted chars, Caps Lock, AltGr, dead keys, layout switch,
+  rollover Shift state (holding unshifted `1` while pressing `A`, Caps Lock
+  `a` while pressing `1`, overlapping French `&`/`a`, character-to-navigation
+  rollover), scancode matching, fixture pending dead clearing on
+  navigation/modifier/lock/space/invalid-pair/next-char/unknown/focus-loss,
+  stateful `RawTranslation::DeadLayout` layouts with explicit clear tracking,
   shortcuts/explicit modifiers, navigation/function/keypad keys, duplicate
   key/auto-repeat handling, IME suppression/atomic text commit, unsupported
   detection, pointer click/drag/letterbox/wheel/sub-notch accumulation,
   motion coalescing around ordered batches, queue overflow with priority
-  releases, and focus-loss/hide/detach/protocol-error release transitions.
+  releases and uncommitted modifier state, reset clearing the view, and
+  focus-loss/hide/detach/protocol-error release transitions.
 
 Windows cross-checks (compile-check the Win32 adapter and fixture tests):
 
@@ -256,14 +310,24 @@ cargo clippy -p omsubsys-input --all-targets --locked --target aarch64-pc-window
 
 `tests/windows_fixture.rs` is `#![cfg(windows)]`. It compiles on both Windows
 targets; `win32_layout_adapter_is_callable` runs on plain Windows, while the
-remaining four scenarios require a disposable Linux X11 fixture and skip with
+remaining five scenarios require a disposable Linux X11 fixture and skip with
 a printed message when `OMSUBSYS_INPUT_FIXTURE_ADDR` is unset. **These
 scenarios require Windows + a Linux fixture runtime and have not been
-executed on macOS.**
+executed on macOS.** Four fixture scenarios drive
+`InputEngine<LayoutFixture>` for deterministic typed-text/shortcut/pointer/release
+checks; the fifth exercises `Win32Layout`, `map_windows_key_event` and
+`windows_modifier_state` end-to-end by typing a space. Real per-layout
+`Win32Layout` dead/AltGr behavior still needs Windows runtime validation.
 
-Start the fixture on an isolated Xvfb display (never a personal desktop):
+Start the fixture on an isolated Xvfb display (never a personal desktop). The
+fixture needs Python 3, Xvfb, and the X11 XTEST library (`libxtst6` on
+Debian/Ubuntu, providing `libXtst.so.6`; the script loads `libXtst.so.6` via
+`ctypes.util.find_library("Xtst")`/fallback):
 
 ```sh
+# Debian/Ubuntu disposable container setup, if needed
+apt-get update && apt-get install -y xvfb python3 libxtst6
+
 # Linux/Xvfb side (e.g. disposable container)
 Xvfb :9 -screen 0 1024x768x24 &
 DISPLAY=:9 python3 crates/omsubsys-input/tests/fixtures/linux_input_fixture.py --port 45123
@@ -277,14 +341,16 @@ $env:OMSUBSYS_INPUT_FIXTURE_ADDR = "127.0.0.1:45123"
 cargo test -p omsubsys-input --test windows_fixture --locked -- --nocapture
 ```
 
-The fixture creates its own 320x200 override-redirect window, focuses it,
-disables X11 auto-repeat for the fixture display and injects the line-protocol
-commands with XTEST/`XTestFakeKeyEvent`/`XTestFakeButtonEvent`/`XTestFakeMotionEvent`.
+The fixture creates its own 320x200 X11 window at `(0, 0)` (a plain
+`XCreateSimpleWindow` intended for a no-window-manager disposable Xvfb
+display), focuses it, disables X11 auto-repeat for the fixture display and
+injects the line-protocol commands with
+XTEST/`XTestFakeKeyEvent`/`XTestFakeButtonEvent`/`XTestFakeMotionEvent`.
 It reports values parsed from real X11 events plus live
 `XQueryKeymap`/`XQueryPointer` state. Scenarios:
 
-1. **Typed text** (`Hi, zoo!`) arrives through key events with explicit Shift
-   taps and leaves no keys held.
+1. **Typed text** (`Hi, zoo!`) through `LayoutFixture` arrives through key
+   events with explicit Shift taps and leaves no keys held.
 2. **Shortcuts/modifiers** (`Ctrl+Shift+C`) show `Shift_L`, `Control_L` and
    `C` presses arriving and releasing, with three actual keys down while held.
 3. **Clicks, drag, right click and wheel** produce 5 button press/release
@@ -293,6 +359,8 @@ It reports values parsed from real X11 events plus live
 4. **Focus loss** releases held modifier keys, character key and left mouse
    button via explicit releases + `ReleaseAll`; live X11 key/button counts
    return to zero.
+5. **Win32 adapter space** types `" "` through `Win32Layout` and
+   `map_windows_key_event`/`windows_modifier_state` and leaves no keys held.
 
 This fixture is test plumbing and does not replace release evidence on a real
 Windows interactive desktop and Linux desktop/Xvfb with the pinned
@@ -300,19 +368,20 @@ Windows interactive desktop and Linux desktop/Xvfb with the pinned
 
 ## Not verified on macOS / follow-ups
 
-- Real `ToUnicodeEx` output for each layout, AltGr/Ctrl+Alt handling from real
-  `WM_KEY*` messages, `ImmGetContext`/composition detection and the viewer
-  message loop wiring require Windows hardware validation. Host tests use
-  layout fixtures.
+- Real `ToUnicodeEx` output for each layout (including state-preserving dead
+  composition and `Win32Layout` pending-dead clearing), AltGr/Ctrl+Alt handling
+  from real `WM_KEY*` messages, `ImmGetContext`/composition detection and the
+  viewer message loop wiring require Windows hardware validation. Host tests
+  use layout fixtures and a stateful test layout.
 - The Linux fixture scenarios require a Windows test host with TCP access to
   a disposable Xvfb fixture and still need to be run before claiming OMS-12
-  fixture evidence.
+  fixture evidence; the fixture harness mostly drives `LayoutFixture`.
 - Horizontal wheel and side mouse buttons are intentionally reported
   unsupported until the pinned bridge agent accepts more core buttons or the
   protocol adds dedicated wheel/button messages.
 - Non-ASCII printable input is reported unsupported because the pinned agent
   only resolves level-zero keysyms; clipboard paste or a bridge protocol
   extension can be a follow-up for OMS-13.
-- Viewer integration itself is intentionally left to OMS-11/13: `WndProc`
-  key/pointer/IME hooks, stream sending, capture on drags and reconnect/reset
-  handling.
+- Viewer integration itself is intentionally left to OMS-11/13: actual
+  `WndProc` message wiring (this crate provides helpers only), stream sending,
+  capture on drags and reconnect/reset handling.

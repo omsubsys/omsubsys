@@ -57,6 +57,9 @@ pub struct InputState {
     pub(crate) modifiers: ModifierState,
     pub(crate) guest_modifiers: GuestModifiers,
     pub(crate) pending_dead: Option<char>,
+    /// True when the layout owns pending dead-key composition state
+    /// (`RawTranslation::DeadLayout`).
+    pub(crate) layout_dead: bool,
     pub(crate) held_keys: Vec<HeldKey>,
     pub(crate) held_buttons: Vec<u8>,
 }
@@ -99,6 +102,11 @@ impl InputState {
 
     pub fn pending_dead(&self) -> Option<char> {
         self.pending_dead
+    }
+
+    /// True when the active layout owns a pending dead-key composition.
+    pub fn layout_dead_pending(&self) -> bool {
+        self.layout_dead
     }
 
     pub fn held_keys(&self) -> &[HeldKey] {
@@ -163,6 +171,7 @@ impl InputState {
         self.held_buttons.clear();
         self.guest_modifiers = GuestModifiers::default();
         self.pending_dead = None;
+        self.layout_dead = false;
         self.modifiers = ModifierState::default();
         events
     }

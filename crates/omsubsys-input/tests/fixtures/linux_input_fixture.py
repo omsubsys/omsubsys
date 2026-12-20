@@ -6,8 +6,11 @@ Run on a disposable Xvfb display (never the user's desktop):
     DISPLAY=:9 python3 linux_input_fixture.py --port 45123
     OMSUBSYS_INPUT_FIXTURE_ADDR=127.0.0.1:45123 cargo test -p omsubsys-input --test windows_fixture
 
-The fixture creates an override-redirect 320x200 window at (0, 0), focuses it
-and listens on loopback TCP. Each command line is one bridge-style input event:
+The fixture creates a plain 320x200 X11 window at (0, 0) (intended for a
+no-window-manager disposable Xvfb display), focuses it and listens on loopback
+TCP. Requirements: Python 3, Xvfb, and the XTEST library (`libxtst6` on
+Debian/Ubuntu, providing `libXtst.so.6`). Each command line is one
+bridge-style input event:
 
     MOTION x y
     KEY keysym 1|0
@@ -71,7 +74,7 @@ class KeyEventPrefix(ctypes.Structure):
 class Fixture:
     def __init__(self):
         self.x11 = load_library("X11", "libX11.so.6")
-        self.xtst = load_library("Xtst", "libXtst.so.20")
+        self.xtst = load_library("Xtst", "libXtst.so.6")
         self._bind()
         self.display = self.x11.XOpenDisplay(None)
         if not self.display:

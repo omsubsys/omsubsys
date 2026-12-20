@@ -1,8 +1,8 @@
 //! Testable input engine used by the Windows viewer host.
 
 use crate::keys::{
-    KeyStroke, ModifierState, char_to_stroke, compose_dead, dead_spacing, is_lock_vkey,
-    is_modifier_vkey, keysym_for_vkey, keysyms, normalize_dead,
+    GuestModifiers, KeyStroke, ModifierState, char_to_stroke, compose_dead, dead_spacing,
+    is_lock_vkey, is_modifier_vkey, keysym_for_vkey, keysyms, normalize_dead,
 };
 use crate::layout::{KeyboardLayout, RawTranslation};
 use crate::pointer::{
@@ -105,10 +105,15 @@ impl<L: KeyboardLayout> InputEngine<L> {
         &self.layout
     }
 
-    /// Replaces the active layout (for example after `WM_INPUTLANGCHANGE`).
+    /// Replaces the active layout (for example after `WM_INPUTLANGCHANGE`) and
+    /// cancels any pending dead-key state from the old layout.
     pub fn set_layout(&mut self, layout: L) {
+        if self.state.layout_dead {
+            self.layout.clear_dead_key();
+        }
         self.layout = layout;
         self.state.pending_dead = None;
+        self.state.layout_dead = false;
     }
 
     pub fn state(&self) -> &InputState {
@@ -153,10 +158,16 @@ impl<L: KeyboardLayout> InputEngine<L> {
     }
 
     /// Resets terminal/error state for a fresh connection or window.
+    ///
+    /// Clears any layout-owned pending dead key and drops the installed
+    /// `PointerMapper` view; the caller installs the new frame/view with
+    /// `set_view` after reconnect.
     pub fn reset(&mut self) {
         let capacity = self.queue.capacity();
+        self.layout.clear_dead_key();
         self.queue = InputQueue::new(capacity);
         self.state = InputState::new();
+        self.pointer = None;
         self.last_client = None;
         self.last_mapped = None;
         self.wheel_y_accum = 0;
@@ -185,6 +196,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
         self.queue.clear_pending_motion();
         self.wheel_y_accum = 0;
         self.last_mapped = None;
+        self.cancel_pending_dead();
         let releases = self.state.release_events();
         for event in releases {
             self.queue.push_priority(event);
@@ -204,16 +216,30 @@ impl<L: KeyboardLayout> InputEngine<L> {
         }
     }
 
-    fn desired_shift(&self) -> bool {
-        let host = self.state.modifiers.shift;
+    /// Shift requirement of the latest held character key, otherwise the
+    /// host Shift state. This stack rule restores the right Shift state when a
+    /// rollover key is released after another key with a different requirement.
+    fn desired_shift_for(&self, host_shift: bool) -> bool {
         for key in self.state.held_keys.iter().rev() {
-            if let Some(required) = key.char_shift
-                && required != host
-            {
+            if let Some(required) = key.char_shift {
                 return required;
             }
         }
-        host
+        host_shift
+    }
+
+    fn desired_shift(&self) -> bool {
+        self.desired_shift_for(self.state.modifiers.shift)
+    }
+
+    /// Cancels both engine-owned fixture dead state and any layout-owned
+    /// pending dead key (Windows layout state).
+    fn cancel_pending_dead(&mut self) {
+        if self.state.layout_dead {
+            self.layout.clear_dead_key();
+            self.state.layout_dead = false;
+        }
+        self.state.pending_dead = None;
     }
 
     fn apply_guest_shift(&mut self, events: &mut Vec<Input>, target: bool) {
@@ -242,41 +268,54 @@ impl<L: KeyboardLayout> InputEngine<L> {
 
     /// Updates host modifier state and emits explicit guest modifier presses
     /// or releases. Duplicate states emit nothing.
+    ///
+    /// A modifier-state change cancels pending dead-key composition: pressing
+    /// a modifier key between a dead key and the next character is a
+    /// non-character transition and must not let the dead key leak into a later
+    /// unrelated key. State is committed only after the event batch is queued
+    /// so an overflow release batch reflects the previously held modifiers.
     pub fn set_modifiers(&mut self, modifiers: ModifierState) -> InputResult {
         self.ready()?;
-        if self.state.modifiers == modifiers {
-            let target = self.desired_shift();
-            if self.state.guest_modifiers.shift == target {
-                return Ok(());
-            }
+        if self.state.modifiers != modifiers {
+            self.cancel_pending_dead();
         }
-        self.state.modifiers = modifiers;
         let targets = modifiers.guest_targets();
+        let shift_target = self.desired_shift_for(modifiers.shift);
+        let previous = self.state.guest_modifiers;
         let mut events = Vec::new();
-        let shift_target = self.desired_shift();
-        self.apply_guest_shift(&mut events, shift_target);
-        if self.state.guest_modifiers.control != targets.control {
+        if previous.shift != shift_target {
+            events.push(Input::Key {
+                keysym: keysyms::SHIFT_L,
+                pressed: shift_target,
+            });
+        }
+        if previous.control != targets.control {
             events.push(Input::Key {
                 keysym: keysyms::CONTROL_L,
                 pressed: targets.control,
             });
-            self.state.guest_modifiers.control = targets.control;
         }
-        if self.state.guest_modifiers.alt != targets.alt {
+        if previous.alt != targets.alt {
             events.push(Input::Key {
                 keysym: keysyms::ALT_L,
                 pressed: targets.alt,
             });
-            self.state.guest_modifiers.alt = targets.alt;
         }
-        if self.state.guest_modifiers.meta != targets.meta {
+        if previous.meta != targets.meta {
             events.push(Input::Key {
                 keysym: keysyms::SUPER_L,
                 pressed: targets.meta,
             });
-            self.state.guest_modifiers.meta = targets.meta;
         }
-        self.commit_events(events)
+        self.commit_events(events)?;
+        self.state.modifiers = modifiers;
+        self.state.guest_modifiers = GuestModifiers {
+            shift: shift_target,
+            control: targets.control,
+            alt: targets.alt,
+            meta: targets.meta,
+        };
+        Ok(())
     }
 
     /// Handles a Windows key press (including host auto-repeat messages).
@@ -290,14 +329,18 @@ impl<L: KeyboardLayout> InputEngine<L> {
             return Ok(());
         }
         if is_modifier_vkey(event.vkey) || is_lock_vkey(event.vkey) {
+            self.cancel_pending_dead();
             return Ok(());
         }
         if let Some(keysym) = keysym_for_vkey(event.vkey, event.extended) {
-            self.state.pending_dead = None;
+            self.cancel_pending_dead();
             return self.press_named_key(event, keysym);
         }
         let modifiers = self.state.modifiers;
         let translation = if modifiers.is_shortcut() {
+            // A shortcut key is not a dead-key base character; cancel pending
+            // dead state so Ctrl+C still behaves as Ctrl+C after a dead key.
+            self.cancel_pending_dead();
             self.layout
                 .translate(event.scancode, event.vkey, modifiers.without_shortcuts())
         } else {
@@ -305,6 +348,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
         };
         match translation {
             RawTranslation::None => {
+                self.cancel_pending_dead();
                 self.state.held_keys.push(HeldKey::suppressed(event));
                 Err(UnsupportedInput::UnknownKey {
                     vkey: event.vkey,
@@ -313,15 +357,26 @@ impl<L: KeyboardLayout> InputEngine<L> {
             }
             RawTranslation::DeadLayout => {
                 self.state.pending_dead = None;
+                self.state.layout_dead = true;
                 self.state.held_keys.push(HeldKey::suppressed(event));
                 Ok(())
             }
             RawTranslation::Dead(dead) => {
+                if self.state.layout_dead {
+                    self.layout.clear_dead_key();
+                    self.state.layout_dead = false;
+                }
                 self.state.pending_dead = Some(normalize_dead(dead));
                 self.state.held_keys.push(HeldKey::suppressed(event));
                 Ok(())
             }
-            RawTranslation::Text(text) => self.press_text(event, &text),
+            RawTranslation::Text(text) => {
+                if self.state.layout_dead {
+                    self.layout.clear_dead_key();
+                    self.state.layout_dead = false;
+                }
+                self.press_text(event, &text)
+            }
         }
     }
 
@@ -330,6 +385,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
     pub fn key_up(&mut self, event: KeyEvent) -> InputResult {
         self.ready()?;
         if is_modifier_vkey(event.vkey) || is_lock_vkey(event.vkey) {
+            self.cancel_pending_dead();
             return Ok(());
         }
         let Some(index) = self
@@ -359,7 +415,9 @@ impl<L: KeyboardLayout> InputEngine<L> {
             return Ok(());
         }
         let mut events = Vec::new();
-        let target = self.desired_shift();
+        // Navigation/function keys use the host Shift modifier, not a
+        // synthetic Shift held for a Caps Lock character rollover.
+        let target = self.state.modifiers.shift;
         self.apply_guest_shift(&mut events, target);
         events.push(Input::Key {
             keysym,
@@ -425,12 +483,9 @@ impl<L: KeyboardLayout> InputEngine<L> {
             return Ok(());
         }
         let mut events = Vec::new();
-        let target = if stroke.shift != self.state.modifiers.shift {
-            stroke.shift
-        } else {
-            self.desired_shift()
-        };
-        self.apply_guest_shift(&mut events, target);
+        // The new stroke always wins over previously held rollover keys: emit
+        // the Shift state required by this character before its key press.
+        self.apply_guest_shift(&mut events, stroke.shift);
         events.push(Input::Key {
             keysym: stroke.keysym,
             pressed: true,
@@ -472,7 +527,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
         if self.state.ime_composing {
             return Err(UnsupportedInput::ImeComposition);
         }
-        self.state.pending_dead = None;
+        self.cancel_pending_dead();
         if text.is_empty() {
             return Ok(());
         }
@@ -505,7 +560,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
     pub fn set_ime_composing(&mut self, composing: bool) {
         self.state.ime_composing = composing;
         if composing {
-            self.state.pending_dead = None;
+            self.cancel_pending_dead();
         }
     }
 
@@ -714,6 +769,7 @@ impl<L: KeyboardLayout> InputEngine<L> {
         self.queue.clear_pending_motion();
         self.wheel_y_accum = 0;
         self.last_mapped = None;
+        self.cancel_pending_dead();
         let events = self.state.release_events();
         for event in events {
             self.queue.push_priority(event);

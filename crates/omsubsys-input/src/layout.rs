@@ -19,9 +19,14 @@ pub enum RawTranslation {
     /// Latin-1 compose table. The character is the spacing accent, for example
     /// `´` or `^`.
     Dead(char),
-    /// A dead key consumed by the layout itself (the Windows `ToUnicodeEx`
-    /// negative return). The engine emits nothing and clears any fixture dead
-    /// state; the layout composes the next key press.
+    /// A dead key whose pending composition state is owned by the layout.
+    ///
+    /// The engine emits nothing and marks layout-owned dead state pending.
+    /// The next character key translation returning `Text` yields the final
+    /// composed text. Non-character keys (navigation, function, modifier,
+    /// lock), unknown keys, IME/lifecycle cancellation and `reset` call
+    /// `KeyboardLayout::clear_dead_key` so pending dead state cannot leak into
+    /// a later unrelated character.
     DeadLayout,
 }
 
@@ -29,6 +34,13 @@ pub enum RawTranslation {
 pub trait KeyboardLayout {
     /// Translates a key press using host modifiers and lock state.
     fn translate(&self, scancode: u16, vkey: u16, modifiers: ModifierState) -> RawTranslation;
+
+    /// Cancels any layout-owned pending dead-key composition state.
+    ///
+    /// Engine-owned fixture dead state is cleared separately; stateful layouts
+    /// such as `Win32Layout` override this to clear their explicit pending dead
+    /// key deterministically. Stateless fixtures use the no-op default.
+    fn clear_dead_key(&self) {}
 }
 
 /// One key level in a fixture layout table.
@@ -263,6 +275,11 @@ impl LayoutFixture {
         let mut layout = Self::us();
         layout.name = "french";
         for key in [
+            FixtureKey::text(vk::A, 0x10, "a", "A"),
+            FixtureKey::text(vk::Z, 0x11, "z", "Z"),
+            FixtureKey::text(vk::Q, 0x1e, "q", "Q"),
+            FixtureKey::text(vk::M, 0x27, "m", "M"),
+            FixtureKey::text(vk::W, 0x2c, "w", "W"),
             FixtureKey::text(vk::KEY_1, 0x02, "&", "1"),
             FixtureKey::text(vk::KEY_2, 0x03, "é", "2"),
             FixtureKey::text(vk::KEY_3, 0x04, "\"", "3"),
@@ -289,8 +306,14 @@ impl LayoutFixture {
 }
 
 impl KeyboardLayout for LayoutFixture {
-    fn translate(&self, _scancode: u16, vkey: u16, modifiers: ModifierState) -> RawTranslation {
-        let Some(key) = self.keys.iter().find(|key| key.vkey == vkey) else {
+    fn translate(&self, scancode: u16, vkey: u16, modifiers: ModifierState) -> RawTranslation {
+        // Fixtures key on both virtual key and hardware scancode so callers
+        // cannot silently drop the scancode parameter.
+        let Some(key) = self
+            .keys
+            .iter()
+            .find(|key| key.vkey == vkey && key.scancode == scancode)
+        else {
             return RawTranslation::None;
         };
         let shift = modifiers.shift ^ (modifiers.caps_lock && key.caps_applies());
