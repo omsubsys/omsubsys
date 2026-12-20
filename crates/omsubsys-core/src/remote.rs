@@ -131,7 +131,7 @@ pub fn catalogue(platform: &dyn Platform, host: &Host) -> Result<Task<Vec<App>>,
         // Keep the local OpenSSH diagnostics used for retry detection consistent.
         command.env("LC_ALL", "C");
     }
-    Task::spawn(command, |stdout, _stdin| read_apps(stdout))
+    Task::spawn_on(platform, command, |stdout, _stdin| read_apps(stdout))
 }
 
 pub struct Catalogue {
@@ -217,7 +217,7 @@ pub fn install_linux_bundle(
     push_shell_arg(&mut script, server.unwrap_or_default());
     script.push_str(include_str!("remote/install-linux.sh"));
     command.arg(script);
-    Task::spawn(command, move |mut stdout, mut stdin| {
+    Task::spawn_on(platform, command, move |mut stdout, mut stdin| {
         let sent = io::copy(&mut archive, &mut stdin);
         drop(stdin);
         io::copy(&mut stdout, &mut io::sink())?;
@@ -239,7 +239,7 @@ pub fn icons(platform: &dyn Platform, host: &Host, apps: &[App]) -> Result<Task<
     command.arg(format!(
         "command -v python3 >/dev/null || exit 0; exec python3 -c '{script}'"
     ));
-    Task::spawn(command, move |stdout, mut stdin| {
+    Task::spawn_on(platform, command, move |stdout, mut stdin| {
         // The helper can exit without reading when Python is unavailable.
         if let Err(error) = stdin.write_all(ids.as_bytes())
             && error.kind() != io::ErrorKind::BrokenPipe
@@ -303,7 +303,7 @@ pub fn watch(
 ) -> Result<Watch, String> {
     let command = ssh_with_display(platform, p, &["open", token, &app.id], display);
     let (tx, windows) = mpsc::sync_channel(64);
-    let task = Task::spawn(command, move |stdout, _keep_stdin_open| {
+    let task = Task::spawn_on(platform, command, move |stdout, _keep_stdin_open| {
         let mut reader = BufReader::new(stdout);
         loop {
             let mut line = String::new();
@@ -329,11 +329,14 @@ pub fn stream(
     xid: u32,
     app: &App,
 ) -> Result<WindowStream, String> {
-    WindowStream::start(ssh(
+    WindowStream::start_on(
         platform,
-        p,
-        &["attach-app", token, &xid.to_string(), &app.id],
-    ))
+        ssh(
+            platform,
+            p,
+            &["attach-app", token, &xid.to_string(), &app.id],
+        ),
+    )
 }
 
 #[cfg(test)]

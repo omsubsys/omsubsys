@@ -2,9 +2,10 @@
 use crate::{host::Host, host_model::ResolvedEndpoint};
 use std::{
     fs::Metadata,
-    io,
+    io::{self, Read, Write},
     path::{Path, PathBuf},
-    process::Command,
+    process::{Child, Command, Stdio},
+    sync::{Arc, Mutex},
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,6 +13,92 @@ pub enum SshMode {
     Interactive,
     Probe,
     Tty,
+}
+
+/// A platform-owned transport child process handle.
+///
+/// The core transport polls [`try_wait`](Self::try_wait) and calls
+/// [`terminate`](Self::terminate) when a task is cancelled or dropped. Windows
+/// implementations own the child and its descendants in a kill-on-close Job
+/// Object.
+pub trait ProcessHandle: Send + Sync {
+    /// Non-blocking status check. `Ok(None)` means still running;
+    /// `Ok(Some(code))` means exited with `code` (`None` when no numeric exit
+    /// status is available, for example a process killed by a signal).
+    fn try_wait(&self) -> io::Result<Option<Option<i32>>>;
+    /// Terminate the child and any platform-owned descendants.
+    fn terminate(&self) -> io::Result<()>;
+    /// Operating-system process id when available.
+    fn id(&self) -> Option<u32> {
+        None
+    }
+}
+
+/// Piped stdio and lifecycle handle for a spawned transport child.
+pub struct ChildPipes {
+    pub stdin: Box<dyn Write + Send>,
+    pub stdout: Box<dyn Read + Send>,
+    pub stderr: Box<dyn Read + Send>,
+    pub process: Arc<dyn ProcessHandle>,
+}
+
+struct StdProcess(Mutex<Child>);
+
+impl ProcessHandle for StdProcess {
+    fn try_wait(&self) -> io::Result<Option<Option<i32>>> {
+        let mut child = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        child
+            .try_wait()
+            .map(|status| status.map(|status| status.code()))
+    }
+
+    fn terminate(&self) -> io::Result<()> {
+        let mut child = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        child.kill()
+    }
+
+    fn id(&self) -> Option<u32> {
+        Some(
+            self.0
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .id(),
+        )
+    }
+}
+
+/// Spawn `command` with piped stdio using the standard library.
+pub fn spawn_std(mut command: Command) -> io::Result<ChildPipes> {
+    let mut child = command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("child stdin pipe is missing"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("child stdout pipe is missing"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("child stderr pipe is missing"))?;
+    let process: Arc<dyn ProcessHandle> = Arc::new(StdProcess(Mutex::new(child)));
+    Ok(ChildPipes {
+        stdin: Box::new(stdin),
+        stdout: Box::new(stdout),
+        stderr: Box::new(stderr),
+        process,
+    })
 }
 
 /// Host services that differ between macOS and Windows clients.
@@ -41,4 +128,12 @@ pub trait Platform: Send + Sync {
     fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     fn create_private_dir(&self, path: &Path) -> io::Result<()>;
     fn private_file(&self, metadata: &Metadata) -> bool;
+    /// Spawn a transport command with piped stdio.
+    ///
+    /// The default uses the standard library's `Command::spawn` with piped
+    /// stdio. Platforms that own child processes (Windows Job Objects,
+    /// `CREATE_NO_WINDOW`) override this and wrap the returned pipes/process.
+    fn spawn(&self, command: Command) -> io::Result<ChildPipes> {
+        spawn_std(command)
+    }
 }

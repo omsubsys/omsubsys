@@ -1,4 +1,4 @@
-use crate::transport::Task;
+use crate::{platform::Platform, transport::Task};
 use std::{
     cell::{Cell, RefCell},
     io::{self, BufReader},
@@ -162,10 +162,21 @@ pub struct WindowStream {
 
 impl WindowStream {
     pub fn start(command: Command) -> Result<Self, String> {
+        Self::start_with(None, command)
+    }
+
+    /// Start a window stream through the platform process adapter so its child
+    /// lifecycle (for example a Windows Job Object) is owned by the platform.
+    pub fn start_on(platform: &dyn Platform, command: Command) -> Result<Self, String> {
+        Self::start_with(Some(platform), command)
+    }
+
+    fn start_with(platform: Option<&dyn Platform>, command: Command) -> Result<Self, String> {
         let updates = Arc::new(Mutex::new(Update::default()));
         let state = updates.clone();
         let (sender, controls) = mpsc::sync_channel::<Control>(64);
-        let task = Task::spawn(command, move |stdout, stdin| {
+        let work = move |stdout: Box<dyn std::io::Read + Send>,
+                         stdin: Box<dyn std::io::Write + Send>| {
             let (mut reader, mut writer) = client::connect_optional(
                 BufReader::new(stdout),
                 stdin,
@@ -204,7 +215,11 @@ impl WindowStream {
             Err(io::Error::other(
                 "Window connection closed. Check SSH access to the host.",
             ))
-        })?;
+        };
+        let task = match platform {
+            Some(platform) => Task::spawn_on(platform, command, work)?,
+            None => Task::spawn(command, work)?,
+        };
         Ok(Self {
             connection: RefCell::new(Some(Connection {
                 task,

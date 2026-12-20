@@ -1,10 +1,19 @@
-//! Isolated helper/viewer process launching.
+//! Isolated helper/viewer process launching and supervised command execution.
 //!
-//! Child processes get an explicit sanitized environment block (credential
-//! variables from the parent are never inherited), no inherited handles
-//! (`bInheritHandles = FALSE`), `CREATE_NO_WINDOW`, and membership in a
-//! kill-on-close Job Object. Secret values must never be placed in arguments;
-//! use `Debug` only for diagnostics, which redacts environment values.
+//! [`spawn`] starts a [`ProcessSpec`] with an explicit sanitized environment
+//! block (credential variables from the parent are never inherited), no
+//! inherited handles (`bInheritHandles = FALSE`), `CREATE_NO_WINDOW`, and
+//! membership in a kill-on-close Job Object.
+//!
+//! [`spawn_supervised_command`] is the piped-stdio equivalent for callers that
+//! already build a `std::process::Command` (notably the SSH transport adapter).
+//! It applies `CREATE_NO_WINDOW`, starts the child suspended, assigns it to an
+//! unnamed kill-on-close Job Object, resumes it, and returns the three pipe
+//! handles plus a thread-safe process handle. The command's environment is not
+//! modified; configure it with [`Environment::sanitized`] before spawning.
+//!
+//! Secret values must never be placed in arguments; use `Debug` only for
+//! diagnostics, which redacts environment values.
 
 use std::ffi::{OsStr, OsString};
 use std::io;
@@ -440,11 +449,7 @@ pub fn spawn(spec: &ProcessSpec) -> io::Result<ChildProcess> {
 fn spawn_windows(spec: &ProcessSpec) -> io::Result<ChildProcess> {
     use crate::sys::{OwnedHandle, last_error, wide_with_nul};
     use std::ptr;
-    use windows_sys::Win32::System::JobObjects::{
-        AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
-        SetInformationJobObject,
-    };
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
         PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
@@ -459,28 +464,7 @@ fn spawn_windows(spec: &ProcessSpec) -> io::Result<ChildProcess> {
         .map(|path| wide_with_nul(path.as_os_str()))
         .transpose()?;
 
-    // SAFETY: Unnamed job objects are private to this process. The handle is
-    // wrapped immediately and closed on every error path.
-    let job_handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
-    if job_handle.is_null() {
-        return Err(last_error());
-    }
-    let job = OwnedHandle::new(job_handle);
-    let mut job_limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    job_limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    // SAFETY: `job` is valid and `job_limits` is a valid struct of the
-    // requested information class.
-    let ok = unsafe {
-        SetInformationJobObject(
-            job.raw(),
-            JobObjectExtendedLimitInformation,
-            (&job_limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
-            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
-        )
-    };
-    if ok == 0 {
-        return Err(last_error());
-    }
+    let job = create_kill_on_close_job()?;
 
     let startup = STARTUPINFOW {
         cb: size_of::<STARTUPINFOW>() as u32,
@@ -541,6 +525,360 @@ fn spawn_windows(spec: &ProcessSpec) -> io::Result<ChildProcess> {
         process,
         job,
     })
+}
+
+/// A child process started by [`spawn_supervised_command`] with piped stdio.
+///
+/// Use [`into_parts`](Self::into_parts) to split the stdin/stdout/stderr pipes
+/// from the process handle. Dropping the process handle closes its Job Object,
+/// which terminates the child and every descendant.
+pub struct SupervisedChild {
+    #[cfg(windows)]
+    stdin: std::process::ChildStdin,
+    #[cfg(windows)]
+    stdout: std::process::ChildStdout,
+    #[cfg(windows)]
+    stderr: std::process::ChildStderr,
+    #[cfg(windows)]
+    process: SupervisedProcess,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+impl std::fmt::Debug for SupervisedChild {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("SupervisedChild(<piped>)")
+    }
+}
+
+impl SupervisedChild {
+    /// Process identifier assigned by Windows.
+    pub fn id(&self) -> u32 {
+        #[cfg(windows)]
+        {
+            self.process.id()
+        }
+        #[cfg(not(windows))]
+        {
+            0
+        }
+    }
+
+    /// Split the child into its stdio pipes and its supervised process handle.
+    pub fn into_parts(
+        self,
+    ) -> (
+        std::process::ChildStdin,
+        std::process::ChildStdout,
+        std::process::ChildStderr,
+        SupervisedProcess,
+    ) {
+        #[cfg(windows)]
+        {
+            (self.stdin, self.stdout, self.stderr, self.process)
+        }
+        #[cfg(not(windows))]
+        {
+            unreachable!("supervised children are only created on Windows")
+        }
+    }
+}
+
+/// Thread-safe handle to a child owned by a kill-on-close Job Object.
+pub struct SupervisedProcess {
+    pid: u32,
+    #[cfg(windows)]
+    child: std::sync::Mutex<std::process::Child>,
+    #[cfg(windows)]
+    job: crate::sys::OwnedHandle,
+    #[cfg(not(windows))]
+    _private: (),
+}
+
+// SAFETY: `child` is guarded by a Mutex, `job` is an owned kernel handle whose
+// operations are thread-safe, and the pid is immutable.
+unsafe impl Send for SupervisedProcess {}
+unsafe impl Sync for SupervisedProcess {}
+
+impl std::fmt::Debug for SupervisedProcess {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SupervisedProcess")
+            .field("pid", &self.pid)
+            .finish()
+    }
+}
+
+impl SupervisedProcess {
+    /// Process identifier assigned by Windows.
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    /// Non-blocking status check. Returns `Ok(None)` while running and
+    /// `Ok(Some(exit_code))` after exit.
+    pub fn try_wait(&self) -> io::Result<Option<i32>> {
+        #[cfg(windows)]
+        {
+            let mut child = self
+                .child
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let status = child.try_wait()?;
+            Ok(status.map(|status| status.code().unwrap_or(-1)))
+        }
+        #[cfg(not(windows))]
+        {
+            Err(crate::unsupported("supervised process launch"))
+        }
+    }
+
+    /// Terminate the child and every process in its Job Object.
+    pub fn terminate(&self) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::System::JobObjects::TerminateJobObject;
+            // SAFETY: `self.job` is a valid job handle owned by self.
+            let ok = unsafe { TerminateJobObject(self.job.raw(), 1) };
+            if ok == 0 {
+                let error = crate::sys::last_error();
+                let mut child = self
+                    .child
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
+                if matches!(child.try_wait(), Ok(Some(_))) {
+                    Ok(())
+                } else {
+                    Err(error)
+                }
+            } else {
+                Ok(())
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Err(crate::unsupported("job objects"))
+        }
+    }
+}
+
+impl Drop for SupervisedProcess {
+    fn drop(&mut self) {
+        #[cfg(windows)]
+        {
+            let _ = self.terminate();
+        }
+    }
+}
+
+/// Spawn `command` with piped stdio, `CREATE_NO_WINDOW`, and a kill-on-close
+/// Job Object.
+///
+/// The command's environment is left as configured by the caller: callers
+/// must build an explicit sanitized environment with [`Environment::sanitized`]
+/// rather than inheriting the parent environment. The child starts suspended,
+/// is assigned to the Job Object before executing, and is then resumed.
+pub fn spawn_supervised_command(
+    command: &mut std::process::Command,
+) -> io::Result<SupervisedChild> {
+    #[cfg(windows)]
+    {
+        spawn_supervised_windows(command)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = command;
+        Err(crate::unsupported("supervised process launch"))
+    }
+}
+
+#[cfg(windows)]
+fn create_kill_on_close_job() -> io::Result<crate::sys::OwnedHandle> {
+    use crate::sys::OwnedHandle;
+    use std::ptr;
+    use windows_sys::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JobObjectExtendedLimitInformation, SetInformationJobObject,
+    };
+
+    // SAFETY: Unnamed job objects are private to this process. The handle is
+    // wrapped immediately and closed on every error path.
+    let job_handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
+    if job_handle.is_null() {
+        return Err(crate::sys::last_error());
+    }
+    let job = OwnedHandle::new(job_handle);
+    let mut job_limits = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    job_limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    // SAFETY: `job` is valid and `job_limits` is a valid struct of the
+    // requested information class.
+    let ok = unsafe {
+        SetInformationJobObject(
+            job.raw(),
+            JobObjectExtendedLimitInformation,
+            (&job_limits as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(crate::sys::last_error());
+    }
+    Ok(job)
+}
+
+#[cfg(windows)]
+fn spawn_supervised_windows(command: &mut std::process::Command) -> io::Result<SupervisedChild> {
+    use std::os::windows::io::AsRawHandle;
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
+    use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
+
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
+    let mut child = command.spawn()?;
+    let pid = child.id();
+    let job = match create_kill_on_close_job() {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            return Err(error);
+        }
+    };
+    // SAFETY: The child is suspended and `child.as_raw_handle()` is its live
+    // process handle. The job handle is valid.
+    let ok = unsafe { AssignProcessToJobObject(job.raw(), child.as_raw_handle().cast()) };
+    if ok == 0 {
+        let error = crate::sys::last_error();
+        let _ = child.kill();
+        return Err(error);
+    }
+    if let Err(error) = resume_suspended_process(pid) {
+        // SAFETY: `job` owns the suspended child; terminating the job closes it.
+        unsafe {
+            windows_sys::Win32::System::JobObjects::TerminateJobObject(job.raw(), 1);
+        }
+        let _ = child.kill();
+        return Err(error);
+    }
+    let stdin = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("supervised child stdin pipe is missing"))?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("supervised child stdout pipe is missing"))?;
+    let stderr = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("supervised child stderr pipe is missing"))?;
+    Ok(SupervisedChild {
+        stdin,
+        stdout,
+        stderr,
+        process: SupervisedProcess {
+            pid,
+            child: std::sync::Mutex::new(child),
+            job,
+        },
+    })
+}
+
+/// Resume the primary thread of a child created with `CREATE_SUSPENDED`.
+///
+/// The standard library does not expose the primary thread handle returned by
+/// `CreateProcessW`, so the suspended process's thread is found by process id
+/// through a Toolhelp snapshot. The process cannot create more threads while
+/// suspended, making this lookup deterministic.
+#[cfg(windows)]
+fn resume_suspended_process(pid: u32) -> io::Result<()> {
+    use crate::sys::OwnedHandle;
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
+    };
+    use windows_sys::Win32::System::Threading::{OpenThread, ResumeThread, THREAD_SUSPEND_RESUME};
+
+    // SAFETY: A Toolhelp snapshot handle is returned by the API and checked
+    // before wrapping. No thread id filter is needed because we match pids.
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
+    if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
+        return Err(crate::sys::last_error());
+    }
+    let snapshot = OwnedHandle::new(snapshot);
+    let mut entry = THREADENTRY32 {
+        dwSize: size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `snapshot` is a valid snapshot handle and `entry` is a valid
+    // THREADENTRY32 with `dwSize` initialized.
+    if unsafe { Thread32First(snapshot.raw(), &mut entry) } == 0 {
+        return Err(crate::sys::last_error());
+    }
+    let mut resumed = 0usize;
+    loop {
+        if entry.th32OwnerProcessID == pid {
+            // SAFETY: `entry.th32ThreadID` came from the snapshot and we request
+            // only suspend/resume access.
+            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
+            if thread.is_null() {
+                return Err(crate::sys::last_error());
+            }
+            let mut previous = unsafe { ResumeThread(thread) };
+            if previous == u32::MAX {
+                let error = crate::sys::last_error();
+                // SAFETY: `thread` is a live handle from OpenThread.
+                unsafe {
+                    CloseHandle(thread);
+                }
+                return Err(error);
+            }
+            // A freshly created suspended process has a suspend count of 1.
+            // Drain unexpected extra suspend counts on the primary thread.
+            let mut guard = 0;
+            while previous > 1 && guard < 16 {
+                // SAFETY: `thread` is still valid.
+                previous = unsafe { ResumeThread(thread) };
+                guard += 1;
+                if previous == u32::MAX {
+                    let error = crate::sys::last_error();
+                    // SAFETY: `thread` is a live handle from OpenThread.
+                    unsafe {
+                        CloseHandle(thread);
+                    }
+                    return Err(error);
+                }
+            }
+            // SAFETY: `thread` is a live handle from OpenThread.
+            unsafe {
+                CloseHandle(thread);
+            }
+            resumed += 1;
+        }
+        // SAFETY: `snapshot` and `entry` remain valid.
+        let next = unsafe { Thread32Next(snapshot.raw(), &mut entry) };
+        if next == 0 {
+            // SAFETY: GetLastError has no preconditions.
+            let error = unsafe { GetLastError() };
+            if error != ERROR_NO_MORE_FILES {
+                return Err(io::Error::from_raw_os_error(error as i32));
+            }
+            break;
+        }
+    }
+    if resumed == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("suspended child process {pid} has no resumable thread"),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

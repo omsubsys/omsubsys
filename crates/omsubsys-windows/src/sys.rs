@@ -10,6 +10,12 @@ use windows_sys::Win32::Storage::FileSystem::WriteFile;
 /// Closes a Windows handle on drop.
 pub(crate) struct OwnedHandle(HANDLE);
 
+// SAFETY: Win32 handles are opaque kernel object references. Ownership is
+// unique to this wrapper, and CloseHandle plus handle operations (waiting,
+// termination, querying) are safe to call from any thread.
+unsafe impl Send for OwnedHandle {}
+unsafe impl Sync for OwnedHandle {}
+
 impl OwnedHandle {
     /// Take ownership of a non-null handle.
     pub(crate) fn new(handle: HANDLE) -> Self {

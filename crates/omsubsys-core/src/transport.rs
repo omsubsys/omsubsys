@@ -2,13 +2,13 @@
 use crate::{
     host::Host,
     host_model::HostModel,
-    platform::{Platform, SshMode},
+    platform::{ChildPipes, Platform, ProcessHandle, SshMode, spawn_std},
 };
 use std::{
-    io::{self, Read},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    io::{self, Read, Write},
+    process::Command,
     sync::{
-        Arc, Mutex,
+        Arc,
         mpsc::{self, Receiver},
     },
     thread,
@@ -16,7 +16,7 @@ use std::{
 };
 
 pub struct Task<T> {
-    child: Arc<Mutex<Child>>,
+    process: Arc<dyn ProcessHandle>,
     done: Receiver<Result<T, TaskFailure>>,
 }
 
@@ -44,58 +44,83 @@ impl TaskFailure {
 }
 
 impl<T: Send + 'static> Task<T> {
+    /// Spawn a command with piped stdio using the standard library.
     pub fn spawn(
-        mut cmd: Command,
-        work: impl FnOnce(ChildStdout, ChildStdin) -> io::Result<T> + Send + 'static,
+        command: Command,
+        work: impl FnOnce(Box<dyn Read + Send>, Box<dyn Write + Send>) -> io::Result<T> + Send + 'static,
     ) -> Result<Self, String> {
-        let mut child = cmd
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        let stdin = child.stdin.take().unwrap();
-        let stdout = child.stdout.take().unwrap();
-        let mut stderr = child.stderr.take().unwrap();
-        let child = Arc::new(Mutex::new(child));
-        let process = child.clone();
+        let pipes = spawn_std(command).map_err(|error| error.to_string())?;
+        Ok(Self::from_pipes(pipes, work))
+    }
+
+    /// Spawn a command through the platform adapter so its process lifecycle
+    /// (for example a Windows kill-on-close Job Object) is owned by the
+    /// platform.
+    pub fn spawn_on(
+        platform: &dyn Platform,
+        command: Command,
+        work: impl FnOnce(Box<dyn Read + Send>, Box<dyn Write + Send>) -> io::Result<T> + Send + 'static,
+    ) -> Result<Self, String> {
+        let pipes = platform.spawn(command).map_err(|error| error.to_string())?;
+        Ok(Self::from_pipes(pipes, work))
+    }
+
+    fn from_pipes(
+        pipes: ChildPipes,
+        work: impl FnOnce(Box<dyn Read + Send>, Box<dyn Write + Send>) -> io::Result<T> + Send + 'static,
+    ) -> Self {
+        let ChildPipes {
+            stdin,
+            stdout,
+            stderr,
+            process,
+        } = pipes;
+        let task_process = process.clone();
         let (tx, done) = mpsc::channel();
         thread::spawn(move || {
             let errors = thread::spawn(move || {
+                let mut stderr = stderr;
                 let mut tail = Vec::new();
                 let mut buf = [0; 1024];
-                while let Ok(n) = stderr.read(&mut buf) {
-                    if n == 0 {
-                        break;
-                    }
-                    let chunk = &buf[..n];
-                    eprint!("{}", String::from_utf8_lossy(chunk));
-                    tail.extend_from_slice(chunk);
-                    if tail.len() > 4096 {
-                        tail.drain(..tail.len() - 4096);
+                loop {
+                    match stderr.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let chunk = &buf[..n];
+                            eprint!("{}", String::from_utf8_lossy(chunk));
+                            tail.extend_from_slice(chunk);
+                            if tail.len() > 4096 {
+                                tail.drain(..tail.len() - 4096);
+                            }
+                        }
+                        Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+                        Err(_) => break,
                     }
                 }
                 String::from_utf8_lossy(&tail).trim().to_owned()
             });
             let result = work(stdout, stdin);
             if result.is_err() {
-                let _ = process.lock().unwrap().kill();
+                let _ = process.terminate();
             }
             let status = loop {
-                match process.lock().unwrap().try_wait() {
+                match process.try_wait() {
                     Ok(None) => (),
                     other => break other,
                 }
                 thread::sleep(Duration::from_millis(20));
             };
             let detail = errors.join().unwrap_or_default();
-            let exit_code = status.as_ref().ok().and_then(|status| (*status)?.code());
+            let exit_code = match &status {
+                Ok(Some(code)) => *code,
+                _ => None,
+            };
             let value = match (result, status) {
-                (Ok(value), Ok(Some(status))) if status.success() => Ok(value),
+                (Ok(value), Ok(Some(Some(0)))) => Ok(value),
                 (Err(e), _) => Err(format!("{e} {detail}").trim().to_owned()),
-                (_, status) => Err(if detail.is_empty() {
+                (_, _) => Err(if detail.is_empty() {
                     format!(
-                        "SSH transport ended ({status:?}). Check host access and agent installation."
+                        "SSH transport ended (exit code {exit_code:?}). Check host access and agent installation."
                     )
                 } else {
                     detail
@@ -103,12 +128,20 @@ impl<T: Send + 'static> Task<T> {
             };
             let _ = tx.send(value.map_err(|message| TaskFailure { message, exit_code }));
         });
-        Ok(Self { child, done })
+        Self {
+            process: task_process,
+            done,
+        }
     }
 
     pub fn poll(&self) -> Option<Result<T, String>> {
         self.poll_result()
             .map(|result| result.map_err(|error| error.message))
+    }
+
+    /// Operating-system process id of the owned child, when available.
+    pub fn process_id(&self) -> Option<u32> {
+        self.process.id()
     }
 
     pub(crate) fn poll_result(&self) -> Option<Result<T, TaskFailure>> {
@@ -125,7 +158,7 @@ impl<T: Send + 'static> Task<T> {
 
 impl<T> Drop for Task<T> {
     fn drop(&mut self) {
-        let _ = self.child.lock().unwrap().kill();
+        let _ = self.process.terminate();
     }
 }
 
@@ -187,7 +220,8 @@ impl Reachability {
         if self.probe.is_none() && now >= self.next_probe {
             self.next_probe = now + Self::INTERVAL;
             let endpoint = HostModel::new(platform).resolve_host(host);
-            match Task::spawn(
+            match Task::spawn_on(
+                platform,
                 platform.ssh_endpoint_command(&endpoint, SshMode::Probe),
                 |mut out, _in| {
                     io::copy(&mut out, &mut io::sink())?;

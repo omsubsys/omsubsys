@@ -57,6 +57,18 @@ one library so neither UI reimplements or weakens them.
   `Debug` is redacted. Use DPAPI-protected owner-only files for credentials and
   pass only non-secret parameters such as pipe names as arguments.
 
+  `spawn_supervised_command(&mut std::process::Command)` is the piped-stdio
+  counterpart used by the Windows SSH transport (`omsubsys-windows-ssh`):
+  callers configure their own explicit environment (for example from
+  `Environment::sanitized()`), and the function applies `CREATE_NO_WINDOW` and
+  `CREATE_SUSPENDED`, spawns with piped stdin/stdout/stderr, assigns the child
+  to a kill-on-close Job Object, resumes its primary thread (found by pid in a
+  Toolhelp snapshot because the standard library hides the thread handle), and
+  returns the pipe handles plus a thread-safe `SupervisedProcess` with
+  `try_wait`/`terminate`/`id` and explicit terminate-on-drop. Its environment
+  is never inherited implicitly; no extra handles are made inheritable beyond
+  the standard library's own child pipe ends.
+
 ## Security properties and threat boundaries
 
 - **Defends against:** other local users reading app data, SSH keys, DPAPI

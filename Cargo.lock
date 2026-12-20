@@ -605,6 +605,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "omsubsys-windows-ssh"
+version = "0.1.0"
+dependencies = [
+ "omsubsys-core",
+ "omsubsys-windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "once_cell"
 version = "1.21.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"

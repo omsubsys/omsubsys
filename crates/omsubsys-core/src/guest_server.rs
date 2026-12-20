@@ -12,7 +12,6 @@ use serde_json::{Value, json};
 use std::{
     collections::HashSet,
     io::{self, BufRead, BufReader, Read, Write},
-    process::{ChildStdin, ChildStdout},
     thread,
     time::Duration,
 };
@@ -69,8 +68,8 @@ enum Reply {
 }
 
 struct Control {
-    reader: BufReader<ChildStdout>,
-    writer: ChildStdin,
+    reader: BufReader<Box<dyn Read + Send>>,
+    writer: Box<dyn Write + Send>,
 }
 
 impl Control {
@@ -134,7 +133,7 @@ fi
 {desktop_check}exec "$server" connect"#,
         revision()
     ));
-    Task::spawn(command, move |stdout, stdin| {
+    Task::spawn_on(platform, command, move |stdout, stdin| {
         work(&mut Control {
             reader: BufReader::new(stdout),
             writer: stdin,
@@ -288,7 +287,7 @@ impl Attachment {
                 .command(&self.target.handle)
                 .map_err(|e| e.to_string())?,
         );
-        WindowStream::start(command)
+        WindowStream::start_on(platform, command)
     }
 }
 

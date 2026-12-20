@@ -1,0 +1,280 @@
+//! Poll-based SSH operations with non-blocking cancellation and timeouts.
+
+use crate::error::{SshError, classify_failure};
+use omsubsys_core::transport::Task;
+use std::time::{Duration, Instant};
+
+impl<T> std::fmt::Debug for SshOperation<T> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("SshOperation")
+            .field("host", &self.host)
+            .field("operation", &self.operation)
+            .field("timeout", &self.timeout)
+            .field("cancelled", &self.cancelled)
+            .field("finished", &self.finished)
+            .finish()
+    }
+}
+
+/// A spawned probe or catalogue operation polled from the UI thread.
+///
+/// Dropping or cancelling the operation drops the underlying platform task,
+/// which terminates the SSH child process tree immediately. [`poll`](Self::poll)
+/// never blocks: it only reads a channel and checks the monotonic clock.
+pub struct SshOperation<T> {
+    task: Option<Task<T>>,
+    started: Instant,
+    timeout: Duration,
+    connect_timeout: Duration,
+    host: String,
+    operation: &'static str,
+    cancelled: bool,
+    finished: bool,
+}
+
+impl<T: Send + 'static> SshOperation<T> {
+    pub(crate) fn new(
+        task: Task<T>,
+        host: String,
+        operation: &'static str,
+        timeout: Duration,
+        connect_timeout: Duration,
+    ) -> Self {
+        Self {
+            task: Some(task),
+            started: Instant::now(),
+            timeout,
+            connect_timeout,
+            host,
+            operation,
+            cancelled: false,
+            finished: false,
+        }
+    }
+
+    /// Check for completion, timeout or cancellation without blocking.
+    ///
+    /// Returns `None` while still running. Once a value is returned the
+    /// operation is finished and later calls return `None`.
+    pub fn poll(&mut self) -> Option<Result<T, SshError>> {
+        if self.finished {
+            return None;
+        }
+        if self.cancelled {
+            self.finished = true;
+            self.task = None;
+            return Some(Err(SshError::Cancelled {
+                host: self.host.clone(),
+            }));
+        }
+        if self.started.elapsed() >= self.timeout {
+            // Dropping the task terminates the child process tree.
+            self.task = None;
+            self.finished = true;
+            return Some(Err(SshError::Timeout {
+                host: self.host.clone(),
+                operation: self.operation,
+                timeout: self.timeout,
+                stderr_tail: String::new(),
+            }));
+        }
+        let Some(task) = self.task.as_ref() else {
+            self.finished = true;
+            return Some(Err(SshError::Cancelled {
+                host: self.host.clone(),
+            }));
+        };
+        match task.poll() {
+            Some(Ok(value)) => {
+                self.task = None;
+                self.finished = true;
+                Some(Ok(value))
+            }
+            Some(Err(message)) => {
+                self.task = None;
+                self.finished = true;
+                Some(Err(classify_failure(
+                    &self.host,
+                    &message,
+                    None,
+                    self.connect_timeout,
+                )))
+            }
+            None => None,
+        }
+    }
+
+    /// Cancel the operation now, terminating its SSH child process tree.
+    ///
+    /// The next [`poll`](Self::poll) returns `SshError::Cancelled`. Cancelling a
+    /// finished operation is a no-op.
+    pub fn cancel(&mut self) {
+        if !self.finished && !self.cancelled {
+            self.cancelled = true;
+            // Dropping the task terminates the child immediately.
+            self.task = None;
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled
+    }
+
+    pub fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    pub fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Operating-system process id of the child while the operation runs.
+    pub fn child_id(&self) -> Option<u32> {
+        self.task.as_ref().and_then(Task::process_id)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    #[cfg(unix)]
+    use std::{
+        io::{self, Write as _},
+        process::Command,
+        thread,
+    };
+
+    #[cfg(unix)]
+    fn shell(script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        command
+    }
+
+    #[cfg(unix)]
+    fn wait(operation: &mut SshOperation<()>, limit: Duration) -> Option<Result<(), SshError>> {
+        let deadline = Instant::now() + limit;
+        loop {
+            if let Some(result) = operation.poll() {
+                return Some(result);
+            }
+            assert!(Instant::now() < deadline, "operation did not finish");
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn success_failure_classification_timeout_and_cancellation_are_non_blocking() {
+        let mut ok = SshOperation::new(
+            Task::spawn(shell("cat"), |mut stdout, mut stdin| {
+                stdin.write_all(b"hello")?;
+                drop(stdin);
+                let mut reply = String::new();
+                use std::io::Read as _;
+                stdout.read_to_string(&mut reply)?;
+                assert_eq!(reply, "hello");
+                Ok(())
+            })
+            .unwrap(),
+            "fixture".into(),
+            "probe",
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        assert!(wait(&mut ok, Duration::from_secs(2)).unwrap().is_ok());
+        assert!(ok.is_finished());
+        assert!(ok.poll().is_none());
+
+        let mut failed = SshOperation::new(
+            Task::spawn(
+                shell("echo 'Permission denied (publickey).' >&2; exit 255"),
+                |mut stdout, _stdin| {
+                    use std::io::Read as _;
+                    let mut sink = Vec::new();
+                    stdout.read_to_end(&mut sink)?;
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            "fixture".into(),
+            "probe",
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        let error = wait(&mut failed, Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), crate::SshErrorKind::AuthenticationFailed);
+        assert!(error.stderr_tail().contains("Permission denied"));
+
+        let mut timed = SshOperation::new(
+            Task::spawn(shell("sleep 5"), |mut stdout, _stdin| {
+                use std::io::Read as _;
+                let mut sink = Vec::new();
+                stdout.read_to_end(&mut sink)?;
+                Ok(())
+            })
+            .unwrap(),
+            "fixture".into(),
+            "catalogue",
+            Duration::from_millis(80),
+            Duration::from_secs(1),
+        );
+        let started = Instant::now();
+        let error = wait(&mut timed, Duration::from_secs(1))
+            .unwrap()
+            .unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(matches!(
+            error,
+            SshError::Timeout {
+                operation: "catalogue",
+                ..
+            }
+        ));
+
+        let mut cancelled = SshOperation::new(
+            Task::spawn(shell("sleep 5"), |mut stdout, _stdin| {
+                use std::io::Read as _;
+                let mut sink = Vec::new();
+                stdout.read_to_end(&mut sink)?;
+                Ok(())
+            })
+            .unwrap(),
+            "fixture".into(),
+            "probe",
+            Duration::from_secs(30),
+            Duration::from_secs(1),
+        );
+        assert!(cancelled.poll().is_none());
+        cancelled.cancel();
+        let started = Instant::now();
+        let result = cancelled.poll().unwrap();
+        assert!(matches!(result, Err(SshError::Cancelled { .. })));
+        assert!(started.elapsed() < Duration::from_millis(100));
+        assert!(cancelled.is_cancelled());
+        assert!(cancelled.is_finished());
+        assert!(cancelled.poll().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn io_errors_from_worker_are_reported_without_panicking() {
+        let mut operation = SshOperation::new(
+            Task::spawn(shell("exit 0"), |_out, _in| {
+                Err(io::Error::other("worker failed"))
+            })
+            .unwrap(),
+            "fixture".into(),
+            "probe",
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        let error = wait(&mut operation, Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert!(error.to_string().contains("worker failed"));
+    }
+}
