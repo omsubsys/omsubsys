@@ -21,6 +21,10 @@ pub struct PipeServer {
     expected_sid: String,
 }
 
+// SAFETY: `PipeServer` owns a single named-pipe handle; moving it to another
+// thread transfers exclusive ownership and no thread shares access to it.
+unsafe impl Send for PipeServer {}
+
 impl PipeServer {
     /// Create a current-user-only pipe with a random name: `\\.\pipe\<prefix>-<token>`.
     pub fn new(prefix: &str) -> io::Result<Self> {
@@ -28,6 +32,48 @@ impl PipeServer {
         let token = crate::random_token()?;
         let name = format_pipe_name(prefix, token.expose_secret());
         Self::create(name)
+    }
+
+    /// Create a multi-client pipe server with a random name.
+    ///
+    /// The first instance keeps `FILE_FLAG_FIRST_PIPE_INSTANCE` to prevent
+    /// squatting. Call [`PipeServer::next_instance`] before accepting to keep
+    /// another listening instance available for concurrent clients while a
+    /// handler is busy. Every instance still enforces the current-user DACL
+    /// and the post-connect peer SID check.
+    pub fn new_shared(prefix: &str) -> io::Result<Self> {
+        validate_pipe_prefix(prefix)?;
+        let token = crate::random_token()?;
+        let name = format_pipe_name(prefix, token.expose_secret());
+        #[cfg(windows)]
+        {
+            create_pipe_config(name, None, PIPE_UNLIMITED_INSTANCES, true)
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = name;
+            Err(crate::unsupported("named pipes"))
+        }
+    }
+
+    /// Create another listening instance with the same name and peer check.
+    ///
+    /// Used with [`PipeServer::new_shared`] so an accept loop can spawn a
+    /// handler per client while staying responsive to new connections.
+    pub fn next_instance(&self) -> io::Result<Self> {
+        #[cfg(windows)]
+        {
+            create_pipe_config(
+                self.name.clone(),
+                Some(self.expected_sid.as_str()),
+                PIPE_UNLIMITED_INSTANCES,
+                false,
+            )
+        }
+        #[cfg(not(windows))]
+        {
+            Err(crate::unsupported("named pipes"))
+        }
     }
 
     /// The full pipe path clients pass to [`PipeClient::connect`].
@@ -56,7 +102,7 @@ impl PipeServer {
 
     #[cfg(windows)]
     fn create(name: String) -> io::Result<Self> {
-        create_pipe(name, None)
+        create_pipe_config(name, None, 1, true)
     }
 
     #[cfg(not(windows))]
@@ -64,12 +110,14 @@ impl PipeServer {
         Err(crate::unsupported("named pipes"))
     }
 
-    #[cfg(all(test, windows))]
-    fn new_with_expected_sid_for_test(prefix: &str, expected_sid: &str) -> io::Result<Self> {
+    /// Test-only constructor that expects a different peer SID while keeping
+    /// the current-user DACL, for exercising the post-connect rejection path.
+    #[cfg(all(windows, any(test, feature = "test-support")))]
+    pub fn new_with_expected_sid_for_test(prefix: &str, expected_sid: &str) -> io::Result<Self> {
         validate_pipe_prefix(prefix)?;
         let token = crate::random_token()?;
         let name = format_pipe_name(prefix, token.expose_secret());
-        create_pipe(name, Some(expected_sid))
+        create_pipe_config(name, Some(expected_sid), 1, true)
     }
 }
 
@@ -184,7 +232,15 @@ fn validate_pipe_name(name: &str) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn create_pipe(name: String, expected_override: Option<&str>) -> io::Result<PipeServer> {
+const PIPE_UNLIMITED_INSTANCES: u32 = 255;
+
+#[cfg(windows)]
+fn create_pipe_config(
+    name: String,
+    expected_override: Option<&str>,
+    max_instances: u32,
+    first_instance: bool,
+) -> io::Result<PipeServer> {
     use crate::acl::{SecurityDescriptor, current_user_sid, pipe_sddl};
     use crate::sys::{OwnedHandle, last_error, wide_with_nul};
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -204,12 +260,17 @@ fn create_pipe(name: String, expected_override: Option<&str>) -> io::Result<Pipe
     let wide = wide_with_nul(std::ffi::OsStr::new(&name))?;
     // SAFETY: `wide` is NUL-terminated and `attributes` holds a live security
     // descriptor for the call. FIRST_PIPE_INSTANCE prevents squatting a name.
+    let open_mode = if first_instance {
+        PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE
+    } else {
+        PIPE_ACCESS_DUPLEX
+    };
     let handle = unsafe {
         CreateNamedPipeW(
             wide.as_ptr(),
-            PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE,
+            open_mode,
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1,
+            max_instances,
             4096,
             4096,
             0,

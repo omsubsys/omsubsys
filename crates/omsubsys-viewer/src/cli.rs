@@ -1,6 +1,7 @@
 //! Command-line parsing for the console-free viewer executable.
 
 use crate::geometry::PixelSize;
+use crate::taskbar::ViewerIdentity;
 use std::time::Duration;
 
 pub const USAGE: &str = "\
@@ -18,6 +19,9 @@ OPTIONS:
     --frame-width <PIXELS> Synthetic frame width (1-8192, default 640)
     --frame-height <PIXELS> Synthetic frame height (1-8192, default 360)
     --hide-cycle           Hide synthetic windows briefly, then map them again
+    --machine-id <ID>      Machine identity for taskbar grouping and single instance
+    --app-id <ID>          Remote desktop app id (required for real apps)
+    --app-name <NAME>      Remote app display name for taskbar/Alt-Tab surfaces
     -h, --help             Print this help
     -V, --version          Print the version
 ";
@@ -29,6 +33,9 @@ pub struct RunOptions {
     pub synthetic_frames: u32,
     pub frame_size: PixelSize,
     pub hide_cycle: bool,
+    /// Per-app taskbar/control identity; configured for real apps and
+    /// defaulted for the synthetic demo so the control channel is exercised.
+    pub identity: Option<ViewerIdentity>,
 }
 
 impl Default for RunOptions {
@@ -39,6 +46,7 @@ impl Default for RunOptions {
             synthetic_frames: 90,
             frame_size: PixelSize::new(640, 360),
             hide_cycle: false,
+            identity: None,
         }
     }
 }
@@ -60,6 +68,9 @@ where
 {
     let mut options = RunOptions::default();
     let mut synthetic_flags_used = false;
+    let mut machine_id: Option<String> = None;
+    let mut app_id: Option<String> = None;
+    let mut app_name: Option<String> = None;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -90,11 +101,21 @@ where
                 options.frame_size.height = parse_u32(&value, "--frame-height", 1, 8192)?;
                 synthetic_flags_used = true;
             }
+            "--machine-id" => machine_id = Some(next_value(&mut iter, "--machine-id")?),
+            "--app-id" => app_id = Some(next_value(&mut iter, "--app-id")?),
+            "--app-name" => app_name = Some(next_value(&mut iter, "--app-name")?),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     if synthetic_flags_used && !options.synthetic {
         return Err("synthetic stream options require --synthetic".into());
+    }
+    if machine_id.is_some() || app_id.is_some() || app_name.is_some() {
+        let machine_id = machine_id.ok_or("--app-id requires --machine-id")?;
+        let app_id = app_id.ok_or("--machine-id requires --app-id")?;
+        let identity = ViewerIdentity::new(machine_id, app_id, app_name)
+            .map_err(|error| format!("invalid identity option: {error}"))?;
+        options.identity = Some(identity);
     }
     Ok(CliAction::Run(options))
 }
@@ -173,6 +194,7 @@ mod tests {
                 synthetic_frames: 12,
                 frame_size: PixelSize::new(320, 240),
                 hide_cycle: true,
+                identity: None,
             })
         );
     }
@@ -204,5 +226,39 @@ mod tests {
         assert!(parse(&["--synthetic", "--windows"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--frame-width=320"]).is_err());
+    }
+
+    #[test]
+    fn identity_flags_parse_and_validate_together() {
+        let action = parse(&[
+            "--machine-id",
+            "studio",
+            "--app-id",
+            "firefox.desktop",
+            "--app-name",
+            "Firefox",
+        ])
+        .expect("valid");
+        let CliAction::Run(options) = action else {
+            panic!("expected run");
+        };
+        assert_eq!(
+            options.identity,
+            Some(ViewerIdentity::new("studio", "firefox.desktop", Some("Firefox".into())).unwrap())
+        );
+        assert!(parse(&["--app-id", "firefox.desktop"]).is_err());
+        assert!(parse(&["--machine-id", "studio"]).is_err());
+        assert!(parse(&["--machine-id", "studio", "--app-id", "bad\napp"]).is_err());
+        assert!(
+            parse(&[
+                "--machine-id",
+                "studio",
+                "--app-id",
+                "app",
+                "--app-name",
+                ""
+            ])
+            .is_err()
+        );
     }
 }

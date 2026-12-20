@@ -6,23 +6,33 @@
 //! into: backends push `StreamEvent`s through an `EventSink` whose wake
 //! callback posts a private thread message to this UI thread.
 
+pub mod control;
 pub mod dpi;
+mod icon;
 pub mod job;
 pub mod renderer;
+pub mod taskbar;
 mod window;
 
 use crate::cli::RunOptions;
+use crate::control::{
+    ControlBackend, ControlError, ControlState, LifecycleEvent, Reply, Request, ViewerStatus,
+    select_reopen_target,
+};
 use crate::lifecycle::{StreamEvent, StreamId, ViewerAction, ViewerModel, WindowId};
 use crate::stream::{
     BackendContext, ChildProcessOwner, EventSink, StreamBackend, StreamCommand, SyntheticBackend,
     SyntheticOptions,
 };
+use crate::taskbar::ViewerIdentity;
+use control::{ControlNotifier, ControlServer};
 use job::JobGuard;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
+use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{
     COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
@@ -35,12 +45,42 @@ use windows::Win32::UI::WindowsAndMessaging::{
 
 const WAKE_MESSAGE: u32 = WM_APP + 1;
 
+/// One control request forwarded from the pipe server thread to the UI thread.
+struct HostControlEvent {
+    request: Request,
+    reply: Sender<Result<Reply, ControlError>>,
+}
+
+struct HostControlBackend {
+    events: Sender<HostControlEvent>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl ControlBackend for HostControlBackend {
+    fn handle_request(&self, request: Request) -> Result<Reply, ControlError> {
+        let (reply, response) = mpsc::channel();
+        self.events
+            .send(HostControlEvent { request, reply })
+            .map_err(|_| ControlError::Io("viewer UI is not available".into()))?;
+        (self.wake)();
+        response
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|_| ControlError::Timeout)?
+    }
+}
+
 /// Shared UI-thread state referenced by the message loop and each window.
 pub(crate) struct HostInner {
     pub(crate) model: ViewerModel,
     windows: HashMap<WindowId, HWND>,
     backends: HashMap<StreamId, Box<dyn StreamBackend>>,
     events: Receiver<StreamEvent>,
+    control_events: Receiver<HostControlEvent>,
+    control: Option<ControlServer>,
+    control_notifier: Option<ControlNotifier>,
+    control_state: ControlState,
+    identity: Option<ViewerIdentity>,
+    taskbar: Option<taskbar::TaskbarHost>,
     job: Option<JobGuard>,
     finished: bool,
 }
@@ -109,12 +149,14 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
     }
     let thread_id = unsafe { GetCurrentThreadId() };
-    let (sender, receiver) = mpsc::channel();
-    let sink = EventSink::new(sender, move || {
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
         // SAFETY: Posting to our own UI thread is safe from any thread; the
         // queue exists and the thread id stays valid while the loop runs.
         let _ = unsafe { PostThreadMessageW(thread_id, WAKE_MESSAGE, WPARAM(0), LPARAM(0)) };
     });
+    let sink_wake = Arc::clone(&wake);
+    let (sender, receiver) = mpsc::channel();
+    let sink = EventSink::new(sender, move || sink_wake());
 
     let job = JobGuard::create()?;
     let child_owner: Arc<dyn ChildProcessOwner> = Arc::new(job.handle());
@@ -142,14 +184,64 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         backends.insert(stream, Box::new(backend));
     }
 
+    let effective_identity = match &options.identity {
+        Some(identity) => Some(identity.clone()),
+        None if options.synthetic => Some(
+            ViewerIdentity::new("local", "synthetic", Some("Synthetic Viewer".into()))
+                .map_err(|error| format!("invalid synthetic identity: {error}"))?,
+        ),
+        None => None,
+    };
+    let taskbar = match &effective_identity {
+        Some(identity) => {
+            let executable = std::env::current_exe()
+                .map(|path| path.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| "omsubsys-viewer.exe".into());
+            Some(taskbar::TaskbarHost::prepare(identity, &executable)?)
+        }
+        None => None,
+    };
+    let (control_events_sender, control_events) = mpsc::channel();
+
     let host: HostRef = Rc::new(RefCell::new(HostInner {
         model,
         windows: HashMap::new(),
         backends,
         events: receiver,
+        control_events,
+        control: None,
+        control_notifier: None,
+        control_state: ControlState::new(),
+        identity: effective_identity.clone(),
+        taskbar,
         job: Some(job),
         finished: false,
     }));
+
+    if let Some(identity) = effective_identity {
+        let backend = Arc::new(HostControlBackend {
+            events: control_events_sender,
+            wake: Arc::clone(&wake),
+        });
+        match ControlServer::start(identity, backend) {
+            Ok(server) => {
+                let notifier = server.notifier();
+                let mut inner = host.borrow_mut();
+                inner.control_notifier = Some(notifier);
+                inner.control = Some(server);
+            }
+            Err(ControlError::AlreadyRunning { .. }) => {
+                // The existing owner received the reopen request; do not
+                // create a duplicate viewer process.
+                teardown(&host);
+                return Ok(());
+            }
+            Err(error) => {
+                teardown(&host);
+                return Err(format!("failed to start control channel: {error}"));
+            }
+        }
+    }
 
     // Settle start-up. With no streams or pending backends this emits Exit
     // and tears down immediately, exiting cleanly without opening a window.
@@ -167,6 +259,7 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
     let mut loop_error: Option<String> = None;
     loop {
         drain_events(&host);
+        drain_control_events(&host);
         if host.borrow().is_finished() {
             break;
         }
@@ -187,6 +280,7 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         if msg.hwnd.0.is_null() {
             if msg.message == WAKE_MESSAGE {
                 drain_events(&host);
+                drain_control_events(&host);
             }
             continue;
         }
@@ -231,6 +325,158 @@ fn drain_events(host: &HostRef) {
     }
 }
 
+fn drain_control_events(host: &HostRef) {
+    loop {
+        let event = {
+            let inner = host.borrow();
+            if inner.finished {
+                return;
+            }
+            match inner.control_events.try_recv() {
+                Ok(event) => event,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => return,
+            }
+        };
+        let response = handle_control_event(host, event.request);
+        let _ = event.reply.send(response);
+        if host.borrow().is_finished() {
+            return;
+        }
+    }
+}
+
+fn handle_control_event(host: &HostRef, request: Request) -> Result<Reply, ControlError> {
+    match request {
+        Request::Subscribe => Err(ControlError::Protocol(
+            "subscribe is handled by the control server".into(),
+        )),
+        Request::Ping => {
+            let inner = host.borrow();
+            let (machine_identity, app_id) = match &inner.identity {
+                Some(identity) => (identity.machine_identity.clone(), identity.app_id.clone()),
+                None => (String::new(), String::new()),
+            };
+            Ok(Reply::Status(ViewerStatus {
+                viewer_pid: std::process::id(),
+                machine_identity,
+                app_id,
+                windows: inner.model.window_count() as u32,
+                streams: inner.model.active_stream_count() as u32,
+                errors: inner.control_state.error_count(),
+                close_detaches: inner.control_state.close_detach_count(),
+            }))
+        }
+        Request::Launch {
+            machine_identity,
+            app_id,
+            app_name: _,
+        } => {
+            let mut inner = host.borrow_mut();
+            let matches = inner
+                .identity
+                .as_ref()
+                .is_some_and(|identity| identity.matches(&machine_identity, &app_id));
+            if !matches {
+                return Err(ControlError::ServerError {
+                    code: crate::control::ErrorCode::NotFound,
+                    message: "launch request is for a different application".into(),
+                });
+            }
+            let windows = inner.model.window_count() as u32;
+            let duplicate = windows > 0 || inner.model.active_stream_count() > 0;
+            if duplicate {
+                inner.control_state.apply(LifecycleEvent::LaunchRequested {
+                    viewer_pid: Some(std::process::id()),
+                });
+                inner.control_state.record_duplicate_launch();
+            } else {
+                inner
+                    .control_state
+                    .apply(LifecycleEvent::LaunchRequested { viewer_pid: None });
+            }
+            let target = inner
+                .model
+                .windows()
+                .next()
+                .and_then(|(id, _)| inner.windows.get(&id).copied());
+            drop(inner);
+            if duplicate && let Some(hwnd) = target {
+                taskbar::restore_window(hwnd);
+            }
+            Ok(Reply::LaunchAccepted {
+                viewer_pid: std::process::id(),
+                duplicate,
+                windows,
+            })
+        }
+        Request::Reopen { window } => {
+            let (target, count) = {
+                let inner = host.borrow();
+                let available: Vec<u64> = inner.model.windows().map(|(id, _)| id.0).collect();
+                let target_id = select_reopen_target(window, &available);
+                let hwnd = target_id.and_then(|id| inner.windows.get(&WindowId(id)).copied());
+                (hwnd, inner.model.window_count() as u32)
+            };
+            if window.is_some() && target.is_none() {
+                return Err(ControlError::ServerError {
+                    code: crate::control::ErrorCode::NotFound,
+                    message: "requested window is not open".into(),
+                });
+            }
+            let restored = target.is_some();
+            if let Some(hwnd) = target {
+                taskbar::restore_window(hwnd);
+            }
+            if restored {
+                let mut inner = host.borrow_mut();
+                inner.control_state.apply(LifecycleEvent::Reopened {
+                    windows: count,
+                    restored,
+                });
+            }
+            Ok(Reply::Reopened {
+                windows: count,
+                restored,
+            })
+        }
+        Request::CloseDetach { window } => {
+            let target = {
+                let inner = host.borrow();
+                let available: Vec<u64> = inner.model.windows().map(|(id, _)| id.0).collect();
+                select_reopen_target(window, &available)
+            };
+            let Some(target) = target else {
+                return Err(ControlError::ServerError {
+                    code: crate::control::ErrorCode::NotFound,
+                    message: "no matching window to close".into(),
+                });
+            };
+            let actions = {
+                let mut inner = host.borrow_mut();
+                if inner.finished {
+                    return Err(ControlError::ServerError {
+                        code: crate::control::ErrorCode::Internal,
+                        message: "viewer is shutting down".into(),
+                    });
+                }
+                inner.model.close_window(WindowId(target))
+            };
+            execute_actions(host, actions);
+            Ok(Reply::CloseDetached {
+                window: Some(target),
+            })
+        }
+        Request::ReportError(report) => {
+            report.validate().map_err(ControlError::Protocol)?;
+            let mut inner = host.borrow_mut();
+            inner
+                .control_state
+                .apply(LifecycleEvent::ErrorReported(report));
+            Ok(Reply::ErrorReported)
+        }
+    }
+}
+
 pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
     for action in actions {
         if host.borrow().is_finished() {
@@ -245,7 +491,18 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
                 if host.borrow().windows.contains_key(&id) {
                     continue;
                 }
-                match window::create_host_window(host.clone(), id, &title, mapped) {
+                let taskbar = {
+                    let inner = host.borrow();
+                    let taskbar = inner.taskbar.clone();
+                    let title = taskbar
+                        .as_ref()
+                        .map(|taskbar| taskbar.title_for(&title))
+                        .unwrap_or(title);
+                    (taskbar, title)
+                };
+                let (taskbar, title) = taskbar;
+                match window::create_host_window(host.clone(), id, &title, mapped, taskbar.as_ref())
+                {
                     Ok(hwnd) => {
                         host.borrow_mut().windows.insert(id, hwnd);
                     }
@@ -263,9 +520,15 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
                 }
             }
             ViewerAction::SetTitle { window: id, title } => {
+                let resolved = host
+                    .borrow()
+                    .taskbar
+                    .as_ref()
+                    .map(|taskbar| taskbar.title_for(&title))
+                    .unwrap_or(title);
                 let hwnd = host.borrow().windows.get(&id).copied();
                 if let Some(hwnd) = hwnd {
-                    window::set_title(hwnd, &title);
+                    window::set_title(hwnd, &resolved);
                 }
             }
             ViewerAction::PresentFrame { window: id } => {
@@ -323,6 +586,9 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
                 if let Some(backend_ref) = backend.as_mut() {
                     backend_ref.command(StreamCommand::DetachWindow { stream, window: id });
                 }
+                if let Some(notifier) = host.borrow().control_notifier.clone() {
+                    notifier.close_detached(Some(id.0));
+                }
                 let finished = {
                     let mut inner = host.borrow_mut();
                     if inner.finished {
@@ -355,14 +621,16 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
 
 /// Destroys all host windows, stops backends and closes the job. Idempotent.
 pub(crate) fn teardown(host: &HostRef) {
-    let (hwnds, mut backends, job) = {
+    let (hwnds, mut backends, job, control) = {
         let mut inner = host.borrow_mut();
         inner.finished = true;
         let hwnds: Vec<HWND> = inner.windows.drain().map(|(_, hwnd)| hwnd).collect();
         let backends: Vec<Box<dyn StreamBackend>> =
             inner.backends.drain().map(|(_, backend)| backend).collect();
         let job = inner.job.take();
-        (hwnds, backends, job)
+        let control = inner.control.take();
+        inner.control_notifier = None;
+        (hwnds, backends, job, control)
     };
 
     for hwnd in hwnds {
@@ -374,6 +642,9 @@ pub(crate) fn teardown(host: &HostRef) {
     }
     for backend in backends.iter_mut() {
         backend.shutdown();
+    }
+    if let Some(control) = control {
+        control.shutdown();
     }
     if let Some(mut job) = job {
         let _ = job.shutdown();

@@ -136,3 +136,37 @@ Another platform crate (for example `crates/omsubsys-windows`) should:
    asynchronously.
 3. Keep UI, terminal launch, installers/archives and platform paths outside core, then
    add the crate to the root workspace `members` list.
+
+## Windows client crates
+
+The workspace also contains the Windows-side crates; each stays platform-neutral
+where possible and gates Win32 code behind `cfg(windows)`:
+
+- `crates/omsubsys-windows`: shared security primitives — owner-only AppData and
+  atomic private writes, DPAPI secrets, `BCryptGenRandom` tokens, current-user
+  named pipes with peer-SID impersonation checks (single-instance and
+  multi-instance shared pipes), and sanitized isolated process creation with
+  kill-on-close Job Objects.
+- `crates/omsubsys-viewer`: native Windows viewer host for one opened remote
+  app. Platform-neutral modules own geometry/frames/rendering/lifecycle, taskbar
+  identity derivation (`taskbar.rs`), icon validation/cache/fallback
+  (`icon.rs`), and the control-channel protocol/handshake/state model
+  (`control.rs`). The Windows layer (`platform/windows/{mod,window,renderer,dpi,job,taskbar,icon,control}.rs`)
+  creates Win32/Direct2D windows, applies per-app AppUserModelIDs and window
+  icons, converts cached icons to HICON, runs the current-user control pipe
+  server, and handles launch/reopen/close-detach/error/exit control requests.
+- `crates/omsubsys-core`: shared catalogue, icon streaming (`remote::icons` /
+  `icons.py`), window stream and host model used by both clients; the viewer
+  reuses the existing guest-side icon fetch rather than defining a second guest
+  protocol.
+- `crates/omsubsys-vm-contract`: signed VM image manifest/disk/seed/signal
+  contracts shared with the guest.
+
+The viewer's control channel is a versioned, length-prefixed JSON protocol over
+a per-run unguessable current-user named pipe. The viewer publishes PID, pipe
+name and machine/app identity plus a DPAPI-protected token in owner-only AppData
+files, and requires a constant-time token handshake after the pipe layer has
+verified the client's user SID. Launcher single-instance launch/reopen probes
+the live endpoint, cleans stale metadata/tokens/PIDs that do not respond, and
+only spawns when no live owner exists. See `crates/omsubsys-viewer/README.md`
+for the message set and Windows hardware validation still required.

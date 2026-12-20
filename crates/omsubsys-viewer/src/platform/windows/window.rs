@@ -229,6 +229,7 @@ pub(crate) fn create_host_window(
     id: WindowId,
     title: &str,
     visible: bool,
+    taskbar: Option<&super::taskbar::TaskbarHost>,
 ) -> Result<HWND, String> {
     let freed = Rc::new(Cell::new(false));
     let state = Box::new(WindowState::new(id, host, Rc::clone(&freed)));
@@ -266,6 +267,9 @@ pub(crate) fn create_host_window(
 
     match result {
         Ok(hwnd) => {
+            if let Some(taskbar) = taskbar {
+                taskbar.apply_to_window(hwnd);
+            }
             if visible {
                 // SAFETY: `hwnd` was just created and is valid.
                 unsafe {

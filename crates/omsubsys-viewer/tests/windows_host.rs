@@ -241,6 +241,7 @@ fn synthetic_viewer_opens_multiple_windows_and_exits() {
         synthetic_frames: 20,
         frame_size: PixelSize::new(320, 180),
         hide_cycle: true,
+        identity: None,
     };
     run(&options).expect("synthetic viewer run");
 }

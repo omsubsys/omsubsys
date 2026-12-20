@@ -5,6 +5,9 @@ edition = "2024"
 description = "Windows-native app-data, credential, named-pipe and process-security primitives for omsubsys"
 license = "MIT"
 
+[features]
+test-support = []
+
 [dependencies]
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 

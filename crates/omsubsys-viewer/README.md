@@ -17,7 +17,10 @@ Platform-neutral modules (unit-tested on the macOS development host):
 | `src/lifecycle.rs` | `ViewerModel` state machine: streams, windows, titles, mapped/hidden state, latest frames, close-to-detach, exit-when-idle, `ViewerAction`s. |
 | `src/job_model.rs` | Pure child-process ownership policy and lifecycle (`JobPolicy::VIEWER`, `JobAction`, `JobModel`). |
 | `src/stream.rs` | Backend seam: `StreamEvent`, `StreamBackend`, `BackendContext`, `EventSink`, `ChildProcessOwner`, and the `SyntheticBackend` demo/test source. |
-| `src/cli.rs` | Argument parsing and `--help`/`--version` text. |
+| `src/cli.rs` | Argument parsing, `--machine-id`/`--app-id`/`--app-name` identity flags and `--help`/`--version` text. |
+| `src/taskbar.rs` | Per-app taskbar identity: deterministic AppUserModelID and storage key from machine + desktop app id, launcher AUMID distinctness, display-name/title sanitization, relaunch command quoting, `TaskbarApplication`. |
+| `src/icon.rs` | Desktop icon validation (PNG/ICO/BMP/XPM), owner-only AppData cache encoding, deterministic raster fallback, and `fetch_remote_icons` wrapper over the existing `omsubsys-core` guest-side icon streaming (`remote::icons` / `icons.py`). |
+| `src/control.rs` | Versioned length-prefixed JSON control protocol, token handshake, endpoint metadata record, single-instance attach decisions, reopen target selection and launcher lifecycle/error state model. |
 
 Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
 
@@ -28,6 +31,9 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
 | `src/platform/windows/renderer.rs` | `ID2D1Factory` + `ID2D1HwndRenderTarget` pinned to 96 DPI (1 DIP = 1 physical client pixel), premultiplied BGRA frame upload, letterboxed `DrawBitmap`, resize and device-loss recovery. |
 | `src/platform/windows/dpi.rs` | Per-monitor DPI awareness v2 via `SetProcessDpiAwarenessContext` (fallback `SetProcessDPIAware`) and `GetDpiForWindow` helpers. |
 | `src/platform/windows/job.rs` | `JobGuard` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `JobHandle` for backends to assign children, and graceful termination/close. |
+| `src/platform/windows/taskbar.rs` | Process `SetCurrentProcessExplicitAppUserModelID`, per-window `PKEY_AppUserModel_ID`/relaunch properties, `WM_SETICON` big/small icon application, and restore/foreground activation. |
+| `src/platform/windows/icon.rs` | PNG/BMP/ICO to `HICON` conversion through WIC or icon resources, GDI raster fallback `HICON`, and `OwnedIcon` cleanup. |
+| `src/platform/windows/control.rs` | Multi-instance current-user control pipe server/client, DPAPI-protected per-run token endpoint files under AppData, subscriber notifications, single-instance lookup/reopen/launch API and stale endpoint cleanup. |
 | `src/main.rs` | Console-free binary (`#![cfg_attr(windows, windows_subsystem = "windows")]`) with explicit `main() -> ExitCode`. |
 
 ## Runtime architecture
@@ -117,6 +123,72 @@ child process they spawn (SSH, bridge helpers) through
 The synthetic backend does not spawn child processes; OMS-11's real backend
 must use `BackendContext::children` for its SSH/bridge processes.
 
+### Taskbar identity, icons and the control channel (OMS-14)
+
+- **Identity:** every opened app gets a `ViewerIdentity` (machine identity +
+  desktop app id + optional display name). `derive_aumid` turns it into a
+  deterministic `Omsubsys.Viewer.<machine-hash>.<app-hash>` AppUserModelID
+  distinct from `LAUNCHER_AUMID` (`Omsubsys.Launcher`). The viewer sets the
+  process AUMID before creating windows and also writes `PKEY_AppUserModel_ID`
+  and relaunch metadata to each window's property store, so all windows of one
+  opened app group together and separate apps/launcher get separate taskbar and
+  Alt-Tab entries. Property-store failures are ignored gracefully. Window titles
+  use the remote window title and fall back to the app display name when empty.
+  The CLI accepts `--machine-id`, `--app-id` and `--app-name` (never secrets).
+  The synthetic demo uses the `local`/`synthetic` identity when none is given.
+- **Icons:** remote icons are still extracted by `omsubsys-core`'s guest helper
+  (`remote::icons` running `remote/icons.py`); `icon::fetch_remote_icons`
+  delegates to it and `IconCache::store_catalogue` writes valid payloads to
+  owner-only AppData (`icons/<machine-key>/<app-key>.bin`) atomically. The
+  cache records the validated format, supports invalidation and removes corrupt
+  entries on load. On Windows, `platform/windows/icon.rs` converts validated
+  PNG/BMP through WIC and ICO through `CreateIconFromResourceEx` (with WIC
+  fallback), and applies the resulting `HICON` via `WM_SETICON` for both
+  `ICON_BIG` and `ICON_SMALL`. When the cache is missing, the payload is
+  corrupt, or the format cannot be converted (for example XPM), a
+  deterministic rounded-tile raster placeholder is generated through GDI, so
+  icon creation never fails.
+- **Control channel:** the viewer publishes `control/<app-key>.json` (versioned
+  `EndpointRecord`: pipe name, PID, machine/app identity) and
+  `control/<app-key>.token` (DPAPI-protected 256-bit per-run token) under its
+  owner-only `%LOCALAPPDATA%\omsubsys` AppData directory. The pipe uses
+  `omsubsys-windows`' current-user DACL, `PIPE_REJECT_REMOTE_CLIENTS`, peer SID
+  validation via impersonation, and a multi-instance unguessable name so
+  request handlers and subscribers run concurrently. Every connection completes
+  a constant-time token `Hello`/`HelloAccepted` handshake; a wrong token or
+  wrong user SID is rejected and disconnected. Framing is a 4-byte big-endian
+  length + JSON `Envelope { version: 1, message }` capped at 64 KiB. Messages
+  cover launch requests, open/reopen (restore a specific or primary window),
+  close-detach, error reporting, ping/status, subscribe, close-detached and
+  viewer-exited notifications; tokens are redacted in `Debug`, zeroized on drop
+  and the serialized payload buffer is zeroized after use.
+- **Single instance and cleanup:** `reopen_existing` loads endpoint metadata,
+  checks the PID is alive (never kills processes), connects and handshakes,
+  then sends `Reopen`; stale/corrupt metadata, dead PIDs, missing pipes, orphan
+  tokens and handshake failures remove the metadata/token files so the launcher
+  can spawn. `launch_or_reopen` only runs its spawn closure when no live owner
+  responded; ambiguous existing-owner failures are reported instead of risking a
+  duplicate process. The viewer's `ControlServer::start` also probes an existing
+  live endpoint and returns `AlreadyRunning` after sending it a reopen request,
+  so directly launching a second viewer restores the existing one and exits.
+  Graceful viewer shutdown broadcasts `ViewerExited` to subscribers, wakes the
+  accept loop, joins it and removes only metadata owned by its own PID.
+- **Lifecycle integration:** viewer startup sets up the taskbar context and
+  control server; the UI loop drains control events on the same wake message
+  used by stream events. `Reopen` restores/activates the selected window with
+  `ShowWindow` + `SetForegroundWindow`, `CloseDetach` runs the existing
+  close-to-detach model path, and `DetachWindow` broadcasts close-detach
+  notifications. `ControlState` in `control.rs` models launcher lifecycle,
+  reopen counts, duplicate launches and reported errors for tests and future UI.
+
+Host tests cover framing, token handshake acceptance/rejection, identity
+derivation, reopen target selection, stale-endpoint decisions, state transitions,
+icon format validation/cache encoding and the fallback raster. Windows-only
+tests live in `tests/windows_control.rs` and cover pipe wrong-token and
+wrong-SID rejection, single-instance dedup, reopen requests and subscription
+notifications, stale metadata/orphan token cleanup, taskbar AUMID distinctness,
+plus an ignored interactive synthetic-viewer end-to-end test.
+
 ## Running on Windows
 
 The binary is a Windows GUI-subsystem executable, so it does not allocate a
@@ -187,7 +259,8 @@ cargo check -p omsubsys-viewer --target aarch64-pc-windows-msvc --tests
 cargo clippy -p omsubsys-viewer --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```
 
-Windows integration tests live in `tests/windows_host.rs`:
+Windows integration tests live in `tests/windows_host.rs` (host/job/DPI) and
+`tests/windows_control.rs` (taskbar identity + control channel):
 
 - `viewer_without_streams_exits_cleanly` runs the host without a UI.
 - `per_monitor_dpi_awareness_is_enabled` calls `enable_per_monitor_v2()` and
@@ -223,7 +296,17 @@ validation still required:
    and confirm `job_handle_assigns_child_and_shutdown_terminates_it`,
    `job_kill_on_close_cleans_up_child_after_parent_termination` and
    `per_monitor_dpi_awareness_is_enabled` pass.
-5. Once OMS-11 plugs in the real backend: run
+5. OMS-14 taskbar/control validation on Windows hardware: launch two synthetic
+   or real viewers with different `--machine-id`/`--app-id` values plus the
+   launcher and confirm distinct taskbar groups/Alt-Tab labels, grouped windows
+   per app, the app icon (including an uncached/XPM fallback) and that reopening
+   from the launcher restores the right window without a duplicate process.
+   Run the non-ignored tests in `tests/windows_control.rs` on hosted Windows and
+   the `#[ignore]` `synthetic_viewer_reopen_and_dedup_end_to_end` test on
+   interactive hardware; verify wrong-token/wrong-SID rejection, stale
+   metadata cleanup after killing a viewer and exit notifications to a
+   subscriber.
+6. Once OMS-11 plugs in the real backend: run
    `omsubsys-viewer.exe --synthetic` (or a real remote app), note the viewer
    PID and the `ssh`/bridge child PIDs in Task Manager or `wmic process get
    ParentProcessId,ProcessId,Name`, then run `taskkill /F /PID <viewer-pid>`
@@ -238,9 +321,20 @@ validation still required:
   events onto `StreamEvent`, assign child processes through
   `BackendContext::children`, and handle `DetachWindow`/`DetachStream` by
   closing the local connection while leaving the remote app running. The
-  current host uses the synthetic backend only.
-- **OMS-12 / OMS-13**: input/pointer/keyboard forwarding, clipboard, resize
-  negotiation and reconnect UX (using `ViewMetrics::pointer_to_frame` and the
-  backend seam), plus Windows packaging (application manifest embedding if a
-  manifest-based DPI declaration is preferred over the runtime API, icon,
-  signing). None of those are implemented here.
+  current host uses the synthetic backend only. A `Launch` control request that
+  arrives before streams exist is acknowledged as non-duplicate; OMS-11 should
+  start the requested stream backend there (and report spawn failures through
+  the existing `Error` reply / close-detach notifications).
+- **OMS-16 / launcher integration**: call `taskbar::ViewerIdentity` and
+  `platform::windows::control::launch_or_reopen` from the launcher, pass
+  `--machine-id`/`--app-id`/`--app-name` when spawning a viewer, fetch icons with
+  `icon::fetch_remote_icons` and cache them via `IconCache::store_catalogue`,
+  and consume `ControlSubscription` notifications / `ControlState` in the
+  launcher UI.
+- **OMS-12 / OMS-13 / OMS-25**: input/pointer/keyboard forwarding, clipboard,
+  resize negotiation and reconnect UX (using `ViewMetrics::pointer_to_frame` and
+  the backend seam), plus Windows packaging (application manifest embedding if
+  a manifest-based DPI declaration is preferred over the runtime API, icon,
+  signing). Real taskbar grouping/Alt-Tab/icon rendering, WIC/GDI icon
+  conversion and the interactive end-to-end control test still require Windows
+  hardware validation.

@@ -569,7 +569,12 @@ dependencies = [
 name = "omsubsys-viewer"
 version = "0.1.0"
 dependencies = [
+ "omsubsys-core",
+ "omsubsys-windows",
+ "serde",
+ "serde_json",
  "windows",
+ "zeroize",
 ]
 
 [[package]]

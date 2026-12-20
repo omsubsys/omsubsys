@@ -8,13 +8,16 @@
 //! `aarch64-pc-windows-msvc` and must be validated on Windows hardware.
 
 pub mod cli;
+pub mod control;
 pub mod frame;
 pub mod geometry;
+pub mod icon;
 pub mod job_model;
 pub mod lifecycle;
 pub mod platform;
 pub mod render;
 pub mod stream;
+pub mod taskbar;
 
 pub use cli::{CliAction, RunOptions, USAGE, parse_args};
 
