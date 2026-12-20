@@ -1,10 +1,4 @@
-//! Current-user named mutexes for serializing cross-process operations.
-//!
-//! Used by the viewer control channel to make single-instance probe, publish
-//! and cleanup atomic across concurrent launcher/viewer processes. The mutex
-//! is created with an owner-only protected DACL, and the kernel releases it
-//! automatically if the owning process exits, so there is no stale lock file
-//! to clean up.
+//! Current-user named mutexes. Windows releases ownership when the owning thread exits.
 
 use std::io;
 use std::time::Duration;

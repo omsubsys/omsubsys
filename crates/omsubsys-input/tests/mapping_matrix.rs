@@ -1,9 +1,4 @@
-//! Host mapping matrix: US, UK, German and French layout fixtures.
-//!
-//! The matrix covers shifted characters, Caps Lock, AltGr, dead keys,
-//! layouts whose characters differ from US scancodes, multiple layouts,
-//! navigation/function/keypad keys, explicit modifiers, IME suppression,
-//! pointer geometry, wheel input, queue overflow and release-on-lifecycle.
+//! Input engine tests with US, UK, German and French keyboard fixtures.
 
 use omsubsys_input::keys::dead_spacing;
 use omsubsys_input::{
@@ -88,7 +83,6 @@ fn us_shifted_characters_and_explicit_shift_state() {
     engine.set_modifiers(ModifierState::default()).unwrap();
     engine.drain();
 
-    // Duplicate modifier snapshots emit nothing.
     engine
         .set_modifiers(modifiers_only(true, false, false, false))
         .unwrap();
@@ -342,7 +336,6 @@ fn german_qwertz_altgr_and_dead_keys() {
     assert_eq!(engine.key_down(e), Err(UnsupportedInput::Character('é')));
     assert!(engine.drain().is_empty());
     assert_eq!(engine.key_up(e), Ok(()));
-    // The next key is independent and types normally.
     tap(&mut engine, vk::A, 0x1e, false);
     assert_eq!(
         engine.drain(),
@@ -545,7 +538,6 @@ fn duplicate_key_down_up_and_auto_repeat_are_ignored() {
     assert!(engine.drain().is_empty());
     engine.key_up(a).unwrap();
     assert_eq!(engine.drain(), vec![key(u32::from('a'), false)]);
-    // Duplicate up is ignored.
     engine.key_up(a).unwrap();
     assert!(engine.drain().is_empty());
 
@@ -647,7 +639,6 @@ fn pointer_motion_letterbox_click_drag_and_wheel() {
         .pointer_button(0, 75, PointerButton::Left, true)
         .unwrap();
     assert_eq!(engine.drain(), vec![motion(0, 0), button(1, true),]);
-    // Duplicate press is ignored.
     engine
         .pointer_button(0, 75, PointerButton::Left, true)
         .unwrap();
@@ -809,7 +800,6 @@ fn queue_overflow_is_bounded_and_queues_releases_in_order() {
         ]
     );
     assert_eq!(events.len(), 8);
-    // After drain, input resumes.
     engine.key_down(b).unwrap();
     engine.key_up(b).unwrap();
     assert_eq!(
@@ -1664,7 +1654,6 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     engine.key_up(unknown).unwrap();
     check_e(&mut engine);
 
-    // Focus loss clears layout dead state.
     let mut engine = fresh();
     press_dead(&mut engine);
     engine.focus_lost().unwrap();
@@ -1684,7 +1673,6 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     engine.window_shown();
     check_e(&mut engine);
 
-    // Detach clears layout dead state.
     let mut engine = fresh();
     press_dead(&mut engine);
     engine.detach().unwrap();
@@ -1695,7 +1683,6 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     engine.focus_gained();
     check_e(&mut engine);
 
-    // Protocol error clears layout dead state.
     let mut engine = fresh();
     press_dead(&mut engine);
     engine.protocol_error().unwrap();
@@ -1706,7 +1693,6 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     engine.focus_gained();
     check_e(&mut engine);
 
-    // Reset clears layout dead state.
     let mut engine = fresh();
     press_dead(&mut engine);
     engine.reset();
@@ -1715,7 +1701,6 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     engine.focus_gained();
     check_e(&mut engine);
 
-    // IME composition activation clears layout dead state.
     let mut engine = fresh();
     press_dead(&mut engine);
     engine.set_ime_composing(true);
@@ -1724,7 +1709,6 @@ fn raw_dead_layout_clears_pending_on_non_character_keys_and_space() {
     engine.set_ime_composing(false);
     check_e(&mut engine);
 
-    // Committed text input clears layout dead state before typing.
     let mut engine = fresh();
     press_dead(&mut engine);
     engine.text_input("e").unwrap();

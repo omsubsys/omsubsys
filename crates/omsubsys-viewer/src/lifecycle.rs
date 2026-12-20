@@ -1,9 +1,4 @@
-//! Platform-neutral viewer lifecycle state machine.
-//!
-//! `ViewerModel` consumes stream events from the backend seam and produces
-//! window actions for the host to execute. It owns title, mapped/hidden and
-//! latest-frame state for every remote window, implements close-to-detach and
-//! decides when a viewer with nothing left to show exits cleanly.
+//! [`ViewerModel`] turns stream events into host window actions.
 
 use crate::frame::{Frame, FrameSlot};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,7 +32,7 @@ impl WindowId {
     }
 }
 
-/// Events the backend seam feeds into the viewer model.
+/// Events from a stream backend.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamEvent {
     /// The remote connection is ready and producing windows.
@@ -410,7 +405,6 @@ mod tests {
         assert!(model.is_idle());
         assert_eq!(model.settle(), vec![ViewerAction::Exit]);
         assert!(model.is_finished());
-        // Once finished, settle and events do nothing.
         assert_eq!(model.settle(), Vec::new());
         assert_eq!(
             model.handle(StreamEvent::StreamAttached {
@@ -495,7 +489,6 @@ mod tests {
             model.window(WindowId::new(1)).map(|w| w.title()),
             Some("Renamed")
         );
-        // Unknown window titles are ignored.
         assert_eq!(
             model.handle(StreamEvent::TitleChanged {
                 window: WindowId::new(99),
@@ -521,7 +514,6 @@ mod tests {
             Some(false)
         );
 
-        // Repeated unmap is a no-op; destroy never happens.
         assert_eq!(
             model.handle(StreamEvent::Mapped {
                 window: WindowId::new(1),
@@ -637,7 +629,6 @@ mod tests {
                 .iter()
                 .any(|a| matches!(a, ViewerAction::ReleaseStream { .. }))
         );
-        // Second close is a no-op.
         assert_eq!(model.close_window(WindowId::new(1)), Vec::new());
     }
 
@@ -836,7 +827,6 @@ mod tests {
         assert_eq!(model.active_stream_count(), 1);
         assert!(!model.is_finished());
 
-        // Duplicate destroy is ignored.
         assert_eq!(
             model.handle(StreamEvent::WindowDestroyed {
                 window: WindowId::new(1)
@@ -946,7 +936,6 @@ mod tests {
         assert_eq!(model.window_count(), 0);
         assert_eq!(model.active_stream_count(), 0);
 
-        // A second close of the same stream is a no-op.
         assert_eq!(
             model.handle(StreamEvent::StreamClosed {
                 stream: StreamId::new(1)
@@ -954,7 +943,6 @@ mod tests {
             Vec::new()
         );
 
-        // The unrelated pending stream still works normally.
         assert_eq!(model.handle(window_created(2, 20, true)).len(), 1);
         assert!(model.window(WindowId::new(20)).is_some());
         assert!(!model.is_finished());

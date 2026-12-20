@@ -1,11 +1,6 @@
-//! Backend seam between remote connections and the viewer host.
+//! Commands and events exchanged between the viewer and stream backends.
 //!
-//! A backend produces `StreamEvent`s through an `EventSink` and accepts
-//! detach commands. `backend::DirectBackend` implements the direct
-//! SSH/x11-bridge window stream; this module also ships a deterministic
-//! synthetic backend for demos and host tests. The Windows host wakes its UI
-//! loop from the sink's wake callback (`PostThreadMessageW`) so backends never
-//! touch window code.
+//! On Windows, [`EventSink`] wakes the UI thread with `PostThreadMessageW`.
 
 use crate::frame::synthetic_frame;
 use crate::geometry::PixelSize;
@@ -71,9 +66,7 @@ impl EventSink {
 
 /// Assigns backend-spawned child processes to the viewer's Job Object.
 ///
-/// On Windows the host passes a `JobHandle`; OMS-11 backends call
-/// `assign_child` for every SSH/bridge process they spawn so closing or
-/// crashing the viewer terminates them.
+/// On Windows, assign every SSH or bridge child so it exits with the viewer.
 pub trait ChildProcessOwner: Send + Sync {
     fn assign_child(&self, child: &Child, kind: ChildKind) -> Result<(), String>;
 }

@@ -1,11 +1,4 @@
-//! Native Windows viewer host for omsubsys remote application windows.
-//!
-//! The crate is split into platform-neutral modules (geometry, frame storage,
-//! software reference renderer, lifecycle state machine, job ownership model,
-//! backend seam and CLI parsing) and a Windows-only Win32/Direct2D host. The
-//! neutral modules are unit-tested on the macOS development host; the Windows
-//! host is compile-checked for `x86_64-pc-windows-msvc` and
-//! `aarch64-pc-windows-msvc` and must be validated on Windows hardware.
+//! Native Windows viewer for remote x11-bridge application windows.
 
 pub mod backend;
 pub mod cli;

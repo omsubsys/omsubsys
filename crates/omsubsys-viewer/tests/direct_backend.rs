@@ -1,7 +1,5 @@
-//! Non-interactive, in-process protocol tests for the direct x11-bridge
-//! backend. They exercise the real core catalogue/open/watch/WindowStream code
-//! against an in-process fake `Platform` and a synthetic x11-bridge agent, so
-//! they run identically on macOS and Windows without network or a desktop.
+//! Exercises the real x11-bridge catalogue, watch and window streams with an
+//! in-process SSH transport and fake agent.
 
 use omsubsys_core::{
     Host, Platform, ResolvedEndpoint, SshMode,
@@ -32,9 +30,7 @@ use std::time::{Duration, Instant};
 use x11_bridge_protocol::messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, Message};
 use x11_bridge_protocol::protocol::Packet;
 
-// ---------------------------------------------------------------------------
 // In-process pipes and process handles
-// ---------------------------------------------------------------------------
 
 #[derive(Default)]
 struct ChannelState {
@@ -197,9 +193,7 @@ impl ProcessHandle for FakeProcess {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Synthetic x11-bridge agent
-// ---------------------------------------------------------------------------
 
 #[derive(Clone, Debug)]
 struct WindowScript {
@@ -769,9 +763,7 @@ impl Platform for FakePlatform {
     }
 }
 
-// ---------------------------------------------------------------------------
 // Test harness
-// ---------------------------------------------------------------------------
 
 fn new_platform() -> (Arc<FakePlatform>, Arc<FakeRemote>) {
     let remote = FakeRemote::new();
@@ -901,10 +893,6 @@ fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> bool {
         thread::sleep(Duration::from_millis(5));
     }
 }
-
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
 
 #[test]
 fn launch_resolves_saved_machine_catalogues_opens_and_captures_all_windows() {

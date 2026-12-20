@@ -1,12 +1,7 @@
-//! Windows named-pipe control channel server/client, single-instance endpoint
-//! metadata and stale-endpoint cleanup.
+//! Current-user named-pipe server and client.
 //!
-//! The viewer publishes a per-app endpoint record and a DPAPI-protected
-//! per-run token in owner-only AppData files. Clients connect to the
-//! multi-instance current-user named pipe, complete the token handshake and
-//! send typed requests. `PipeServer` enforces the current-user DACL and peer
-//! SID on every accepted connection; a wrong token is rejected by the
-//! handshake and the connection is dropped.
+//! The viewer stores endpoint metadata and the DPAPI-protected per-run token in
+//! owner-only AppData. The server checks the peer SID before the token handshake.
 
 use crate::control::{
     AttachAttempt, ControlBackend, ControlError, EndpointRecord, ErrorCode, ExistingDecision,
@@ -785,10 +780,7 @@ impl ControlServer {
         self.shared.stop.store(true, Ordering::SeqCst);
         self.shared
             .broadcast(Notification::ViewerExited { exit_code: None });
-        // Wake the single pending ConnectNamedPipe with a same-user dummy
-        // client; the accept loop sees `stop` and exits without spawning a
-        // handler. The join is bounded and falls back to detaching the thread
-        // (which observes `stop` on its next retry) rather than hanging.
+        // Wake ConnectNamedPipe so the accept loop sees `stop`.
         let deadline = Instant::now() + Duration::from_secs(2);
         while !handle.is_finished() && Instant::now() < deadline {
             let _ = PipeClient::connect(self.endpoint.name());

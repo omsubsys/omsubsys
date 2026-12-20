@@ -1,12 +1,7 @@
-//! Windows Job Object wrapper owning viewer child processes.
+//! Owns viewer child processes through a kill-on-close Windows Job Object.
 //!
-//! `JobGuard::create` builds a job with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`
-//! and no breakaway. The viewer itself is not assigned to the job; backends
-//! receive a cloneable `JobHandle` through `BackendContext::children` and
-//! assign every spawned child process (SSH, bridge). A crash closes the last
-//! job handle in the kernel and terminates those children; a clean exit calls
-//! `shutdown`, which first asks backends to stop their threads and then
-//! terminates anything still assigned before closing the handle.
+//! The viewer stays outside the job. On clean exit it stops the backends before
+//! terminating any remaining children.
 
 use crate::job_model::{ChildKind, JobAction, JobModel};
 use crate::stream::ChildProcessOwner;
@@ -69,11 +64,8 @@ impl JobHandle {
 
     /// Assigns a spawned `std::process::Child` to the job.
     ///
-    /// Windows 8+ supports nested jobs, so assignment also works when the
-    /// viewer itself was launched inside another job. Spawn children
-    /// immediately before calling this to keep the pre-assignment window
-    /// short; OMS-11 backends may also spawn suspended and resume after
-    /// assignment for a race-free start.
+    /// Assign the child immediately after spawning it. If it starts suspended,
+    /// resume it after assignment.
     pub fn assign_child_process(&self, child: &Child, kind: ChildKind) -> Result<(), String> {
         use std::os::windows::io::AsRawHandle;
         self.assign_process(HANDLE(child.as_raw_handle()), kind)

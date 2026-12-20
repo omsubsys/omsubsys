@@ -1,10 +1,4 @@
-//! UAC launch of the fixed-argument helper from the unelevated launcher.
-//!
-//! The launcher builds a [`UacLaunch`] from the helper executable path and a
-//! [`HelperCommand`] enum only: parameters are always one of the fixed flags
-//! and cannot be supplied by callers. On Windows the launch uses
-//! `ShellExecuteExW` with the `runas` verb; the launcher/viewer processes stay
-//! at medium integrity and never contain privileged operations themselves.
+//! Starts the setup helper with the UAC `runas` verb and a fixed [`HelperCommand`] flag.
 
 use std::fmt;
 use std::path::{Path, PathBuf};

@@ -1,10 +1,7 @@
 //! OpenSSH Ed25519 public key parsing and encoding.
 //!
-//! Seed keys and the host-side `known_hosts` pin are both single OpenSSH
-//! Ed25519 public keys in the standard `ssh-ed25519 <base64> [comment]` form.
-//! The parser validates the decoded wire format, not just the base64 text, so
-//! malformed or non-Ed25519 keys cannot reach a `known_hosts` file or an
-//! `authorized_keys` file.
+//! The parser validates the decoded wire format before a key can be written
+//! to `known_hosts` or `authorized_keys`.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, STANDARD_NO_PAD};

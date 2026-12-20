@@ -1,14 +1,7 @@
-//! Windows layout API adapter and viewer message helper APIs.
+//! Win32 keyboard layout, modifier state and window message adapters.
 //!
-//! The viewer (OMS-11 wiring) calls `map_windows_key_event` from
-//! `WM_KEYDOWN`/`WM_KEYUP` and `WM_SYSKEYDOWN`/`WM_SYSKEYUP`, updates pointer
-//! state from `WM_MOUSEMOVE`, `WM_*BUTTON*` and
-//! `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL`, and feeds focus, visibility, detach and
-//! protocol-error transitions into `InputEngine`. This crate only provides the
-//! helpers and adapter; the actual window procedure wiring belongs to
-//! OMS-11. Full IME composition is detected with `ImmGetContext` and
-//! suppressed; committed result strings can be sent through
-//! `InputEngine::text_input`.
+//! During IME composition, suppress individual keystrokes. Send committed text
+//! through [`crate::InputEngine::text_input`].
 
 use crate::engine::{InputEngine, InputResult};
 use crate::keys::{
@@ -275,8 +268,7 @@ pub fn map_windows_text(engine: &mut InputEngine<Win32Layout>, text: &str) -> In
     engine.text_input(text)
 }
 
-/// Parses the virtual key of a Windows keyboard message. Used by the viewer
-/// seam; kept here so callers need not repeat the cast.
+/// Extracts the virtual key from a Windows keyboard message.
 pub const fn windows_vkey(wparam: usize) -> u16 {
     wparam as u16
 }

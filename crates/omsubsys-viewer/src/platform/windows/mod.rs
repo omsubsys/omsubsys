@@ -1,11 +1,6 @@
-//! Win32 viewer host: job ownership, window creation, message loop and
-//! Direct2D presentation.
+//! Win32 viewer host and UI message loop.
 //!
-//! Rendering and window code live in `renderer`/`window`/`dpi` and never
-//! reference Windows Reactor. `stream::StreamBackend` is the backend seam:
-//! `DirectBackend` drives the real x11-bridge streams and `SyntheticBackend`
-//! drives the demo, pushing `StreamEvent`s through an `EventSink` whose wake
-//! callback posts a private thread message to this UI thread.
+//! Backends publish events through `EventSink`. A private thread message wakes the UI.
 
 pub mod control;
 pub mod dpi;
@@ -251,8 +246,6 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
                 inner.control = Some(server);
             }
             Err(ControlError::AlreadyRunning { .. }) => {
-                // The existing owner received the reopen request; do not
-                // create a duplicate viewer process or start a backend.
                 teardown(&host);
                 return Ok(());
             }
@@ -277,8 +270,6 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         }
         host.borrow_mut().backends.insert(stream, Box::new(backend));
     } else if let Some(identity) = host.borrow().identity.clone() {
-        // Real launch: resolve the saved machine/endpoint with the Windows
-        // SSH platform and start the direct x11-bridge backend.
         let platform: Arc<dyn Platform> = match omsubsys_windows_ssh::WindowsSshPlatform::new() {
             Ok(platform) => Arc::new(platform),
             Err(error) => {

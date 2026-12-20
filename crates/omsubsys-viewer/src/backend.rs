@@ -1,16 +1,6 @@
-//! Direct x11-bridge stream backend for the viewer host.
+//! Direct x11-bridge backend. Each discovered X11 window gets its own SSH stream.
 //!
-//! A launch request names a saved machine/endpoint and desktop id. The backend
-//! resolves the endpoint through the shared core host model, runs the core
-//! direct catalogue and `open`/watch flows, and opens one independent
-//! `WindowStream` SSH connection per discovered X11 window. Each window stream
-//! keeps the core protocol behaviour: latest-frame coalescing, ordered input
-//! delivery and viewport resize settling.
-//!
-//! Closing a host window detaches only the local connection; the remote app is
-//! never sent a close/kill command. The viewer owns the platform adapter for
-//! its whole lifetime, and core tasks terminate their SSH children when the
-//! backend shuts down or the viewer process exits.
+//! Closing a viewer window detaches the local stream and leaves the remote app running.
 
 use crate::control::ErrorReport;
 use crate::frame::Frame;
@@ -78,18 +68,11 @@ impl LaunchTarget {
     }
 }
 
-/// Resolve a launch request from CLI/control input.
+/// Resolve the host override, a saved machine, or a legacy SSH destination
+/// passed as the machine identity, in that order.
 ///
-/// `host_override` (from `--host`) takes precedence and accepts any legacy
-/// [`Host`] destination (`studio`, `user@host` or `vm://user:port`). Otherwise
-/// the saved machine profiles under [`saved_machines_path`] are searched for
-/// `machine_identity`. Finally, legacy taskbar relaunch commands that pass an
-/// SSH destination directly in `--machine-id` are accepted.
-///
-/// Static saved machines resolve through `HostModel::describe` without opening
-/// a connection. Managed VM profiles call `HostModel::resolve` when a
-/// `VmAddressProvider` is supplied; until OMS-23 wires a Windows provider,
-/// legacy local `vm://` profiles resolve through `HostModel::resolve_host`.
+/// Managed VMs use the supplied address provider. Legacy local `vm://`
+/// profiles can also use their saved port.
 pub fn resolve_launch_target(
     platform: &dyn Platform,
     machine_identity: &str,
@@ -474,7 +457,6 @@ impl SessionState {
                 }
             }
 
-            // Poll the watch for newly discovered windows.
             if let Some(active_watch) = &watch {
                 if let Err(failure) =
                     self.drain_windows(platform, options, sink, token, app, active_watch)

@@ -1,10 +1,6 @@
-//! Setup state machine and safe persistence of reboot/sign-out resume state.
+//! Tracks Hyper-V setup across reboots and sign-outs.
 //!
-//! States: `NotChecked -> Unsupported | NeedsElevation -> Enabling ->
-//! AwaitingReboot | AwaitingSignOut -> Ready`, with `Error` for failures. The
-//! record is plain JSON stored either by a caller-supplied path
-//! ([`FileSetupStore`]) or under owner-only per-user AppData through
-//! `omsubsys-windows` ([`AppDataSetupStore`]).
+//! [`FileSetupStore`] uses a caller-supplied path. [`AppDataSetupStore`] uses owner-only AppData.
 
 use std::fmt;
 use std::fs::{self, OpenOptions};

@@ -1,8 +1,4 @@
-//! Pointer geometry, buttons and wheel normalisation.
-//!
-//! Pointer positions arrive in physical client pixels. Mapping reuses the
-//! viewer's centered aspect-fit/letterbox geometry so rendering and input can
-//! never disagree about where a frame pixel landed.
+//! Maps physical client pixels to frame coordinates using the viewer's aspect-fit geometry.
 
 pub use omsubsys_viewer::geometry::{PixelPoint, PixelSize, ViewMetrics};
 

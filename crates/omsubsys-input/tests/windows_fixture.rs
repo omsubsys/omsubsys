@@ -1,11 +1,5 @@
-//! Windows-only integration test against a disposable Linux X11 input fixture.
-//!
-//! Set `OMSUBSYS_INPUT_FIXTURE_ADDR=host:port` to a running
-//! `tests/fixtures/linux_input_fixture.py` on an isolated Xvfb display. When
-//! the variable is absent the fixture scenarios skip cleanly; the hosted
-//! Windows checks still compile them and run the `Win32Layout` smoke test.
-//! These tests require Windows + a Linux X11 fixture runtime and are
-//! compile-checked from macOS, not executed there.
+//! Set `OMSUBSYS_INPUT_FIXTURE_ADDR=host:port` to run the X11 input scenarios
+//! against `tests/fixtures/linux_input_fixture.py` on an isolated Xvfb display.
 
 #![cfg(windows)]
 

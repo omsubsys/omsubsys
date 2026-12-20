@@ -1,17 +1,8 @@
-//! Windows keyboard, pointer and held-input mapping for omsubsys viewers.
+//! Maps host keyboard and pointer input to x11-bridge events.
 //!
-//! The crate is a platform-neutral input engine with injectable layout and
-//! geometry seams. Host tests exercise the full mapping matrix with US, UK,
-//! German and French layout fixtures and the viewer's aspect-fit geometry.
-//! Windows-only modules add the `ToUnicodeEx` layout adapter, modifier-state
-//! snapshot, IME detection and `WndProc` message hooks.
-//!
-//! The bridge protocol accepts level-zero X11 keysyms with explicit modifier
-//! key presses, core pointer buttons 1 through 5 (4/5 are vertical wheel) and
-//! `ReleaseAll`. Printable characters are translated from the active Windows
-//! layout into a US level-zero base keysym plus explicit `Shift_L`; characters
-//! outside ASCII printable and horizontal wheel/side buttons are reported as
-//! unsupported instead of being sent incorrectly.
+//! The bridge takes level-zero X11 keysyms and separate modifier events. The
+//! engine maps printable ASCII to US base keysyms with explicit Shift and
+//! supports core mouse buttons and vertical wheel events.
 
 pub mod engine;
 pub mod keys;

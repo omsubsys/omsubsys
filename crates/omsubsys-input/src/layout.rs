@@ -1,10 +1,7 @@
-//! Keyboard layout abstraction and deterministic layout fixtures.
+//! Keyboard layout translation and test fixtures.
 //!
-//! `KeyboardLayout` is the seam between the input engine and Windows layout
-//! APIs. On Windows `Win32Layout` queries the active `HKL` with
-//! `ToUnicodeEx`; host tests use `LayoutFixture` tables for US, UK, German
-//! (QWERTZ) and French (AZERTY) layouts. Fixture tables are test data and do
-//! not replace validation with the real Windows layouts.
+//! On Windows, the adapter uses `ToUnicodeEx` with the active layout. The
+//! US, UK, German and French fixtures run without Windows.
 
 use crate::keys::{ModifierState, vk};
 
@@ -30,7 +27,7 @@ pub enum RawTranslation {
     DeadLayout,
 }
 
-/// Injectable keyboard-layout translation seam.
+/// Translates keystrokes using the active keyboard layout.
 pub trait KeyboardLayout {
     /// Translates a key press using host modifiers and lock state.
     fn translate(&self, scancode: u16, vkey: u16, modifiers: ModifierState) -> RawTranslation;

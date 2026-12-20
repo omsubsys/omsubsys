@@ -1,18 +1,6 @@
-//! Host-side pinning of the Windows-generated guest SSH host key.
+//! Builds the host's OpenSSH pin from the guest host key in the first-boot seed.
 //!
-//! Flow:
-//! 1. Windows generates the guest Ed25519 host keypair before first boot and
-//!    stores the private key encrypted with DPAPI until it writes the seed
-//!    media.
-//! 2. It writes the public key into `seed.json` (`guest_host_key.public_key`)
-//!    and the matching OpenSSH private key into the seed as
-//!    `ssh_host_ed25519_key`.
-//! 3. The guest imports the private key to `/etc/ssh/ssh_host_ed25519_key`
-//!    (mode 0600) and starts sshd.
-//! 4. Before any SSH connection, Windows calls [`HostKeyPin::from_seed`] and
-//!    writes [`HostKeyPin::known_hosts_file`] into a dedicated known_hosts
-//!    file. OpenSSH then uses that pin with `StrictHostKeyChecking=yes` and
-//!    never shows a first-connection trust prompt.
+//! Install the pin before connecting to the guest with `StrictHostKeyChecking=yes`.
 
 use std::net::{Ipv4Addr, Ipv6Addr};
 

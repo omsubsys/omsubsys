@@ -1,21 +1,7 @@
 name: Windows
 
-# Hosted Windows 11 checks for x64 and ARM64.
-#
-# Runs formatting, Clippy, build/check and non-interactive tests for every
-# portable workspace crate (everything except the macOS root package omsubsys)
-# and for the root library that re-exports the shared protocol. The hosted
-# runners are ephemeral VMs: these jobs need no Docker Desktop, Hyper-V or
-# logged-in interactive desktop.
-#
-# Tests that need an interactive desktop or Hyper-V are kept out of this
-# workflow and run on self-hosted Windows 11 Pro hardware via
-# windows-hardware.yml. See docs/windows-testing.md for the split, caching
-# rules and where release evidence is recorded.
-#
-# Swatinem/rust-cache caches only Cargo's registry/git/bin caches and Rust
-# target output. Never cache generated credentials, VM images or seed
-# material, or signed artifacts.
+# See docs/windows-testing.md for tests that require hardware or a desktop session.
+# Keep credentials, VM images, seed files and signed artifacts out of the cache.
 
 on:
   pull_request:
@@ -74,8 +60,6 @@ jobs:
           $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = $json | ConvertFrom-Json
-          # The root omsubsys package is the macOS application. Every crate in
-          # crates/ is platform-neutral or Windows-specific and is covered.
           $portable = @($metadata.packages | Where-Object { $_.name -ne 'omsubsys' })
           if ($portable.Count -gt 0) {
             "present=true" >> $env:GITHUB_OUTPUT

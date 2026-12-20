@@ -88,9 +88,7 @@ fn assert_blocked_without_vm_operation(report: &CapabilityReport, code: IssueCod
     assert!(report.require_local_vm_ready().is_err());
 }
 
-// ---------------------------------------------------------------------------
 // Detection / evaluation
-// ---------------------------------------------------------------------------
 
 #[test]
 fn windows_11_pro_and_enterprise_ready_reports_ready() {
@@ -431,9 +429,7 @@ fn reported_status_serializes_round_trip() {
     assert_eq!(parsed, report);
 }
 
-// ---------------------------------------------------------------------------
 // State machine and persistence
-// ---------------------------------------------------------------------------
 
 fn needs_elevation_snapshot() -> HostSnapshot {
     let mut snapshot = ready_snapshot();
@@ -950,9 +946,7 @@ fn non_windows_native_helper_reports_unsupported_platform_and_usage() {
     assert_eq!(run_native_helper(Vec::<String>::new()), EXIT_USAGE);
 }
 
-// ---------------------------------------------------------------------------
 // Helper fixed argument surface and dispatch
-// ---------------------------------------------------------------------------
 
 #[test]
 fn helper_parser_accepts_only_four_exact_fixed_flags() {
@@ -1218,9 +1212,7 @@ fn helper_exit_code_decoding_covers_success_and_failure_codes() {
     ));
 }
 
-// ---------------------------------------------------------------------------
 // UAC launch construction
-// ---------------------------------------------------------------------------
 
 #[test]
 fn uac_launch_uses_fixed_runas_verb_and_exact_command_flag() {

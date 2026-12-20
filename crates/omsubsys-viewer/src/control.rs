@@ -1,16 +1,8 @@
-//! Launcher/viewer control channel protocol, handshake and state model.
+//! Versioned, length-prefixed JSON protocol for launcher/viewer control.
 //!
-//! The transport is a current-user-only named pipe (implemented in the
-//! Windows platform module with `omsubsys-windows`). This module owns the
-//! platform-neutral pieces so they can be unit tested on the development host:
-//! a versioned length-prefixed JSON framing layer, an authenticated token
-//! handshake, endpoint metadata records, single-instance attach decisions and
-//! launcher/viewer lifecycle state.
-//!
-//! Every pipe connection starts with a `Hello` carrying the per-run token.
-//! The server verifies the peer is the current user inside `PipeServer::accept`
-//! and then verifies the token in constant time before accepting requests.
-//! Secrets are never placed in arguments, logs or `Debug` output.
+//! The named pipe checks the peer SID first. The server then compares the
+//! per-run token in `Hello` in constant time. Keep tokens out of arguments,
+//! logs and debug output.
 
 use crate::taskbar::{ViewerIdentity, validate_identity_fields};
 use omsubsys_windows::SecretString;
@@ -1092,7 +1084,6 @@ mod tests {
         assert!(!debug.contains("super-secret-token"));
         assert!(debug.contains("WireToken(<redacted>)"));
 
-        // Every request/reply variant round trips through the envelope.
         for message in [
             Message::Launch {
                 machine_identity: "studio".into(),
@@ -1205,8 +1196,6 @@ mod tests {
                     && app_id == "firefox.desktop"
         ));
 
-        // Wrong token: rejected with HelloRejected(AuthenticationFailed) and
-        // an authentication failure error.
         let wrong = framed(&Message::Hello {
             protocol: PROTOCOL_VERSION,
             token: WireToken::from_secret(&token("wrong-token")),
@@ -1224,7 +1213,6 @@ mod tests {
             }
         ));
 
-        // Protocol mismatch and non-hello messages also fail closed.
         let wrong_protocol = framed(&Message::Hello {
             protocol: 99,
             token: WireToken::from_secret(&expected),
@@ -1265,7 +1253,6 @@ mod tests {
             client_handshake(&mut stream, &token("tok"), 10, Some(&identity())).expect("accepted");
         assert_eq!(info.viewer_pid, 777);
         assert_eq!(info.app_id, "firefox.desktop");
-        // Client sent Hello with the supplied token (redacted in Debug).
         let sent = stream.outbound_envelopes();
         assert!(matches!(
             sent[0].message,

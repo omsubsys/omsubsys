@@ -91,20 +91,9 @@ impl InputQueue {
             return false;
         }
         if let Some((x, y)) = self.pending_motion.take() {
-            if let Some(Input::Motion {
-                x: tail_x,
-                y: tail_y,
-            }) = self.events.back_mut()
-            {
-                *tail_x = x;
-                *tail_y = y;
-            } else {
-                self.events.push_back(Input::Motion { x, y });
-            }
+            self.push_motion(x, y);
         }
-        for event in batch {
-            self.events.push_back(event.clone());
-        }
+        self.events.extend(batch.iter().cloned());
         true
     }
 

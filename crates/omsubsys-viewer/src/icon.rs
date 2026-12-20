@@ -1,21 +1,6 @@
-//! Desktop icon validation, cache and safe raster fallback.
+//! Validates remote icon headers and stores icon payloads in owner-only AppData.
 //!
-//! Remote icons are extracted by the existing guest-side mechanism in
-//! `omsubsys-core` (`remote::icons` / `remote/icons.py`) and arrive as bounded
-//! PNG bytes keyed by desktop app id. This module validates those bytes,
-//! stores icon payloads in an owner-only AppData cache (using the
-//! `omsubsys-windows` AppData primitives on Windows), and always provides a
-//! deterministic raster fallback so a missing, corrupt or unconvertible icon
-//! never breaks taskbar/window icon creation.
-//!
-//! PNG, ICO and BMP are conversion candidates (decoded on Windows through WIC
-//! or native icon resources); XPM and any payload that fails conversion use
-//! [`fallback_raster`] instead. Validation in this module is structural and
-//! header-only (it bounds signatures, dimensions and headers); actual payload
-//! decoding happens in WIC/native icon conversion on Windows, and any decode
-//! failure falls back to the generated raster. Host tests cover validation,
-//! cache entry encoding and the fallback raster; real HICON rendering must be
-//! validated on Windows hardware.
+//! Windows decodes PNG, ICO and BMP. XPM and failed decodes use [`fallback_raster`].
 
 use omsubsys_core::host::Host;
 use omsubsys_core::platform::Platform;

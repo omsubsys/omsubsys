@@ -1,9 +1,4 @@
-//! Windows virtual-key constants, X11 keysyms and character normalisation.
-//!
-//! The Linux bridge agent accepts level-zero X11 keysyms with explicit
-//! modifier key presses. Printable characters are therefore normalised from
-//! the active Windows keyboard layout into a US level-zero base keysym plus an
-//! optional `Shift_L` requirement, independent of the host scancode.
+//! Virtual keys and ASCII-to-X11 keysym conversion.
 
 /// X11 keysyms used by the input layer.
 pub mod keysyms {

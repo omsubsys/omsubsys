@@ -1,9 +1,6 @@
-//! Pure capability evaluation: snapshot + policy + resources -> report.
+//! Evaluates Hyper-V prerequisites from a host snapshot.
 //!
-//! Every unsupported or incomplete state yields a [`CapabilityIssue`] with a
-//! specific explanation and a concrete next action. Remote SSH machines remain
-//! available in every state; local VM operations are only allowed from
-//! [`CapabilityStatus::Ready`].
+//! SSH machines stay available regardless of the result.
 
 use crate::model::{
     CapabilityIssue, CapabilityReport, CapabilityStatus, FeatureState, HostSnapshot, IssueCode,
@@ -41,7 +38,6 @@ fn report(
 pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
     let mut issues = Vec::new();
 
-    // 1. Supported platform: Windows 11 Pro/Enterprise x86_64/aarch64.
     if snapshot.edition.is_home() {
         issues.push(issue(
             IssueCode::WindowsEditionHome,
@@ -82,7 +78,6 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
         return report(CapabilityStatus::Unsupported, issues, snapshot);
     }
 
-    // 2. Machine policy: local VMs unavailable, SSH machines still available.
     if snapshot.policy.local_vm_creation_denied {
         issues.push(issue(
             IssueCode::VmCreationDeniedByPolicy,
@@ -101,7 +96,6 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
         return report(CapabilityStatus::Unsupported, issues, snapshot);
     }
 
-    // 3. Firmware virtualization and host resources.
     if !snapshot.firmware_virtualization_enabled {
         issues.push(issue(
             IssueCode::FirmwareVirtualizationDisabled,
@@ -139,7 +133,7 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
         return report(CapabilityStatus::Unsupported, issues, snapshot);
     }
 
-    // 4. Pending restart: finish it before evaluating/enabling features.
+    // Finish a pending restart before checking feature state.
     if snapshot.pending_reboot {
         issues.push(issue(
             IssueCode::RebootPending,
@@ -149,7 +143,6 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
         return report(CapabilityStatus::RebootRequired, issues, snapshot);
     }
 
-    // 5. Hyper-V optional features.
     let mut disabled = Vec::new();
     let mut pending_reboot = Vec::new();
     let mut unknown = Vec::new();
@@ -195,7 +188,6 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
     }
     let mut needs_setup = features_missing;
 
-    // 6. Required services (evaluated only once features are enabled).
     if !features_missing {
         let mut not_running = Vec::new();
         for name in REQUIRED_HYPERV_SERVICES {
@@ -218,7 +210,6 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
         }
     }
 
-    // 7. Current user's VM-management rights.
     let mut needs_sign_out = false;
     if !snapshot.user.can_manage_vms() {
         if snapshot.user.in_hyperv_administrators_group {

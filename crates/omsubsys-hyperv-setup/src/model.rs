@@ -1,9 +1,4 @@
-//! Platform-neutral host snapshot and capability report model.
-//!
-//! The Windows probe fills a [`HostSnapshot`] from real system APIs and
-//! [`crate::evaluate::evaluate_host`] turns it into a structured
-//! [`CapabilityReport`]. Keeping both types plain data makes every unsupported
-//! or incomplete state testable on the macOS authoring host and on Linux.
+//! Host capabilities collected in [`HostSnapshot`] and reported as [`CapabilityReport`].
 
 use std::fmt;
 
@@ -360,8 +355,7 @@ impl CapabilityReport {
         self.issues.first()
     }
 
-    /// Fail-closed gate for any local VM operation (OMS-23+): returns
-    /// [`LocalVmBlocked`] unless the host is fully ready.
+    /// Returns [`LocalVmBlocked`] while local VM prerequisites are unmet.
     pub fn require_local_vm_ready(&self) -> Result<(), LocalVmBlocked> {
         if self.is_ready() && self.local_vms_available {
             Ok(())

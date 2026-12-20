@@ -703,8 +703,7 @@ impl WindowsSshPlatform {
         self.probe_endpoint(&endpoint)
     }
 
-    /// Prepare and spawn a probe for a resolved endpoint (including dynamic VM
-    /// addresses produced by OMS-8's host model).
+    /// Start a probe for a resolved endpoint without blocking the caller.
     pub fn probe_endpoint(
         &self,
         endpoint: &ResolvedEndpoint,

@@ -1,16 +1,7 @@
 name: Windows hardware
 
-# Manual self-hosted checks for Windows tests that need a real interactive
-# Windows 11 Pro desktop session or Hyper-V. These are intentionally not part
-# of the hosted pull-request workflow (windows.yml).
-#
-# Runner labels: [self-hosted, windows, x64] on a Windows 11 Pro machine
-# with Hyper-V enabled, an interactive logged-in desktop session, Rust installed
-# and the Windows SDK/linker available.
-#
-# Tests for this workflow must be marked #[ignore] or feature-gated so the
-# hosted jobs in windows.yml do not run them. See docs/windows-testing.md for
-# the hosted/self-hosted test split, caching rules and release evidence.
+# Requires Windows 11 Pro with Hyper-V, a logged-in desktop, Rust and the Windows SDK.
+# See docs/windows-testing.md for which tests run here.
 
 on:
   workflow_dispatch:
@@ -30,7 +21,6 @@ concurrency:
 jobs:
   hardware-x64:
     name: Windows 11 x64 hardware
-    # Never runs on GitHub-hosted runners.
     runs-on: [self-hosted, windows, x64]
     timeout-minutes: 180
     steps:

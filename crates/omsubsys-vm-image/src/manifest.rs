@@ -206,17 +206,15 @@ fn fetch_manifest_once(
             });
         }
     };
-    if response.status == 200 {
-        // Read below.
-    } else if is_transient_status(response.status) {
-        return Ok(FetchAttempt::Retry(format!(
-            "HTTP {} while fetching manifest",
-            response.status
-        )));
-    } else {
+    let status = response.status;
+    if status != 200 {
+        let message = format!("HTTP {status} while fetching manifest");
+        if is_transient_status(status) {
+            return Ok(FetchAttempt::Retry(message));
+        }
         return Err(ImageError::Http {
-            status: Some(response.status),
-            message: format!("HTTP {} while fetching manifest", response.status),
+            status: Some(status),
+            message,
         });
     }
 

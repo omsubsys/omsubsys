@@ -1,11 +1,7 @@
-//! Host model: saved machine identities, resolved SSH endpoints, dynamic VM
-//! address resolution, pinned host keys and structured connection state.
+//! Saved machine identities, resolved SSH endpoints and connection state.
 //!
-//! A saved [`Machine`] describes what the user configured. A
-//! [`ResolvedEndpoint`] is what an SSH connection uses right now. Static SSH
-//! targets can be described without opening a connection; managed VMs ask a
-//! [`VmAddressProvider`] for their current address on every connect and
-//! reconnect so a changed address never reuses a stale value.
+//! Managed VMs resolve their current address through [`VmAddressProvider`] on
+//! every connection attempt.
 
 use crate::{
     host::Host,
@@ -178,11 +174,7 @@ pub enum VmAddressError {
     Unavailable(String),
 }
 
-/// Platform/backend seam for discovering a managed VM's current IPv4 address.
-///
-/// The Hyper-V backend (OMS-23) implements this with live discovery. Providers
-/// must not cache addresses across calls: the host model calls this on every
-/// connect and reconnect.
+/// Look up a managed VM's current IPv4 address on every connection attempt.
 pub trait VmAddressProvider: Send + Sync {
     fn current_ipv4(&self, request: &VmAddressRequest<'_>) -> Result<Ipv4Addr, VmAddressError>;
 }
@@ -341,7 +333,7 @@ impl<'a> HostModel<'a> {
         }
     }
 
-    /// Build the expected per-VM host-key pin from the OMS-3 first-boot seed.
+    /// Build the per-VM host-key pin from the first-boot seed.
     ///
     /// The pin line is keyed by the endpoint's stable `HostKeyAlias` and port
     /// (matching [`HostKeyPin::from_seed`] semantics), never by the VM's
@@ -568,11 +560,8 @@ impl VerifiedHostKey {
     }
 }
 
-/// Pinned host-key fingerprints keyed by stable machine identity, not address.
-///
-/// Production pins must come from a verified expected key (for managed VMs,
-/// the OMS-3 first-boot seed via [`HostModel::seed_host_key_pin`]); there is
-/// deliberately no trust-on-first-use path.
+/// Stores expected host-key fingerprints by stable machine identity.
+/// Managed VM pins come from the first-boot seed via [`HostModel::seed_host_key_pin`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostKeyStore {
     pins: BTreeMap<String, HostKeyFingerprint>,

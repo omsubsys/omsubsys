@@ -1,10 +1,6 @@
-//! Pixel geometry for windowed remote frames.
+//! Shared aspect-fit geometry for rendering and pointer mapping.
 //!
-//! The Windows renderer works in physical client pixels: it pins the Direct2D
-//! render target to 96 DPI so one DIP is one physical pixel and computes every
-//! destination rectangle with the integer math in this module. The same
-//! geometry drives pointer mapping, so rendering and input cannot disagree
-//! about where a frame pixel landed or which part of the client is letterbox.
+//! The renderer uses 96 DPI so one Direct2D unit equals one physical client pixel.
 
 /// Width and height in physical pixels.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -182,11 +178,9 @@ pub fn aspect_fit(frame: PixelSize, viewport: PixelSize) -> Option<AspectFit> {
     let vh = u128::from(viewport.height);
 
     let (dest_width, dest_height) = if fw * vh <= vw * fh {
-        // Frame is narrower than or equal to the viewport: height-limited.
         let width = round_div(vh * fw, fh).clamp(1, vw) as u32;
         (width, viewport.height)
     } else {
-        // Frame is wider than the viewport: width-limited.
         let height = round_div(vw * fh, fw).clamp(1, vh) as u32;
         (viewport.width, height)
     };

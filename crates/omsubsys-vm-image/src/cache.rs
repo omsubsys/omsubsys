@@ -376,9 +376,8 @@ impl BaseImageCache {
         Ok(installed)
     }
 
-    /// Re-verify an activated immutable base (exact size and SHA-256) before
-    /// use, e.g. before creating a differencing disk in OMS-23. Returns
-    /// [`ImageError::CachedImageCorrupt`] on mismatch or
+    /// Check the base image's size and SHA-256 before creating a differencing disk.
+    /// Returns [`ImageError::CachedImageCorrupt`] on mismatch or
     /// [`ImageError::NotActivated`] when absent.
     pub fn verify_base(&self, base: &BaseImageRef) -> Result<PathBuf, ImageError> {
         self.verify_base_cancellable(base, &CancelToken::new())

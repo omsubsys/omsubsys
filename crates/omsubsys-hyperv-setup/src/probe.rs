@@ -1,11 +1,6 @@
-//! Real Windows host probe.
+//! Probes Hyper-V prerequisites using Windows APIs that return locale-independent data.
 //!
-//! Uses non-localized Windows APIs instead of parsing localized command
-//! output: registry `EditionID`/build values, `GetNativeSystemInfo`,
-//! `IsProcessorFeaturePresent`, WMI `Win32_OptionalFeature` for feature state,
-//! Service Control Manager for required services, `GlobalMemoryStatusEx` /
-//! `GetDiskFreeSpaceExW`, registry pending-reboot keys and token/group APIs.
-//! Off Windows the probe returns [`ProbeError::UnsupportedPlatform`].
+//! Off Windows, probing returns [`ProbeError::UnsupportedPlatform`].
 
 use std::fmt;
 

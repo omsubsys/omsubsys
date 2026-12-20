@@ -1,10 +1,7 @@
-//! Per-user application data under `FOLDERID_LocalAppData` with owner-only ACLs.
+//! Owner-only AppData under `FOLDERID_LocalAppData`, with explicit access for LOCAL SYSTEM.
 //!
-//! Directory creation and file writes pass an explicit protected DACL that
-//! grants access only to the current user and LOCAL SYSTEM, and set the owner
-//! to the current user. Atomic writes use a random temporary file in the
-//! destination directory followed by
-//! `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
+//! Atomic writes stage a temporary file in the destination directory before
+//! `MoveFileExW` replaces the target.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};

@@ -179,20 +179,15 @@ mod tests {
     }
 
     #[test]
-    fn synthetic_flags_parse_in_any_order() {
-        let action = parse(&[
-            "--frames",
-            "12",
-            "--synthetic",
-            "--windows",
-            "2",
-            "--frame-width",
-            "320",
-            "--frame-height=240",
-        ]);
-        // `--flag=value` is not supported; verify explicit error below.
-        assert!(action.is_err());
+    fn rejects_flag_with_inline_value() {
+        assert_eq!(
+            parse(&["--synthetic", "--frame-height=240"]),
+            Err("unknown argument: --frame-height=240".into())
+        );
+    }
 
+    #[test]
+    fn synthetic_flags_parse_in_any_order() {
         let action = parse(&[
             "--frames",
             "12",

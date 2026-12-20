@@ -1,10 +1,6 @@
-//! Narrowly scoped one-time setup helper CLI and dispatch logic.
+//! Fixed commands for the elevated Hyper-V setup helper.
 //!
-//! The helper accepts exactly one of four fixed flags and nothing else:
-//! `--status`, `--enable-hyperv`, `--grant-user`, `--setup`. There are no
-//! free-form paths, user names, shell commands or arbitrary arguments. The
-//! helper refuses privileged actions when its process token is not elevated,
-//! and the elevated operations refuse unsupported or policy-blocked hosts.
+//! The helper checks elevation before enabling features or changing group membership.
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;
