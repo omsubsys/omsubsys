@@ -49,8 +49,12 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
    (`WS_OVERLAPPEDWINDOW`, system menu, minimize/maximize boxes, sizing border,
    standard non-client handling through `DefWindowProcW`), so normal minimize,
    restore, maximize, resize and Windows 11 Snap layouts come from the OS.
-   `WM_SIZE` resizes the Direct2D target; `WM_PAINT` clears black and draws
-   the latest frame into the integer aspect-fit destination rectangle.
+   The initial outer size is computed from a 960x640 logical client area at
+   the system DPI with `AdjustWindowRectExForDpi`, so the window starts at a
+   consistent logical size on scaled displays; `WM_SIZE` and `WM_DPICHANGED`
+   then keep Direct2D and fit geometry in physical pixels. `WM_SIZE` resizes
+   the Direct2D target; `WM_PAINT` clears black and draws the latest frame
+   into the integer aspect-fit destination rectangle.
 5. `WM_DPICHANGED` stores the new DPI and applies the system-suggested window
    rectangle with `SetWindowPos`; the resulting `WM_SIZE` resizes the renderer
    in physical pixels. The renderer stays pinned at 96 DPI and geometry is
@@ -71,6 +75,27 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
    their threads), then terminates remaining job children and closes the job
    handle. The viewer itself is not in the job, so graceful shutdown does not
    terminate the viewer before `run()` returns.
+9. The binary never uses `print!`/`println!`/`eprintln!`. CLI output goes
+   through `std::io::stdout()`/`stderr()` `write_all` calls whose errors are
+   ignored, so a console-free launch with missing standard handles cannot
+   panic; exit codes remain the reliable interface.
+
+### Backend contract for OMS-11
+
+- `StreamId` identifies one connection and must be unique for the lifetime of
+  a viewer. `ViewerModel` remembers closed stream ids; late `StreamAttached`
+  or `WindowCreated` events for a closed id, and attempts to re-expect it, are
+  ignored. A reconnect must allocate a new `StreamId` (or a new viewer).
+- `WindowId` must be unique across all streams of the viewer, for example a
+  monotonic counter or `(stream, remote handle)` packed into the `u64`. Ids
+  must not be reused after a window is destroyed or detached. Events for
+  unknown window ids are ignored.
+- Every child process spawned by the backend (SSH, bridge helpers) must be
+  assigned through `BackendContext::children` (a `ChildProcessOwner`, backed
+  by the Windows `JobHandle`) so a crash or clean exit terminates it.
+- `DetachWindow` / `DetachStream` mean the user closed host windows: release
+  local resources for that window/connection without terminating the remote
+  application.
 
 ### Job Object ownership
 
@@ -147,7 +172,8 @@ Covered by host tests:
 - Lifecycle: no-stream clean exit, expected streams, title changes, unmapped
   hide/show, frame-while-unmapped, close-to-detach for one of several windows,
   last window of one of several streams, remote stream close, unknown window
-  events, multiple windows per viewer, events after exit ignored.
+  events, multiple windows per viewer, events after exit ignored, and late
+  events / re-open attempts for closed stream ids ignored.
 - Job ownership model: policy, child tracking, graceful terminate-then-close,
   no-child close, crash semantics.
 - Synthetic backend: 2 windows, frame count, title update, hide cycle, detach
@@ -164,9 +190,16 @@ cargo clippy -p omsubsys-viewer --target x86_64-pc-windows-msvc --all-targets --
 Windows integration tests live in `tests/windows_host.rs`:
 
 - `viewer_without_streams_exits_cleanly` runs the host without a UI.
-- `per_monitor_dpi_awareness_is_enabled` exercises the DPI helper.
+- `per_monitor_dpi_awareness_is_enabled` calls `enable_per_monitor_v2()` and
+  checks `GetThreadDpiAwarenessContext` / `GetDpiAwarenessContextForProcess`
+  against `DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2` (and the awareness enum)
+  via `AreDpiAwarenessContextsEqual`.
 - `job_handle_assigns_child_and_shutdown_terminates_it` spawns a real child
   process, assigns it through `JobHandle`, and verifies job shutdown kills it.
+- `job_kill_on_close_cleans_up_child_after_parent_termination` re-executes the
+  test binary as a helper process holding a Job Object with an assigned child
+  `ping`, force-kills the helper (so its `JobGuard::shutdown` never runs), and
+  polls `tasklist` to verify the child died through `KILL_ON_JOB_CLOSE`.
 - `synthetic_viewer_opens_multiple_windows_and_exits` is `#[ignore]` because it
   needs an interactive desktop; run it on Windows with
   `cargo test -p omsubsys-viewer -- --ignored`.
@@ -187,11 +220,16 @@ validation still required:
 3. Close-to-detach: with two windows, closing one leaves the other and the
    stream running; closing the last window exits with code 0.
 4. Run the Windows integration tests, including the ignored synthetic test,
-   and confirm `job_handle_assigns_child_and_shutdown_terminates_it` passes.
-5. Once OMS-11 plugs in the real backend: confirm killing the viewer in Task
-   Manager (or via `taskkill /F`) leaves no `ssh` or bridge child processes,
-   and that closing the last window detaches without terminating the remote
-   app.
+   and confirm `job_handle_assigns_child_and_shutdown_terminates_it`,
+   `job_kill_on_close_cleans_up_child_after_parent_termination` and
+   `per_monitor_dpi_awareness_is_enabled` pass.
+5. Once OMS-11 plugs in the real backend: run
+   `omsubsys-viewer.exe --synthetic` (or a real remote app), note the viewer
+   PID and the `ssh`/bridge child PIDs in Task Manager or `wmic process get
+   ParentProcessId,ProcessId,Name`, then run `taskkill /F /PID <viewer-pid>`
+   and confirm the child PIDs disappear within a second from the kill-on-close
+   job. Also confirm closing the last window detaches without terminating the
+   remote app.
 
 ## Follow-ups
 

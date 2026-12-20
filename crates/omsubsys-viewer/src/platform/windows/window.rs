@@ -4,18 +4,21 @@ use super::dpi;
 use super::renderer::{RenderError, Renderer};
 use super::{HostInner, execute_actions};
 use crate::frame::Frame;
-use crate::geometry::{Dpi, PixelSize};
+use crate::geometry::{Dpi, LogicalSize, PixelSize};
 use crate::lifecycle::WindowId;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
+};
 use windows::Win32::Graphics::Gdi::{
     BLACK_BRUSH, BeginPaint, EndPaint, FillRect, GetStockObject, HBRUSH, InvalidateRect,
     PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
 use windows::Win32::UI::WindowsAndMessaging::{
     CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
     GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, RegisterClassExW,
@@ -26,8 +29,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::PCWSTR;
 
 const WINDOW_CLASS_NAME: &str = "OmsubsysViewerWindow";
-const DEFAULT_WINDOW_WIDTH: i32 = 960;
-const DEFAULT_WINDOW_HEIGHT: i32 = 640;
+const DEFAULT_CLIENT_LOGICAL_WIDTH: u32 = 960;
+const DEFAULT_CLIENT_LOGICAL_HEIGHT: u32 = 640;
 
 /// Per-window UI state stored in `GWLP_USERDATA`.
 pub(crate) struct WindowState {
@@ -156,9 +159,11 @@ pub(crate) fn register_class() -> Result<(), String> {
                 };
                 if RegisterClassExW(&window_class) == 0 {
                     let error = windows::core::Error::from_thread();
-                    if error.code().0 as u32 == 1410 {
-                        // ERROR_CLASS_ALREADY_EXISTS: another viewer/test
-                        // registered the same class in this process.
+                    if error.code()
+                        == windows::core::HRESULT::from_win32(ERROR_CLASS_ALREADY_EXISTS.0)
+                    {
+                        // Another viewer/test registered the same class in
+                        // this process; the existing class is ours.
                         return Ok(());
                     }
                     return Err(format!("RegisterClassExW failed: {error}"));
@@ -167,6 +172,54 @@ pub(crate) fn register_class() -> Result<(), String> {
             }
         })
         .clone()
+}
+
+/// Computes the initial outer window size for a 960x640 logical client area
+/// at the current system DPI. `AdjustWindowRectExForDpi` adds the standard
+/// `WS_OVERLAPPEDWINDOW` frame and title bar for that DPI.
+fn initial_window_size() -> (i32, i32) {
+    let fallback = (
+        DEFAULT_CLIENT_LOGICAL_WIDTH as i32,
+        DEFAULT_CLIENT_LOGICAL_HEIGHT as i32,
+    );
+    // SAFETY: Argument-free query of the system DPI configuration.
+    let raw_dpi = unsafe { GetDpiForSystem() };
+    let dpi_value = if raw_dpi == 0 { 96 } else { raw_dpi };
+    let dpi = dpi::dpi_from_value(dpi_value);
+    let client = dpi.logical_to_physical(LogicalSize::new(
+        DEFAULT_CLIENT_LOGICAL_WIDTH,
+        DEFAULT_CLIENT_LOGICAL_HEIGHT,
+    ));
+    let (Ok(width), Ok(height)) = (i32::try_from(client.width), i32::try_from(client.height))
+    else {
+        return fallback;
+    };
+    let mut rect = RECT {
+        left: 0,
+        top: 0,
+        right: width,
+        bottom: height,
+    };
+    // SAFETY: `rect` is an initialized local and the style matches the
+    // CreateWindowExW call below so the adjusted size yields the requested
+    // client area.
+    let adjusted = unsafe {
+        AdjustWindowRectExForDpi(
+            &mut rect,
+            WS_OVERLAPPEDWINDOW,
+            false,
+            WINDOW_EX_STYLE(0),
+            dpi_value,
+        )
+    };
+    if adjusted.is_ok() {
+        let outer_width = rect.right.saturating_sub(rect.left);
+        let outer_height = rect.bottom.saturating_sub(rect.top);
+        if outer_width > 0 && outer_height > 0 {
+            return (outer_width, outer_height);
+        }
+    }
+    (width, height)
 }
 
 /// Creates a standard decorated top-level window with normal minimize,
@@ -182,6 +235,7 @@ pub(crate) fn create_host_window(
     let state_ptr = Box::into_raw(state);
     let class_name = wide(WINDOW_CLASS_NAME);
     let title_wide = wide(title);
+    let (window_width, window_height) = initial_window_size();
     // SAFETY: GetModuleHandleW with a null module name returns the executable
     // module handle; `None` is a valid Param<PCWSTR>.
     let instance = unsafe {
@@ -201,8 +255,8 @@ pub(crate) fn create_host_window(
             WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            DEFAULT_WINDOW_WIDTH,
-            DEFAULT_WINDOW_HEIGHT,
+            window_width,
+            window_height,
             None,
             None,
             Some(instance),

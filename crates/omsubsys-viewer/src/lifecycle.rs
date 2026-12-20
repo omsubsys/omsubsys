@@ -10,6 +10,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 /// Identifier of one remote app connection owned by the viewer.
+///
+/// Backends must allocate a fresh id for every connection: closed stream ids
+/// are remembered for the lifetime of the viewer, and late events carrying a
+/// closed id are ignored. A reconnect is a new stream with a new `StreamId`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct StreamId(pub u64);
 
@@ -20,6 +24,10 @@ impl StreamId {
 }
 
 /// Identifier of one remote window inside a stream.
+///
+/// Window ids must be unique across all streams of a viewer (for example a
+/// monotonic counter or `(stream, remote handle)` packed into the u64) and
+/// must not be reused after a window is destroyed or detached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WindowId(pub u64);
 
@@ -134,6 +142,7 @@ impl RemoteWindow {
 pub struct ViewerModel {
     pending_streams: BTreeSet<StreamId>,
     streams: BTreeSet<StreamId>,
+    closed_streams: BTreeSet<StreamId>,
     windows: BTreeMap<WindowId, RemoteWindow>,
     finished: bool,
 }
@@ -145,11 +154,19 @@ impl ViewerModel {
 
     /// Registers a stream that is about to be started. Keeps the viewer alive
     /// during backend start-up before the first `StreamAttached` arrives.
+    ///
+    /// Ignored for closed stream ids: stream ids must not be reused.
     pub fn expect_stream(&mut self, stream: StreamId) {
-        if self.finished || self.streams.contains(&stream) {
+        if self.finished || self.streams.contains(&stream) || self.closed_streams.contains(&stream)
+        {
             return;
         }
         self.pending_streams.insert(stream);
+    }
+
+    /// Returns whether this stream id has been closed.
+    pub fn is_stream_closed(&self, stream: StreamId) -> bool {
+        self.closed_streams.contains(&stream)
     }
 
     /// Emits `Exit` when nothing is expected, attached or open. Call once
@@ -167,6 +184,9 @@ impl ViewerModel {
         }
         match event {
             StreamEvent::StreamAttached { stream } => {
+                if self.closed_streams.contains(&stream) {
+                    return Vec::new();
+                }
                 self.pending_streams.remove(&stream);
                 self.streams.insert(stream);
                 Vec::new()
@@ -177,7 +197,7 @@ impl ViewerModel {
                 title,
                 mapped,
             } => {
-                if self.windows.contains_key(&window) {
+                if self.closed_streams.contains(&stream) || self.windows.contains_key(&window) {
                     return Vec::new();
                 }
                 self.pending_streams.remove(&stream);
@@ -240,6 +260,7 @@ impl ViewerModel {
             }
             StreamEvent::StreamClosed { stream } => {
                 let known = self.pending_streams.remove(&stream) | self.streams.remove(&stream);
+                self.closed_streams.insert(stream);
                 if !known {
                     return Vec::new();
                 }
@@ -837,6 +858,105 @@ mod tests {
         let mut model = ViewerModel::new();
         model.handle(window_created(1, 1, true));
         assert_eq!(model.handle(window_created(1, 1, true)), Vec::new());
+        assert_eq!(model.window_count(), 1);
+    }
+
+    #[test]
+    fn late_events_from_closed_stream_are_ignored() {
+        let mut model = ViewerModel::new();
+        model.expect_stream(StreamId::new(2));
+        model.handle(window_created(1, 10, true));
+        let actions = model.handle(StreamEvent::StreamClosed {
+            stream: StreamId::new(1),
+        });
+        assert_eq!(
+            actions,
+            vec![
+                ViewerAction::DestroyWindow {
+                    window: WindowId::new(10)
+                },
+                ViewerAction::ReleaseStream {
+                    stream: StreamId::new(1)
+                },
+            ]
+        );
+        assert!(model.is_stream_closed(StreamId::new(1)));
+        assert!(!model.is_finished());
+
+        // Late attach/window events for the closed stream are ignored.
+        assert_eq!(
+            model.handle(StreamEvent::StreamAttached {
+                stream: StreamId::new(1)
+            }),
+            Vec::new()
+        );
+        assert_eq!(model.handle(window_created(1, 11, true)), Vec::new());
+        assert_eq!(model.window_count(), 0);
+        assert_eq!(model.active_stream_count(), 0);
+
+        // A second close of the same stream is a no-op.
+        assert_eq!(
+            model.handle(StreamEvent::StreamClosed {
+                stream: StreamId::new(1)
+            }),
+            Vec::new()
+        );
+
+        // The unrelated pending stream still works normally.
+        assert_eq!(model.handle(window_created(2, 20, true)).len(), 1);
+        assert!(model.window(WindowId::new(20)).is_some());
+        assert!(!model.is_finished());
+    }
+
+    #[test]
+    fn closed_stream_ids_are_remembered_even_if_unknown() {
+        let mut model = ViewerModel::new();
+        model.expect_stream(StreamId::new(1));
+        assert_eq!(
+            model.handle(StreamEvent::StreamClosed {
+                stream: StreamId::new(9)
+            }),
+            Vec::new()
+        );
+        assert!(model.is_stream_closed(StreamId::new(9)));
+        assert!(!model.is_finished());
+        assert_eq!(model.handle(window_created(9, 1, true)), Vec::new());
+        assert_eq!(model.window_count(), 0);
+        assert_eq!(model.pending_stream_count(), 1);
+    }
+
+    #[test]
+    fn closed_stream_id_cannot_be_reopened_or_reused() {
+        let mut model = ViewerModel::new();
+        model.expect_stream(StreamId::new(1));
+        model.expect_stream(StreamId::new(2));
+        let actions = model.handle(StreamEvent::StreamClosed {
+            stream: StreamId::new(1),
+        });
+        assert_eq!(
+            actions,
+            vec![ViewerAction::ReleaseStream {
+                stream: StreamId::new(1)
+            }]
+        );
+        assert_eq!(model.settle(), Vec::new());
+
+        // Re-expecting an id closed before attach must not resurrect it.
+        model.expect_stream(StreamId::new(1));
+        assert_eq!(model.pending_stream_count(), 1);
+        assert_eq!(
+            model.handle(StreamEvent::StreamAttached {
+                stream: StreamId::new(1)
+            }),
+            Vec::new()
+        );
+        assert_eq!(model.active_stream_count(), 0);
+        assert_eq!(model.handle(window_created(1, 5, true)), Vec::new());
+        assert!(!model.is_finished());
+
+        // A fresh stream id is the supported reconnect path.
+        model.expect_stream(StreamId::new(3));
+        assert_eq!(model.handle(window_created(3, 30, true)).len(), 1);
         assert_eq!(model.window_count(), 1);
     }
 
