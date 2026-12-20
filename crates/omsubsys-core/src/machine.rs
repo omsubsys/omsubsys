@@ -1,5 +1,9 @@
 //! Saved machine profiles. The existing target file still selects the active host.
-use crate::{host::Host, platform::Platform};
+use crate::{
+    host::Host,
+    host_model::{MachineIdentity, MachineKind},
+    platform::Platform,
+};
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -132,10 +136,28 @@ impl Machine {
     }
 
     pub fn kind(&self) -> &'static str {
+        self.kind_enum().label()
+    }
+
+    fn kind_enum(&self) -> MachineKind {
         match self.connection {
-            MachineConnection::Remote { .. } => "Remote",
-            MachineConnection::Vm { .. } => "VM",
+            MachineConnection::Remote { .. } => MachineKind::Remote,
+            MachineConnection::Vm { .. } => MachineKind::Vm,
         }
+    }
+
+    /// Stable identity of this saved machine, independent of any network
+    /// address it resolves to when connecting.
+    pub fn identity(&self) -> MachineIdentity {
+        let id = match &self.connection {
+            MachineConnection::Remote { destination } => format!("ssh:{destination}"),
+            MachineConnection::Vm {
+                workspace: Some(workspace),
+                ..
+            } => format!("vm:{workspace}"),
+            MachineConnection::Vm { port, .. } => format!("vm:local:{port}"),
+        };
+        MachineIdentity::new(id, self.name.clone(), self.kind_enum())
     }
 
     pub fn address(&self) -> String {
@@ -471,6 +493,31 @@ mod tests {
         assert!(
             matches!(machine.connection, MachineConnection::Vm { specs, .. } if specs == VmSpecs::default())
         );
+    }
+
+    #[test]
+    fn saved_machine_identity_comes_from_the_profile_and_survives_upgrades() {
+        let remote: Machine = serde_json::from_str(
+            r#"{"name":"Studio","kind":"remote","destination":"user@studio"}"#,
+        )
+        .unwrap();
+        assert_eq!(remote.identity().id, "ssh:user@studio");
+        assert_eq!(remote.identity().name, "Studio");
+        assert_eq!(remote.identity().kind, MachineKind::Remote);
+
+        let vm: Machine = serde_json::from_str(
+            r#"{"name":"Dev","kind":"vm","workspace":"0123456789abcdef0123456789abcdef","user":"guest","port":2222}"#,
+        )
+        .unwrap();
+        assert_eq!(vm.identity().id, "vm:0123456789abcdef0123456789abcdef");
+        assert_eq!(vm.identity().kind, MachineKind::Vm);
+
+        let legacy: Machine = serde_json::from_str(
+            r#"{"name":"Old","kind":"vm","workspace":null,"user":"","port":2222}"#,
+        )
+        .unwrap();
+        assert_eq!(legacy.identity().id, "vm:local:2222");
+        assert_eq!(legacy.kind(), "VM");
     }
 
     #[test]

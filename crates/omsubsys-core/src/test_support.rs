@@ -1,5 +1,6 @@
 use crate::{
     host::Host,
+    host_model::ResolvedEndpoint,
     platform::{Platform, SshMode},
 };
 use std::{
@@ -34,6 +35,14 @@ impl Platform for TestPlatform {
 
     fn ssh_command(&self, _host: &Host, _mode: SshMode) -> Command {
         Command::new("ssh")
+    }
+
+    fn ssh_endpoint_command(&self, _endpoint: &ResolvedEndpoint, _mode: SshMode) -> Command {
+        Command::new("ssh")
+    }
+
+    fn vm_ssh_directory(&self) -> PathBuf {
+        self.root.join("ssh")
     }
 
     fn config_path(&self) -> PathBuf {

@@ -1,5 +1,5 @@
 //! Platform adapter boundary for the host environment.
-use crate::host::Host;
+use crate::{host::Host, host_model::ResolvedEndpoint};
 use std::{
     fs::Metadata,
     io,
@@ -22,6 +22,11 @@ pub trait Platform: Send + Sync {
     /// Cryptographically random lowercase hex token (32 characters).
     fn token(&self) -> io::Result<String>;
     fn ssh_command(&self, host: &Host, mode: SshMode) -> Command;
+    /// Build SSH arguments from a resolved endpoint, including resolved VM
+    /// addresses and any identity/known_hosts/host-key-alias options.
+    fn ssh_endpoint_command(&self, endpoint: &ResolvedEndpoint, mode: SshMode) -> Command;
+    /// Directory holding VM client identity files and pinned known_hosts.
+    fn vm_ssh_directory(&self) -> PathBuf;
     /// The selected-target file path; guest-server markers sit beside it.
     fn config_path(&self) -> PathBuf;
     fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()>;

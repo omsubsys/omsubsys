@@ -4,6 +4,7 @@
 pub mod clipboard;
 pub mod guest_server;
 pub mod host;
+pub mod host_model;
 pub mod keys;
 pub mod machine;
 pub mod platform;
@@ -16,6 +17,11 @@ pub(crate) mod test_support;
 
 pub use clipboard::ClipboardSync;
 pub use host::Host;
+pub use host_model::{
+    ConnectionFailure, ConnectionStage, ConnectionState, ConnectionTracker, EndpointSpec,
+    HostKeyFingerprint, HostKeyIdentity, HostKeyStore, HostModel, MachineIdentity, MachineKind,
+    ResolvedEndpoint,
+};
 pub use platform::{Platform, SshMode};
 pub use transport::{Connection, Task};
 pub use window_stream::WindowStream;

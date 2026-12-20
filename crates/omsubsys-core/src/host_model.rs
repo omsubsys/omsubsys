@@ -1,0 +1,1165 @@
+//! Host model: saved machine identities, resolved SSH endpoints, dynamic VM
+//! address resolution, pinned host keys and structured connection state.
+//!
+//! A saved [`Machine`] describes what the user configured. A
+//! [`ResolvedEndpoint`] is what an SSH connection uses right now. Static SSH
+//! targets can be described without opening a connection; managed VMs ask a
+//! [`VmAddressProvider`] for their current address on every connect and
+//! reconnect so a changed address never reuses a stale value.
+
+use crate::{
+    host::Host,
+    machine::{Machine, MachineConnection},
+    platform::Platform,
+};
+use std::{collections::BTreeMap, error::Error, fmt, net::Ipv4Addr, path::PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MachineKind {
+    Remote,
+    Vm,
+}
+
+impl MachineKind {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Remote => "Remote",
+            Self::Vm => "VM",
+        }
+    }
+}
+
+/// Stable identity of a saved machine, independent of its network address.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MachineIdentity {
+    pub id: String,
+    pub name: String,
+    pub kind: MachineKind,
+}
+
+impl MachineIdentity {
+    pub fn new(id: impl Into<String>, name: impl Into<String>, kind: MachineKind) -> Self {
+        Self {
+            id: id.into(),
+            name: name.into(),
+            kind,
+        }
+    }
+}
+
+/// OpenSSH SHA-256 host-key fingerprint (`SHA256:...`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct HostKeyFingerprint(String);
+
+impl HostKeyFingerprint {
+    pub fn new(value: impl Into<String>) -> Result<Self, HostModelError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > 256
+            || value
+                .chars()
+                .any(|character| character.is_whitespace() || character.is_control())
+        {
+            return Err(HostModelError::InvalidHostKey(value));
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+impl fmt::Display for HostKeyFingerprint {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0)
+    }
+}
+
+/// Address-independent host-key identity used for pinning and known_hosts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostKeyIdentity {
+    /// OpenSSH's normal known_hosts destination (static SSH targets and legacy
+    /// local port-forwarded VMs).
+    Destination(String),
+    /// Stable alias tied to the saved machine id, so a changed VM address
+    /// still checks the same pinned key.
+    MachineAlias(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HostModelError {
+    InvalidMachine(String),
+    VmWaiting {
+        machine_id: String,
+        detail: String,
+    },
+    VmAddressUnavailable {
+        machine_id: String,
+        detail: String,
+    },
+    InvalidHostKey(String),
+    HostKeyNotPinned {
+        machine_id: String,
+    },
+    HostKeyMismatch {
+        machine_id: String,
+        expected: HostKeyFingerprint,
+        actual: HostKeyFingerprint,
+    },
+}
+
+impl fmt::Display for HostModelError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidMachine(message) => formatter.write_str(message),
+            Self::VmWaiting { machine_id, detail } => {
+                write!(formatter, "Waiting for VM {machine_id}")?;
+                write_detail(formatter, detail)
+            }
+            Self::VmAddressUnavailable { machine_id, detail } => {
+                write!(
+                    formatter,
+                    "Could not resolve the address of VM {machine_id}"
+                )?;
+                write_detail(formatter, detail)
+            }
+            Self::InvalidHostKey(value) => {
+                write!(formatter, "Invalid SSH host key fingerprint: {value}")
+            }
+            Self::HostKeyNotPinned { machine_id } => {
+                write!(formatter, "No host key is pinned for machine {machine_id}.")
+            }
+            Self::HostKeyMismatch {
+                machine_id,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "Host key mismatch for machine {machine_id}: expected {expected}, got {actual}."
+            ),
+        }
+    }
+}
+
+fn write_detail(formatter: &mut fmt::Formatter<'_>, detail: &str) -> fmt::Result {
+    if detail.is_empty() {
+        formatter.write_str(".")
+    } else {
+        write!(formatter, ": {detail}")
+    }
+}
+
+impl Error for HostModelError {}
+
+/// Query passed to a VM address provider on every connect or reconnect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VmAddressRequest<'a> {
+    pub machine_id: &'a str,
+    pub workspace: Option<&'a str>,
+    pub port: u16,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VmAddressError {
+    /// The VM is not reachable yet (for example still starting); retry later.
+    Waiting(String),
+    /// Address discovery failed and the launcher should show an error.
+    Unavailable(String),
+}
+
+/// Platform/backend seam for discovering a managed VM's current IPv4 address.
+///
+/// The Hyper-V backend (OMS-23) implements this with live discovery. Providers
+/// must not cache addresses across calls: the host model calls this on every
+/// connect and reconnect.
+pub trait VmAddressProvider: Send + Sync {
+    fn current_ipv4(&self, request: &VmAddressRequest<'_>) -> Result<Ipv4Addr, VmAddressError>;
+}
+
+/// Deterministic in-memory provider for fixtures and tests.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StaticVmAddresses {
+    addresses: BTreeMap<String, Ipv4Addr>,
+}
+
+impl StaticVmAddresses {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn set(&mut self, vm_id: impl Into<String>, address: Ipv4Addr) {
+        self.addresses.insert(vm_id.into(), address);
+    }
+
+    pub fn remove(&mut self, vm_id: &str) -> Option<Ipv4Addr> {
+        self.addresses.remove(vm_id)
+    }
+
+    pub fn with(mut self, vm_id: impl Into<String>, address: Ipv4Addr) -> Self {
+        self.set(vm_id, address);
+        self
+    }
+}
+
+impl VmAddressProvider for StaticVmAddresses {
+    fn current_ipv4(&self, request: &VmAddressRequest<'_>) -> Result<Ipv4Addr, VmAddressError> {
+        self.addresses
+            .get(request.machine_id)
+            .or_else(|| {
+                request
+                    .workspace
+                    .and_then(|workspace| self.addresses.get(workspace))
+            })
+            .copied()
+            .ok_or_else(|| {
+                VmAddressError::Waiting(format!(
+                    "No address is available for {}.",
+                    request.machine_id
+                ))
+            })
+    }
+}
+
+/// A saved machine resolved into the concrete SSH endpoint for one attempt.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedEndpoint {
+    pub machine: MachineIdentity,
+    /// Whether the address is looked up again on every connect or reconnect.
+    pub dynamic: bool,
+    /// Current host or IP address for this connection.
+    pub host: String,
+    pub user: Option<String>,
+    pub port: u16,
+    /// Exact SSH destination operand passed after `--`.
+    pub destination: String,
+    pub identity_file: Option<PathBuf>,
+    pub known_hosts_file: Option<PathBuf>,
+    /// Stable OpenSSH `HostKeyAlias` for dynamic VMs so the pinned key follows
+    /// the machine identity rather than its changing address.
+    pub host_key_alias: Option<String>,
+}
+
+impl ResolvedEndpoint {
+    pub fn host_key_identity(&self) -> HostKeyIdentity {
+        match &self.host_key_alias {
+            Some(alias) => HostKeyIdentity::MachineAlias(alias.clone()),
+            None => HostKeyIdentity::Destination(self.destination.clone()),
+        }
+    }
+}
+
+/// Result of describing a saved machine without opening a connection.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EndpointSpec {
+    Static(ResolvedEndpoint),
+    Dynamic(ManagedVmEndpoint),
+}
+
+impl EndpointSpec {
+    pub fn machine(&self) -> &MachineIdentity {
+        match self {
+            Self::Static(endpoint) => &endpoint.machine,
+            Self::Dynamic(vm) => &vm.machine,
+        }
+    }
+
+    pub fn is_dynamic(&self) -> bool {
+        matches!(self, Self::Dynamic(_))
+    }
+}
+
+/// Everything a managed VM endpoint needs except its current address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ManagedVmEndpoint {
+    pub machine: MachineIdentity,
+    pub user: String,
+    pub port: u16,
+    pub identity_file: PathBuf,
+    pub known_hosts_file: PathBuf,
+    pub host_key_alias: String,
+}
+
+/// Resolves saved machines and legacy [`Host`] targets into concrete endpoints.
+pub struct HostModel<'a> {
+    platform: &'a dyn Platform,
+}
+
+impl<'a> HostModel<'a> {
+    pub fn new(platform: &'a dyn Platform) -> Self {
+        Self { platform }
+    }
+
+    /// Describe a saved machine from its definition alone. This never opens a
+    /// connection, starts a task or queries a VM address provider.
+    pub fn describe(&self, machine: &Machine) -> Result<EndpointSpec, HostModelError> {
+        let identity = machine.identity();
+        match &machine.connection {
+            MachineConnection::Remote { destination } => {
+                let host = Host::parse(destination).map_err(HostModelError::InvalidMachine)?;
+                let Host::Ssh(destination) = host else {
+                    return Err(HostModelError::InvalidMachine(format!(
+                        "Invalid SSH destination: {destination}"
+                    )));
+                };
+                Ok(EndpointSpec::Static(static_endpoint(identity, destination)))
+            }
+            MachineConnection::Vm { user, port, .. } => {
+                let user = match crate::machine::vm_host(user, *port)
+                    .map_err(HostModelError::InvalidMachine)?
+                {
+                    Host::LocalVm { user, .. } => user,
+                    Host::Ssh(_) => unreachable!("vm_host only returns local VM hosts"),
+                };
+                let directory = self.platform.vm_ssh_directory();
+                let host_key_alias = machine_host_key_alias(&identity.id);
+                Ok(EndpointSpec::Dynamic(ManagedVmEndpoint {
+                    machine: identity,
+                    user,
+                    port: *port,
+                    identity_file: directory.join("client"),
+                    known_hosts_file: directory.join("known_hosts"),
+                    host_key_alias,
+                }))
+            }
+        }
+    }
+
+    /// Resolve the endpoint to use for one connection attempt.
+    ///
+    /// Static SSH targets are returned unchanged without touching the provider.
+    /// Dynamic VMs query the provider every time so reconnect never reuses a
+    /// stale address.
+    pub fn resolve(
+        &self,
+        machine: &Machine,
+        provider: &dyn VmAddressProvider,
+    ) -> Result<ResolvedEndpoint, HostModelError> {
+        match self.describe(machine)? {
+            EndpointSpec::Static(endpoint) => Ok(endpoint),
+            EndpointSpec::Dynamic(vm) => {
+                let workspace = match &machine.connection {
+                    MachineConnection::Vm { workspace, .. } => workspace.as_deref(),
+                    MachineConnection::Remote { .. } => None,
+                };
+                let request = VmAddressRequest {
+                    machine_id: &vm.machine.id,
+                    workspace,
+                    port: vm.port,
+                };
+                let address = provider
+                    .current_ipv4(&request)
+                    .map_err(|error| match error {
+                        VmAddressError::Waiting(detail) => HostModelError::VmWaiting {
+                            machine_id: vm.machine.id.clone(),
+                            detail,
+                        },
+                        VmAddressError::Unavailable(detail) => {
+                            HostModelError::VmAddressUnavailable {
+                                machine_id: vm.machine.id.clone(),
+                                detail,
+                            }
+                        }
+                    })?;
+                let host = address.to_string();
+                Ok(ResolvedEndpoint {
+                    machine: vm.machine,
+                    dynamic: true,
+                    destination: host.clone(),
+                    host,
+                    user: Some(vm.user),
+                    port: vm.port,
+                    identity_file: Some(vm.identity_file),
+                    known_hosts_file: Some(vm.known_hosts_file),
+                    host_key_alias: Some(vm.host_key_alias),
+                })
+            }
+        }
+    }
+
+    /// Resolve a legacy [`Host`] destination for command construction.
+    ///
+    /// Static SSH hosts stay exactly as configured (identity and known_hosts
+    /// files remain OpenSSH defaults). Legacy `vm://` hosts keep their local
+    /// port-forwarded address and dedicated identity files.
+    pub fn resolve_host(&self, host: &Host) -> ResolvedEndpoint {
+        match host {
+            Host::Ssh(destination) => {
+                let identity = MachineIdentity::new(
+                    format!("ssh:{destination}"),
+                    destination.clone(),
+                    MachineKind::Remote,
+                );
+                static_endpoint(identity, destination.clone())
+            }
+            Host::LocalVm { target, user, port } => {
+                let directory = self.platform.vm_ssh_directory();
+                let identity = MachineIdentity::new(
+                    format!("vm:local:{port}"),
+                    target.clone(),
+                    MachineKind::Vm,
+                );
+                ResolvedEndpoint {
+                    machine: identity,
+                    dynamic: false,
+                    host: "127.0.0.1".into(),
+                    user: Some(user.clone()),
+                    port: *port,
+                    destination: "127.0.0.1".into(),
+                    identity_file: Some(directory.join("client")),
+                    known_hosts_file: Some(directory.join("known_hosts")),
+                    host_key_alias: None,
+                }
+            }
+        }
+    }
+}
+
+fn static_endpoint(identity: MachineIdentity, destination: String) -> ResolvedEndpoint {
+    let (user, host) = match destination.split_once('@') {
+        Some((user, host)) => (Some(user.to_owned()), host.to_owned()),
+        None => (None, destination.clone()),
+    };
+    ResolvedEndpoint {
+        machine: identity,
+        dynamic: false,
+        host,
+        user,
+        port: 22,
+        destination,
+        identity_file: None,
+        known_hosts_file: None,
+        host_key_alias: None,
+    }
+}
+
+fn machine_host_key_alias(machine_id: &str) -> String {
+    let mut alias = String::from("omsubsys-");
+    for character in machine_id.chars() {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
+            alias.push(character);
+        } else {
+            alias.push('-');
+        }
+    }
+    alias
+}
+
+/// Pinned host-key fingerprints keyed by stable machine identity, not address.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct HostKeyStore {
+    pins: BTreeMap<String, HostKeyFingerprint>,
+}
+
+impl HostKeyStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn pin(
+        &mut self,
+        machine: &MachineIdentity,
+        key: HostKeyFingerprint,
+    ) -> Result<(), HostModelError> {
+        if let Some(pinned) = self.pins.get(&machine.id) {
+            return verify_pin(&machine.id, pinned, &key);
+        }
+        self.pins.insert(machine.id.clone(), key);
+        Ok(())
+    }
+
+    /// Trust a key on first use, then require the same key for this machine
+    /// identity for every later connection regardless of address.
+    pub fn pin_or_verify(
+        &mut self,
+        machine: &MachineIdentity,
+        observed: HostKeyFingerprint,
+    ) -> Result<(), HostModelError> {
+        if let Some(pinned) = self.pins.get(&machine.id) {
+            return verify_pin(&machine.id, pinned, &observed);
+        }
+        self.pins.insert(machine.id.clone(), observed);
+        Ok(())
+    }
+
+    pub fn verify(
+        &self,
+        machine: &MachineIdentity,
+        observed: &HostKeyFingerprint,
+    ) -> Result<(), HostModelError> {
+        let Some(pinned) = self.pins.get(&machine.id) else {
+            return Err(HostModelError::HostKeyNotPinned {
+                machine_id: machine.id.clone(),
+            });
+        };
+        verify_pin(&machine.id, pinned, observed)
+    }
+
+    pub fn pinned(&self, machine_id: &str) -> Option<&HostKeyFingerprint> {
+        self.pins.get(machine_id)
+    }
+}
+
+fn verify_pin(
+    machine_id: &str,
+    expected: &HostKeyFingerprint,
+    actual: &HostKeyFingerprint,
+) -> Result<(), HostModelError> {
+    if expected == actual {
+        Ok(())
+    } else {
+        Err(HostModelError::HostKeyMismatch {
+            machine_id: machine_id.into(),
+            expected: expected.clone(),
+            actual: actual.clone(),
+        })
+    }
+}
+
+/// Structured connection failure suitable for launcher messages and retries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionFailure {
+    WaitingForVm {
+        machine: MachineIdentity,
+        detail: String,
+    },
+    Resolve {
+        machine: MachineIdentity,
+        error: Box<HostModelError>,
+    },
+    HostKey {
+        machine: MachineIdentity,
+        error: Box<HostModelError>,
+    },
+    Transport {
+        endpoint: Box<ResolvedEndpoint>,
+        message: String,
+    },
+}
+
+impl ConnectionFailure {
+    pub fn is_waiting(&self) -> bool {
+        matches!(self, Self::WaitingForVm { .. })
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::WaitingForVm { machine, detail } if detail.is_empty() => {
+                format!("Waiting for {} to get an address.", machine.name)
+            }
+            Self::WaitingForVm { machine, detail } => {
+                format!("Waiting for {} to get an address. {detail}", machine.name)
+            }
+            Self::Resolve { machine, error } => {
+                format!("Could not resolve {}: {error}", machine.name)
+            }
+            Self::HostKey { machine, error } => {
+                format!("Refused connection to {}: {error}", machine.name)
+            }
+            Self::Transport { endpoint, message } if message.is_empty() => {
+                format!(
+                    "Could not connect to {} at {}.",
+                    endpoint.machine.name, endpoint.host
+                )
+            }
+            Self::Transport { endpoint, message } => format!(
+                "Could not connect to {} at {}. {message}",
+                endpoint.machine.name, endpoint.host
+            ),
+        }
+    }
+}
+
+impl fmt::Display for ConnectionFailure {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message())
+    }
+}
+
+impl Error for ConnectionFailure {}
+
+/// Coarse stage for launcher UI.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ConnectionStage {
+    Idle,
+    WaitingForVm,
+    Resolving,
+    Connecting,
+    Connected,
+    Failed,
+}
+
+impl ConnectionStage {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "Idle",
+            Self::WaitingForVm => "Waiting for VM",
+            Self::Resolving => "Resolving",
+            Self::Connecting => "Connecting",
+            Self::Connected => "Connected",
+            Self::Failed => "Failed",
+        }
+    }
+}
+
+/// Structured connection state for one machine.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConnectionState {
+    Idle,
+    WaitingForVm {
+        machine: MachineIdentity,
+        detail: String,
+    },
+    ResolvingEndpoint {
+        machine: MachineIdentity,
+    },
+    Connecting {
+        endpoint: ResolvedEndpoint,
+    },
+    Connected {
+        endpoint: ResolvedEndpoint,
+    },
+    Failed {
+        failure: ConnectionFailure,
+    },
+}
+
+impl ConnectionState {
+    pub fn stage(&self) -> ConnectionStage {
+        match self {
+            Self::Idle => ConnectionStage::Idle,
+            Self::WaitingForVm { .. } => ConnectionStage::WaitingForVm,
+            Self::ResolvingEndpoint { .. } => ConnectionStage::Resolving,
+            Self::Connecting { .. } => ConnectionStage::Connecting,
+            Self::Connected { .. } => ConnectionStage::Connected,
+            Self::Failed { .. } => ConnectionStage::Failed,
+        }
+    }
+
+    pub fn failure(&self) -> Option<&ConnectionFailure> {
+        match self {
+            Self::Failed { failure } => Some(failure),
+            _ => None,
+        }
+    }
+
+    pub fn message(&self) -> String {
+        match self {
+            Self::Idle => "Ready to connect.".into(),
+            Self::WaitingForVm { machine, detail } => ConnectionFailure::WaitingForVm {
+                machine: machine.clone(),
+                detail: detail.clone(),
+            }
+            .message(),
+            Self::ResolvingEndpoint { machine } => {
+                format!("Resolving endpoint for {}...", machine.name)
+            }
+            Self::Connecting { endpoint } => format!(
+                "Connecting to {} at {}...",
+                endpoint.machine.name, endpoint.host
+            ),
+            Self::Connected { endpoint } => format!("Connected to {}.", endpoint.machine.name),
+            Self::Failed { failure } => failure.message(),
+        }
+    }
+}
+
+/// Drives connect and reconnect attempts for one saved machine.
+///
+/// The tracker owns the host-key pin store keyed by machine identity. Calling
+/// [`begin_connect`](Self::begin_connect) again for a reconnect discards any
+/// earlier endpoint and re-resolves the VM address through the provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConnectionTracker {
+    state: ConnectionState,
+    host_keys: HostKeyStore,
+}
+
+impl Default for ConnectionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ConnectionTracker {
+    pub fn new() -> Self {
+        Self {
+            state: ConnectionState::Idle,
+            host_keys: HostKeyStore::new(),
+        }
+    }
+
+    pub fn state(&self) -> &ConnectionState {
+        &self.state
+    }
+
+    pub fn host_keys(&self) -> &HostKeyStore {
+        &self.host_keys
+    }
+
+    pub fn host_keys_mut(&mut self) -> &mut HostKeyStore {
+        &mut self.host_keys
+    }
+
+    pub fn idle(&mut self) {
+        self.state = ConnectionState::Idle;
+    }
+
+    /// Resolve the machine's current endpoint and move to the connecting
+    /// state. Waiting for a VM and resolution failures update `state` to a
+    /// structured waiting/failed value before returning the failure.
+    pub fn begin_connect(
+        &mut self,
+        model: &HostModel<'_>,
+        machine: &Machine,
+        provider: &dyn VmAddressProvider,
+    ) -> Result<ResolvedEndpoint, ConnectionFailure> {
+        let identity = machine.identity();
+        self.state = ConnectionState::ResolvingEndpoint {
+            machine: identity.clone(),
+        };
+        match model.resolve(machine, provider) {
+            Ok(endpoint) => {
+                self.state = ConnectionState::Connecting {
+                    endpoint: endpoint.clone(),
+                };
+                Ok(endpoint)
+            }
+            Err(HostModelError::VmWaiting { detail, .. }) => {
+                self.state = ConnectionState::WaitingForVm {
+                    machine: identity.clone(),
+                    detail: detail.clone(),
+                };
+                Err(ConnectionFailure::WaitingForVm {
+                    machine: identity,
+                    detail,
+                })
+            }
+            Err(error) => {
+                let failure = ConnectionFailure::Resolve {
+                    machine: identity,
+                    error: Box::new(error),
+                };
+                self.state = ConnectionState::Failed {
+                    failure: failure.clone(),
+                };
+                Err(failure)
+            }
+        }
+    }
+
+    /// Verify an observed host key against the pin for this machine identity.
+    /// A mismatch moves the tracker to the failed state.
+    pub fn verify_host_key(
+        &mut self,
+        machine: &MachineIdentity,
+        observed: &HostKeyFingerprint,
+    ) -> Result<(), ConnectionFailure> {
+        match self.host_keys.verify(machine, observed) {
+            Ok(()) => Ok(()),
+            Err(error) => {
+                let failure = ConnectionFailure::HostKey {
+                    machine: machine.clone(),
+                    error: Box::new(error),
+                };
+                self.state = ConnectionState::Failed {
+                    failure: failure.clone(),
+                };
+                Err(failure)
+            }
+        }
+    }
+
+    pub fn mark_connected(&mut self, endpoint: ResolvedEndpoint) {
+        self.state = ConnectionState::Connected { endpoint };
+    }
+
+    pub fn fail_transport(
+        &mut self,
+        endpoint: ResolvedEndpoint,
+        message: impl Into<String>,
+    ) -> ConnectionFailure {
+        let failure = ConnectionFailure::Transport {
+            endpoint: Box::new(endpoint),
+            message: message.into(),
+        };
+        self.state = ConnectionState::Failed {
+            failure: failure.clone(),
+        };
+        failure
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{machine::VmSpecs, platform::SshMode, test_support::TestPlatform};
+    use std::process::Command;
+
+    const WORKSPACE: &str = "0123456789abcdef0123456789abcdef";
+
+    fn vm_machine(user: &str, port: u16) -> Machine {
+        Machine {
+            name: "Dev VM".into(),
+            connection: MachineConnection::Vm {
+                workspace: Some(WORKSPACE.into()),
+                user: user.into(),
+                port,
+                unattended: false,
+                specs: VmSpecs::default(),
+            },
+        }
+    }
+
+    fn static_machine(destination: &str) -> Machine {
+        Machine {
+            name: destination.into(),
+            connection: MachineConnection::Remote {
+                destination: destination.into(),
+            },
+        }
+    }
+
+    fn fingerprint(value: &str) -> HostKeyFingerprint {
+        HostKeyFingerprint::new(value).unwrap()
+    }
+
+    struct PanicProvider;
+
+    impl VmAddressProvider for PanicProvider {
+        fn current_ipv4(
+            &self,
+            _request: &VmAddressRequest<'_>,
+        ) -> Result<Ipv4Addr, VmAddressError> {
+            panic!("static SSH targets must not query a VM address provider");
+        }
+    }
+
+    struct FixedProvider(Result<Ipv4Addr, VmAddressError>);
+
+    impl VmAddressProvider for FixedProvider {
+        fn current_ipv4(
+            &self,
+            _request: &VmAddressRequest<'_>,
+        ) -> Result<Ipv4Addr, VmAddressError> {
+            self.0.clone()
+        }
+    }
+
+    #[test]
+    fn static_ssh_targets_describe_without_a_provider_or_connection() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+
+        let studio = static_machine("studio");
+        let spec = model.describe(&studio).unwrap();
+        let EndpointSpec::Static(endpoint) = &spec else {
+            panic!("static SSH targets must describe as static endpoints");
+        };
+        assert_eq!(endpoint.machine, studio.identity());
+        assert_eq!(endpoint.machine.kind, MachineKind::Remote);
+        assert_eq!(endpoint.host, "studio");
+        assert_eq!(endpoint.user, None);
+        assert_eq!(endpoint.port, 22);
+        assert_eq!(endpoint.destination, "studio");
+        assert!(!endpoint.dynamic);
+        assert_eq!(endpoint.identity_file, None);
+        assert_eq!(endpoint.known_hosts_file, None);
+        assert_eq!(endpoint.host_key_alias, None);
+        assert_eq!(
+            endpoint.host_key_identity(),
+            HostKeyIdentity::Destination("studio".into())
+        );
+        assert_eq!(
+            model.resolve(&studio, &PanicProvider).unwrap(),
+            endpoint.clone()
+        );
+
+        let backup = static_machine("user@backup");
+        let EndpointSpec::Static(endpoint) = model.describe(&backup).unwrap() else {
+            panic!("expected a static endpoint");
+        };
+        assert_eq!(endpoint.machine.id, "ssh:user@backup");
+        assert_eq!(endpoint.host, "backup");
+        assert_eq!(endpoint.user.as_deref(), Some("user"));
+        assert_eq!(endpoint.destination, "user@backup");
+        assert_eq!(model.resolve(&backup, &PanicProvider).unwrap(), endpoint);
+    }
+
+    #[test]
+    fn legacy_hosts_keep_static_and_local_vm_endpoint_behaviour() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+
+        let ssh = Host::parse("user@box").unwrap();
+        let endpoint = model.resolve_host(&ssh);
+        assert_eq!(endpoint.machine.kind, MachineKind::Remote);
+        assert_eq!(endpoint.destination, "user@box");
+        assert_eq!(endpoint.host, "box");
+        assert_eq!(endpoint.user.as_deref(), Some("user"));
+        assert_eq!(endpoint.identity_file, None);
+        assert_eq!(endpoint.known_hosts_file, None);
+        assert!(!endpoint.dynamic);
+
+        let vm = Host::parse("vm://guest:2222").unwrap();
+        let endpoint = model.resolve_host(&vm);
+        assert_eq!(endpoint.machine.kind, MachineKind::Vm);
+        assert_eq!(endpoint.machine.name, "vm://guest:2222");
+        assert_eq!(endpoint.host, "127.0.0.1");
+        assert_eq!(endpoint.destination, "127.0.0.1");
+        assert_eq!(endpoint.user.as_deref(), Some("guest"));
+        assert_eq!(endpoint.port, 2222);
+        assert_eq!(
+            endpoint.identity_file,
+            Some(platform.vm_ssh_directory().join("client"))
+        );
+        assert_eq!(
+            endpoint.known_hosts_file,
+            Some(platform.vm_ssh_directory().join("known_hosts"))
+        );
+        assert_eq!(endpoint.host_key_alias, None);
+        assert!(!endpoint.dynamic);
+    }
+
+    #[test]
+    fn dynamic_vm_endpoint_resolves_current_address_with_stable_identity() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("guest", 2222);
+        let identity = machine.identity();
+
+        let spec = model.describe(&machine).unwrap();
+        let EndpointSpec::Dynamic(vm) = &spec else {
+            panic!("managed VMs describe as dynamic endpoints");
+        };
+        assert_eq!(vm.machine, identity);
+        assert_eq!(vm.machine.id, format!("vm:{WORKSPACE}"));
+        assert_eq!(vm.user, "guest");
+        assert_eq!(vm.port, 2222);
+        assert_eq!(vm.identity_file, platform.vm_ssh_directory().join("client"));
+        assert_eq!(
+            vm.known_hosts_file,
+            platform.vm_ssh_directory().join("known_hosts")
+        );
+        assert!(vm.host_key_alias.starts_with("omsubsys-vm-"));
+        assert!(vm.host_key_alias.contains(WORKSPACE));
+
+        let first: Ipv4Addr = "192.168.64.10".parse().unwrap();
+        let second: Ipv4Addr = "192.168.64.25".parse().unwrap();
+        let mut addresses = StaticVmAddresses::new().with(identity.id.clone(), first);
+        let initial = model.resolve(&machine, &addresses).unwrap();
+        assert!(initial.dynamic);
+        assert_eq!(initial.machine, identity);
+        assert_eq!(initial.host, "192.168.64.10");
+        assert_eq!(initial.destination, "192.168.64.10");
+        assert_eq!(initial.user.as_deref(), Some("guest"));
+        assert_eq!(initial.port, 2222);
+        assert_eq!(
+            initial.identity_file,
+            Some(platform.vm_ssh_directory().join("client"))
+        );
+        assert_eq!(
+            initial.known_hosts_file,
+            Some(platform.vm_ssh_directory().join("known_hosts"))
+        );
+        assert_eq!(
+            initial.host_key_identity(),
+            HostKeyIdentity::MachineAlias(vm.host_key_alias.clone())
+        );
+
+        addresses.set(identity.id.clone(), second);
+        let reconnected = model.resolve(&machine, &addresses).unwrap();
+        assert_eq!(reconnected.host, "192.168.64.25");
+        assert_eq!(reconnected.machine, initial.machine);
+        assert_eq!(reconnected.host_key_identity(), initial.host_key_identity());
+    }
+
+    #[test]
+    fn reconnect_after_address_change_keeps_pin_and_rejects_a_different_key() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("guest", 2222);
+        let identity = machine.identity();
+        let first: Ipv4Addr = "192.168.64.10".parse().unwrap();
+        let second: Ipv4Addr = "192.168.64.11".parse().unwrap();
+        let mut addresses = StaticVmAddresses::new().with(identity.id.clone(), first);
+        let mut tracker = ConnectionTracker::new();
+        assert_eq!(tracker.state().stage(), ConnectionStage::Idle);
+
+        let initial = tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connecting);
+        tracker
+            .host_keys_mut()
+            .pin_or_verify(&identity, fingerprint("SHA256:key-a"))
+            .unwrap();
+        tracker.mark_connected(initial);
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
+
+        addresses.set(identity.id.clone(), second);
+        let reconnected = tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        assert_eq!(reconnected.host, "192.168.64.11");
+        assert_eq!(reconnected.machine, identity);
+        assert!(matches!(
+            reconnected.host_key_identity(),
+            HostKeyIdentity::MachineAlias(_)
+        ));
+        assert_eq!(
+            reconnected.host_key_alias,
+            initial_alias(&machine, &platform)
+        );
+        tracker.mark_connected(reconnected.clone());
+        tracker
+            .verify_host_key(&identity, &fingerprint("SHA256:key-a"))
+            .unwrap();
+
+        let failure = tracker
+            .verify_host_key(&identity, &fingerprint("SHA256:key-b"))
+            .unwrap_err();
+        let ConnectionFailure::HostKey { error, .. } = &failure else {
+            panic!("expected a host-key failure, got {failure:?}");
+        };
+        assert!(
+            matches!(
+                error.as_ref(),
+                HostModelError::HostKeyMismatch {
+                    machine_id,
+                    expected,
+                    actual,
+                } if machine_id == &identity.id
+                    && expected.as_str() == "SHA256:key-a"
+                    && actual.as_str() == "SHA256:key-b"
+            ),
+            "{error:?}"
+        );
+        assert_eq!(tracker.state().stage(), ConnectionStage::Failed);
+        assert!(failure.message().contains("Host key mismatch"));
+        assert!(failure.message().contains(&identity.id));
+        assert!(!failure.is_waiting());
+    }
+
+    fn initial_alias(machine: &Machine, platform: &TestPlatform) -> Option<String> {
+        match HostModel::new(platform).describe(machine).unwrap() {
+            EndpointSpec::Dynamic(vm) => Some(vm.host_key_alias),
+            EndpointSpec::Static(_) => None,
+        }
+    }
+
+    #[test]
+    fn stale_address_is_not_reused_when_the_vm_is_waiting_or_unavailable() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("guest", 2222);
+        let identity = machine.identity();
+        let first: Ipv4Addr = "192.168.64.10".parse().unwrap();
+        let mut addresses = StaticVmAddresses::new().with(identity.id.clone(), first);
+        let mut tracker = ConnectionTracker::new();
+
+        let endpoint = tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        tracker.mark_connected(endpoint);
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
+
+        addresses.remove(&identity.id);
+        let failure = tracker
+            .begin_connect(&model, &machine, &addresses)
+            .unwrap_err();
+        assert!(failure.is_waiting());
+        assert_eq!(tracker.state().stage(), ConnectionStage::WaitingForVm);
+        let ConnectionState::WaitingForVm {
+            machine: waiting,
+            detail,
+        } = tracker.state()
+        else {
+            panic!("expected waiting state");
+        };
+        assert_eq!(waiting, &identity);
+        assert!(detail.contains(&identity.id));
+        assert!(tracker.state().message().contains("Waiting for Dev VM"));
+        assert!(!tracker.state().message().contains("192.168.64.10"));
+
+        let unavailable = FixedProvider(Err(VmAddressError::Unavailable(
+            "Hyper-V RPC failed".into(),
+        )));
+        let failure = tracker
+            .begin_connect(&model, &machine, &unavailable)
+            .unwrap_err();
+        assert!(!failure.is_waiting());
+        assert_eq!(tracker.state().stage(), ConnectionStage::Failed);
+        assert!(failure.message().contains("Could not resolve Dev VM"));
+        assert!(failure.message().contains("Hyper-V RPC failed"));
+    }
+
+    #[test]
+    fn connection_states_describe_waiting_resolving_connecting_connected_and_failed() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("guest", 2222);
+        let identity = machine.identity();
+        let address: Ipv4Addr = "192.168.64.10".parse().unwrap();
+
+        let idle = ConnectionState::Idle;
+        assert_eq!(idle.stage(), ConnectionStage::Idle);
+        assert_eq!(idle.message(), "Ready to connect.");
+
+        let resolving = ConnectionState::ResolvingEndpoint {
+            machine: identity.clone(),
+        };
+        assert_eq!(resolving.stage(), ConnectionStage::Resolving);
+        assert_eq!(resolving.message(), "Resolving endpoint for Dev VM...");
+
+        let mut tracker = ConnectionTracker::new();
+        let waiting = FixedProvider(Err(VmAddressError::Waiting("VM is starting".into())));
+        let failure = tracker
+            .begin_connect(&model, &machine, &waiting)
+            .unwrap_err();
+        assert!(failure.is_waiting());
+        assert_eq!(tracker.state().stage(), ConnectionStage::WaitingForVm);
+        assert!(tracker.state().message().contains("VM is starting"));
+
+        let provider = StaticVmAddresses::new().with(identity.id.clone(), address);
+        let endpoint = tracker.begin_connect(&model, &machine, &provider).unwrap();
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connecting);
+        assert_eq!(
+            tracker.state().message(),
+            "Connecting to Dev VM at 192.168.64.10..."
+        );
+        tracker.mark_connected(endpoint.clone());
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
+        assert_eq!(tracker.state().message(), "Connected to Dev VM.");
+
+        let failure = tracker.fail_transport(endpoint, "SSH handshake timed out");
+        assert_eq!(tracker.state().stage(), ConnectionStage::Failed);
+        assert_eq!(tracker.state().failure(), Some(&failure));
+        assert!(failure.message().contains("192.168.64.10"));
+        assert!(failure.message().contains("SSH handshake timed out"));
+        assert!(matches!(
+            tracker.state(),
+            ConnectionState::Failed {
+                failure: ConnectionFailure::Transport { .. }
+            }
+        ));
+    }
+
+    #[test]
+    fn invalid_vm_user_fails_describing_with_the_existing_message() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("", 2222);
+        assert_eq!(
+            model.describe(&machine).unwrap_err().to_string(),
+            "Enter your Omarchy guest username."
+        );
+    }
+
+    #[test]
+    fn test_platform_ssh_endpoint_command_is_the_platform_boundary() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let endpoint = model.resolve_host(&Host::parse("studio").unwrap());
+        assert_eq!(
+            platform
+                .ssh_endpoint_command(&endpoint, SshMode::Interactive)
+                .get_program(),
+            Command::new("ssh").get_program()
+        );
+    }
+}

@@ -1,6 +1,7 @@
 //! Versioned guest control over SSH. Window streams still use the bridge protocol.
 use crate::{
     host::Host,
+    host_model::HostModel,
     platform::{Platform, SshMode},
     remote::{App, VM_XWAYLAND_CHECK, desktop_entry, push_shell_arg},
     transport::Task,
@@ -115,7 +116,8 @@ fn exchange<T: Send + 'static>(
     check_desktop: bool,
     work: impl FnOnce(&mut Control) -> io::Result<T> + Send + 'static,
 ) -> Result<Task<T>, String> {
-    let mut command = platform.ssh_command(host, SshMode::Interactive);
+    let endpoint = HostModel::new(platform).resolve_host(host);
+    let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
     let desktop_check = if check_desktop && matches!(host, Host::LocalVm { .. }) {
         command.env("LC_ALL", "C");
         VM_XWAYLAND_CHECK
@@ -279,7 +281,8 @@ impl Resolved {
 
 impl Attachment {
     pub fn stream(self, platform: &dyn Platform, host: &Host) -> Result<WindowStream, String> {
-        let mut command = platform.ssh_command(host, SshMode::Interactive);
+        let endpoint = HostModel::new(platform).resolve_host(host);
+        let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
         command.arg(
             self.stream
                 .command(&self.target.handle)

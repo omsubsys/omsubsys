@@ -1,6 +1,7 @@
 //! Blocking child-process transport and connection probing shared by clients.
 use crate::{
     host::Host,
+    host_model::HostModel,
     platform::{Platform, SshMode},
 };
 use std::{
@@ -185,8 +186,9 @@ impl Reachability {
         }
         if self.probe.is_none() && now >= self.next_probe {
             self.next_probe = now + Self::INTERVAL;
+            let endpoint = HostModel::new(platform).resolve_host(host);
             match Task::spawn(
-                platform.ssh_command(host, SshMode::Probe),
+                platform.ssh_endpoint_command(&endpoint, SshMode::Probe),
                 |mut out, _in| {
                     io::copy(&mut out, &mut io::sink())?;
                     Ok(())

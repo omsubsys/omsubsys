@@ -2,6 +2,7 @@
 use crate::{
     guest_server,
     host::Host,
+    host_model::HostModel,
     platform::{Platform, SshMode},
     transport::Task,
     window_stream::WindowStream,
@@ -37,7 +38,8 @@ fn ssh_with_display(
     args: &[&str],
     display: Option<(u32, u32)>,
 ) -> Command {
-    let mut cmd = platform.ssh_command(p, SshMode::Interactive);
+    let endpoint = HostModel::new(platform).resolve_host(p);
+    let mut cmd = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
     let mut remote = match p {
         Host::Ssh(_) => String::from(
             r#"agent="$HOME/.local/bin/x11-bridge-agent"; [ -x "$agent" ] || agent=$(command -v x11-bridge-agent)
@@ -209,7 +211,8 @@ pub fn install_linux_bundle(
     server: Option<&str>,
 ) -> Result<Task<()>, String> {
     let mut archive = File::open(path).map_err(|error| error.to_string())?;
-    let mut command = platform.ssh_command(host, SshMode::Interactive);
+    let endpoint = HostModel::new(platform).resolve_host(host);
+    let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
     let mut script = String::from("set --");
     push_shell_arg(&mut script, server.unwrap_or_default());
     script.push_str(include_str!("remote/install-linux.sh"));
@@ -231,7 +234,8 @@ pub fn icons(platform: &dyn Platform, host: &Host, apps: &[App]) -> Result<Task<
         .collect::<Vec<_>>()
         .join("\n");
     let script = include_str!("remote/icons.py").replace('\'', "'\\''");
-    let mut command = platform.ssh_command(host, SshMode::Interactive);
+    let endpoint = HostModel::new(platform).resolve_host(host);
+    let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
     command.arg(format!(
         "command -v python3 >/dev/null || exit 0; exec python3 -c '{script}'"
     ));

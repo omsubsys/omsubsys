@@ -1,6 +1,9 @@
 //! macOS platform adapter: paths, SSH invocation, randomness and atomic writes.
 pub use omsubsys_core::host::Host;
-use omsubsys_core::platform::{Platform, SshMode};
+use omsubsys_core::{
+    host_model::{HostModel, MachineKind, ResolvedEndpoint},
+    platform::{Platform, SshMode},
+};
 use std::{
     env, fs,
     fs::Metadata,
@@ -65,11 +68,20 @@ impl Platform for MacPlatform {
     }
 
     fn ssh_command(&self, host: &Host, mode: SshMode) -> Command {
+        let endpoint = HostModel::new(self).resolve_host(host);
+        self.ssh_endpoint_command(&endpoint, mode)
+    }
+
+    fn ssh_endpoint_command(&self, endpoint: &ResolvedEndpoint, mode: SshMode) -> Command {
         self.ssh(
-            host,
+            endpoint,
             matches!(mode, SshMode::Probe),
             matches!(mode, SshMode::Tty),
         )
+    }
+
+    fn vm_ssh_directory(&self) -> PathBuf {
+        vm_ssh_directory()
     }
 
     fn config_path(&self) -> PathBuf {
@@ -111,14 +123,14 @@ impl Platform for MacPlatform {
 }
 
 impl MacPlatform {
-    fn ssh(&self, host: &Host, probe: bool, tty: bool) -> Command {
+    fn ssh(&self, endpoint: &ResolvedEndpoint, probe: bool, tty: bool) -> Command {
         #[cfg(test)]
         if playground() {
             let mut cmd = Command::new("/bin/sh");
             cmd.args([
                 "-c",
                 include_str!("../tests/native/transport.sh"),
-                host.name(),
+                &endpoint.machine.name,
             ]);
             if probe {
                 cmd.arg("true");
@@ -126,36 +138,42 @@ impl MacPlatform {
             return cmd;
         }
         let mut cmd = Command::new("/usr/bin/ssh");
-        let destination = match host {
-            Host::LocalVm { user, port, .. } => {
-                let keys = vm_ssh_directory();
-                cmd.args(["-F", "/dev/null", "-p", &port.to_string(), "-l", user])
-                    .arg("-i")
-                    .arg(keys.join("client"))
-                    .arg("-o")
-                    .arg(format!(
+        match endpoint.machine.kind {
+            MachineKind::Vm => {
+                cmd.args(["-F", "/dev/null", "-p", &endpoint.port.to_string()]);
+                if let Some(user) = &endpoint.user {
+                    cmd.args(["-l", user]);
+                }
+                if let Some(identity) = &endpoint.identity_file {
+                    cmd.arg("-i").arg(identity);
+                }
+                if let Some(known_hosts) = &endpoint.known_hosts_file {
+                    cmd.arg("-o").arg(format!(
                         "UserKnownHostsFile={:?}",
-                        keys.join("known_hosts").to_string_lossy()
-                    ))
-                    .args([
-                        "-oIdentitiesOnly=yes",
-                        "-oIdentityAgent=none",
-                        "-oGlobalKnownHostsFile=/dev/null",
-                        "-oControlPath=none",
-                    ]);
-                "127.0.0.1"
+                        known_hosts.to_string_lossy()
+                    ));
+                }
+                if let Some(alias) = &endpoint.host_key_alias {
+                    cmd.arg("-o").arg(format!("HostKeyAlias={alias}"));
+                }
+                cmd.args([
+                    "-oIdentitiesOnly=yes",
+                    "-oIdentityAgent=none",
+                    "-oGlobalKnownHostsFile=/dev/null",
+                    "-oControlPath=none",
+                ]);
             }
-            Host::Ssh(host) => host,
-        };
-        #[cfg(test)]
-        if matches!(host, Host::Ssh(_))
-            && let Some(path) = env::var_os("OMSUBSYS_FIXTURE_SSH_CONFIG")
-        {
-            let path = PathBuf::from(path);
-            if !probe {
-                cmd.arg("-S").arg(path.with_extension("sock"));
+            MachineKind::Remote =>
+            {
+                #[cfg(test)]
+                if let Some(path) = env::var_os("OMSUBSYS_FIXTURE_SSH_CONFIG") {
+                    let path = PathBuf::from(path);
+                    if !probe {
+                        cmd.arg("-S").arg(path.with_extension("sock"));
+                    }
+                    cmd.arg("-F").arg(path);
+                }
             }
-            cmd.arg("-F").arg(path);
         }
         if probe {
             // A fresh connection cannot get stuck waiting for a stale control master.
@@ -167,7 +185,7 @@ impl MacPlatform {
                 "-oConnectTimeout=3",
             ]);
         } else {
-            if matches!(host, Host::Ssh(_)) {
+            if endpoint.machine.kind == MachineKind::Remote {
                 cmd.args([
                     "-oControlMaster=auto",
                     "-oControlPersist=120",
@@ -187,7 +205,7 @@ impl MacPlatform {
             "-oBatchMode=yes",
             "-oStrictHostKeyChecking=yes",
             "--",
-            destination,
+            &endpoint.destination,
         ]);
         if probe {
             cmd.arg("true");
@@ -243,6 +261,64 @@ impl HostExt for Host {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn static_ssh_command_keeps_existing_defaults() {
+        let host = Host::parse("user@backup").unwrap();
+        let cmd = host.ssh_command();
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.ends_with(&["--", "user@backup"]));
+        assert!(args.contains(&"-oStrictHostKeyChecking=yes"));
+        assert!(args.contains(&"-oControlMaster=auto"));
+        assert!(!args.contains(&"-i"));
+        assert!(!args.contains(&"-p"));
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg.starts_with("UserKnownHostsFile="))
+        );
+        assert!(!args.iter().any(|arg| arg.starts_with("HostKeyAlias=")));
+    }
+
+    #[test]
+    fn dynamic_vm_command_uses_the_resolved_address_and_machine_host_key_alias() {
+        use omsubsys_core::{
+            host_model::{HostModel, StaticVmAddresses},
+            machine::{Machine, MachineConnection, VmSpecs},
+        };
+        let machine = Machine {
+            name: "Dev VM".into(),
+            connection: MachineConnection::Vm {
+                workspace: Some("0123456789abcdef0123456789abcdef".into()),
+                user: "guest".into(),
+                port: 2222,
+                unattended: false,
+                specs: VmSpecs::default(),
+            },
+        };
+        let identity = machine.identity();
+        let mut addresses = StaticVmAddresses::new();
+        addresses.set(identity.id.clone(), "192.168.64.42".parse().unwrap());
+        let model = HostModel::new(platform());
+        let endpoint = model.resolve(&machine, &addresses).unwrap();
+        let cmd = platform().ssh_endpoint_command(&endpoint, SshMode::Interactive);
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.ends_with(&["--", "192.168.64.42"]));
+        assert!(
+            args.windows(4)
+                .any(|window| window == ["-p", "2222", "-l", "guest"])
+        );
+        assert!(
+            args.iter()
+                .any(|arg| arg.starts_with("HostKeyAlias=omsubsys-vm-"))
+        );
+
+        addresses.set(identity.id, "192.168.64.43".parse().unwrap());
+        let endpoint = model.resolve(&machine, &addresses).unwrap();
+        let cmd = platform().ssh_endpoint_command(&endpoint, SshMode::Interactive);
+        let args: Vec<_> = cmd.get_args().map(|arg| arg.to_str().unwrap()).collect();
+        assert!(args.ends_with(&["--", "192.168.64.43"]));
+    }
 
     #[test]
     fn vm_ssh_command_uses_only_the_local_port_and_dedicated_identity() {
