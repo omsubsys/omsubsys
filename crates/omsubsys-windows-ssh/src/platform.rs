@@ -1,7 +1,10 @@
 //! Windows OpenSSH discovery, per-machine configuration generation and the
 //! core [`Platform`] adapter.
 
-use crate::{SshError, SshOperation, known_hosts::validate_known_hosts_contents};
+use crate::{
+    SshError, SshOperation,
+    known_hosts::{host_pattern, validate_known_hosts_for_pattern},
+};
 use omsubsys_core::{
     host::Host,
     host_model::{HostModel, MachineIdentity, MachineKind, ResolvedEndpoint},
@@ -392,27 +395,27 @@ impl WindowsSshPlatform {
             .ensure_dir(&directory)
             .map_err(|error| SshError::io(format!("creating {}", directory.display()), error))?;
         let config_file = directory.join("config");
-        let dedicated_known_hosts = directory.join("known_hosts");
-        self.storage
-            .ensure_file(&dedicated_known_hosts)
-            .map_err(|error| {
-                SshError::io(
-                    format!("preparing {}", dedicated_known_hosts.display()),
-                    error,
-                )
-            })?;
-
+        let dedicated_known_hosts = self.dedicated_known_hosts_path(endpoint);
         let mut known_hosts_files = Vec::new();
         if is_vm {
-            let path = endpoint
-                .known_hosts_file
-                .clone()
-                .unwrap_or_else(|| dedicated_known_hosts.clone());
             self.storage
-                .ensure_file(&path)
-                .map_err(|error| SshError::io(format!("preparing {}", path.display()), error))?;
-            known_hosts_files.push(path);
+                .ensure_file(&dedicated_known_hosts)
+                .map_err(|error| {
+                    SshError::io(
+                        format!("preparing {}", dedicated_known_hosts.display()),
+                        error,
+                    )
+                })?;
+            known_hosts_files.push(dedicated_known_hosts.clone());
         } else {
+            self.storage
+                .ensure_file(&dedicated_known_hosts)
+                .map_err(|error| {
+                    SshError::io(
+                        format!("preparing {}", dedicated_known_hosts.display()),
+                        error,
+                    )
+                })?;
             known_hosts_files.push(dedicated_known_hosts.clone());
             if let Some(path) = &endpoint.known_hosts_file
                 && path != &dedicated_known_hosts
@@ -499,6 +502,20 @@ impl WindowsSshPlatform {
             .join(machine_key(machine))
     }
 
+    fn dedicated_known_hosts_path(&self, endpoint: &ResolvedEndpoint) -> PathBuf {
+        if endpoint.machine.kind == MachineKind::Vm {
+            endpoint.known_hosts_file.clone().unwrap_or_else(|| {
+                self.vm_ssh_directory()
+                    .join("machines")
+                    .join(machine_key(&endpoint.machine))
+                    .join("known_hosts")
+            })
+        } else {
+            self.machine_directory(&endpoint.machine)
+                .join("known_hosts")
+        }
+    }
+
     fn render_config(
         &self,
         endpoint: &ResolvedEndpoint,
@@ -563,6 +580,20 @@ impl WindowsSshPlatform {
         }
         let _ = endpoint;
         Ok(text)
+    }
+
+    /// Deterministic command returned by the infallible `Platform` methods when
+    /// per-machine configuration preparation fails. The sentinel path is never
+    /// created, so spawning fails instead of launching a bare `ssh.exe`.
+    fn failure_command(&self) -> Command {
+        let mut command = Command::new(
+            self.root
+                .join("ssh-config-preparation-failed")
+                .join("missing-ssh.exe"),
+        );
+        apply_sanitized_environment(&mut command);
+        command.arg("--omsubsys-ssh-config-preparation-failed");
+        command
     }
 
     /// Build a fallible SSH command for a resolved endpoint, preparing its
@@ -716,24 +747,42 @@ impl WindowsSshPlatform {
         ))
     }
 
-    /// Write validated pinned host-key contents to the dedicated known_hosts
-    /// file for `endpoint` (the VM file when the endpoint provides one).
+    /// Expected OpenSSH known_hosts host pattern for `endpoint`: the stable
+    /// `HostKeyAlias` when present, otherwise the endpoint host and port.
+    pub fn expected_known_hosts_pattern(
+        &self,
+        endpoint: &ResolvedEndpoint,
+    ) -> Result<String, SshError> {
+        validate_endpoint(endpoint)?;
+        match &endpoint.host_key_alias {
+            Some(alias) => host_pattern(alias, endpoint.port),
+            None => host_pattern(&endpoint.host, endpoint.port),
+        }
+    }
+
+    /// Write validated pinned host-key contents matching the endpoint's
+    /// expected host/alias pattern to its dedicated known_hosts file.
     pub fn write_known_hosts(
         &self,
         endpoint: &ResolvedEndpoint,
         contents: &str,
     ) -> Result<PathBuf, SshError> {
+        let expected = self.expected_known_hosts_pattern(endpoint)?;
+        self.write_known_hosts_for_pattern(endpoint, &expected, contents)
+    }
+
+    /// Write validated pinned host-key contents to the dedicated known_hosts
+    /// file for `endpoint`, requiring every entry to match `expected_pattern`
+    /// exactly (no wildcards, lists, hashed hosts or trust markers).
+    pub fn write_known_hosts_for_pattern(
+        &self,
+        endpoint: &ResolvedEndpoint,
+        expected_pattern: &str,
+        contents: &str,
+    ) -> Result<PathBuf, SshError> {
         validate_endpoint(endpoint)?;
-        validate_known_hosts_contents(contents)?;
-        let target = if endpoint.machine.kind == MachineKind::Vm {
-            endpoint.known_hosts_file.clone().unwrap_or_else(|| {
-                self.machine_directory(&endpoint.machine)
-                    .join("known_hosts")
-            })
-        } else {
-            self.machine_directory(&endpoint.machine)
-                .join("known_hosts")
-        };
+        validate_known_hosts_for_pattern(contents, expected_pattern)?;
+        let target = self.dedicated_known_hosts_path(endpoint);
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -941,15 +990,20 @@ impl Platform for WindowsSshPlatform {
     fn ssh_endpoint_command(&self, endpoint: &ResolvedEndpoint, mode: SshMode) -> Command {
         match self.endpoint_command(endpoint, mode) {
             Ok(command) => command,
-            Err(_) => {
-                // Core callers use `Platform::ssh_endpoint_command` infallibly;
-                // structured callers should use `endpoint_command`, `probe`,
-                // or `catalogue`, which surface the preparation error.
-                let mut command = Command::new(&self.ssh_program);
-                apply_sanitized_environment(&mut command);
-                command
-            }
+            // Infallible trait callers get a deterministic no-exec failure
+            // command instead of falling back to a bare ssh.exe. Core callers
+            // that can propagate errors use `try_ssh_endpoint_command`.
+            Err(_) => self.failure_command(),
         }
+    }
+
+    fn try_ssh_endpoint_command(
+        &self,
+        endpoint: &ResolvedEndpoint,
+        mode: SshMode,
+    ) -> io::Result<Command> {
+        self.endpoint_command(endpoint, mode)
+            .map_err(|error| io::Error::other(error.to_string()))
     }
 
     fn vm_ssh_directory(&self) -> PathBuf {
@@ -982,13 +1036,16 @@ impl Platform for WindowsSshPlatform {
         }
     }
 
-    fn private_file(&self, metadata: &fs::Metadata) -> bool {
+    fn private_file(&self, path: &Path, metadata: &fs::Metadata) -> bool {
         #[cfg(windows)]
         {
             metadata.is_file()
+                && !metadata.file_type().is_symlink()
+                && omsubsys_windows::path_has_owner_only_acl(path).unwrap_or(false)
         }
         #[cfg(not(windows))]
         {
+            let _ = path;
             metadata.is_file()
         }
     }
@@ -1238,11 +1295,22 @@ mod tests {
                 .replace('\\', "/")
         )));
         assert_eq!(
+            prepared.dedicated_known_hosts,
+            platform.vm_ssh_directory().join("known_hosts")
+        );
+        assert_eq!(
             prepared.known_hosts_files,
             vec![platform.vm_ssh_directory().join("known_hosts")]
         );
         assert!(prepared.dedicated_known_hosts.is_file());
         assert!(prepared.known_hosts_files[0].is_file());
+        assert!(
+            !platform
+                .machine_directory(&endpoint.machine)
+                .join("known_hosts")
+                .exists(),
+            "VM preparation must not create an unused machine-dir known_hosts"
+        );
         assert!(prepared.user_config.is_none());
         let args = command_args(
             &platform
@@ -1289,7 +1357,19 @@ mod tests {
         assert!(prepared.dynamic);
         assert_eq!(
             prepared.dedicated_known_hosts,
-            platform.machine_directory(&identity).join("known_hosts")
+            endpoint.known_hosts_file.clone().unwrap()
+        );
+        assert!(
+            prepared
+                .dedicated_known_hosts
+                .to_string_lossy()
+                .contains("omsubsys-vm-")
+        );
+        assert!(
+            !platform
+                .machine_directory(&identity)
+                .join("known_hosts")
+                .exists()
         );
         let config = fs::read_to_string(&prepared.config_file).unwrap();
         assert!(!config.contains("Include "));
@@ -1402,7 +1482,7 @@ mod tests {
         let platform = fixture_platform(&root);
         let host = Host::parse("studio").unwrap();
         let endpoint = HostModel::new(&platform).resolve_host(&host);
-        let line = "[example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n";
+        let line = "studio ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n";
         let path = platform.write_known_hosts(&endpoint, line).unwrap();
         assert_eq!(
             path,
@@ -1410,11 +1490,32 @@ mod tests {
                 .machine_directory(&endpoint.machine)
                 .join("known_hosts")
         );
-        assert_eq!(fs::read_to_string(path).unwrap(), line);
+        assert_eq!(fs::read_to_string(&path).unwrap(), line);
         assert!(platform.write_known_hosts(&endpoint, "").is_err());
         assert!(
             platform
                 .write_known_hosts(&endpoint, "not a key\n")
+                .is_err()
+        );
+        // Wrong host pattern, wildcards, lists, hashed hosts and trust markers
+        // are rejected for pinned files.
+        for bad in [
+            "[example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "*.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "studio,other ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "|1|hash==|salt== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "@cert-authority studio ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "@revoked studio ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+        ] {
+            assert!(
+                platform.write_known_hosts(&endpoint, bad).is_err(),
+                "expected rejection for {bad:?}"
+            );
+        }
+        let line = "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n";
+        assert!(
+            platform
+                .write_known_hosts_for_pattern(&endpoint, "studio", line)
                 .is_err()
         );
 
@@ -1438,6 +1539,11 @@ mod tests {
         let path = platform.write_known_hosts(&vm_endpoint, line).unwrap();
         assert_eq!(path, platform.vm_ssh_directory().join("known_hosts"));
         assert_eq!(fs::read_to_string(path).unwrap(), line);
+        assert!(
+            platform
+                .write_known_hosts_for_pattern(&vm_endpoint, "studio", line)
+                .is_err()
+        );
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1464,8 +1570,8 @@ mod tests {
         let dir = platform.root().join("private-dir");
         platform.create_private_dir(&dir).unwrap();
         assert!(dir.is_dir());
-        assert!(platform.private_file(&fs::metadata(&file).unwrap()));
-        assert!(!platform.private_file(&fs::metadata(&root).unwrap()));
+        assert!(platform.private_file(&file, &fs::metadata(&file).unwrap()));
+        assert!(!platform.private_file(&root, &fs::metadata(&root).unwrap()));
 
         // The trait SSH command uses the same per-machine configuration.
         let host = Host::parse("studio").unwrap();
@@ -1509,6 +1615,18 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    fn sleep_command() -> Command {
+        if cfg!(windows) {
+            let mut command = Command::new("cmd");
+            command.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+            command
+        } else {
+            let mut command = Command::new("/bin/sh");
+            command.args(["-c", "sleep 30"]);
+            command
+        }
+    }
+
     #[test]
     fn operation_timeout_and_cancellation_use_configured_durations() {
         let root = temp_root("timeouts");
@@ -1525,9 +1643,99 @@ mod tests {
         assert_eq!(platform.probe_timeout(), Duration::from_millis(100));
         assert_eq!(platform.operation_timeout(), Duration::from_millis(200));
         assert_eq!(platform.connect_timeout(), Duration::from_secs(8));
-        let ready = Instant::now();
-        let _ = platform;
-        assert!(ready.elapsed() < Duration::from_secs(1));
+
+        // Exercise the real timeout state machine with the configured probe
+        // duration and a cross-platform sleeping child.
+        let mut timed = SshOperation::new(
+            Task::spawn_on(&platform, sleep_command(), |mut stdout, _stdin| {
+                std::io::copy(&mut stdout, &mut std::io::sink())?;
+                Ok(())
+            })
+            .unwrap(),
+            "stub".into(),
+            "probe",
+            platform.probe_timeout(),
+            platform.connect_timeout(),
+        );
+        let started = Instant::now();
+        let result = loop {
+            if let Some(result) = timed.poll() {
+                break result;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "configured timeout was not applied"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        match result {
+            Err(SshError::Timeout {
+                operation: "probe",
+                timeout,
+                ..
+            }) => assert_eq!(timeout, Duration::from_millis(100)),
+            other => panic!("expected probe timeout, got {other:?}"),
+        }
+        assert!(started.elapsed() < Duration::from_secs(3));
+        assert!(timed.is_finished());
+
+        // Exercise cancellation with the configured operation timeout.
+        let mut cancelled = SshOperation::new(
+            Task::spawn_on(&platform, sleep_command(), |mut stdout, _stdin| {
+                std::io::copy(&mut stdout, &mut std::io::sink())?;
+                Ok(())
+            })
+            .unwrap(),
+            "stub".into(),
+            "catalogue",
+            platform.operation_timeout(),
+            platform.connect_timeout(),
+        );
+        assert!(cancelled.poll().is_none());
+        cancelled.cancel();
+        let started = Instant::now();
+        let result = cancelled.poll().expect("cancelled operation returns");
+        assert!(matches!(result, Err(SshError::Cancelled { .. })));
+        assert!(started.elapsed() < Duration::from_millis(200));
+        assert!(cancelled.is_cancelled());
+        assert!(cancelled.is_finished());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn ssh_endpoint_command_prepare_failure_uses_no_exec_failure_sentinel() {
+        let root = temp_root("prepare-failure");
+        fs::write(root.join("appdata"), b"not a directory").unwrap();
+        let platform = WindowsSshPlatform::for_test(
+            root.join("appdata"),
+            root.join("ssh.exe"),
+            WindowsSshOptions {
+                include_user_ssh_config: false,
+                include_user_known_hosts: false,
+                ..WindowsSshOptions::default()
+            },
+        );
+        let endpoint = HostModel::new(&platform).resolve_host(&Host::parse("studio").unwrap());
+        let error = platform.prepare(&endpoint).unwrap_err();
+        assert_eq!(error.kind(), SshErrorKind::Io);
+        assert!(
+            platform
+                .endpoint_command(&endpoint, SshMode::Interactive)
+                .is_err()
+        );
+        assert!(
+            platform
+                .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
+                .is_err()
+        );
+        let command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
+        assert_ne!(command.get_program(), platform.ssh_program());
+        assert!(
+            command
+                .get_program()
+                .to_string_lossy()
+                .contains("ssh-config-preparation-failed")
+        );
         fs::remove_dir_all(root).unwrap();
     }
 }

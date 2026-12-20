@@ -28,7 +28,7 @@ for ext in Composite DAMAGE X-Resource XTEST; do
 done
 "#;
 
-fn ssh(platform: &dyn Platform, p: &Host, args: &[&str]) -> Command {
+fn ssh(platform: &dyn Platform, p: &Host, args: &[&str]) -> Result<Command, String> {
     ssh_with_display(platform, p, args, None)
 }
 
@@ -37,9 +37,11 @@ fn ssh_with_display(
     p: &Host,
     args: &[&str],
     display: Option<(u32, u32)>,
-) -> Command {
+) -> Result<Command, String> {
     let endpoint = HostModel::new(platform).resolve_host(p);
-    let mut cmd = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
+    let mut cmd = platform
+        .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
+        .map_err(|error| error.to_string())?;
     let mut remote = match p {
         Host::Ssh(_) => String::from(
             r#"agent="$HOME/.local/bin/x11-bridge-agent"; [ -x "$agent" ] || agent=$(command -v x11-bridge-agent)
@@ -75,7 +77,7 @@ fn ssh_with_display(
         push_shell_arg(&mut remote, arg);
     }
     cmd.arg(remote);
-    cmd
+    Ok(cmd)
 }
 
 pub fn push_shell_arg(command: &mut String, arg: &str) {
@@ -126,7 +128,7 @@ pub fn catalogue(platform: &dyn Platform, host: &Host) -> Result<Task<Vec<App>>,
     if guest_server::enabled(platform) {
         return guest_server::catalogue(platform, host);
     }
-    let mut command = ssh(platform, host, &["list"]);
+    let mut command = ssh(platform, host, &["list"])?;
     if matches!(host, Host::LocalVm { .. }) {
         // Keep the local OpenSSH diagnostics used for retry detection consistent.
         command.env("LC_ALL", "C");
@@ -191,7 +193,7 @@ impl Catalogue {
                             self.host.name()
                         );
                     }
-                    return Some(result.map_err(|error| error.message));
+                    return Some(result.map_err(|error| error.message().to_owned()));
                 }
             }
         } else if now >= self.next_attempt {
@@ -212,7 +214,9 @@ pub fn install_linux_bundle(
 ) -> Result<Task<()>, String> {
     let mut archive = File::open(path).map_err(|error| error.to_string())?;
     let endpoint = HostModel::new(platform).resolve_host(host);
-    let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
+    let mut command = platform
+        .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
+        .map_err(|error| error.to_string())?;
     let mut script = String::from("set --");
     push_shell_arg(&mut script, server.unwrap_or_default());
     script.push_str(include_str!("remote/install-linux.sh"));
@@ -235,7 +239,9 @@ pub fn icons(platform: &dyn Platform, host: &Host, apps: &[App]) -> Result<Task<
         .join("\n");
     let script = include_str!("remote/icons.py").replace('\'', "'\\''");
     let endpoint = HostModel::new(platform).resolve_host(host);
-    let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
+    let mut command = platform
+        .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
+        .map_err(|error| error.to_string())?;
     command.arg(format!(
         "command -v python3 >/dev/null || exit 0; exec python3 -c '{script}'"
     ));
@@ -301,7 +307,7 @@ pub fn watch(
     app: &App,
     display: Option<(u32, u32)>,
 ) -> Result<Watch, String> {
-    let command = ssh_with_display(platform, p, &["open", token, &app.id], display);
+    let command = ssh_with_display(platform, p, &["open", token, &app.id], display)?;
     let (tx, windows) = mpsc::sync_channel(64);
     let task = Task::spawn_on(platform, command, move |stdout, _keep_stdin_open| {
         let mut reader = BufReader::new(stdout);
@@ -335,7 +341,7 @@ pub fn stream(
             platform,
             p,
             &["attach-app", token, &xid.to_string(), &app.id],
-        ),
+        )?,
     )
 }
 
@@ -364,25 +370,26 @@ mod tests {
         let platform = TestPlatform::new();
         let vm = Host::parse("vm://guest:2222").unwrap();
         let args = ["open", "token", "app.desktop"];
-        let command = ssh_with_display(&platform, &vm, &args, Some((1440, 900)));
+        let command = ssh_with_display(&platform, &vm, &args, Some((1440, 900))).unwrap();
         assert!(
             remote_shell(&command)
                 .ends_with(" 'open' '--host-display=1440x900' 'token' 'app.desktop'")
         );
-        let no_size = ssh_with_display(&platform, &vm, &args, None);
+        let no_size = ssh_with_display(&platform, &vm, &args, None).unwrap();
         assert!(remote_shell(&no_size).ends_with(" 'open' 'token' 'app.desktop'"));
         let attach = ssh_with_display(
             &platform,
             &vm,
             &["attach-app", "token", "1", "app.desktop"],
             Some((1440, 900)),
-        );
+        )
+        .unwrap();
         assert!(remote_shell(&attach).ends_with(" 'attach-app' 'token' '1' 'app.desktop'"));
         let ssh_host = Host::parse("studio").unwrap();
-        let regular = ssh_with_display(&platform, &ssh_host, &args, Some((1440, 900)));
+        let regular = ssh_with_display(&platform, &ssh_host, &args, Some((1440, 900))).unwrap();
         assert!(remote_shell(&regular).ends_with(" 'open' 'token' 'app.desktop'"));
         assert!(!remote_shell(&regular).contains("--host-display="));
-        let list = ssh_with_display(&platform, &vm, &["list"], Some((1440, 900)));
+        let list = ssh_with_display(&platform, &vm, &["list"], Some((1440, 900))).unwrap();
         let list_shell = remote_shell(&list);
         assert!(list_shell.contains(VM_XWAYLAND_CHECK));
         assert!(list_shell.ends_with(" 'list'"));
@@ -393,7 +400,7 @@ mod tests {
         let platform = TestPlatform::new();
         let p = Host::parse("test").unwrap();
         let id = "a' b$(false).desktop";
-        let cmd = ssh(&platform, &p, &["launch", "token", id]);
+        let cmd = ssh(&platform, &p, &["launch", "token", id]).unwrap();
         let shell = cmd
             .get_args()
             .last()

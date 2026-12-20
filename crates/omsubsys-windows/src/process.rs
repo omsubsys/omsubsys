@@ -727,6 +727,17 @@ fn create_kill_on_close_job() -> io::Result<crate::sys::OwnedHandle> {
 }
 
 #[cfg(windows)]
+fn terminate_suspended_child(child: &mut std::process::Child) {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: `child` is a live suspended process owned by this call and its
+    // raw process handle is valid.
+    unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(child.as_raw_handle().cast(), 1);
+    }
+    let _ = child.wait();
+}
+
+#[cfg(windows)]
 fn spawn_supervised_windows(command: &mut std::process::Command) -> io::Result<SupervisedChild> {
     use std::os::windows::io::AsRawHandle;
     use std::os::windows::process::CommandExt;
@@ -734,6 +745,15 @@ fn spawn_supervised_windows(command: &mut std::process::Command) -> io::Result<S
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
     use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED};
 
+    // Create the job before spawning so a failure to create it never starts a
+    // child. `std::process::Command` does not expose the `STARTUPINFOEX`
+    // job-list attribute, so the kernel cannot atomically place the child in
+    // the job at `CreateProcessW` time. Instead the child starts suspended, is
+    // assigned to the job while suspended, and is only then resumed; a parent
+    // crash in the narrow spawn-to-assignment window can leave only a
+    // suspended process that has not executed user code, and every assignment
+    // failure terminates that suspended child.
+    let job = create_kill_on_close_job()?;
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -741,19 +761,12 @@ fn spawn_supervised_windows(command: &mut std::process::Command) -> io::Result<S
     command.creation_flags(CREATE_NO_WINDOW | CREATE_SUSPENDED);
     let mut child = command.spawn()?;
     let pid = child.id();
-    let job = match create_kill_on_close_job() {
-        Ok(job) => job,
-        Err(error) => {
-            let _ = child.kill();
-            return Err(error);
-        }
-    };
     // SAFETY: The child is suspended and `child.as_raw_handle()` is its live
     // process handle. The job handle is valid.
     let ok = unsafe { AssignProcessToJobObject(job.raw(), child.as_raw_handle().cast()) };
     if ok == 0 {
         let error = crate::sys::last_error();
-        let _ = child.kill();
+        terminate_suspended_child(&mut child);
         return Err(error);
     }
     if let Err(error) = resume_suspended_process(pid) {
@@ -761,21 +774,33 @@ fn spawn_supervised_windows(command: &mut std::process::Command) -> io::Result<S
         unsafe {
             windows_sys::Win32::System::JobObjects::TerminateJobObject(job.raw(), 1);
         }
-        let _ = child.kill();
+        let _ = child.wait();
         return Err(error);
     }
-    let stdin = child
-        .stdin
-        .take()
-        .ok_or_else(|| io::Error::other("supervised child stdin pipe is missing"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| io::Error::other("supervised child stdout pipe is missing"))?;
-    let stderr = child
-        .stderr
-        .take()
-        .ok_or_else(|| io::Error::other("supervised child stderr pipe is missing"))?;
+    let stdin = match child.stdin.take() {
+        Some(stdin) => stdin,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("supervised child stdin pipe is missing"));
+        }
+    };
+    let stdout = match child.stdout.take() {
+        Some(stdout) => stdout,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("supervised child stdout pipe is missing"));
+        }
+    };
+    let stderr = match child.stderr.take() {
+        Some(stderr) => stderr,
+        None => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other("supervised child stderr pipe is missing"));
+        }
+    };
     Ok(SupervisedChild {
         stdin,
         stdout,

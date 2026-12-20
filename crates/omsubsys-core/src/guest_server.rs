@@ -116,7 +116,9 @@ fn exchange<T: Send + 'static>(
     work: impl FnOnce(&mut Control) -> io::Result<T> + Send + 'static,
 ) -> Result<Task<T>, String> {
     let endpoint = HostModel::new(platform).resolve_host(host);
-    let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
+    let mut command = platform
+        .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
+        .map_err(|error| error.to_string())?;
     let desktop_check = if check_desktop && matches!(host, Host::LocalVm { .. }) {
         command.env("LC_ALL", "C");
         VM_XWAYLAND_CHECK
@@ -281,7 +283,9 @@ impl Resolved {
 impl Attachment {
     pub fn stream(self, platform: &dyn Platform, host: &Host) -> Result<WindowStream, String> {
         let endpoint = HostModel::new(platform).resolve_host(host);
-        let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
+        let mut command = platform
+            .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
+            .map_err(|error| error.to_string())?;
         command.arg(
             self.stream
                 .command(&self.target.handle)

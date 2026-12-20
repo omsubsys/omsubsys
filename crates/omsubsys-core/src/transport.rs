@@ -8,7 +8,7 @@ use std::{
     io::{self, Read, Write},
     process::Command,
     sync::{
-        Arc,
+        Arc, Mutex,
         mpsc::{self, Receiver},
     },
     thread,
@@ -18,14 +18,29 @@ use std::{
 pub struct Task<T> {
     process: Arc<dyn ProcessHandle>,
     done: Receiver<Result<T, TaskFailure>>,
+    stderr_tail: Arc<Mutex<Vec<u8>>>,
 }
 
-pub(crate) struct TaskFailure {
-    pub(crate) message: String,
-    pub(crate) exit_code: Option<i32>,
+/// Structured failure from a transport task, including the exit code when the
+/// platform provided one and the bounded stderr tail.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TaskFailure {
+    message: String,
+    exit_code: Option<i32>,
 }
 
 impl TaskFailure {
+    /// Diagnostic message, usually the captured stderr tail.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+
+    /// Child exit code when available. `None` means the process was killed or
+    /// exited without a platform status.
+    pub fn exit_code(&self) -> Option<i32> {
+        self.exit_code
+    }
+
     pub(crate) fn vm_is_starting(&self) -> bool {
         match self.exit_code {
             Some(75) => true, // The guest's Xwayland probe is still failing.
@@ -76,11 +91,12 @@ impl<T: Send + 'static> Task<T> {
             process,
         } = pipes;
         let task_process = process.clone();
+        let stderr_tail = Arc::new(Mutex::new(Vec::new()));
+        let reader_tail = stderr_tail.clone();
         let (tx, done) = mpsc::channel();
         thread::spawn(move || {
             let errors = thread::spawn(move || {
                 let mut stderr = stderr;
-                let mut tail = Vec::new();
                 let mut buf = [0; 1024];
                 loop {
                     match stderr.read(&mut buf) {
@@ -88,15 +104,22 @@ impl<T: Send + 'static> Task<T> {
                         Ok(n) => {
                             let chunk = &buf[..n];
                             eprint!("{}", String::from_utf8_lossy(chunk));
+                            let mut tail = reader_tail
+                                .lock()
+                                .unwrap_or_else(|poisoned| poisoned.into_inner());
                             tail.extend_from_slice(chunk);
                             if tail.len() > 4096 {
-                                tail.drain(..tail.len() - 4096);
+                                let excess = tail.len() - 4096;
+                                tail.drain(..excess);
                             }
                         }
                         Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
                 }
+                let tail = reader_tail
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner());
                 String::from_utf8_lossy(&tail).trim().to_owned()
             });
             let result = work(stdout, stdin);
@@ -131,6 +154,7 @@ impl<T: Send + 'static> Task<T> {
         Self {
             process: task_process,
             done,
+            stderr_tail,
         }
     }
 
@@ -144,7 +168,17 @@ impl<T: Send + 'static> Task<T> {
         self.process.id()
     }
 
-    pub(crate) fn poll_result(&self) -> Option<Result<T, TaskFailure>> {
+    /// Bounded stderr tail captured so far (safe to call while running).
+    pub fn stderr_tail(&self) -> String {
+        let tail = self
+            .stderr_tail
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        String::from_utf8_lossy(&tail).trim().to_owned()
+    }
+
+    /// Structured completion result including the child exit code.
+    pub fn poll_result(&self) -> Option<Result<T, TaskFailure>> {
         match self.done.try_recv() {
             Ok(result) => Some(result),
             Err(mpsc::TryRecvError::Empty) => None,
@@ -220,14 +254,17 @@ impl Reachability {
         if self.probe.is_none() && now >= self.next_probe {
             self.next_probe = now + Self::INTERVAL;
             let endpoint = HostModel::new(platform).resolve_host(host);
-            match Task::spawn_on(
-                platform,
-                platform.ssh_endpoint_command(&endpoint, SshMode::Probe),
-                |mut out, _in| {
-                    io::copy(&mut out, &mut io::sink())?;
-                    Ok(())
-                },
-            ) {
+            let command = match platform.try_ssh_endpoint_command(&endpoint, SshMode::Probe) {
+                Ok(command) => command,
+                Err(_) => {
+                    self.state = Connection::Offline;
+                    return self.state;
+                }
+            };
+            match Task::spawn_on(platform, command, |mut out, _in| {
+                io::copy(&mut out, &mut io::sink())?;
+                Ok(())
+            }) {
                 Ok(task) => self.probe = Some((now, task)),
                 Err(_) => self.state = Connection::Offline,
             }

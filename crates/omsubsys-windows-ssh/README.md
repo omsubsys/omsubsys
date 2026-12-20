@@ -8,7 +8,8 @@ neither UI reimplements or weakens them.
 ## Public surface
 
 - **`WindowsSshPlatform`** — implements `Platform` plus the OMS-8 host-model
-  methods `ssh_endpoint_command(&ResolvedEndpoint, SshMode)` and
+  methods `ssh_endpoint_command(&ResolvedEndpoint, SshMode)`,
+  `try_ssh_endpoint_command(&ResolvedEndpoint, SshMode)` and
   `vm_ssh_directory()`. `new()` uses `%LOCALAPPDATA%\omsubsys`,
   `%USERPROFILE%\.ssh\config` and `%USERPROFILE%\.ssh\known_hosts`;
   `with_options(WindowsSshOptions)` accepts explicit product, program, user
@@ -16,16 +17,28 @@ neither UI reimplements or weakens them.
   - `prepare(&ResolvedEndpoint)` generates/refreshes the per-machine config and
     dedicated known_hosts files under owner-only app data via
     `omsubsys_windows::AppData` (`write_file` / `ensure_dir`). It returns
-    `PreparedMachine` with paths and effective policy.
+    `PreparedMachine` with paths and effective policy. For VM endpoints
+    `PreparedMachine.dedicated_known_hosts` is the endpoint's actual
+    `known_hosts_file` (for managed VMs
+    `vm_ssh_directory()/machines/<host_key_alias>/known_hosts`) and no unused
+    machine-config-dir `known_hosts` is created.
   - `endpoint_command(&ResolvedEndpoint, SshMode)` is the fallible command
     builder; `probe(&Host)` / `probe_endpoint(&ResolvedEndpoint)` and
     `catalogue(&Host)` return poll-based `SshOperation<T>` handles.
-  - `write_known_hosts(&ResolvedEndpoint, &str)` validates and writes pinned
-    host keys to the dedicated per-machine or VM known_hosts path, for
-    provisioning (OMS-24) or fixtures.
-  - `ssh_command` / `ssh_endpoint_command` satisfy the core trait; they prepare
-    the machine config lazily so existing core remote/stream/watch flows work
-    unchanged.
+  - `write_known_hosts(&ResolvedEndpoint, &str)` derives the endpoint's exact
+    expected host/alias pattern and writes validated pinned host-key contents to
+    its dedicated known_hosts path. `write_known_hosts_for_pattern(...)` accepts
+    an explicit expected pattern; `expected_known_hosts_pattern(...)` exposes
+    that derivation for provisioning/fixtures.
+  - `ssh_command` / `ssh_endpoint_command` satisfy the core trait; the fallible
+    `try_ssh_endpoint_command` is what core remote/stream/probe callers use so
+    preparation failures propagate as errors. The infallible trait methods
+    return a deterministic no-exec failure sentinel command (an absent path
+    under app data) instead of falling back to bare `ssh.exe`.
+  - `Platform::private_file(path, metadata)` verifies regular-file metadata plus
+    `omsubsys_windows::path_has_owner_only_acl(path)` (owner current user,
+    protected DACL, only explicit allow ACEs for current user + LOCAL SYSTEM, no
+    inherited ACEs); any error returns `false`.
 - **`locate_openssh()` / `find_openssh(...)`** — finds
   `%SystemRoot%\System32\OpenSSH\ssh.exe` first, then `ssh.exe` entries on
   `PATH`, returning `SshError::OpenSshNotFound` with the searched paths when
@@ -35,15 +48,22 @@ neither UI reimplements or weakens them.
   failure, cancellation, operation timeout, connection timeout, unknown or
   changed host key, authentication failure, remote command failure and generic
   connection failure. SSH stderr is captured into a bounded (4096-byte) tail
-  and used for classification/diagnostics.
+  and used for classification/diagnostics. `SshOperation` uses the core
+  `Task`'s structured `TaskFailure` exit code, so non-255 remote exits classify
+  as `RemoteCommandFailed` rather than connection failures, and timeout errors
+  preserve the bounded stderr tail observed before cancellation.
 - **`SshOperation<T>`** — non-blocking poll handle around a core `Task<T>`;
   `poll()` only reads a channel and checks the monotonic clock, `cancel()` drops
   the task (terminating the child tree immediately) and the next poll returns
-  `SshError::Cancelled`; exceeding the configured operation timeout drops the
-  task and returns `SshError::Timeout`. Dropping an operation terminates its
-  child.
+  `SshError::Cancelled`; exceeding the configured operation timeout captures the
+  bounded stderr tail, drops the task and returns `SshError::Timeout`. Dropping
+  an operation terminates its child.
 - **`known_hosts` helpers** — OpenSSH host-pattern formatting (`[host]:port`),
-  pinned entry formatting and strict validation of written known_hosts content.
+  pinned entry formatting, and strict validation of written known_hosts content.
+  Pinned validation rejects trust-broadening patterns: wildcards (`*`, `?`,
+  `!`), comma lists, hashed hosts (`|1|`), and `@cert-authority`/`@revoked` (or
+  other `@...`) markers, and `validate_known_hosts_for_pattern` requires every
+  entry to match one exact expected host/alias pattern.
 - **`AgentSetting`** — `WindowsAgent` (default, `\\.\pipe\openssh-ssh-agent`
   via `IdentityAgent`), `Custom(String)` or `None`. VMs always use
   `IdentityAgent none`.
@@ -51,8 +71,9 @@ neither UI reimplements or weakens them.
 ## Adapter behaviour
 
 For every machine identity (`MachineIdentity.id` from OMS-8's `HostModel`) the
-adapter writes an owner-only per-machine SSH config and dedicated `known_hosts`
-under `%LOCALAPPDATA%\omsubsys\ssh\machines\<safe-id>-<fnv64>\` and passes it
+adapter writes an owner-only per-machine SSH config and (for static SSH hosts)
+dedicated `known_hosts` under
+`%LOCALAPPDATA%\omsubsys\ssh\machines\<safe-id>-<fnv64>\` and passes the config
 with `-F`. Command-line options as well as the generated config enforce:
 
 - `StrictHostKeyChecking=yes`, `BatchMode=yes`, `IdentitiesOnly=yes`,
@@ -71,7 +92,9 @@ with `-F`. Command-line options as well as the generated config enforce:
   `Host *` defaults, so aliases, `HostName`, `User`, `Port`, `IdentityFile`,
   `ProxyJump`/jump hosts and the Windows agent pipe work. User config cannot
   relax the enforced security options (first-value semantics + command-line
-  precedence)
+  precedence). macOS keeps existing OpenSSH defaults for static SSH; Windows
+  deliberately applies this strict managed policy to static SSH hosts too (the
+  core `Platform` trait documents this carve-out)
 - VM endpoints (legacy `vm://` and dynamic managed VMs) never include user
   config/known_hosts, use `IdentityAgent=none`, `HostKeyAlgorithms=ssh-ed25519`
   and the endpoint's dedicated identity/known_hosts paths. Dynamic VM endpoints
@@ -82,9 +105,15 @@ with `-F`. Command-line options as well as the generated config enforce:
 - `ssh.exe` is spawned with a sanitized environment
   (`omsubsys_windows::Environment::sanitized()`, dropping `SSH_AUTH_SOCK`,
   token/secret variables), `CREATE_NO_WINDOW`, and a kill-on-close Job Object
-  via `omsubsys_windows::process::spawn_supervised_command`. Dropping or
-  cancelling an operation or closing the viewer/job terminates the SSH process
-  tree; stderr is drained on a worker thread and only a bounded tail is kept.
+  via `omsubsys_windows::process::spawn_supervised_command`. The job is created
+  before spawning; the child starts suspended, is assigned to the job while
+  suspended, and only then resumed (standard-library `CreateProcessW` does not
+  expose the `STARTUPINFOEX` job-list attribute, so assignment cannot be
+  atomic with creation). Assignment failures terminate the suspended child. A
+  parent crash in the narrow spawn-to-assignment window can leave only a
+  suspended process that has never run user code. Dropping or cancelling an
+  operation or closing the viewer/job terminates the SSH process tree; stderr
+  is drained on a worker thread into a shared bounded tail.
 - Core POSIX guest quoting (`omsubsys_core::remote::push_shell_arg`) and the
   direct x11-bridge catalogue/probe/stream commands are reused unchanged; the
   adapter only supplies the Windows command builder and process spawner.
@@ -94,11 +123,11 @@ with `-F`. Command-line options as well as the generated config enforce:
 - **Defends against:** prompts/console windows (batch mode + `CREATE_NO_WINDOW`),
   password/agent fallback (`BatchMode`, `PasswordAuthentication=no`,
   `PreferredAuthentications=publickey`), unknown or changed host keys (strict
-  `yes` with pinned known_hosts and no TOFU), user config weakening enforced
-  options, inherited credential environment variables, console handle
-  inheritance beyond piped stdio, orphaned SSH/bridge processes after
-  cancellation, viewer close or crash (kill-on-close Job Object for every
-  child), and unbounded stderr memory.
+  `yes` with pinned known_hosts and no TOFU), trust-broadening pinned patterns,
+  user config weakening enforced options, inherited credential environment
+  variables, console handle inheritance beyond piped stdio, orphaned SSH/bridge
+  processes after cancellation, viewer close or crash (kill-on-close Job Object
+  for every child), and unbounded stderr memory.
 - **Does not defend against:** a compromised same-user process that can read the
   user's app data/profile or connect to the Windows agent pipe, malware with
   administrator/SYSTEM rights, malicious code injected into the launcher or
@@ -114,19 +143,21 @@ with `-F`. Command-line options as well as the generated config enforce:
 
 Portable host tests (run on macOS) cover OpenSSH discovery, config/argument
 generation for static SSH, legacy VM and dynamic VM endpoints, option
-enforcement, known_hosts pattern/validation/applied paths, error classification
-and stderr-tail bounding, mode flags, sanitized environment names, endpoint
-validation, structured spawn failures, operation poll/timeout/cancel state
-machine and platform trait paths. Both `x86_64-pc-windows-msvc` and
-`aarch64-pc-windows-msvc` are compile-checked with tests and clippy
-`-D warnings`.
+enforcement, known_hosts pattern/validation/applied paths, trust-broadening
+pattern rejection, expected-pattern matching, error classification (including
+exit-code `RemoteCommandFailed` and timeout stderr tail), stderr-tail bounding,
+mode flags, sanitized environment names, endpoint validation, structured spawn
+failures and the no-exec prepare-failure sentinel, exercised timeout/cancel
+state machines with a real cross-platform sleeping child, and platform trait
+paths. Both `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` are
+compile-checked with tests and clippy `-D warnings`.
 
-Windows-gated tests in `src/platform.rs` (AppData product/ACL creation path and
-`spawn_supervised_command`/Job Object runtime behaviour) and
-`tests/windows_fixture.rs` are **compile-verified but not runtime-verified on
-the macOS authoring host**. They must run on Windows CI/hardware with Windows
-OpenSSH (and the disposable Linux SSH fixture for the fixture tests) before
-relying on runtime behaviour:
+Windows-gated runtime tests are in `tests/windows_fixture.rs` at the crate
+root and in `crates/omsubsys-windows` (owner-only ACL verifier tests including
+rejection of permissive/inherited files, plus Job Object/process tests). They
+are **compile-verified but not runtime-verified on the macOS authoring host**.
+They must run on Windows CI/hardware with Windows OpenSSH (and the disposable
+Linux SSH fixture for the fixture tests) before relying on runtime behaviour:
 
 - `cargo test -p omsubsys-windows-ssh --locked --target x86_64-pc-windows-msvc`
   with `OMSUBSYS_WINDOWS_SSH_FIXTURE_CONFIG` (OpenSSH config defining a host
@@ -148,21 +179,39 @@ relying on runtime behaviour:
   Job Object killing a `cmd → powershell` descendant tree when the owner drops.
 - Local stalling TCP-listener timeout/cancellation tests require real Windows
   OpenSSH but no Linux fixture; they still only run in `#[cfg(windows)]` tests.
+- `cargo test -p omsubsys-windows --locked --target x86_64-pc-windows-msvc`
+  runtime-verifies `path_has_owner_only_acl`/`verify_owner_only` on real
+  Windows ACLs, including owner-only acceptance, permissive/inherited
+  rejection, directory rejection and missing-path errors.
 
 ## Alignment with OMS-8 host model
 
-This branch includes OMS-8 commit `ac0ddd7` (`host_model.rs` and the `Platform`
-trait's `ssh_endpoint_command`/`vm_ssh_directory`) and implements both methods.
-`prepare`, `endpoint_command`, `probe_endpoint` and `write_known_hosts` accept
-`ResolvedEndpoint` directly. Core `remote::catalogue`/watch/stream still take
-legacy `Host` and resolve through `HostModel::resolve_host`; the launcher/viewer
-wiring in OMS-11/16 should use `probe_endpoint` / `endpoint_command` with the
-`ResolvedEndpoint` from `ConnectionTracker::begin_connect`, and only call
-`ConnectionTracker::mark_connected` after `probe_endpoint` returns `Ok` (strict
-host-key verification succeeded). If OMS-8 follow-ups change `ResolvedEndpoint`
-or add endpoint-based catalogue/stream helpers, wire those here; the adapter
-already feeds `endpoint.identity_file`, `known_hosts_file` and `host_key_alias`
-into both config and command-line options and honours per-VM known_hosts paths.
+This branch includes OMS-8 upstream commits `ac0ddd7` (`host_model.rs` and the
+`Platform` trait's `ssh_endpoint_command`/`vm_ssh_directory`) and `79726a2`
+(seed-pinned VM host keys, per-VM known_hosts paths, `SeedHostKeyPin`,
+`VerifiedHostKey` proof-gated `mark_connected`, and strict dynamic-VM options)
+and implements the resulting trait methods (`ssh_endpoint_command`,
+`try_ssh_endpoint_command`, `vm_ssh_directory`).
+
+Production flow for managed VMs: call `HostModel::seed_host_key_pin(&machine,
+&seed)` and `SeedHostKeyPin::install(platform, store)` before the first
+connection, which writes the alias-keyed pin to the per-VM `known_hosts` file
+and records the expected fingerprint via `HostKeyStore::pin_expected`. After
+`probe_endpoint` succeeds (strict OpenSSH verification against the pinned file),
+call `ConnectionTracker::verify_host_key(&observed_fingerprint)` to get a
+`VerifiedHostKey` proof, then `ConnectionTracker::mark_connected(proof)`; there
+is no TOFU path and `mark_connected` rejects unverified or mismatched proofs.
+`prepare`, `endpoint_command`, `probe_endpoint`, `write_known_hosts` and
+`write_known_hosts_for_pattern` accept `ResolvedEndpoint` directly, honour
+`endpoint.identity_file`/`known_hosts_file`/`host_key_alias`, and keep
+`PreparedMachine.dedicated_known_hosts` equal to the VM endpoint's actual
+per-VM known_hosts path (without creating an unused machine-dir file). Core
+`remote::catalogue`/watch/stream still take legacy `Host` and resolve through
+`HostModel::resolve_host`; OMS-11/16 should use `probe_endpoint`/
+`endpoint_command` with the `ResolvedEndpoint` from
+`ConnectionTracker::begin_connect`. If OMS-8 follow-ups add endpoint-based
+catalogue/stream helpers, wire those here; the adapter already consumes the
+endpoint fields directly.
 
 ## Follow-up wiring (OMS-11 / OMS-16 / OMS-24)
 
@@ -172,22 +221,27 @@ into both config and command-line options and honours per-VM known_hosts paths.
   window stream drops the core task through `Platform::spawn`, closing the job
   and terminating SSH/bridge progeny.
 - **OMS-16 launcher:** implement launcher state from OMS-8
-  `ConnectionTracker`/`ConnectionState`; call `platform.probe_endpoint` (or
-  `probe`) and poll `SshOperation` from the UI loop, cancel/timeout operations on
-  navigation or close, and surface `SshError` categories. `Platform`'s
-  non-fallible `ssh_endpoint_command` calls `prepare` best-effort; use the
-  fallible `endpoint_command`/`probe`/`catalogue` entry points for structured
-  errors.
-- **OMS-24 VM provisioning:** write per-VM `client` identity and pinned
-  `known_hosts` under `platform.vm_ssh_directory()` (or pass through
-  `write_known_hosts`), tighten the private key with
-  `omsubsys_windows::protect_ssh_private_key`, and keep `host_key_alias` entries
-  in the VM known_hosts file. For AppData cleanup, product directories are
-  owner-only and tagged by product name (tests use unique products).
+  `ConnectionTracker`/`ConnectionState`; drive connects with
+  `HostModel::seed_host_key_pin` + `SeedHostKeyPin::install` for managed VMs,
+  poll `SshOperation` from `probe_endpoint`/`probe`/`catalogue`, cancel or time
+  out operations on navigation/close, surface `SshError` categories, and only
+  call `mark_connected` with the `VerifiedHostKey` proof after strict SSH
+  verification and `verify_host_key`. Use `try_ssh_endpoint_command`/
+  `endpoint_command`/`probe`/`catalogue` for fallible structured errors;
+  `ssh_endpoint_command` is the infallible trait fallback that returns a
+  deterministic no-exec failure sentinel on preparation failure.
+- **OMS-24 VM provisioning:** use `HostModel::seed_host_key_pin` and
+  `SeedHostKeyPin::install` (or `write_known_hosts`/
+  `write_known_hosts_for_pattern`) to write the alias-keyed pin under
+  `vm_ssh_directory()/machines/<host_key_alias>/known_hosts`; the exact pattern
+  for a dynamic VM is `[omsubsys-vm-<workspace>]:<port>`. Tighten the VM client
+  private key with `omsubsys_windows::protect_ssh_private_key`. For AppData
+  cleanup, product directories are owner-only and tagged by product name (tests
+  use unique products). `Platform::private_file` now verifies real owner-only
+  protected DACLs via `omsubsys_windows::path_has_owner_only_acl`, so
+  `Machine::guest_password_file` fails closed on permissive or inherited files.
 - Core `Platform::spawn` was added as an additive default-method seam so core
   `Task::spawn_on` routes Windows children through the Job Object-backed
-  supervised spawn while macOS keeps the standard-library path unchanged.
-- `Platform::private_file` on Windows currently checks regular-file metadata;
-  owner-only ACL inspection remains covered inside `omsubsys-windows` and can be
-  exposed as a public helper if the Windows launcher needs to re-verify files
-  outside AppData-created paths.
+  supervised spawn while macOS keeps the standard-library path unchanged;
+  `Task::poll_result`/`TaskFailure` now expose exit codes and the shared
+  bounded stderr tail used by structured timeout diagnostics.

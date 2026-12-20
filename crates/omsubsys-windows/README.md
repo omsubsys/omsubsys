@@ -21,7 +21,12 @@ one library so neither UI reimplements or weakens them.
   should target an owner-only/AppData directory; it secures the temporary
   sibling and destination file but does not tighten the parent.
   `protect_ssh_private_key(path)` tightens an existing regular SSH key file to
-  that same owner-only owner + DACL.
+  that same owner-only owner + DACL. `path_has_owner_only_acl(path)` inspects an
+  existing object and returns `Ok(true)` only for a regular non-reparse file
+  owned by the current user with a protected DACL containing explicit allow
+  ACEs solely for the current user and LOCAL SYSTEM and no inherited ACEs
+  (`Ok(false)` for policy mismatch, errors for missing/inspection failures);
+  `verify_owner_only(path)` wraps it as `Ok(())`/`PermissionDenied`.
 - **Secrets (`secret`)** — `Secret` and `SecretString` redact `Debug` output and
   zeroize memory on drop. `protect_secret` / `unprotect_secret` use per-user
   DPAPI (`CryptProtectData` / `CryptUnprotectData`) with
@@ -67,7 +72,12 @@ one library so neither UI reimplements or weakens them.
   returns the pipe handles plus a thread-safe `SupervisedProcess` with
   `try_wait`/`terminate`/`id` and explicit terminate-on-drop. Its environment
   is never inherited implicitly; no extra handles are made inheritable beyond
-  the standard library's own child pipe ends.
+  the standard library's own child pipe ends. The Job Object is created before
+  spawning; because `std::process::Command` cannot pass the `STARTUPINFOEX`
+  job-list attribute, the suspended child is assigned immediately after spawn
+  and every assignment failure terminates that suspended child. A parent crash
+  in the narrow spawn-to-assignment window can leave only a suspended process
+  that has never executed user code.
 
 ## Security properties and threat boundaries
 
@@ -100,10 +110,11 @@ not executed on the macOS authoring host.
 The Windows-gated tests in this crate are **compile-verified but not
 runtime-verified on the authoring host**. They cover `FOLDERID_LocalAppData`
 resolution and ACL inspection, atomic private file writes, SSH key ACL
-tightening, DPAPI round-trip/tamper rejection, token uniqueness, named pipe
-current-user round-trip and mismatched-identity rejection, and sanitized child
-environment launch. They must run on Windows CI/hardware before relying on
-runtime behavior.
+tightening, owner-only ACL verifier acceptance of private files and rejection
+of permissive/inherited files and directories, DPAPI round-trip/tamper
+rejection, token uniqueness, named pipe current-user round-trip and
+mismatched-identity rejection, and sanitized child environment launch. They must
+run on Windows CI/hardware before relying on runtime behavior.
 
 Still pending Windows runtime coverage:
 

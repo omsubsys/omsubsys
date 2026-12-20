@@ -118,16 +118,37 @@ pub trait Platform: Send + Sync {
     /// `GlobalKnownHostsFile` disabled (`/dev/null` on Unix, `NUL` on Windows),
     /// `BatchMode=yes`, `IdentityAgent=none`, `IdentitiesOnly=yes`,
     /// `UserKnownHostsFile` pointing at the per-VM `known_hosts_file`, and
-    /// `HostKeyAlias` when present. Static SSH commands must keep existing
-    /// OpenSSH defaults unchanged.
+    /// `HostKeyAlias` when present. Static SSH commands must keep the platform's
+    /// existing defaults: macOS leaves OpenSSH's default identity and
+    /// known_hosts handling unchanged, while the Windows adapter applies its
+    /// strict per-machine batch/key-only config and dedicated known_hosts
+    /// policy (see `crates/omsubsys-windows-ssh`).
     fn ssh_endpoint_command(&self, endpoint: &ResolvedEndpoint, mode: SshMode) -> Command;
+    /// Fallible variant of [`ssh_endpoint_command`](Self::ssh_endpoint_command).
+    ///
+    /// Platforms that generate per-machine configuration before launching SSH
+    /// should return preparation errors here instead of falling back to a bare
+    /// command. The default adapts the infallible method for existing
+    /// platforms.
+    fn try_ssh_endpoint_command(
+        &self,
+        endpoint: &ResolvedEndpoint,
+        mode: SshMode,
+    ) -> io::Result<Command> {
+        Ok(self.ssh_endpoint_command(endpoint, mode))
+    }
     /// Directory holding VM client identity files and per-VM known_hosts pins.
     fn vm_ssh_directory(&self) -> PathBuf;
     /// The selected-target file path; guest-server markers sit beside it.
     fn config_path(&self) -> PathBuf;
     fn write_atomic(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
     fn create_private_dir(&self, path: &Path) -> io::Result<()>;
-    fn private_file(&self, metadata: &Metadata) -> bool;
+    /// Whether `path`/`metadata` name a private file according to the platform
+    /// policy. Unix checks owner-only mode bits; Windows verifies a regular
+    /// non-reparse file with an owner-only protected DACL (see
+    /// [`omsubsys_windows::path_has_owner_only_acl`] equivalent in the Windows
+    /// adapter).
+    fn private_file(&self, path: &Path, metadata: &Metadata) -> bool;
     /// Spawn a transport command with piped stdio.
     ///
     /// The default uses the standard library's `Command::spawn` with piped

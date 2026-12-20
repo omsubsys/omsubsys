@@ -67,9 +67,12 @@ the strict OMS-3 options documented on `Platform::ssh_endpoint_command`:
 `StrictHostKeyChecking=yes`, `HostKeyAlgorithms=ssh-ed25519`, `UpdateHostKeys=no`,
 `GlobalKnownHostsFile` disabled (`/dev/null` on Unix / `NUL` on Windows),
 `BatchMode=yes`, `IdentityAgent=none`, `IdentitiesOnly=yes`, the per-VM
-`UserKnownHostsFile` and `HostKeyAlias`. Static SSH commands keep existing defaults
-unchanged; the macOS local `vm://` path keeps its port-forwarded address and adds
-the ed25519-only/`UpdateHostKeys=no` hardening.
+`UserKnownHostsFile` and `HostKeyAlias`. Static SSH commands keep the platform's
+existing defaults: macOS leaves OpenSSH's default static SSH identity/known_hosts
+handling unchanged, while the Windows adapter applies its strict per-machine
+batch/key-only config and dedicated known_hosts policy to static hosts too. The
+macOS local `vm://` path keeps its port-forwarded address and adds the
+ed25519-only/`UpdateHostKeys=no` hardening.
 
 Follow-up boundaries:
 
@@ -78,9 +81,11 @@ Follow-up boundaries:
   before first connect.
 - **OMS-24:** the Windows seed/provisioning flow builds the per-VM pin from the
   generated guest host key via the same API.
-- **OMS-7:** the Windows platform implements `Platform::ssh_endpoint_command` using
-  the strict dynamic-VM options above (with `NUL` for `GlobalKnownHostsFile`) and
-  its own `vm_ssh_directory`.
+- **OMS-7:** the Windows platform (`crates/omsubsys-windows-ssh`) implements
+  `Platform::ssh_endpoint_command`/`try_ssh_endpoint_command` using the strict
+  dynamic-VM options above (with `NUL` for `GlobalKnownHostsFile`), its own
+  `vm_ssh_directory`, owner-only ACL verification for `private_file`, and
+  `omsubsys-windows` Job Object-backed process spawning.
 - **OMS-16:** the launcher renders `ConnectionState`/`ConnectionStage` and drives
   reconnect through `ConnectionTracker`.
 

@@ -116,7 +116,7 @@ impl Platform for MacPlatform {
         fs::DirBuilder::new().mode(0o700).create(path)
     }
 
-    fn private_file(&self, metadata: &Metadata) -> bool {
+    fn private_file(&self, _path: &Path, metadata: &Metadata) -> bool {
         use std::os::unix::fs::PermissionsExt;
         metadata.is_file() && metadata.permissions().mode() & 0o077 == 0
     }

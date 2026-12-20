@@ -69,14 +69,20 @@ impl<T: Send + 'static> SshOperation<T> {
             }));
         }
         if self.started.elapsed() >= self.timeout {
-            // Dropping the task terminates the child process tree.
+            // Capture diagnostics before dropping the task (which terminates
+            // the child process tree).
+            let stderr_tail = self
+                .task
+                .as_ref()
+                .map(Task::stderr_tail)
+                .unwrap_or_default();
             self.task = None;
             self.finished = true;
             return Some(Err(SshError::Timeout {
                 host: self.host.clone(),
                 operation: self.operation,
                 timeout: self.timeout,
-                stderr_tail: String::new(),
+                stderr_tail,
             }));
         }
         let Some(task) = self.task.as_ref() else {
@@ -85,19 +91,21 @@ impl<T: Send + 'static> SshOperation<T> {
                 host: self.host.clone(),
             }));
         };
-        match task.poll() {
+        match task.poll_result() {
             Some(Ok(value)) => {
                 self.task = None;
                 self.finished = true;
                 Some(Ok(value))
             }
-            Some(Err(message)) => {
+            Some(Err(failure)) => {
+                let message = failure.message().to_owned();
+                let exit_code = failure.exit_code();
                 self.task = None;
                 self.finished = true;
                 Some(Err(classify_failure(
                     &self.host,
                     &message,
-                    None,
+                    exit_code,
                     self.connect_timeout,
                 )))
             }
@@ -209,17 +217,49 @@ mod tests {
         assert_eq!(error.kind(), crate::SshErrorKind::AuthenticationFailed);
         assert!(error.stderr_tail().contains("Permission denied"));
 
-        let mut timed = SshOperation::new(
-            Task::spawn(shell("sleep 5"), |mut stdout, _stdin| {
-                use std::io::Read as _;
-                let mut sink = Vec::new();
-                stdout.read_to_end(&mut sink)?;
-                Ok(())
-            })
+        let mut remote = SshOperation::new(
+            Task::spawn(
+                shell("echo 'ls: cannot access /missing' >&2; exit 2"),
+                |mut stdout, _stdin| {
+                    use std::io::Read as _;
+                    let mut sink = Vec::new();
+                    stdout.read_to_end(&mut sink)?;
+                    Ok(())
+                },
+            )
             .unwrap(),
             "fixture".into(),
             "catalogue",
-            Duration::from_millis(80),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+        );
+        let error = wait(&mut remote, Duration::from_secs(2))
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(error.kind(), crate::SshErrorKind::RemoteCommandFailed);
+        assert!(matches!(
+            error,
+            SshError::RemoteCommandFailed {
+                exit_code: Some(2),
+                ..
+            }
+        ));
+        assert!(error.stderr_tail().contains("ls: cannot access"));
+
+        let mut timed = SshOperation::new(
+            Task::spawn(
+                shell("echo 'connection diagnostic' >&2; sleep 5"),
+                |mut stdout, _stdin| {
+                    use std::io::Read as _;
+                    let mut sink = Vec::new();
+                    stdout.read_to_end(&mut sink)?;
+                    Ok(())
+                },
+            )
+            .unwrap(),
+            "fixture".into(),
+            "catalogue",
+            Duration::from_millis(150),
             Duration::from_secs(1),
         );
         let started = Instant::now();
@@ -227,13 +267,17 @@ mod tests {
             .unwrap()
             .unwrap_err();
         assert!(started.elapsed() < Duration::from_secs(1));
-        assert!(matches!(
-            error,
+        match error {
             SshError::Timeout {
                 operation: "catalogue",
+                stderr_tail,
                 ..
-            }
-        ));
+            } => assert!(
+                stderr_tail.contains("connection diagnostic"),
+                "timeout should preserve stderr tail: {stderr_tail:?}"
+            ),
+            other => panic!("expected timeout, got {other:?}"),
+        }
 
         let mut cancelled = SshOperation::new(
             Task::spawn(shell("sleep 5"), |mut stdout, _stdin| {

@@ -189,7 +189,7 @@ impl Machine {
     pub fn guest_password_file(&self, platform: &dyn Platform, root: &Path) -> Option<PathBuf> {
         let path = self.vm_workspace(root).ok()??.join("shell/guest-password");
         let metadata = fs::symlink_metadata(&path).ok()?;
-        (metadata.is_file() && platform.private_file(&metadata)).then_some(path)
+        (metadata.is_file() && platform.private_file(&path, &metadata)).then_some(path)
     }
 
     pub fn remove_vm_storage(&self, root: &Path) -> Result<(), String> {

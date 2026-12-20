@@ -18,13 +18,11 @@ use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL,
     INVALID_HANDLE_VALUE, LocalFree,
 };
-#[cfg(test)]
 use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
-#[cfg(test)]
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, GetSecurityDescriptorControl, SE_DACL_PROTECTED,
 };
@@ -382,16 +380,13 @@ pub(crate) fn apply_owner_only_dacl(path: &Path) -> io::Result<()> {
     descriptor.apply_dacl_to_path(path)
 }
 
-/// Test helper: inspect the owner, protected flag, and explicit ACEs of a
-/// path's security descriptor.
-#[cfg(test)]
+/// Owner, protected flag, and explicit ACEs of a path's security descriptor.
 pub(crate) struct DaclSummary {
     pub(crate) owner: String,
     pub(crate) protected: bool,
     pub(crate) entries: Vec<(String, u8, u8)>,
 }
 
-#[cfg(test)]
 pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
     let wide = wide_with_nul(path.as_os_str())?;
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();

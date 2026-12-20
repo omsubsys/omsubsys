@@ -92,7 +92,7 @@ impl Platform for TestPlatform {
         }
     }
 
-    fn private_file(&self, metadata: &fs::Metadata) -> bool {
+    fn private_file(&self, _path: &Path, metadata: &fs::Metadata) -> bool {
         if !metadata.is_file() {
             return false;
         }

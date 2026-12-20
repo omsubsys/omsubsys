@@ -38,8 +38,8 @@ pub mod secret;
 mod sys;
 
 pub use appdata::{
-    AppData, app_data_root, local_app_data_dir, protect_owner_only, protect_ssh_private_key,
-    write_private_file,
+    AppData, app_data_root, local_app_data_dir, path_has_owner_only_acl, protect_owner_only,
+    protect_ssh_private_key, verify_owner_only, write_private_file,
 };
 pub use pipe::{PipeClient, PipeConnection, PipeServer};
 pub use process::{ChildProcess, Environment, ProcessSpec, encode_environment_block, spawn};

@@ -164,6 +164,73 @@ pub fn protect_ssh_private_key(path: &Path) -> io::Result<()> {
     }
 }
 
+/// Inspect `path` and return whether it is a regular, non-reparse-point file
+/// with an owner-only protected DACL.
+///
+/// The file must be owned by the current user, have a protected DACL, contain
+/// only explicit allow ACEs for the current user and LOCAL SYSTEM, and have no
+/// inherited ACEs. Returns `Ok(false)` when the object does not match the
+/// policy; returns an error for missing paths or inspection failures. On
+/// non-Windows hosts returns `Unsupported`.
+pub fn path_has_owner_only_acl(path: &Path) -> io::Result<bool> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
+
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_file() || metadata.file_type().is_symlink() {
+            return Ok(false);
+        }
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Ok(false);
+        }
+        let summary = crate::acl::inspect_dacl(path)?;
+        let current = crate::acl::current_user_sid()?;
+        if summary.owner != current || !summary.protected {
+            return Ok(false);
+        }
+        let mut seen_current = false;
+        let mut seen_system = false;
+        for (sid, ace_type, flags) in &summary.entries {
+            if *ace_type != 0 || flags & 0x10 != 0 {
+                return Ok(false);
+            }
+            if sid == &current {
+                if seen_current {
+                    return Ok(false);
+                }
+                seen_current = true;
+            } else if sid == "S-1-5-18" {
+                if seen_system {
+                    return Ok(false);
+                }
+                seen_system = true;
+            } else {
+                return Ok(false);
+            }
+        }
+        Ok(seen_current && seen_system)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err(crate::unsupported("file ACL verification"))
+    }
+}
+
+/// Return `Ok(())` only when [`path_has_owner_only_acl`] accepts `path`.
+pub fn verify_owner_only(path: &Path) -> io::Result<()> {
+    if path_has_owner_only_acl(path)? {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "file does not have an owner-only protected DACL",
+        ))
+    }
+}
+
 /// Atomically write `contents` to `path` with an owner-only protected DACL
 /// and the current user as owner.
 ///
@@ -363,6 +430,16 @@ mod tests {
                 .kind(),
             io::ErrorKind::Unsupported
         );
+        assert_eq!(
+            path_has_owner_only_acl(Path::new("key"))
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::Unsupported
+        );
+        assert_eq!(
+            verify_owner_only(Path::new("key")).unwrap_err().kind(),
+            io::ErrorKind::Unsupported
+        );
     }
 
     #[cfg(windows)]
@@ -467,6 +544,47 @@ mod tests {
             );
             let dir_summary = inspect_dacl(&temp.0).unwrap();
             assert_owner_only(&dir_summary);
+        }
+
+        #[test]
+        fn owner_only_acl_verifier_accepts_private_and_rejects_permissive_or_inherited() {
+            let temp = TempDir::new();
+            let inherited = temp.0.join("inherited.txt");
+            fs::write(&inherited, b"x").unwrap();
+            assert!(
+                !path_has_owner_only_acl(&inherited).unwrap(),
+                "a plain child file inherits ACEs and must not pass"
+            );
+            protect_owner_only(&inherited).unwrap();
+            assert!(path_has_owner_only_acl(&inherited).unwrap());
+            verify_owner_only(&inherited).unwrap();
+
+            let normal = std::env::temp_dir().join(format!(
+                "omsubsys-windows-acl-test-{}",
+                crate::random_token().unwrap().expose_secret()
+            ));
+            fs::create_dir(&normal).unwrap();
+            let _cleanup = RemoveDirOnDrop(normal.clone());
+            let permissive = normal.join("permissive.txt");
+            fs::write(&permissive, b"x").unwrap();
+            assert!(
+                !path_has_owner_only_acl(&permissive).unwrap(),
+                "a file with default/permissive ACL must not pass"
+            );
+            assert_eq!(
+                verify_owner_only(&permissive).unwrap_err().kind(),
+                io::ErrorKind::PermissionDenied
+            );
+            let private = normal.join("private.txt");
+            write_private_file(&private, b"x").unwrap();
+            assert!(path_has_owner_only_acl(&private).unwrap());
+            verify_owner_only(&private).unwrap();
+
+            assert!(
+                !path_has_owner_only_acl(&temp.0).unwrap(),
+                "directories are not private files"
+            );
+            assert!(path_has_owner_only_acl(&normal.join("missing")).is_err());
         }
     }
 }
