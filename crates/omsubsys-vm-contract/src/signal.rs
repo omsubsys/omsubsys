@@ -231,4 +231,40 @@ mod tests {
             assert!(!is_rfc3339_utc(bad), "expected rejection for {bad:?}");
         }
     }
+
+    #[test]
+    fn timestamp_validation_rejects_impossible_calendar_dates() {
+        assert!(is_rfc3339_utc("2024-02-29T00:00:00Z"));
+        assert!(is_rfc3339_utc("2000-02-29T23:59:59Z"));
+        for bad in [
+            "2026-02-29T12:00:00Z",
+            "2026-02-31T12:00:00Z",
+            "2025-02-29T12:00:00Z",
+            "2100-02-29T12:00:00Z",
+            "2026-04-31T12:00:00Z",
+            "2026-06-31T12:00:00Z",
+            "2026-09-31T12:00:00Z",
+            "2026-11-31T12:00:00Z",
+            "2026-00-10T12:00:00Z",
+            "2026-01-00T12:00:00Z",
+            "2026-01-32T12:00:00Z",
+        ] {
+            assert!(!is_rfc3339_utc(bad), "expected rejection for {bad:?}");
+        }
+
+        // Signal parsing uses the same calendar validation.
+        let impossible = br#"{
+            "schema_version": 1,
+            "provisioning_id": "3f0c8a52-9b7e-4c21-8d64-1a2b3c4d5e6f",
+            "status": "error",
+            "stage": "import-host-key",
+            "code": "host-key-import-failed",
+            "message": "impossible date fixture",
+            "failed_at": "2026-02-31T12:00:00Z"
+        }"#;
+        assert!(matches!(
+            parse_seed_signal(impossible),
+            Err(ContractError::InvalidSignal(_))
+        ));
+    }
 }

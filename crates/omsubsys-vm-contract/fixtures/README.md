@@ -35,6 +35,10 @@ valid placeholder, not a real credential. No SSH private key file is committed.
   `architectures`; parsing rejects the duplicate architecture key.
 * `manifest/missing-architecture.json` — no `aarch64` entry; validation and
   architecture lookup return `MissingArchitecture`.
+* `manifest/unknown-architecture.json` — unsupported `arm64` architecture
+  key; parsing rejects the unknown architecture variant.
+* `manifest/duplicate-envelope-field.json` — duplicate top-level `signature`
+  field; parsing rejects the duplicate envelope field.
 * `manifest/bad-url.json` — non-HTTPS download URL; returns
   `InvalidDownloadUrl`.
 * `manifest/bad-sha256.json` — uppercase SHA-256; returns `InvalidSha256`.

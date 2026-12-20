@@ -173,10 +173,13 @@ ssh -F /dev/null -p <port> \
 
 On Windows use `NUL` for `/dev/null` or a dedicated OpenSSH config file.
 `StrictHostKeyChecking=yes` plus `BatchMode=yes` means a missing or mismatched
-pin fails closed; OpenSSH never prompts to trust an unknown host key. The
-guest's private host key never leaves the guest, so a man-in-the-middle on the
-endpoint cannot present a different key without failing verification.
-`UpdateHostKeys=no` prevents the server from adding/replacing pinned keys.
+pin fails closed; OpenSSH never prompts to trust an unknown host key. During
+first boot the private host key is transported only from the host's
+DPAPI-protected staging area through the local one-use seed media into the
+guest; after import and seed cleanup, the guest's private host key never
+leaves the guest. A man-in-the-middle on the endpoint therefore cannot present
+a different key without failing verification. `UpdateHostKeys=no` prevents the
+server from adding/replacing pinned keys.
 
 The host should also compare the pin's `fingerprint_sha256` against the
 completion signal's `ssh_host_key_fingerprint_sha256` and against its own

@@ -192,6 +192,30 @@ fn rejects_tampered_malformed_and_untrusted_manifest_fixtures() {
         Err(ContractError::MissingArchitecture("aarch64".into()))
     );
 
+    let unknown_architecture =
+        fs::read(fixture_path("manifest/unknown-architecture.json")).unwrap();
+    match parse_and_verify_manifest(&unknown_architecture, &keys) {
+        Err(ContractError::MalformedJson(message)) => {
+            assert!(
+                message.contains("unknown variant") && message.contains("arm64"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected unknown architecture parse error, got {other:?}"),
+    }
+
+    let duplicate_envelope =
+        fs::read(fixture_path("manifest/duplicate-envelope-field.json")).unwrap();
+    match parse_and_verify_manifest(&duplicate_envelope, &keys) {
+        Err(ContractError::MalformedJson(message)) => {
+            assert!(
+                message.contains("duplicate field") && message.contains("signature"),
+                "unexpected message: {message}"
+            );
+        }
+        other => panic!("expected duplicate envelope field parse error, got {other:?}"),
+    }
+
     let bad_url = fs::read(fixture_path("manifest/bad-url.json")).unwrap();
     assert!(matches!(
         parse_and_verify_manifest(&bad_url, &keys),
