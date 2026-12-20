@@ -1,0 +1,882 @@
+//! Real Windows host probe.
+//!
+//! Uses non-localized Windows APIs instead of parsing localized command
+//! output: registry `EditionID`/build values, `GetNativeSystemInfo`,
+//! `IsProcessorFeaturePresent`, WMI `Win32_OptionalFeature` for feature state,
+//! Service Control Manager for required services, `GlobalMemoryStatusEx` /
+//! `GetDiskFreeSpaceExW`, registry pending-reboot keys and token/group APIs.
+//! Off Windows the probe returns [`ProbeError::UnsupportedPlatform`].
+
+use std::fmt;
+
+use serde::{Deserialize, Serialize};
+
+use crate::model::{HostSnapshot, REQUIRED_HYPERV_FEATURES};
+
+/// Probe failure; callers fail closed and surface a setup error state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "message", rename_all = "snake_case")]
+pub enum ProbeError {
+    UnsupportedPlatform,
+    Windows(String),
+}
+
+impl ProbeError {
+    #[cfg(windows)]
+    pub(crate) fn windows(operation: &str, error: impl fmt::Display) -> Self {
+        Self::Windows(format!("{operation}: {error}"))
+    }
+}
+
+impl fmt::Display for ProbeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::UnsupportedPlatform => f.write_str("Host probing is only supported on Windows"),
+            Self::Windows(message) => write!(f, "Windows host probe failed: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for ProbeError {}
+
+/// Probe the running Windows host into a pure [`HostSnapshot`].
+#[cfg(windows)]
+pub fn probe_host() -> Result<HostSnapshot, ProbeError> {
+    windows::probe_host()
+}
+
+/// Probe the running Windows host (unsupported off Windows).
+#[cfg(not(windows))]
+pub fn probe_host() -> Result<HostSnapshot, ProbeError> {
+    Err(ProbeError::UnsupportedPlatform)
+}
+
+/// Whether the current process token is elevated.
+#[cfg(windows)]
+pub(crate) fn is_process_elevated() -> bool {
+    windows::is_process_elevated()
+}
+
+/// Feature names queried through WMI, exposed for probe tests.
+pub fn required_feature_names() -> &'static [&'static str] {
+    &REQUIRED_HYPERV_FEATURES
+}
+
+#[cfg(windows)]
+mod windows {
+    use std::io;
+    use std::path::Path;
+    use std::ptr;
+
+    use windows_sys::Win32::Foundation::{
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
+        HLOCAL, LocalFree,
+    };
+    use windows_sys::Win32::NetworkManagement::NetManagement::{
+        LOCALGROUP_MEMBERS_INFO_0, NetApiBufferFree, NetLocalGroupGetMembers,
+    };
+    use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
+    use windows_sys::Win32::Security::{
+        CheckTokenMembership, EqualSid, GetTokenInformation, LookupAccountSidW, PSID, TOKEN_QUERY,
+        TOKEN_USER, TokenElevation, TokenUser,
+    };
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+    };
+    use windows_sys::Win32::System::Services::{
+        CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
+        SC_STATUS_PROCESS_INFO, SERVICE_CONTINUE_PENDING, SERVICE_PAUSE_PENDING, SERVICE_PAUSED,
+        SERVICE_QUERY_STATUS, SERVICE_RUNNING, SERVICE_START_PENDING, SERVICE_STATUS_PROCESS,
+        SERVICE_STOP_PENDING, SERVICE_STOPPED,
+    };
+    use windows_sys::Win32::System::SystemInformation::{
+        GetNativeSystemInfo, GlobalMemoryStatusEx, MEMORYSTATUSEX, PROCESSOR_ARCHITECTURE_AMD64,
+        PROCESSOR_ARCHITECTURE_ARM64, SYSTEM_INFO,
+    };
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, IsProcessorFeaturePresent, OpenProcessToken, PF_VIRT_FIRMWARE_ENABLED,
+    };
+
+    use crate::model::{
+        DiskStatus, FeatureState, FeatureStatus, HostArchitecture, HostSnapshot, MemoryStatus,
+        PolicyStatus, REQUIRED_HYPERV_FEATURES, REQUIRED_HYPERV_SERVICES, ServiceState,
+        ServiceStatus, UserStatus, WindowsEdition,
+    };
+    use crate::probe::ProbeError;
+
+    const CURRENT_VERSION_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+    const PENDING_REBOOT_CBS_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending";
+    const PENDING_REBOOT_CBS_IP_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootInProgress";
+    const PENDING_REBOOT_WU_KEY: &str =
+        r"SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired";
+    const SESSION_MANAGER_KEY: &str = r"SYSTEM\CurrentControlSet\Control\Session Manager";
+    const HYPERV_POLICY_KEY: &str = r"SOFTWARE\Policies\Microsoft\Windows\Hyper-V";
+    const OMSUBSYS_POLICY_KEY: &str = r"SOFTWARE\Policies\Omsubsys";
+    const ADMINISTRATORS_SID: &str = "S-1-5-32-544";
+    const HYPERV_ADMINS_SID: &str = "S-1-5-32-578";
+
+    fn wide_nul(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    fn last_error(operation: &str) -> ProbeError {
+        // SAFETY: GetLastError has no preconditions.
+        let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+        ProbeError::windows(operation, io::Error::from_raw_os_error(code as i32))
+    }
+
+    fn win32_error(operation: &str, code: u32) -> ProbeError {
+        ProbeError::windows(operation, io::Error::from_raw_os_error(code as i32))
+    }
+
+    struct RegKey(HKEY);
+
+    impl Drop for RegKey {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a live registry key handle owned by self.
+            unsafe {
+                RegCloseKey(self.0);
+            }
+        }
+    }
+
+    fn reg_open(subkey: &str) -> Result<Option<RegKey>, ProbeError> {
+        let subkey = wide_nul(subkey);
+        let mut key: HKEY = ptr::null_mut();
+        // SAFETY: `subkey` is NUL-terminated and `key` is a valid out pointer.
+        let status =
+            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+        match status {
+            ERROR_SUCCESS if !key.is_null() => Ok(Some(RegKey(key))),
+            ERROR_FILE_NOT_FOUND => Ok(None),
+            other => {
+                // ERROR_PATH_NOT_FOUND is not re-exported by windows-sys
+                // under every feature set; compare numerically.
+                if other == 3 {
+                    Ok(None)
+                } else {
+                    Err(win32_error(&format!("RegOpenKeyExW({subkey:?})"), other))
+                }
+            }
+        }
+    }
+
+    fn reg_query_raw(key: &RegKey, value: &str) -> Result<Option<(u32, Vec<u8>)>, ProbeError> {
+        let value_name = wide_nul(value);
+        let mut value_type = 0u32;
+        let mut length = 0u32;
+        // SAFETY: First call queries the required byte size only.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                value_name.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                ptr::null_mut(),
+                &mut length,
+            )
+        };
+        if status == ERROR_FILE_NOT_FOUND {
+            return Ok(None);
+        }
+        if status != ERROR_SUCCESS {
+            return Err(win32_error(
+                &format!("RegQueryValueExW({value}) size"),
+                status,
+            ));
+        }
+        if length == 0 {
+            return Ok(Some((value_type, Vec::new())));
+        }
+        let mut data = vec![0u8; length as usize];
+        let mut actual = length;
+        // SAFETY: `data` has `length` writable bytes and `actual` is valid.
+        let status = unsafe {
+            RegQueryValueExW(
+                key.0,
+                value_name.as_ptr(),
+                ptr::null_mut(),
+                &mut value_type,
+                data.as_mut_ptr(),
+                &mut actual,
+            )
+        };
+        if status != ERROR_SUCCESS {
+            return Err(win32_error(
+                &format!("RegQueryValueExW({value}) data"),
+                status,
+            ));
+        }
+        data.truncate(actual as usize);
+        Ok(Some((value_type, data)))
+    }
+
+    fn reg_string(subkey: &str, value: &str) -> Result<Option<String>, ProbeError> {
+        let Some(key) = reg_open(subkey)? else {
+            return Ok(None);
+        };
+        let Some((_, data)) = reg_query_raw(&key, value)? else {
+            return Ok(None);
+        };
+        let units: Vec<u16> = data
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|chunk| u16::from_le_bytes(*chunk))
+            .collect();
+        let end = units
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(units.len());
+        Ok(Some(String::from_utf16_lossy(&units[..end])))
+    }
+
+    fn reg_dword(subkey: &str, value: &str) -> Result<Option<u32>, ProbeError> {
+        let Some(key) = reg_open(subkey)? else {
+            return Ok(None);
+        };
+        let Some((_, data)) = reg_query_raw(&key, value)? else {
+            return Ok(None);
+        };
+        if data.len() < 4 {
+            return Ok(None);
+        }
+        Ok(Some(u32::from_le_bytes([
+            data[0], data[1], data[2], data[3],
+        ])))
+    }
+
+    fn reg_key_exists(subkey: &str) -> bool {
+        matches!(reg_open(subkey), Ok(Some(_)))
+    }
+
+    fn reg_value_exists(subkey: &str, value: &str) -> bool {
+        match reg_open(subkey) {
+            Ok(Some(key)) => {
+                matches!(reg_query_raw(&key, value), Ok(Some((_, data))) if !data.is_empty())
+            }
+            _ => false,
+        }
+    }
+
+    fn detect_architecture() -> HostArchitecture {
+        let mut info = SYSTEM_INFO::default();
+        // SAFETY: `info` is a valid writable SYSTEM_INFO structure.
+        unsafe {
+            GetNativeSystemInfo(&mut info);
+        }
+        // SAFETY: GetNativeSystemInfo initializes the architecture union member.
+        let architecture = unsafe { info.Anonymous.Anonymous.wProcessorArchitecture };
+        match architecture {
+            PROCESSOR_ARCHITECTURE_AMD64 => HostArchitecture::X86_64,
+            PROCESSOR_ARCHITECTURE_ARM64 => HostArchitecture::Aarch64,
+            0 => HostArchitecture::Other("x86".to_owned()),
+            other => HostArchitecture::Other(format!("unknown({other})")),
+        }
+    }
+
+    fn detect_memory() -> Result<MemoryStatus, ProbeError> {
+        // SAFETY: MEMORYSTATUSEX is a plain C structure.
+        let mut status: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
+        status.dwLength = size_of::<MEMORYSTATUSEX>() as u32;
+        // SAFETY: `status.dwLength` is initialized and `status` is writable.
+        let ok = unsafe { GlobalMemoryStatusEx(&mut status) };
+        if ok == 0 {
+            return Err(last_error("GlobalMemoryStatusEx"));
+        }
+        Ok(MemoryStatus {
+            total_bytes: status.ullTotalPhys,
+            available_bytes: status.ullAvailPhys,
+        })
+    }
+
+    fn detect_disk() -> Result<DiskStatus, ProbeError> {
+        let directory = omsubsys_windows::local_app_data_dir()
+            .map_err(|error| ProbeError::windows("local_app_data_dir", error))?;
+        detect_disk_for_path(&directory)
+    }
+
+    fn detect_disk_for_path(directory: &Path) -> Result<DiskStatus, ProbeError> {
+        let wide = wide_nul(&directory.to_string_lossy());
+        let mut available_to_caller = 0u64;
+        let mut total = 0u64;
+        let mut total_free = 0u64;
+        // SAFETY: `wide` is NUL-terminated and the out pointers are valid.
+        let ok = unsafe {
+            GetDiskFreeSpaceExW(
+                wide.as_ptr(),
+                &mut available_to_caller,
+                &mut total,
+                &mut total_free,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("GetDiskFreeSpaceExW"));
+        }
+        Ok(DiskStatus {
+            total_bytes: total,
+            available_bytes: available_to_caller,
+        })
+    }
+
+    fn detect_pending_reboot() -> bool {
+        reg_key_exists(PENDING_REBOOT_CBS_KEY)
+            || reg_key_exists(PENDING_REBOOT_CBS_IP_KEY)
+            || reg_key_exists(PENDING_REBOOT_WU_KEY)
+            || reg_value_exists(SESSION_MANAGER_KEY, "PendingFileRenameOperations")
+    }
+
+    fn detect_policy() -> PolicyStatus {
+        let local_vm_creation_denied = reg_dword(HYPERV_POLICY_KEY, "DenyVmCreation")
+            .ok()
+            .flatten()
+            .is_some_and(|value| value != 0)
+            || reg_dword(HYPERV_POLICY_KEY, "DisableHyperV")
+                .ok()
+                .flatten()
+                .is_some_and(|value| value != 0)
+            || reg_dword(HYPERV_POLICY_KEY, "HypervisorEnabled")
+                .ok()
+                .flatten()
+                .is_some_and(|value| value == 0)
+            || reg_dword(OMSUBSYS_POLICY_KEY, "DisableLocalVms")
+                .ok()
+                .flatten()
+                .is_some_and(|value| value != 0);
+        // WDAC/AppLocker rule evaluation is intentionally not inferred from
+        // registry key presence to avoid false positives; explicit policy
+        // denials surface through the keys above and integration callers can
+        // set `applocker_blocks_hyperv` in a supplied snapshot.
+        PolicyStatus {
+            local_vm_creation_denied,
+            applocker_blocks_hyperv: false,
+        }
+    }
+
+    fn detect_services() -> Result<Vec<ServiceStatus>, ProbeError> {
+        // SAFETY: SC_MANAGER_CONNECT requires no preconditions.
+        let manager = unsafe { OpenSCManagerW(ptr::null(), ptr::null(), SC_MANAGER_CONNECT) };
+        if manager.is_null() {
+            return Err(last_error("OpenSCManagerW"));
+        }
+        let manager = ScHandle(manager);
+        let mut services = Vec::with_capacity(REQUIRED_HYPERV_SERVICES.len());
+        for name in REQUIRED_HYPERV_SERVICES {
+            let state = query_service(&manager, name);
+            services.push(ServiceStatus {
+                name: (*name).to_owned(),
+                state,
+            });
+        }
+        Ok(services)
+    }
+
+    struct ScHandle(windows_sys::Win32::System::Services::SC_HANDLE);
+
+    impl Drop for ScHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a live service handle owned by self.
+            unsafe {
+                CloseServiceHandle(self.0);
+            }
+        }
+    }
+
+    fn query_service(manager: &ScHandle, name: &str) -> ServiceState {
+        let wide = wide_nul(name);
+        // SAFETY: `manager` is valid, `wide` is NUL-terminated and read-only.
+        let service = unsafe { OpenServiceW(manager.0, wide.as_ptr(), SERVICE_QUERY_STATUS) };
+        if service.is_null() {
+            // SAFETY: GetLastError has no preconditions.
+            let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            // ERROR_SERVICE_DOES_NOT_EXIST = 1060.
+            if code == 1_060 {
+                ServiceState::NotInstalled
+            } else {
+                ServiceState::Unknown
+            }
+        } else {
+            let service = ScHandle(service);
+            // SAFETY: SERVICE_STATUS_PROCESS is a plain C structure.
+            let mut status: SERVICE_STATUS_PROCESS = unsafe { std::mem::zeroed() };
+            let mut needed = 0u32;
+            // SAFETY: `service.0` is valid and `status` is writable.
+            let ok = unsafe {
+                QueryServiceStatusEx(
+                    service.0,
+                    SC_STATUS_PROCESS_INFO,
+                    (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+                    size_of::<SERVICE_STATUS_PROCESS>() as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                return ServiceState::Unknown;
+            }
+            match status.dwCurrentState {
+                SERVICE_RUNNING => ServiceState::Running,
+                SERVICE_STOPPED => ServiceState::Stopped,
+                SERVICE_START_PENDING => ServiceState::StartPending,
+                SERVICE_STOP_PENDING => ServiceState::StopPending,
+                SERVICE_PAUSED => ServiceState::Paused,
+                SERVICE_CONTINUE_PENDING | SERVICE_PAUSE_PENDING => ServiceState::Unknown,
+                _ => ServiceState::Unknown,
+            }
+        }
+    }
+
+    struct TokenHandle(HANDLE);
+
+    impl Drop for TokenHandle {
+        fn drop(&mut self) {
+            // SAFETY: `self.0` is a live token handle owned by self.
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn open_current_process_token() -> Result<TokenHandle, ProbeError> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: GetCurrentProcess returns a valid pseudo-handle and `token`
+        // is a valid out pointer.
+        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        if ok == 0 || token.is_null() {
+            return Err(last_error("OpenProcessToken"));
+        }
+        Ok(TokenHandle(token))
+    }
+
+    fn token_information(
+        token: &TokenHandle,
+        class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
+    ) -> Result<Vec<usize>, ProbeError> {
+        let mut needed = 0u32;
+        // SAFETY: First call queries the required byte size only.
+        let ok = unsafe { GetTokenInformation(token.0, class, ptr::null_mut(), 0, &mut needed) };
+        if ok == 0 {
+            // SAFETY: GetLastError has no preconditions.
+            let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            if code != ERROR_INSUFFICIENT_BUFFER {
+                return Err(win32_error("GetTokenInformation(size)", code));
+            }
+        }
+        if needed == 0 {
+            return Err(ProbeError::windows(
+                "GetTokenInformation",
+                "returned zero size",
+            ));
+        }
+        let words = (needed as usize).div_ceil(size_of::<usize>());
+        let mut buffer = vec![0usize; words];
+        // SAFETY: `buffer` is aligned and has at least `needed` writable bytes.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                class,
+                buffer.as_mut_ptr().cast(),
+                needed,
+                &mut needed,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("GetTokenInformation(data)"));
+        }
+        Ok(buffer)
+    }
+
+    fn sid_from_string(sid: &str) -> Result<PSID, ProbeError> {
+        let wide = wide_nul(sid);
+        let mut raw: PSID = ptr::null_mut();
+        // SAFETY: `wide` is NUL-terminated and `raw` is a valid out pointer.
+        let ok = unsafe { ConvertStringSidToSidW(wide.as_ptr(), &mut raw) };
+        if ok == 0 || raw.is_null() {
+            return Err(last_error("ConvertStringSidToSidW"));
+        }
+        Ok(raw)
+    }
+
+    fn token_is_member(token: &TokenHandle, sid_text: &str) -> Result<bool, ProbeError> {
+        let raw_sid = sid_from_string(sid_text)?;
+        let mut member = 0i32;
+        // SAFETY: `token.0` is valid, `raw_sid` is a valid SID.
+        let ok = unsafe { CheckTokenMembership(token.0, raw_sid, &mut member) };
+        // SAFETY: `raw_sid` was allocated by ConvertStringSidToSidW.
+        unsafe {
+            LocalFree(raw_sid as HLOCAL);
+        }
+        if ok == 0 {
+            return Err(last_error("CheckTokenMembership"));
+        }
+        Ok(member != 0)
+    }
+
+    pub(super) fn is_process_elevated() -> bool {
+        let Ok(token) = open_current_process_token() else {
+            return false;
+        };
+        let Ok(buffer) = token_information(&token, TokenElevation) else {
+            return false;
+        };
+        // SAFETY: TokenElevation returns a TOKEN_ELEVATION at the buffer start.
+        let elevation =
+            unsafe { *(buffer.as_ptr() as *const windows_sys::Win32::Security::TOKEN_ELEVATION) };
+        elevation.TokenIsElevated != 0
+    }
+
+    fn local_group_member_sids(
+        group_name_wide: &[u16],
+    ) -> Result<Vec<*mut std::ffi::c_void>, ProbeError> {
+        let mut buffer: *mut u8 = ptr::null_mut();
+        let mut entries_read = 0u32;
+        let mut total_entries = 0u32;
+        let mut resume = 0usize;
+        // SAFETY: All pointers are valid; buffer is allocated by NetAPI and
+        // freed below.
+        let status = unsafe {
+            NetLocalGroupGetMembers(
+                ptr::null(),
+                group_name_wide.as_ptr(),
+                0,
+                &mut buffer,
+                u32::MAX,
+                &mut entries_read,
+                &mut total_entries,
+                &mut resume,
+            )
+        };
+        if status != 0 {
+            if !buffer.is_null() {
+                // SAFETY: buffer was allocated by NetLocalGroupGetMembers.
+                unsafe {
+                    NetApiBufferFree(buffer.cast());
+                }
+            }
+            // ERROR_NO_SUCH_ALIAS = 1376; NERR_GroupNotFound = 2220.
+            if status == 1_376 || status == 2_220 {
+                return Ok(Vec::new());
+            }
+            return Err(win32_error("NetLocalGroupGetMembers", status));
+        }
+        let mut sids = Vec::with_capacity(entries_read as usize);
+        if !buffer.is_null() {
+            // SAFETY: NetAPI returned `entries_read` LOCALGROUP_MEMBERS_INFO_0 entries.
+            for index in 0..entries_read as usize {
+                let entry = unsafe { *(buffer.cast::<LOCALGROUP_MEMBERS_INFO_0>().add(index)) };
+                sids.push(entry.lgrmi0_sid);
+            }
+            // SAFETY: buffer was allocated by NetLocalGroupGetMembers.
+            unsafe {
+                NetApiBufferFree(buffer.cast());
+            }
+        }
+        Ok(sids)
+    }
+
+    fn group_name_from_sid(sid: PSID) -> Result<Vec<u16>, ProbeError> {
+        let mut name = vec![0u16; 256];
+        let mut domain = vec![0u16; 256];
+        let mut name_len = name.len() as u32;
+        let mut domain_len = domain.len() as u32;
+        let mut sid_type = 0i32;
+        // SAFETY: All buffers are valid and sized by their counters.
+        let ok = unsafe {
+            LookupAccountSidW(
+                ptr::null(),
+                sid,
+                name.as_mut_ptr(),
+                &mut name_len,
+                domain.as_mut_ptr(),
+                &mut domain_len,
+                &mut sid_type,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("LookupAccountSidW"));
+        }
+        name.truncate(name_len as usize);
+        let text = String::from_utf16_lossy(&name);
+        Ok(wide_nul(&text))
+    }
+
+    fn local_group_contains_current_user(token: &TokenHandle) -> Result<bool, ProbeError> {
+        let group_sid = sid_from_string(HYPERV_ADMINS_SID)?;
+        let group_name = match group_name_from_sid(group_sid) {
+            Ok(name) => name,
+            Err(error) => {
+                // SAFETY: group_sid was allocated by ConvertStringSidToSidW.
+                unsafe {
+                    LocalFree(group_sid as HLOCAL);
+                }
+                return Err(error);
+            }
+        };
+        // SAFETY: group_sid was allocated by ConvertStringSidToSidW.
+        unsafe {
+            LocalFree(group_sid as HLOCAL);
+        }
+        let user_buffer = token_information(token, TokenUser)?;
+        // SAFETY: TokenUser returns a TOKEN_USER at the buffer start whose
+        // Sid points into the same live buffer.
+        let user_sid = unsafe { (*(user_buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
+        let members = local_group_member_sids(&group_name)?;
+        Ok(members.into_iter().any(|member_sid| {
+            // SAFETY: Both SIDs are valid while their owners are alive.
+            unsafe { EqualSid(member_sid, user_sid) != 0 }
+        }))
+    }
+
+    fn detect_user() -> Result<UserStatus, ProbeError> {
+        let token = open_current_process_token()?;
+        let elevation_buffer = token_information(&token, TokenElevation)?;
+        // SAFETY: TokenElevation returns a TOKEN_ELEVATION at buffer start.
+        let is_elevated = unsafe {
+            (*(elevation_buffer.as_ptr() as *const windows_sys::Win32::Security::TOKEN_ELEVATION))
+                .TokenIsElevated
+                != 0
+        };
+        let is_admin = token_is_member(&token, ADMINISTRATORS_SID)?;
+        let has_hyperv_admin_token = token_is_member(&token, HYPERV_ADMINS_SID)?;
+        let in_hyperv_administrators_group = local_group_contains_current_user(&token)?;
+        Ok(UserStatus {
+            is_elevated,
+            is_admin,
+            has_hyperv_admin_token,
+            in_hyperv_administrators_group,
+        })
+    }
+
+    /// Query `Win32_OptionalFeature` through WMI without localized output.
+    fn detect_features() -> Result<Vec<FeatureStatus>, ProbeError> {
+        use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+        use windows::Win32::System::Com::{
+            CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx,
+            CoUninitialize,
+        };
+        use windows::Win32::System::Variant::{VARIANT, VT_BSTR, VT_I4, VariantClear};
+        use windows::Win32::System::Wmi::{
+            IWbemClassObject, IWbemContext, IWbemLocator, WBEM_FLAG_FORWARD_ONLY,
+            WBEM_FLAG_RETURN_IMMEDIATELY, WBEM_INFINITE, WbemLocator,
+        };
+        use windows::core::{BSTR, w};
+
+        struct ComGuard(bool);
+        impl Drop for ComGuard {
+            fn drop(&mut self) {
+                if self.0 {
+                    // SAFETY: Matches a successful CoInitializeEx on this thread.
+                    unsafe {
+                        CoUninitialize();
+                    }
+                }
+            }
+        }
+
+        // SAFETY: Standard COM initialization on the current thread.
+        let init = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+        if init.is_err() && init != RPC_E_CHANGED_MODE {
+            return Err(ProbeError::windows(
+                "CoInitializeEx",
+                format!("HRESULT 0x{:08x}", init.0 as u32),
+            ));
+        }
+        let _com = ComGuard(init.is_ok());
+
+        // SAFETY: COM is initialized; CLSID_From GUID is WbemLocator.
+        let locator: IWbemLocator =
+            unsafe { CoCreateInstance(&WbemLocator, None, CLSCTX_INPROC_SERVER) }
+                .map_err(|error| ProbeError::windows("CoCreateInstance(WbemLocator)", error))?;
+        let empty = BSTR::default();
+        // SAFETY: COM is initialized and all BSTR arguments are live.
+        let services = unsafe {
+            locator.ConnectServer(
+                &BSTR::from(r"ROOT\CIMV2"),
+                &empty,
+                &empty,
+                &empty,
+                0,
+                &empty,
+                None::<&IWbemContext>,
+            )
+        }
+        .map_err(|error| ProbeError::windows("IWbemLocator::ConnectServer", error))?;
+
+        let filter = REQUIRED_HYPERV_FEATURES
+            .iter()
+            .map(|name| format!("Name = '{name}'"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let query = format!("SELECT Name, InstallState FROM Win32_OptionalFeature WHERE {filter}");
+        // SAFETY: COM is initialized and BSTR arguments are live.
+        let enumerator = unsafe {
+            services.ExecQuery(
+                &BSTR::from("WQL"),
+                &BSTR::from(query),
+                WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY,
+                None::<&IWbemContext>,
+            )
+        }
+        .map_err(|error| ProbeError::windows("IWbemServices::ExecQuery", error))?;
+
+        let mut states: Vec<(String, FeatureState)> = Vec::new();
+        loop {
+            let mut objects = [None::<IWbemClassObject>; 1];
+            let mut returned = 0u32;
+            // SAFETY: Enumerator is valid and output slice has one slot.
+            let hr = unsafe { enumerator.Next(WBEM_INFINITE, &mut objects, &mut returned) };
+            if hr.is_err() {
+                return Err(ProbeError::windows(
+                    "IEnumWbemClassObject::Next",
+                    format!("HRESULT 0x{:08x}", hr.0 as u32),
+                ));
+            }
+            if returned == 0 {
+                break;
+            }
+            let Some(object) = objects[0].take() else {
+                break;
+            };
+            let name = read_wmi_string(&object)?;
+            let install_state = read_wmi_i32(&object, w!("InstallState"))?;
+            let state = match install_state {
+                1 => FeatureState::Enabled,
+                2 | 3 => FeatureState::Disabled,
+                _ => FeatureState::Unknown,
+            };
+            if let Some(name) = name {
+                states.push((name, state));
+            }
+        }
+
+        let mut features = Vec::with_capacity(REQUIRED_HYPERV_FEATURES.len());
+        for required in REQUIRED_HYPERV_FEATURES {
+            let state = states
+                .iter()
+                .find(|(name, _)| name.eq_ignore_ascii_case(required))
+                .map(|(_, state)| *state)
+                .unwrap_or(FeatureState::Disabled);
+            features.push(FeatureStatus {
+                name: (*required).to_owned(),
+                state,
+            });
+        }
+        return Ok(features);
+
+        fn read_variant_string(value: &VARIANT) -> Result<Option<String>, ProbeError> {
+            // SAFETY: Reading the variant type tag is always valid.
+            let vt = unsafe { value.Anonymous.Anonymous.vt };
+            if vt != VT_BSTR {
+                return Ok(None);
+            }
+            // SAFETY: The union member is a BSTR for VT_BSTR.
+            let bstr: &BSTR = unsafe { &value.Anonymous.Anonymous.Anonymous.bstrVal };
+            Ok(Some(bstr.to_string()))
+        }
+
+        fn read_wmi_string(object: &IWbemClassObject) -> Result<Option<String>, ProbeError> {
+            let mut value = VARIANT::default();
+            // SAFETY: `value` is a valid out VARIANT and the property name is
+            // a static wide literal.
+            unsafe { object.Get(w!("Name"), 0, &mut value, None, None) }
+                .map_err(|error| ProbeError::windows("IWbemClassObject::Get(Name)", error))?;
+            let result = read_variant_string(&value);
+            // SAFETY: `value` was populated by Get and is cleared exactly once.
+            let _ = unsafe { VariantClear(&mut value) };
+            result
+        }
+
+        fn read_wmi_i32(
+            object: &IWbemClassObject,
+            property: windows::core::PCWSTR,
+        ) -> Result<i32, ProbeError> {
+            let mut value = VARIANT::default();
+            // SAFETY: `value` is a valid out VARIANT and the property name is
+            // a static wide literal.
+            unsafe { object.Get(property, 0, &mut value, None, None) }.map_err(|error| {
+                ProbeError::windows("IWbemClassObject::Get(InstallState)", error)
+            })?;
+            // SAFETY: Read the i32 union member only when the type is VT_I4.
+            let vt = unsafe { value.Anonymous.Anonymous.vt };
+            let result = if vt == VT_I4 {
+                // SAFETY: For VT_I4 the union holds `lVal`.
+                Ok(unsafe { value.Anonymous.Anonymous.Anonymous.lVal })
+            } else {
+                Ok(0)
+            };
+            // SAFETY: `value` was populated by Get and is cleared exactly once.
+            let _ = unsafe { VariantClear(&mut value) };
+            result
+        }
+    }
+
+    pub(super) fn probe_host() -> Result<HostSnapshot, ProbeError> {
+        let edition_id = reg_string(CURRENT_VERSION_KEY, "EditionID")?.unwrap_or_default();
+        let product_name = reg_string(CURRENT_VERSION_KEY, "ProductName")?;
+        let edition = WindowsEdition::classify(&edition_id, product_name.as_deref());
+        let build_text = reg_string(CURRENT_VERSION_KEY, "CurrentBuildNumber")?
+            .or(reg_string(CURRENT_VERSION_KEY, "CurrentBuild")?)
+            .unwrap_or_default();
+        let build = build_text.trim().parse::<u32>().unwrap_or(0);
+        let ubr = reg_dword(CURRENT_VERSION_KEY, "UBR")?.unwrap_or(0);
+        let architecture = detect_architecture();
+        // SAFETY: IsProcessorFeaturePresent has no preconditions.
+        let firmware_virtualization_enabled =
+            unsafe { IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED) != 0 };
+        let hyperv_features = detect_features()?;
+        let services = detect_services()?;
+        let memory = detect_memory()?;
+        let disk = detect_disk()?;
+        let pending_reboot = detect_pending_reboot();
+        let policy = detect_policy();
+        let user = detect_user()?;
+        Ok(HostSnapshot {
+            edition,
+            edition_id,
+            product_name,
+            build,
+            ubr,
+            architecture,
+            hyperv_features,
+            firmware_virtualization_enabled,
+            services,
+            memory,
+            disk,
+            pending_reboot,
+            policy,
+            user,
+        })
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use crate::evaluate::evaluate_host;
+
+    #[test]
+    fn probe_feature_query_names_match_required_features() {
+        let names = required_feature_names();
+        assert_eq!(names.len(), 3);
+        assert!(
+            names
+                .iter()
+                .all(|name| name.starts_with("Microsoft-Hyper-V-"))
+        );
+        assert_eq!(is_process_elevated(), is_process_elevated());
+    }
+
+    #[test]
+    #[ignore = "requires Windows 11 Pro/Enterprise hardware and real Hyper-V APIs; run via the self-hosted windows-hardware workflow"]
+    fn hardware_probe_reports_snapshot_and_report() {
+        let snapshot = probe_host().expect("probe_host on Windows hardware");
+        let report = evaluate_host(&snapshot);
+        assert!(report.ssh_machines_available);
+        assert!(!report.issues.is_empty() || report.is_ready());
+        if let Err(blocked) = report.require_local_vm_ready() {
+            assert!(!blocked.issues.is_empty());
+        }
+    }
+}

@@ -322,6 +322,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "omsubsys-hyperv-setup"
+version = "0.1.0"
+dependencies = [
+ "omsubsys-windows",
+ "serde",
+ "serde_json",
+ "windows",
+ "windows-sys",
+]
+
+[[package]]
 name = "omsubsys-viewer"
 version = "0.1.0"
 dependencies = [
