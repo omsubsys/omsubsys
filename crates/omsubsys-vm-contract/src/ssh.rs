@@ -164,7 +164,10 @@ pub fn encode_ssh_ed25519_public_key(
 }
 
 /// Validate an OpenSSH SHA-256 fingerprint string (`SHA256:<43 base64>`).
-pub(crate) fn is_valid_sha256_fingerprint(value: &str) -> bool {
+///
+/// The value must be the unpadded standard base64 SHA-256 digest of the raw
+/// OpenSSH public key wire blob, as printed by `ssh-keygen -lf`.
+pub fn is_valid_sha256_fingerprint(value: &str) -> bool {
     let Some(encoded) = value.strip_prefix("SHA256:") else {
         return false;
     };

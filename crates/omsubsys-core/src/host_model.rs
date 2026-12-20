@@ -12,6 +12,8 @@ use crate::{
     machine::{Machine, MachineConnection},
     platform::Platform,
 };
+pub use omsubsys_vm_contract::FirstBootSeed;
+use omsubsys_vm_contract::{HostKeyPin, is_valid_sha256_fingerprint};
 use std::{collections::BTreeMap, error::Error, fmt, net::Ipv4Addr, path::PathBuf};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -54,12 +56,7 @@ pub struct HostKeyFingerprint(String);
 impl HostKeyFingerprint {
     pub fn new(value: impl Into<String>) -> Result<Self, HostModelError> {
         let value = value.into();
-        if value.is_empty()
-            || value.len() > 256
-            || value
-                .chars()
-                .any(|character| character.is_whitespace() || character.is_control())
-        {
+        if !is_valid_sha256_fingerprint(&value) {
             return Err(HostModelError::InvalidHostKey(value));
         }
         Ok(Self(value))
@@ -99,9 +96,12 @@ pub enum HostModelError {
         detail: String,
     },
     InvalidHostKey(String),
+    InvalidSeed(String),
+    HostKeyStorage(String),
     HostKeyNotPinned {
         machine_id: String,
     },
+    HostKeyNotVerified(String),
     HostKeyMismatch {
         machine_id: String,
         expected: HostKeyFingerprint,
@@ -127,8 +127,18 @@ impl fmt::Display for HostModelError {
             Self::InvalidHostKey(value) => {
                 write!(formatter, "Invalid SSH host key fingerprint: {value}")
             }
+            Self::InvalidSeed(message) => write!(formatter, "Invalid first-boot seed: {message}"),
+            Self::HostKeyStorage(message) => {
+                write!(formatter, "Could not store the SSH host key pin: {message}")
+            }
             Self::HostKeyNotPinned { machine_id } => {
                 write!(formatter, "No host key is pinned for machine {machine_id}.")
+            }
+            Self::HostKeyNotVerified(machine_id) => {
+                write!(
+                    formatter,
+                    "Host key was not verified for machine {machine_id}."
+                )
             }
             Self::HostKeyMismatch {
                 machine_id,
@@ -276,7 +286,9 @@ pub struct ManagedVmEndpoint {
     pub user: String,
     pub port: u16,
     pub identity_file: PathBuf,
+    /// Dedicated per-VM `known_hosts` file prepopulated from the seed host key.
     pub known_hosts_file: PathBuf,
+    /// Stable OpenSSH `HostKeyAlias` keying the per-VM pin across address changes.
     pub host_key_alias: String,
 }
 
@@ -313,16 +325,48 @@ impl<'a> HostModel<'a> {
                 };
                 let directory = self.platform.vm_ssh_directory();
                 let host_key_alias = machine_host_key_alias(&identity.id);
+                let known_hosts_file = directory
+                    .join("machines")
+                    .join(&host_key_alias)
+                    .join("known_hosts");
                 Ok(EndpointSpec::Dynamic(ManagedVmEndpoint {
                     machine: identity,
                     user,
                     port: *port,
                     identity_file: directory.join("client"),
-                    known_hosts_file: directory.join("known_hosts"),
+                    known_hosts_file,
                     host_key_alias,
                 }))
             }
         }
+    }
+
+    /// Build the expected per-VM host-key pin from the OMS-3 first-boot seed.
+    ///
+    /// The pin line is keyed by the endpoint's stable `HostKeyAlias` and port
+    /// (matching [`HostKeyPin::from_seed`] semantics), never by the VM's
+    /// current address. Install it before the first SSH connection so OpenSSH
+    /// has no trust-on-first-use prompt and a different host key fails closed.
+    pub fn seed_host_key_pin(
+        &self,
+        machine: &Machine,
+        seed: &FirstBootSeed,
+    ) -> Result<SeedHostKeyPin, HostModelError> {
+        let EndpointSpec::Dynamic(vm) = self.describe(machine)? else {
+            return Err(HostModelError::InvalidMachine(
+                "Only managed VMs use a first-boot seed host key.".into(),
+            ));
+        };
+        let pin = HostKeyPin::from_seed(seed, &vm.host_key_alias, vm.port)
+            .map_err(|error| HostModelError::InvalidSeed(error.to_string()))?;
+        let fingerprint = HostKeyFingerprint::new(pin.fingerprint_sha256.clone())?;
+        Ok(SeedHostKeyPin {
+            machine: vm.machine,
+            host_key_alias: vm.host_key_alias,
+            known_hosts_file: vm.known_hosts_file,
+            pin,
+            fingerprint,
+        })
     }
 
     /// Resolve the endpoint to use for one connection attempt.
@@ -433,6 +477,62 @@ fn static_endpoint(identity: MachineIdentity, destination: String) -> ResolvedEn
     }
 }
 
+/// Expected host-key pin for a managed VM built from its first-boot seed.
+///
+/// Mirrors `omsubsys_vm_contract::HostKeyPin` semantics while tying the pin to
+/// the saved machine identity and its per-VM known_hosts file.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SeedHostKeyPin {
+    pub machine: MachineIdentity,
+    pub host_key_alias: String,
+    pub known_hosts_file: PathBuf,
+    pin: HostKeyPin,
+    fingerprint: HostKeyFingerprint,
+}
+
+impl SeedHostKeyPin {
+    pub fn host_pattern(&self) -> &str {
+        &self.pin.host_pattern
+    }
+
+    pub fn public_key_base64(&self) -> &str {
+        &self.pin.public_key_base64
+    }
+
+    pub fn fingerprint(&self) -> &HostKeyFingerprint {
+        &self.fingerprint
+    }
+
+    pub fn known_hosts_line(&self) -> String {
+        self.pin.known_hosts_line()
+    }
+
+    pub fn known_hosts_contents(&self) -> String {
+        self.pin.known_hosts_file()
+    }
+
+    /// Persist the alias-keyed pin as the per-VM `known_hosts` file and record
+    /// the same expected fingerprint in `store` before any connection attempt.
+    pub fn install(
+        &self,
+        platform: &dyn Platform,
+        store: &mut HostKeyStore,
+    ) -> Result<(), HostModelError> {
+        store.pin_expected(&self.machine, self.fingerprint.clone())?;
+        platform
+            .write_atomic(
+                &self.known_hosts_file,
+                self.known_hosts_contents().as_bytes(),
+            )
+            .map_err(|error| {
+                HostModelError::HostKeyStorage(format!(
+                    "{}: {error}",
+                    self.known_hosts_file.display()
+                ))
+            })
+    }
+}
+
 fn machine_host_key_alias(machine_id: &str) -> String {
     let mut alias = String::from("omsubsys-");
     for character in machine_id.chars() {
@@ -445,7 +545,34 @@ fn machine_host_key_alias(machine_id: &str) -> String {
     alias
 }
 
+/// Proof that an endpoint's observed host key matched the pinned fingerprint
+/// for its machine identity.
+///
+/// Fields are private and only [`HostKeyStore::verify`] constructs this value,
+/// so [`ConnectionTracker::mark_connected`] cannot be called without a
+/// successful pin verification.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VerifiedHostKey {
+    machine_id: String,
+    fingerprint: HostKeyFingerprint,
+    attempt: u64,
+}
+
+impl VerifiedHostKey {
+    pub fn machine_id(&self) -> &str {
+        &self.machine_id
+    }
+
+    pub fn fingerprint(&self) -> &HostKeyFingerprint {
+        &self.fingerprint
+    }
+}
+
 /// Pinned host-key fingerprints keyed by stable machine identity, not address.
+///
+/// Production pins must come from a verified expected key (for managed VMs,
+/// the OMS-3 first-boot seed via [`HostModel::seed_host_key_pin`]); there is
+/// deliberately no trust-on-first-use path.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostKeyStore {
     pins: BTreeMap<String, HostKeyFingerprint>,
@@ -456,43 +583,37 @@ impl HostKeyStore {
         Self::default()
     }
 
-    pub fn pin(
+    /// Pin the expected host key for a machine identity. Pinning a different
+    /// key for an already pinned machine is rejected.
+    pub fn pin_expected(
         &mut self,
         machine: &MachineIdentity,
-        key: HostKeyFingerprint,
+        expected: HostKeyFingerprint,
     ) -> Result<(), HostModelError> {
         if let Some(pinned) = self.pins.get(&machine.id) {
-            return verify_pin(&machine.id, pinned, &key);
+            return verify_pin(&machine.id, pinned, &expected);
         }
-        self.pins.insert(machine.id.clone(), key);
+        self.pins.insert(machine.id.clone(), expected);
         Ok(())
     }
 
-    /// Trust a key on first use, then require the same key for this machine
-    /// identity for every later connection regardless of address.
-    pub fn pin_or_verify(
-        &mut self,
-        machine: &MachineIdentity,
-        observed: HostKeyFingerprint,
-    ) -> Result<(), HostModelError> {
-        if let Some(pinned) = self.pins.get(&machine.id) {
-            return verify_pin(&machine.id, pinned, &observed);
-        }
-        self.pins.insert(machine.id.clone(), observed);
-        Ok(())
-    }
-
+    /// Verify an observed host key against the machine's expected pin.
     pub fn verify(
         &self,
         machine: &MachineIdentity,
         observed: &HostKeyFingerprint,
-    ) -> Result<(), HostModelError> {
+    ) -> Result<VerifiedHostKey, HostModelError> {
         let Some(pinned) = self.pins.get(&machine.id) else {
             return Err(HostModelError::HostKeyNotPinned {
                 machine_id: machine.id.clone(),
             });
         };
-        verify_pin(&machine.id, pinned, observed)
+        verify_pin(&machine.id, pinned, observed)?;
+        Ok(VerifiedHostKey {
+            machine_id: machine.id.clone(),
+            fingerprint: observed.clone(),
+            attempt: 0,
+        })
     }
 
     pub fn pinned(&self, machine_id: &str) -> Option<&HostKeyFingerprint> {
@@ -531,6 +652,10 @@ pub enum ConnectionFailure {
         machine: MachineIdentity,
         error: Box<HostModelError>,
     },
+    InvalidTransition {
+        stage: ConnectionStage,
+        action: &'static str,
+    },
     Transport {
         endpoint: Box<ResolvedEndpoint>,
         message: String,
@@ -555,6 +680,9 @@ impl ConnectionFailure {
             }
             Self::HostKey { machine, error } => {
                 format!("Refused connection to {}: {error}", machine.name)
+            }
+            Self::InvalidTransition { stage, action } => {
+                format!("Cannot {action} while connection is {}.", stage.label())
             }
             Self::Transport { endpoint, message } if message.is_empty() => {
                 format!(
@@ -669,10 +797,14 @@ impl ConnectionState {
 /// The tracker owns the host-key pin store keyed by machine identity. Calling
 /// [`begin_connect`](Self::begin_connect) again for a reconnect discards any
 /// earlier endpoint and re-resolves the VM address through the provider.
+/// Reaching [`ConnectionState::Connected`] requires verified host-key proof
+/// from [`verify_host_key`](Self::verify_host_key) passed to
+/// [`mark_connected`](Self::mark_connected).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ConnectionTracker {
     state: ConnectionState,
     host_keys: HostKeyStore,
+    attempt: u64,
 }
 
 impl Default for ConnectionTracker {
@@ -686,6 +818,7 @@ impl ConnectionTracker {
         Self {
             state: ConnectionState::Idle,
             host_keys: HostKeyStore::new(),
+            attempt: 0,
         }
     }
 
@@ -715,6 +848,7 @@ impl ConnectionTracker {
         provider: &dyn VmAddressProvider,
     ) -> Result<ResolvedEndpoint, ConnectionFailure> {
         let identity = machine.identity();
+        self.attempt = self.attempt.saturating_add(1);
         self.state = ConnectionState::ResolvingEndpoint {
             machine: identity.clone(),
         };
@@ -748,18 +882,30 @@ impl ConnectionTracker {
         }
     }
 
-    /// Verify an observed host key against the pin for this machine identity.
-    /// A mismatch moves the tracker to the failed state.
+    /// Verify an observed host key for the endpoint currently connecting.
+    /// Returns proof required by [`mark_connected`](Self::mark_connected); a
+    /// mismatch or missing pin moves the tracker to the failed state.
     pub fn verify_host_key(
         &mut self,
-        machine: &MachineIdentity,
         observed: &HostKeyFingerprint,
-    ) -> Result<(), ConnectionFailure> {
-        match self.host_keys.verify(machine, observed) {
-            Ok(()) => Ok(()),
+    ) -> Result<VerifiedHostKey, ConnectionFailure> {
+        let endpoint = match &self.state {
+            ConnectionState::Connecting { endpoint } => endpoint.clone(),
+            _ => {
+                return Err(ConnectionFailure::InvalidTransition {
+                    stage: self.state.stage(),
+                    action: "verify a host key",
+                });
+            }
+        };
+        match self.host_keys.verify(&endpoint.machine, observed) {
+            Ok(mut proof) => {
+                proof.attempt = self.attempt;
+                Ok(proof)
+            }
             Err(error) => {
                 let failure = ConnectionFailure::HostKey {
-                    machine: machine.clone(),
+                    machine: endpoint.machine,
                     error: Box::new(error),
                 };
                 self.state = ConnectionState::Failed {
@@ -770,8 +916,37 @@ impl ConnectionTracker {
         }
     }
 
-    pub fn mark_connected(&mut self, endpoint: ResolvedEndpoint) {
+    /// Transition from resolving/connecting to [`ConnectionState::Connected`]
+    /// only with verified host-key proof for the connecting endpoint and this
+    /// tracker's pinned key. Any unverified or mismatched proof fails the
+    /// connection instead of becoming connected.
+    pub fn mark_connected(&mut self, proof: VerifiedHostKey) -> Result<(), ConnectionFailure> {
+        let endpoint = match &self.state {
+            ConnectionState::Connecting { endpoint } => endpoint.clone(),
+            _ => {
+                return Err(ConnectionFailure::InvalidTransition {
+                    stage: self.state.stage(),
+                    action: "mark connected",
+                });
+            }
+        };
+        let verified = proof.attempt == self.attempt
+            && proof.machine_id == endpoint.machine.id
+            && self.host_keys.pinned(&endpoint.machine.id) == Some(&proof.fingerprint);
+        if !verified {
+            let failure = ConnectionFailure::HostKey {
+                machine: endpoint.machine.clone(),
+                error: Box::new(HostModelError::HostKeyNotVerified(
+                    endpoint.machine.id.clone(),
+                )),
+            };
+            self.state = ConnectionState::Failed {
+                failure: failure.clone(),
+            };
+            return Err(failure);
+        }
         self.state = ConnectionState::Connected { endpoint };
+        Ok(())
     }
 
     pub fn fail_transport(
@@ -794,9 +969,11 @@ impl ConnectionTracker {
 mod tests {
     use super::*;
     use crate::{machine::VmSpecs, platform::SshMode, test_support::TestPlatform};
-    use std::process::Command;
+    use std::{fs, process::Command};
 
     const WORKSPACE: &str = "0123456789abcdef0123456789abcdef";
+    const SEED_FINGERPRINT: &str = "SHA256:58W2hV7EVrRFr45qq6uJ3RtwLFI092Rek+4H+ojHPN8";
+    const SEED_JSON: &str = include_str!("../../omsubsys-vm-contract/fixtures/seed/seed.json");
 
     fn vm_machine(user: &str, port: u16) -> Machine {
         Machine {
@@ -824,6 +1001,10 @@ mod tests {
         HostKeyFingerprint::new(value).unwrap()
     }
 
+    fn fixture_seed() -> FirstBootSeed {
+        FirstBootSeed::parse(SEED_JSON.as_bytes()).unwrap()
+    }
+
     struct PanicProvider;
 
     impl VmAddressProvider for PanicProvider {
@@ -843,6 +1024,40 @@ mod tests {
             _request: &VmAddressRequest<'_>,
         ) -> Result<Ipv4Addr, VmAddressError> {
             self.0.clone()
+        }
+    }
+
+    #[test]
+    fn host_key_fingerprints_require_openssh_sha256_form() {
+        let valid = fingerprint(SEED_FINGERPRINT);
+        assert_eq!(valid.as_str(), SEED_FINGERPRINT);
+        assert!(HostKeyFingerprint::new(format!("SHA256:{}", "A".repeat(43))).is_ok());
+
+        let mut invalid = vec![
+            String::new(),
+            "key-a".into(),
+            "SHA256:".into(),
+            "SHA1:58W2hV7EVrRFr45qq6uJ3RtwLFI092Rek+4H+ojHPN8".into(),
+            "sha256:58W2hV7EVrRFr45qq6uJ3RtwLFI092Rek+4H+ojHPN8".into(),
+            "SHA256:short".into(),
+            format!("SHA256:{}", "A".repeat(42)),
+            format!("SHA256:{}A", "A".repeat(43)),
+            format!("SHA256:{}=", "A".repeat(43)),
+            format!("SHA256:{} ", "A".repeat(43)),
+            format!("SHA256:{}\n", "A".repeat(43)),
+        ];
+        let mut bad_char = SEED_FINGERPRINT.to_string();
+        bad_char.pop();
+        bad_char.push('!');
+        invalid.push(bad_char);
+        for value in invalid {
+            assert!(
+                matches!(
+                    HostKeyFingerprint::new(value.clone()),
+                    Err(HostModelError::InvalidHostKey(_))
+                ),
+                "accepted invalid fingerprint {value:?}"
+            );
         }
     }
 
@@ -937,12 +1152,19 @@ mod tests {
         assert_eq!(vm.user, "guest");
         assert_eq!(vm.port, 2222);
         assert_eq!(vm.identity_file, platform.vm_ssh_directory().join("client"));
+        assert_eq!(vm.host_key_alias, format!("omsubsys-vm-{WORKSPACE}"));
         assert_eq!(
+            vm.known_hosts_file,
+            platform
+                .vm_ssh_directory()
+                .join("machines")
+                .join(&vm.host_key_alias)
+                .join("known_hosts")
+        );
+        assert_ne!(
             vm.known_hosts_file,
             platform.vm_ssh_directory().join("known_hosts")
         );
-        assert!(vm.host_key_alias.starts_with("omsubsys-vm-"));
-        assert!(vm.host_key_alias.contains(WORKSPACE));
 
         let first: Ipv4Addr = "192.168.64.10".parse().unwrap();
         let second: Ipv4Addr = "192.168.64.25".parse().unwrap();
@@ -958,10 +1180,7 @@ mod tests {
             initial.identity_file,
             Some(platform.vm_ssh_directory().join("client"))
         );
-        assert_eq!(
-            initial.known_hosts_file,
-            Some(platform.vm_ssh_directory().join("known_hosts"))
-        );
+        assert_eq!(initial.known_hosts_file, Some(vm.known_hosts_file.clone()));
         assert_eq!(
             initial.host_key_identity(),
             HostKeyIdentity::MachineAlias(vm.host_key_alias.clone())
@@ -972,6 +1191,68 @@ mod tests {
         assert_eq!(reconnected.host, "192.168.64.25");
         assert_eq!(reconnected.machine, initial.machine);
         assert_eq!(reconnected.host_key_identity(), initial.host_key_identity());
+        assert_eq!(reconnected.known_hosts_file, initial.known_hosts_file);
+    }
+
+    #[test]
+    fn seed_guest_host_key_builds_alias_keyed_per_vm_pin_without_tofu() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("scott", 2222);
+        let identity = machine.identity();
+        let alias = format!("omsubsys-vm-{WORKSPACE}");
+        let seed = fixture_seed();
+        let expected = HostKeyPin::from_seed(&seed, &alias, 2222).unwrap();
+        let pin = model.seed_host_key_pin(&machine, &seed).unwrap();
+
+        assert_eq!(pin.machine, identity);
+        assert_eq!(pin.host_key_alias, alias);
+        assert_eq!(pin.host_pattern(), format!("[{alias}]:2222"));
+        assert_eq!(pin.public_key_base64(), expected.public_key_base64);
+        assert_eq!(pin.fingerprint().as_str(), expected.fingerprint_sha256);
+        assert_eq!(pin.fingerprint().as_str(), SEED_FINGERPRINT);
+        assert_eq!(pin.known_hosts_line(), expected.known_hosts_line());
+        assert_eq!(pin.known_hosts_contents(), expected.known_hosts_file());
+        assert_eq!(
+            pin.known_hosts_file,
+            platform
+                .vm_ssh_directory()
+                .join("machines")
+                .join(&alias)
+                .join("known_hosts")
+        );
+
+        let mut store = HostKeyStore::new();
+        pin.install(&platform, &mut store).unwrap();
+        assert_eq!(
+            fs::read_to_string(&pin.known_hosts_file).unwrap(),
+            pin.known_hosts_contents()
+        );
+        assert_eq!(store.pinned(&identity.id), Some(pin.fingerprint()));
+        assert!(
+            store
+                .verify(&identity, &fingerprint(SEED_FINGERPRINT))
+                .is_ok()
+        );
+
+        // A different seed host key for the same machine cannot replace the
+        // installed pin or known_hosts file.
+        let mut other_seed = fixture_seed();
+        other_seed.guest_host_key.public_key = other_seed.guest.authorized_ssh_public_key.clone();
+        let other_pin = model.seed_host_key_pin(&machine, &other_seed).unwrap();
+        assert_ne!(other_pin.fingerprint(), pin.fingerprint());
+        let before = fs::read(&pin.known_hosts_file).unwrap();
+        assert!(matches!(
+            other_pin.install(&platform, &mut store),
+            Err(HostModelError::HostKeyMismatch { .. })
+        ));
+        assert_eq!(fs::read(&pin.known_hosts_file).unwrap(), before);
+
+        // Seed pins apply only to managed VMs.
+        assert!(matches!(
+            model.seed_host_key_pin(&static_machine("studio"), &seed),
+            Err(HostModelError::InvalidMachine(_))
+        ));
     }
 
     #[test]
@@ -980,19 +1261,24 @@ mod tests {
         let model = HostModel::new(&platform);
         let machine = vm_machine("guest", 2222);
         let identity = machine.identity();
+        let key_a = fingerprint(SEED_FINGERPRINT);
+        let key_b = fingerprint(&format!("SHA256:{}", "A".repeat(43)));
         let first: Ipv4Addr = "192.168.64.10".parse().unwrap();
         let second: Ipv4Addr = "192.168.64.11".parse().unwrap();
         let mut addresses = StaticVmAddresses::new().with(identity.id.clone(), first);
         let mut tracker = ConnectionTracker::new();
+        tracker
+            .host_keys_mut()
+            .pin_expected(&identity, key_a.clone())
+            .unwrap();
         assert_eq!(tracker.state().stage(), ConnectionStage::Idle);
 
         let initial = tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        assert_eq!(initial.host, "192.168.64.10");
         assert_eq!(tracker.state().stage(), ConnectionStage::Connecting);
-        tracker
-            .host_keys_mut()
-            .pin_or_verify(&identity, fingerprint("SHA256:key-a"))
-            .unwrap();
-        tracker.mark_connected(initial);
+        let proof = tracker.verify_host_key(&key_a).unwrap();
+        assert_eq!(proof.machine_id(), identity.id);
+        tracker.mark_connected(proof).unwrap();
         assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
 
         addresses.set(identity.id.clone(), second);
@@ -1007,14 +1293,13 @@ mod tests {
             reconnected.host_key_alias,
             initial_alias(&machine, &platform)
         );
-        tracker.mark_connected(reconnected.clone());
-        tracker
-            .verify_host_key(&identity, &fingerprint("SHA256:key-a"))
-            .unwrap();
+        let proof = tracker.verify_host_key(&key_a).unwrap();
+        tracker.mark_connected(proof).unwrap();
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
+        assert_eq!(tracker.host_keys().pinned(&identity.id), Some(&key_a));
 
-        let failure = tracker
-            .verify_host_key(&identity, &fingerprint("SHA256:key-b"))
-            .unwrap_err();
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        let failure = tracker.verify_host_key(&key_b).unwrap_err();
         let ConnectionFailure::HostKey { error, .. } = &failure else {
             panic!("expected a host-key failure, got {failure:?}");
         };
@@ -1026,8 +1311,8 @@ mod tests {
                     expected,
                     actual,
                 } if machine_id == &identity.id
-                    && expected.as_str() == "SHA256:key-a"
-                    && actual.as_str() == "SHA256:key-b"
+                    && expected == &key_a
+                    && actual == &key_b
             ),
             "{error:?}"
         );
@@ -1035,6 +1320,111 @@ mod tests {
         assert!(failure.message().contains("Host key mismatch"));
         assert!(failure.message().contains(&identity.id));
         assert!(!failure.is_waiting());
+    }
+
+    #[test]
+    fn connected_requires_verified_host_key_proof() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("guest", 2222);
+        let identity = machine.identity();
+        let key_a = fingerprint(SEED_FINGERPRINT);
+        let key_b = fingerprint(&format!("SHA256:{}", "A".repeat(43)));
+        let address: Ipv4Addr = "192.168.64.10".parse().unwrap();
+        let addresses = StaticVmAddresses::new().with(identity.id.clone(), address);
+
+        // Without a pinned expected key, verifying an observed key fails and
+        // there is no proof that could transition to Connected.
+        let mut tracker = ConnectionTracker::new();
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connecting);
+        let failure = tracker.verify_host_key(&key_a).unwrap_err();
+        assert!(matches!(
+            failure,
+            ConnectionFailure::HostKey { ref error, .. }
+                if matches!(error.as_ref(), HostModelError::HostKeyNotPinned { .. })
+        ));
+        assert_eq!(tracker.state().stage(), ConnectionStage::Failed);
+
+        // A mismatched observed key fails verification and cannot connect.
+        let mut tracker = ConnectionTracker::new();
+        tracker
+            .host_keys_mut()
+            .pin_expected(&identity, key_a.clone())
+            .unwrap();
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        let failure = tracker.verify_host_key(&key_b).unwrap_err();
+        assert!(matches!(
+            failure,
+            ConnectionFailure::HostKey { ref error, .. }
+                if matches!(error.as_ref(), HostModelError::HostKeyMismatch { .. })
+        ));
+        assert_eq!(tracker.state().stage(), ConnectionStage::Failed);
+
+        assert!(matches!(
+            tracker.mark_connected(VerifiedHostKey {
+                machine_id: identity.id.clone(),
+                fingerprint: key_a.clone(),
+                attempt: 1,
+            }),
+            Err(ConnectionFailure::InvalidTransition {
+                stage: ConnectionStage::Failed,
+                ..
+            })
+        ));
+
+        // Proof created for another machine identity is rejected even though
+        // the tracker has a pin for its own machine.
+        let other = MachineIdentity::new("vm:other", "Other VM", MachineKind::Vm);
+        let mut tracker = ConnectionTracker::new();
+        tracker
+            .host_keys_mut()
+            .pin_expected(&identity, key_a.clone())
+            .unwrap();
+        tracker
+            .host_keys_mut()
+            .pin_expected(&other, key_a.clone())
+            .unwrap();
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        let other_proof = tracker.host_keys().verify(&other, &key_a).unwrap();
+        let failure = tracker.mark_connected(other_proof).unwrap_err();
+        assert!(matches!(
+            failure,
+            ConnectionFailure::HostKey { ref error, .. }
+                if matches!(error.as_ref(), HostModelError::HostKeyNotVerified(_))
+        ));
+        assert_eq!(tracker.state().stage(), ConnectionStage::Failed);
+
+        // Only successful verification produces the proof that reaches
+        // Connected.
+        let mut tracker = ConnectionTracker::new();
+        tracker
+            .host_keys_mut()
+            .pin_expected(&identity, key_a.clone())
+            .unwrap();
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        let proof = tracker.verify_host_key(&key_a).unwrap();
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connecting);
+        tracker.mark_connected(proof).unwrap();
+        assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
+
+        // A proof from an earlier connection attempt cannot be replayed to mark
+        // a new reconnect connected without verifying that attempt.
+        let mut tracker = ConnectionTracker::new();
+        tracker
+            .host_keys_mut()
+            .pin_expected(&identity, key_a.clone())
+            .unwrap();
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        let old_proof = tracker.verify_host_key(&key_a).unwrap();
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        let failure = tracker.mark_connected(old_proof).unwrap_err();
+        assert!(matches!(
+            failure,
+            ConnectionFailure::HostKey { ref error, .. }
+                if matches!(error.as_ref(), HostModelError::HostKeyNotVerified(_))
+        ));
+        assert_eq!(tracker.state().stage(), ConnectionStage::Failed);
     }
 
     fn initial_alias(machine: &Machine, platform: &TestPlatform) -> Option<String> {
@@ -1050,12 +1440,18 @@ mod tests {
         let model = HostModel::new(&platform);
         let machine = vm_machine("guest", 2222);
         let identity = machine.identity();
+        let key = fingerprint(SEED_FINGERPRINT);
         let first: Ipv4Addr = "192.168.64.10".parse().unwrap();
         let mut addresses = StaticVmAddresses::new().with(identity.id.clone(), first);
         let mut tracker = ConnectionTracker::new();
+        tracker
+            .host_keys_mut()
+            .pin_expected(&identity, key.clone())
+            .unwrap();
 
-        let endpoint = tracker.begin_connect(&model, &machine, &addresses).unwrap();
-        tracker.mark_connected(endpoint);
+        tracker.begin_connect(&model, &machine, &addresses).unwrap();
+        let proof = tracker.verify_host_key(&key).unwrap();
+        tracker.mark_connected(proof).unwrap();
         assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
 
         addresses.remove(&identity.id);
@@ -1094,6 +1490,7 @@ mod tests {
         let model = HostModel::new(&platform);
         let machine = vm_machine("guest", 2222);
         let identity = machine.identity();
+        let key = fingerprint(SEED_FINGERPRINT);
         let address: Ipv4Addr = "192.168.64.10".parse().unwrap();
 
         let idle = ConnectionState::Idle;
@@ -1115,6 +1512,10 @@ mod tests {
         assert_eq!(tracker.state().stage(), ConnectionStage::WaitingForVm);
         assert!(tracker.state().message().contains("VM is starting"));
 
+        tracker
+            .host_keys_mut()
+            .pin_expected(&identity, key.clone())
+            .unwrap();
         let provider = StaticVmAddresses::new().with(identity.id.clone(), address);
         let endpoint = tracker.begin_connect(&model, &machine, &provider).unwrap();
         assert_eq!(tracker.state().stage(), ConnectionStage::Connecting);
@@ -1122,7 +1523,8 @@ mod tests {
             tracker.state().message(),
             "Connecting to Dev VM at 192.168.64.10..."
         );
-        tracker.mark_connected(endpoint.clone());
+        let proof = tracker.verify_host_key(&key).unwrap();
+        tracker.mark_connected(proof).unwrap();
         assert_eq!(tracker.state().stage(), ConnectionStage::Connected);
         assert_eq!(tracker.state().message(), "Connected to Dev VM.");
 

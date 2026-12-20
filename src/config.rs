@@ -157,6 +157,8 @@ impl MacPlatform {
                     cmd.arg("-o").arg(format!("HostKeyAlias={alias}"));
                 }
                 cmd.args([
+                    "-oHostKeyAlgorithms=ssh-ed25519",
+                    "-oUpdateHostKeys=no",
                     "-oIdentitiesOnly=yes",
                     "-oIdentityAgent=none",
                     "-oGlobalKnownHostsFile=/dev/null",
@@ -312,6 +314,30 @@ mod tests {
             args.iter()
                 .any(|arg| arg.starts_with("HostKeyAlias=omsubsys-vm-"))
         );
+        let known_hosts = args
+            .iter()
+            .find(|arg| arg.starts_with("UserKnownHostsFile="))
+            .expect("dynamic VM must use a dedicated known_hosts file");
+        assert!(known_hosts.contains("machines"));
+        assert!(known_hosts.contains("omsubsys-vm-"));
+        assert!(args.contains(&"-F") && args.contains(&"/dev/null"));
+        let has_option = |name: &str| {
+            args.contains(&format!("-o{name}").as_str())
+                || args
+                    .windows(2)
+                    .any(|pair| pair[0] == "-o" && pair[1] == name)
+        };
+        for option in [
+            "StrictHostKeyChecking=yes",
+            "HostKeyAlgorithms=ssh-ed25519",
+            "UpdateHostKeys=no",
+            "GlobalKnownHostsFile=/dev/null",
+            "BatchMode=yes",
+            "IdentityAgent=none",
+            "IdentitiesOnly=yes",
+        ] {
+            assert!(has_option(option), "missing {option}: {args:?}");
+        }
 
         addresses.set(identity.id, "192.168.64.43".parse().unwrap());
         let endpoint = model.resolve(&machine, &addresses).unwrap();

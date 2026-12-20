@@ -45,5 +45,6 @@ pub use signal::{
     SIGNAL_SCHEMA_VERSION, SeedSignal, parse_seed_signal, parse_seed_signal_for,
 };
 pub use ssh::{
-    ParsedEd25519PublicKey, encode_ssh_ed25519_public_key, parse_ssh_ed25519_public_key,
+    ParsedEd25519PublicKey, encode_ssh_ed25519_public_key, is_valid_sha256_fingerprint,
+    parse_ssh_ed25519_public_key,
 };

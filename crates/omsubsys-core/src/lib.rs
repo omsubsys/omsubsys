@@ -19,8 +19,8 @@ pub use clipboard::ClipboardSync;
 pub use host::Host;
 pub use host_model::{
     ConnectionFailure, ConnectionStage, ConnectionState, ConnectionTracker, EndpointSpec,
-    HostKeyFingerprint, HostKeyIdentity, HostKeyStore, HostModel, MachineIdentity, MachineKind,
-    ResolvedEndpoint,
+    FirstBootSeed, HostKeyFingerprint, HostKeyIdentity, HostKeyStore, HostModel, MachineIdentity,
+    MachineKind, ManagedVmEndpoint, ResolvedEndpoint, SeedHostKeyPin, VerifiedHostKey,
 };
 pub use platform::{Platform, SshMode};
 pub use transport::{Connection, Task};

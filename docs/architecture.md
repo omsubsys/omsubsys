@@ -1,10 +1,13 @@
 # Workspace and platform adapter boundaries
 
-The repository is a Cargo workspace with two members:
+The repository is a Cargo workspace with three members:
 
 - `omsubsys` (root): the macOS AppKit client and binary.
 - `crates/omsubsys-core` (`omsubsys-core`): the platform-neutral client core shared
   with the Windows launcher/viewer (and any future client).
+- `crates/omsubsys-vm-contract` (`omsubsys-vm-contract`): shared VM manifest, disk,
+  first-boot seed and host-key pinning contracts used by the Windows client, Hyper-V
+  backend and guest image.
 
 The root library preserves the existing protocol paths `omsubsys::client`,
 `omsubsys::messages` and `omsubsys::protocol`, and re-exports the core modules and
@@ -16,8 +19,8 @@ types under `omsubsys::core` and direct module names (`omsubsys::remote`,
 | Core module | Owns |
 | --- | --- |
 | `host` | `Host` SSH/VM destination parsing, validation, names and target-file loading (`load_from`). |
-| `host_model` | Saved-machine identity (`MachineIdentity`, `MachineKind`), endpoint resolution (`HostModel`, `ResolvedEndpoint`, `EndpointSpec`), dynamic VM address provider seam (`VmAddressProvider`, `StaticVmAddresses`), pinned host keys keyed by machine id (`HostKeyStore`, `HostKeyFingerprint`), and structured connection state/failures (`ConnectionTracker`, `ConnectionState`, `ConnectionStage`, `ConnectionFailure`). |
-| `platform` | The `Platform` trait boundary: random tokens, SSH command construction from a `Host` or a resolved endpoint, VM SSH key/known_hosts directory (`vm_ssh_directory`), config path, atomic writes, private directories and private-file permission checks. |
+| `host_model` | Saved-machine identity (`MachineIdentity`, `MachineKind`), endpoint resolution (`HostModel`, `ResolvedEndpoint`, `EndpointSpec`), dynamic VM address provider seam (`VmAddressProvider`, `StaticVmAddresses`), validated host-key fingerprints (`HostKeyFingerprint` using the OMS-3 validator), seed-derived per-VM pins (`HostModel::seed_host_key_pin`, `SeedHostKeyPin`), pinned host-key store (`HostKeyStore`, `VerifiedHostKey`), and structured connection state/failures (`ConnectionTracker`, `ConnectionState`, `ConnectionStage`, `ConnectionFailure`). |
+| `platform` | The `Platform` trait boundary: random tokens, SSH command construction from a `Host` or a resolved endpoint (including the strict dynamic-VM host-key options documented on `ssh_endpoint_command`), VM SSH key and per-VM known_hosts directory (`vm_ssh_directory`), config path, atomic writes, private directories and private-file permission checks. |
 | `transport` | `Task<T>` child-process worker lifecycle and polling, `Connection` state and `Reachability` probing. |
 | `remote` | `App`, desktop catalogue parsing and `Catalogue` retry flow, icon streaming, `Watch`, window-stream launch, shell-argument quoting and Linux bundle installation. |
 | `window_stream` | Bridge window connection, latest-frame/title/clipboard `Update`, control delivery, input batching, clipboard forwarding and viewport resize settling. |
@@ -37,25 +40,61 @@ resolved through `HostModel::resolve_host` so platform SSH command construction
 takes the same endpoint shape while preserving existing static SSH and local
 `vm://` behaviour.
 
-Dynamic VM endpoints carry a stable OpenSSH `HostKeyAlias` derived from the saved
-machine id, and `HostKeyStore` pins observed host-key fingerprints by that id rather
-than by IP address. A VM that restarts on a new address reconnects under the same
-machine identity with the same pin; a different host key is rejected as a
-`HostKeyMismatch`. `ConnectionTracker` exposes `Idle`, `WaitingForVm`,
-`ResolvingEndpoint`, `Connecting`, `Connected` and `Failed` states for launcher UI.
+Managed VM endpoints use a dedicated per-VM `known_hosts` file under
+`vm_ssh_directory()/machines/<host_key_alias>/known_hosts` and a stable OpenSSH
+`HostKeyAlias` derived from the saved machine id. Before the first connection,
+Windows derives the expected pin from the OMS-3 first-boot seed with
+`HostModel::seed_host_key_pin(&machine, &seed)` and calls
+`SeedHostKeyPin::install(platform, store)`: the pin line is keyed by the alias and
+port (matching `omsubsys_vm_contract::HostKeyPin::from_seed` semantics) and written
+to the per-VM file while the expected fingerprint is recorded in `HostKeyStore`.
+There is no trust-on-first-use path; `HostKeyStore::pin_expected` only accepts an
+expected/verified fingerprint and refuses to replace an existing pin with another
+key.
 
-The Hyper-V backend (OMS-23) will implement `VmAddressProvider` with live IPv4
-discovery. The Windows client transport will implement
-`Platform::ssh_endpoint_command` (including `HostKeyAlias`, identity and
-known_hosts handling) on top of this model, and the launcher/lifecycle work in
-OMS-7/OMS-16 can render `ConnectionState`/`ConnectionStage` directly. Until then
-the macOS client continues to use its existing local port-forwarded VM flow.
+`HostKeyFingerprint` strictly validates OpenSSH `SHA256:<43-char base64>` values
+using the shared validator in `omsubsys-vm-contract`. Reconnects after a VM address
+change re-resolve the address under the same machine identity, keep the pin keyed by
+that identity, and reject a different key with `HostKeyMismatch`.
+`ConnectionTracker` exposes `Idle`, `WaitingForVm`, `ResolvingEndpoint`,
+`Connecting`, `Connected` and `Failed` states for launcher UI. Reaching `Connected`
+requires a `VerifiedHostKey` proof returned by successful `verify_host_key` and
+passed to `mark_connected`; missing pins, mismatches and proofs for another machine
+fail the connection without becoming connected.
 
-`omsubsys-core` depends only on `x11-bridge-protocol`, `serde` and `serde_json`. It has
-no AppKit, Win32 or other UI dependency, never hardcodes `/usr/bin/ssh`, `/dev/urandom`
-or a macOS path, and its unit tests run on macOS, Linux and Windows. In particular,
-the bridge client/message/protocol imports in core use `x11-bridge-protocol` directly;
-the root `omsubsys` library re-exports the same crate for existing callers.
+For dynamic VM endpoints, platform `ssh_endpoint_command` implementations must emit
+the strict OMS-3 options documented on `Platform::ssh_endpoint_command`:
+`StrictHostKeyChecking=yes`, `HostKeyAlgorithms=ssh-ed25519`, `UpdateHostKeys=no`,
+`GlobalKnownHostsFile` disabled (`/dev/null` on Unix / `NUL` on Windows),
+`BatchMode=yes`, `IdentityAgent=none`, `IdentitiesOnly=yes`, the per-VM
+`UserKnownHostsFile` and `HostKeyAlias`. Static SSH commands keep existing defaults
+unchanged; the macOS local `vm://` path keeps its port-forwarded address and adds
+the ed25519-only/`UpdateHostKeys=no` hardening.
+
+Follow-up boundaries:
+
+- **OMS-23:** implement `VmAddressProvider` with live Hyper-V IPv4 discovery and
+  install the seed-derived pin (`seed_host_key_pin` + `SeedHostKeyPin::install`)
+  before first connect.
+- **OMS-24:** the Windows seed/provisioning flow builds the per-VM pin from the
+  generated guest host key via the same API.
+- **OMS-7:** the Windows platform implements `Platform::ssh_endpoint_command` using
+  the strict dynamic-VM options above (with `NUL` for `GlobalKnownHostsFile`) and
+  its own `vm_ssh_directory`.
+- **OMS-16:** the launcher renders `ConnectionState`/`ConnectionStage` and drives
+  reconnect through `ConnectionTracker`.
+
+Until those land, the macOS client continues to use its existing local
+port-forwarded VM flow.
+
+`omsubsys-core` depends only on `omsubsys-vm-contract`, `x11-bridge-protocol`,
+`serde` and `serde_json`. The VM contract dependency is platform-neutral and
+provides the seed/host-key-pin parsing and fingerprint validation shared with the
+Windows client. Core has no AppKit, Win32 or other UI dependency, never hardcodes
+`/usr/bin/ssh`, `/dev/urandom` or a macOS path, and its unit tests run on macOS,
+Linux and Windows. In particular, the bridge client/message/protocol imports in
+core use `x11-bridge-protocol` directly; the root `omsubsys` library re-exports
+the same crate for existing callers.
 
 ## macOS platform layer
 

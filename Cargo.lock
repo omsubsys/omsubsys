@@ -315,6 +315,7 @@ dependencies = [
 name = "omsubsys-core"
 version = "0.1.0"
 dependencies = [
+ "omsubsys-vm-contract",
  "serde",
  "serde_json",
  "x11-bridge-protocol",
