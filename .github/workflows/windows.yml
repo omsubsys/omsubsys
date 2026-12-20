@@ -1,0 +1,111 @@
+name: Windows
+
+# Hosted Windows 11 checks for x64 and ARM64.
+#
+# Runs formatting, Clippy, build/check and non-interactive tests for every
+# portable workspace crate (everything except the macOS root package omsubsys)
+# and for the root library that re-exports the shared protocol. The hosted
+# runners are ephemeral VMs: these jobs need no Docker Desktop, Hyper-V or
+# logged-in interactive desktop.
+#
+# Tests that need an interactive desktop or Hyper-V are kept out of this
+# workflow and run on self-hosted Windows 11 Pro hardware via
+# windows-hardware.yml. See docs/windows-testing.md for the split, caching
+# rules and where release evidence is recorded.
+#
+# Swatinem/rust-cache caches only Cargo's registry/git/bin caches and Rust
+# target output. Never cache generated credentials, VM images or seed
+# material, or signed artifacts.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    name: Windows ${{ matrix.name }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+          # GitHub-hosted Windows 11 ARM64 runner. Public repositories only;
+          # use an arm64 larger runner for private repositories.
+          - name: arm64
+            runner: windows-11-arm
+            target: aarch64-pc-windows-msvc
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: ${{ matrix.target }}
+          cache-on-failure: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Find portable workspace crates
+        id: portable
+        shell: pwsh
+        run: |
+          $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = $json | ConvertFrom-Json
+          # The root omsubsys package is the macOS application. Every crate in
+          # crates/ is platform-neutral or Windows-specific and is covered.
+          $portable = @($metadata.packages | Where-Object { $_.name -ne 'omsubsys' })
+          if ($portable.Count -gt 0) {
+            "present=true" >> $env:GITHUB_OUTPUT
+            Write-Host ("Portable packages: " + (($portable | ForEach-Object { $_.name }) -join ', '))
+          } else {
+            "present=false" >> $env:GITHUB_OUTPUT
+            Write-Host "No non-root workspace crates present yet; checking the portable root library and x11-bridge-protocol only."
+          }
+
+      - name: Check root library and protocol on Windows target
+        run: cargo check --locked --lib -p omsubsys --target ${{ matrix.target }}
+
+      - name: Lint root library and protocol
+        run: cargo clippy --locked --lib -p omsubsys --target ${{ matrix.target }} -- -D warnings
+
+      - name: Test root library and protocol
+        run: cargo test --locked --lib -p omsubsys --target ${{ matrix.target }}
+
+      - name: Check workspace crates
+        if: steps.portable.outputs.present == 'true'
+        run: cargo check --workspace --exclude omsubsys --all-targets --locked --target ${{ matrix.target }}
+
+      - name: Lint workspace crates
+        if: steps.portable.outputs.present == 'true'
+        run: cargo clippy --workspace --exclude omsubsys --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build workspace crates
+        if: steps.portable.outputs.present == 'true'
+        run: cargo build --workspace --exclude omsubsys --locked --target ${{ matrix.target }}
+
+      - name: Test workspace crates (non-interactive)
+        if: steps.portable.outputs.present == 'true'
+        run: cargo test --workspace --exclude omsubsys --locked --target ${{ matrix.target }}

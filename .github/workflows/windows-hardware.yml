@@ -1,0 +1,74 @@
+name: Windows hardware
+
+# Manual self-hosted checks for Windows tests that need a real interactive
+# Windows 11 Pro desktop session or Hyper-V. These are intentionally not part
+# of the hosted pull-request workflow (windows.yml).
+#
+# Runner labels: [self-hosted, windows, x64] on a Windows 11 Pro machine
+# with Hyper-V enabled, an interactive logged-in desktop session, Rust installed
+# and the Windows SDK/linker available.
+#
+# Tests for this workflow must be marked #[ignore] or feature-gated so the
+# hosted jobs in windows.yml do not run them. See docs/windows-testing.md for
+# the hosted/self-hosted test split, caching rules and release evidence.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Git ref to check out (defaults to the dispatched ref)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-hardware-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  hardware-x64:
+    name: Windows 11 x64 hardware
+    # Never runs on GitHub-hosted runners.
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 180
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy,rustfmt
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: .
+          key: windows-hardware-x64
+          cache-on-failure: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Find portable workspace crates
+        id: portable
+        shell: pwsh
+        run: |
+          $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = $json | ConvertFrom-Json
+          $portable = @($metadata.packages | Where-Object { $_.name -ne 'omsubsys' })
+          if ($portable.Count -gt 0) {
+            "present=true" >> $env:GITHUB_OUTPUT
+            Write-Host ("Portable packages: " + (($portable | ForEach-Object { $_.name }) -join ', '))
+          } else {
+            "present=false" >> $env:GITHUB_OUTPUT
+            Write-Host "No non-root workspace crates present yet; skipping hardware tests."
+          }
+
+      - name: Run interactive desktop and Hyper-V tests
+        if: steps.portable.outputs.present == 'true'
+        run: cargo test --workspace --exclude omsubsys --locked -- --include-ignored
