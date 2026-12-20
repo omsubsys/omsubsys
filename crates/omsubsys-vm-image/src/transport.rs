@@ -1,0 +1,304 @@
+//! HTTP transport abstraction and production ureq/rustls implementation.
+//!
+//! The downloader and manifest fetcher only depend on the [`Transport`] trait,
+//! so tests can drive a local `TcpListener` HTTP server while production uses
+//! HTTPS-only [`HttpTransport`].
+
+use std::fmt;
+use std::io::{self, Read};
+use std::time::Duration;
+
+/// A parsed HTTP `Content-Range` byte range (`bytes <start>-<end>/<total>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ContentRange {
+    pub start: u64,
+    pub end: u64,
+    pub total: Option<u64>,
+}
+
+/// Parse a `Content-Range: bytes <start>-<end>/<total|*>` header value.
+pub fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let value = value.trim();
+    let rest = value.strip_prefix("bytes ")?;
+    let (range, total) = rest.split_once('/')?;
+    let (start, end) = range.split_once('-')?;
+    let start = parse_decimal_u64(start)?;
+    let end = parse_decimal_u64(end)?;
+    let total = match total.trim() {
+        "*" => None,
+        other => Some(parse_decimal_u64(other)?),
+    };
+    if end < start {
+        return None;
+    }
+    if let Some(total) = total
+        && (end >= total || start >= total)
+    {
+        return None;
+    }
+    Some(ContentRange { start, end, total })
+}
+
+fn parse_decimal_u64(value: &str) -> Option<u64> {
+    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    value.parse().ok()
+}
+
+/// One HTTP GET response with its body stream.
+pub struct HttpResponse {
+    pub status: u16,
+    /// Parsed `Content-Length` response header when present.
+    pub content_length: Option<u64>,
+    /// Raw `Content-Range` response header when present.
+    pub content_range: Option<String>,
+    pub body: Box<dyn Read + Send>,
+}
+
+impl fmt::Debug for HttpResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpResponse")
+            .field("status", &self.status)
+            .field("content_length", &self.content_length)
+            .field("content_range", &self.content_range)
+            .field("body", &"<reader>")
+            .finish()
+    }
+}
+
+/// Failures below HTTP status handling (connection, TLS, protocol, URL).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransportError {
+    /// Socket/connection failure; may succeed when retried.
+    Io(String),
+    /// Connection or read timeout; may succeed when retried.
+    Timeout,
+    /// Malformed HTTP exchange or broken connection; may succeed when retried.
+    Protocol(String),
+    /// Invalid URL, TLS failure, redirect loop or other non-retryable error.
+    Permanent(String),
+}
+
+impl TransportError {
+    /// Whether retrying the request with backoff may succeed.
+    pub fn is_transient(&self) -> bool {
+        !matches!(self, Self::Permanent(_))
+    }
+}
+
+impl fmt::Display for TransportError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(message) => write!(f, "connection error: {message}"),
+            Self::Timeout => write!(f, "request timed out"),
+            Self::Protocol(message) => write!(f, "HTTP protocol error: {message}"),
+            Self::Permanent(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for TransportError {}
+
+/// Minimal HTTP GET abstraction used by manifest fetch and image download.
+pub trait Transport: Send + Sync {
+    /// Fetch `url`. When `range_start` is `Some(offset)`, send
+    /// `Range: bytes=<offset>-`; servers may answer 206 (append) or 200
+    /// (restart from zero).
+    fn get(&self, url: &str, range_start: Option<u64>) -> Result<HttpResponse, TransportError>;
+}
+
+/// HTTPS-only production transport backed by ureq with rustls and
+/// webpki-roots.
+pub struct HttpTransport {
+    agent: ureq::Agent,
+}
+
+impl fmt::Debug for HttpTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HttpTransport").finish_non_exhaustive()
+    }
+}
+
+impl Default for HttpTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl HttpTransport {
+    /// Build the production HTTPS-only transport with bounded connect and
+    /// read timeouts (no total-transfer timeout, so multi-GiB images can
+    /// stream while a stalled server still fails).
+    pub fn new() -> Self {
+        Self::build(true)
+    }
+
+    fn build(https_only: bool) -> Self {
+        let agent = ureq::AgentBuilder::new()
+            .https_only(https_only)
+            .user_agent("omsubsys-vm-image/0.1")
+            .timeout_connect(Duration::from_secs(15))
+            .timeout_read(Duration::from_secs(30))
+            .build();
+        Self { agent }
+    }
+
+    /// Plain-HTTP transport for localhost integration tests of the ureq
+    /// binding itself. Never used for production manifest/image URLs.
+    #[cfg(test)]
+    pub(crate) fn for_local_tests() -> Self {
+        Self::build(false)
+    }
+}
+
+impl Transport for HttpTransport {
+    fn get(&self, url: &str, range_start: Option<u64>) -> Result<HttpResponse, TransportError> {
+        let mut request = self.agent.get(url);
+        if let Some(offset) = range_start {
+            request = request.set("Range", &format!("bytes={offset}-"));
+        }
+        let response = match request.call() {
+            Ok(response) => response,
+            Err(ureq::Error::Status(_status, response)) => response,
+            Err(ureq::Error::Transport(error)) => return Err(map_ureq_transport(error)),
+        };
+        let status = response.status();
+        let content_length = response
+            .header("content-length")
+            .and_then(|value| value.trim().parse::<u64>().ok());
+        let content_range = response.header("content-range").map(str::to_owned);
+        let body = response.into_reader();
+        Ok(HttpResponse {
+            status,
+            content_length,
+            content_range,
+            body,
+        })
+    }
+}
+
+fn map_ureq_transport(error: ureq::Transport) -> TransportError {
+    use ureq::ErrorKind;
+
+    match error.kind() {
+        ErrorKind::InvalidUrl
+        | ErrorKind::UnknownScheme
+        | ErrorKind::InsecureRequestHttpsOnly
+        | ErrorKind::TooManyRedirects
+        | ErrorKind::InvalidProxyUrl
+        | ErrorKind::ProxyUnauthorized => TransportError::Permanent(error.to_string()),
+        ErrorKind::BadStatus | ErrorKind::BadHeader => TransportError::Protocol(error.to_string()),
+        ErrorKind::Io => {
+            if let Some(io_error) = std::error::Error::source(&error)
+                .and_then(|source| source.downcast_ref::<io::Error>())
+                && matches!(
+                    io_error.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                )
+            {
+                return TransportError::Timeout;
+            }
+            TransportError::Io(error.to_string())
+        }
+        _ => TransportError::Io(error.to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn content_range_parsing_is_strict() {
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some(ContentRange {
+                start: 10,
+                end: 19,
+                total: Some(100)
+            })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-4/*"),
+            Some(ContentRange {
+                start: 0,
+                end: 4,
+                total: None
+            })
+        );
+        for bad in [
+            "",
+            "items 0-1/10",
+            "bytes 5-4/10",
+            "bytes 0-10/10",
+            "bytes -1-2/10",
+            "bytes 0-1/x",
+            "bytes 0-1",
+        ] {
+            assert_eq!(parse_content_range(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn ureq_transport_reads_status_headers_and_range_body() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0u8; 1];
+                while !request.ends_with(b"\r\n\r\n") {
+                    let read = stream.read(&mut byte).unwrap();
+                    if read == 0 {
+                        break;
+                    }
+                    request.push(byte[0]);
+                }
+                let request_text = String::from_utf8_lossy(&request);
+                if request_text
+                    .to_ascii_lowercase()
+                    .contains("range: bytes=4-")
+                {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 206 Partial Content\r\nContent-Length: 4\r\nContent-Range: bytes 4-7/8\r\nConnection: close\r\n\r\ncdef",
+                        )
+                        .unwrap();
+                } else {
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 8\r\nConnection: close\r\n\r\nabcdefgh",
+                        )
+                        .unwrap();
+                }
+            }
+        });
+
+        let transport = HttpTransport::for_local_tests();
+        let url = format!("http://{addr}/image");
+        let mut response = transport.get(&url, None).unwrap();
+        assert_eq!(response.status, 200);
+        assert_eq!(response.content_length, Some(8));
+        let mut body = Vec::new();
+        response.body.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"abcdefgh");
+
+        let mut response = transport.get(&url, Some(4)).unwrap();
+        assert_eq!(response.status, 206);
+        assert_eq!(response.content_range.as_deref(), Some("bytes 4-7/8"));
+        let mut body = Vec::new();
+        response.body.read_to_end(&mut body).unwrap();
+        assert_eq!(body, b"cdef");
+        server.join().unwrap();
+
+        let error = HttpTransport::new()
+            .get(&format!("http://{addr}/image"), None)
+            .unwrap_err();
+        assert!(!error.is_transient());
+    }
+}
