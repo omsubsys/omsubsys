@@ -11,11 +11,17 @@ one library so neither UI reimplements or weakens them.
   `%LOCALAPPDATA%\<product>` with an owner-only protected DACL. `ensure_dir`,
   `write_file` (atomic temp file + `MoveFileExW`), and `read_file` reject path
   traversal; directory creation, file creation and protection reject reparse
-  points. Files and directories get explicit ACEs only for the current user and
-  LOCAL SYSTEM (`D:P(A;...;FA;;;SY)(A;...;FA;;;<sid>)`); inherited
-  Users/Everyone/Authenticated Users access is removed.
+  points. Files and directories get the current user explicitly as owner and a
+  protected DACL with explicit ACEs only for the current user and LOCAL SYSTEM
+  (`O:<sid>D:P(A;...;FA;;;SY)(A;...;FA;;;<sid>)`); pre-existing objects are
+  updated with `OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+  PROTECTED_DACL_SECURITY_INFORMATION`, failing closed if ownership/DACL
+  replacement is denied. Inherited Users/Everyone/Authenticated Users access
+  is removed. `write_private_file` requires the parent to already exist and
+  should target an owner-only/AppData directory; it secures the temporary
+  sibling and destination file but does not tighten the parent.
   `protect_ssh_private_key(path)` tightens an existing regular SSH key file to
-  that same owner-only DACL.
+  that same owner-only owner + DACL.
 - **Secrets (`secret`)** — `Secret` and `SecretString` redact `Debug` output and
   zeroize memory on drop. `protect_secret` / `unprotect_secret` use per-user
   DPAPI (`CryptProtectData` / `CryptUnprotectData`) with
@@ -29,9 +35,14 @@ one library so neither UI reimplements or weakens them.
 - **Named pipes (`pipe`)** — `PipeServer::new(prefix)` creates a single-instance
   pipe named `\\.\pipe\<prefix>-<random token>` with
   `FILE_FLAG_FIRST_PIPE_INSTANCE`, `PIPE_REJECT_REMOTE_CLIENTS`, and a protected
-  current-user-only DACL. `accept` waits for a client, resolves the client
-  process token's user SID, and disconnects/rejects with `PermissionDenied` if
-  it does not match the current user. `PipeClient::connect` opens the client end
+  current-user-only DACL. The unguessable random name prevents guessing and
+  squatting, while the DACL plus peer identity check is the authorization
+  boundary. `accept` waits for a client, impersonates the connected client with
+  `ImpersonateNamedPipeClient`, reads the impersonation thread token's user SID
+  via `OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, TRUE, ...)`, compares
+  it to the current user, and always calls `RevertToSelf` before returning
+  (including failures); any failure or mismatch disconnects and rejects with
+  `PermissionDenied` (fail closed). `PipeClient::connect` opens the client end
   with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` so the server can
   verify identity without gaining full impersonation rights.
 - **Process launch (`process`)** — `ProcessSpec` starts with
@@ -40,8 +51,11 @@ one library so neither UI reimplements or weakens them.
   `spawn` calls `CreateProcessW` with `CREATE_NO_WINDOW`,
   `CREATE_UNICODE_ENVIRONMENT`, `bInheritHandles = FALSE`, a suspended start
   followed by assignment to a kill-on-close Job Object, then resume. Secrets
-  must not be passed as arguments; `Environment`'s `Debug` omits values and
-  `Secret`/`SecretString` `Debug` is redacted.
+  must not be passed as arguments; arguments are visible in the process command
+  line and `ProcessSpec` `Debug` prints program/arguments (environment `Debug`
+  prints key names only, omitting values), while `Secret`/`SecretString`
+  `Debug` is redacted. Use DPAPI-protected owner-only files for credentials and
+  pass only non-secret parameters such as pipe names as arguments.
 
 ## Security properties and threat boundaries
 
@@ -81,6 +95,13 @@ runtime behavior.
 
 Still pending Windows runtime coverage:
 
+- `ImpersonateNamedPipeClient` + `OpenThreadToken(TOKEN_QUERY, OpenAsSelf=TRUE)`
+  succeeding against a client opened with `SECURITY_IDENTIFICATION`, and
+  `RevertToSelf` restoring the server thread on both success and failure paths.
+- Owner-in-SDDL creation (`CreateDirectoryW`/`CreateFileW`/`CreateNamedPipeW`)
+  and `SetNamedSecurityInfoW(OWNER_SECURITY_INFORMATION | ...)` behavior on
+  Windows CI accounts, including the fail-closed path when ownership cannot be
+  changed.
 - A real second Windows user connecting to a pipe (requires a second local
   account; the test suite covers the identity-mismatch rejection path with an
   injected expected SID).

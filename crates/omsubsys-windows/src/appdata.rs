@@ -1,8 +1,9 @@
 //! Per-user application data under `FOLDERID_LocalAppData` with owner-only ACLs.
 //!
 //! Directory creation and file writes pass an explicit protected DACL that
-//! grants access only to the current user and LOCAL SYSTEM. Atomic writes use
-//! a random temporary file in the destination directory followed by
+//! grants access only to the current user and LOCAL SYSTEM, and set the owner
+//! to the current user. Atomic writes use a random temporary file in the
+//! destination directory followed by
 //! `MoveFileExW(MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)`.
 
 use std::io;
@@ -125,7 +126,9 @@ pub fn local_app_data_dir() -> io::Result<PathBuf> {
     Err(crate::unsupported("Known Folder resolution"))
 }
 
-/// Protect an existing file or directory with an owner-only protected DACL.
+/// Protect an existing file or directory: set the owner to the current user
+/// and replace the DACL with a protected owner-only DACL (current user and
+/// LOCAL SYSTEM). Fails closed if ownership or DACL update is denied.
 pub fn protect_owner_only(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -161,11 +164,15 @@ pub fn protect_ssh_private_key(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Atomically write `contents` to `path` with an owner-only protected DACL.
+/// Atomically write `contents` to `path` with an owner-only protected DACL
+/// and the current user as owner.
 ///
-/// The parent directory must already exist. The temporary file is created
-/// with an explicit owner-only security descriptor and contains 256 bits of
-/// randomness in its name.
+/// The parent directory must already exist and should itself be an
+/// owner-only/AppData directory (for example a root created by [`AppData`]):
+/// this function secures the temporary sibling and destination file, but does
+/// not tighten the parent. The temporary file is created with an explicit
+/// owner-only security descriptor and contains 256 bits of randomness in its
+/// name.
 pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(windows)]
     {
@@ -391,6 +398,7 @@ mod tests {
 
         fn assert_owner_only(summary: &DaclSummary) {
             let current = crate::acl::current_user_sid().unwrap();
+            assert_eq!(summary.owner, current, "owner must be the current user");
             assert!(summary.protected, "DACL must be protected");
             assert_eq!(summary.entries.len(), 2, "only user and SYSTEM expected");
             let mut sids = BTreeSet::new();

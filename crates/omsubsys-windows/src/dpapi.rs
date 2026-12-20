@@ -104,9 +104,17 @@ mod tests {
 
     #[test]
     fn protected_secret_file_round_trips_without_plaintext() {
+        struct RemoveFileOnDrop(std::path::PathBuf);
+        impl Drop for RemoveFileOnDrop {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+
         let name = crate::random_token().unwrap();
         let path =
             std::env::temp_dir().join(format!("omsubsys-dpapi-test-{}.bin", name.expose_secret()));
+        let _cleanup = RemoveFileOnDrop(path.clone());
         let secret = Secret::new(b"sudo-password-for-vm".to_vec());
         write_protected_secret(&path, &secret).unwrap();
 
@@ -119,6 +127,5 @@ mod tests {
 
         let restored = read_protected_secret(&path).unwrap();
         assert_eq!(restored.expose_secret(), secret.expose_secret());
-        std::fs::remove_file(&path).unwrap();
     }
 }

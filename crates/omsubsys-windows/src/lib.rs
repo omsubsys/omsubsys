@@ -5,14 +5,18 @@
 //! so neither UI reimplements ACLs, DPAPI, named pipes or process creation:
 //!
 //! * [`appdata`] resolves `FOLDERID_LocalAppData`, creates owner-only directories
-//!   and atomically writes files with an explicit protected DACL.
+//!   and atomically writes files with an explicit protected DACL and the
+//!   current user as owner.
 //! * [`secret`] protects generated VM/sudo secrets with per-user DPAPI and keeps
 //!   plaintext in redacted, zeroizing wrappers. SSH private keys can be locked
 //!   down with [`protect_ssh_private_key`].
 //! * [`random`] generates cryptographically random bytes and 256-bit hex tokens
 //!   with `BCryptGenRandom`.
 //! * [`pipe`] provides per-run, unguessable named pipes restricted to the
-//!   current user, with peer identity validation through impersonation.
+//!   current user, with peer identity validation via
+//!   `ImpersonateNamedPipeClient` + `OpenThreadToken` and `RevertToSelf` on
+//!   every path. The DACL and peer check are the authorization boundary; the
+//!   random pipe name prevents guessing and squatting.
 //! * [`process`] launches helper/viewer processes with a sanitized environment,
 //!   no inherited handles, `CREATE_NO_WINDOW`, and a kill-on-close Job Object.
 //!

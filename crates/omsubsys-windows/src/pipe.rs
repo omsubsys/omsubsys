@@ -2,8 +2,13 @@
 //!
 //! A server uses a fresh 256-bit random pipe name, `FILE_FLAG_FIRST_PIPE_INSTANCE`,
 //! a current-user-only protected DACL, `PIPE_REJECT_REMOTE_CLIENTS`, and a
-//! single instance. After a client connects, the server resolves the client
-//! process token's user SID and rejects any identity other than its own.
+//! single instance. The unguessable name prevents guessing/squatting, but
+//! authorization relies on the DACL plus peer identity validation: after a
+//! client connects, the server calls `ImpersonateNamedPipeClient`, reads the
+//! impersonation thread token's user SID with `OpenThreadToken`, compares it
+//! to the current user, and always calls `RevertToSelf` (including on failure).
+//! Any step that fails or any mismatched identity rejects and disconnects the
+//! client.
 
 use std::io::{self, Read, Write};
 
@@ -30,9 +35,12 @@ impl PipeServer {
         &self.name
     }
 
-    /// Wait for one client and validate that it runs as the current user.
+    /// Wait for one client and validate its identity as the current user.
     ///
-    /// On identity mismatch the connection is disconnected and closed and
+    /// Validation impersonates the pipe client (`ImpersonateNamedPipeClient`),
+    /// inspects the thread token's user SID, and always calls `RevertToSelf`
+    /// before returning. Failures fail closed. On identity mismatch the
+    /// connection is disconnected and closed and
     /// [`io::ErrorKind::PermissionDenied`] is returned.
     pub fn accept(self) -> io::Result<PipeConnection> {
         #[cfg(windows)]
@@ -243,7 +251,7 @@ fn accept_windows(server: PipeServer) -> io::Result<PipeConnection> {
             return Err(error);
         }
     }
-    let actual_sid = crate::acl::client_process_sid(raw);
+    let actual_sid = crate::acl::impersonated_client_sid(raw);
     let valid = matches!(&actual_sid, Ok(sid) if sid == &expected_sid);
     if !valid {
         // SAFETY: `raw` is still owned by us; disconnect the rejected client

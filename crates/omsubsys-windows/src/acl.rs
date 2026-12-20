@@ -1,7 +1,10 @@
 //! Windows SID, SDDL and file ACL helpers.
 //!
-//! Owner-only objects use a protected DACL (`D:P`) with explicit ACEs for the
-//! current user and, for files and directories, LOCAL SYSTEM. No inherited
+//! Owner-only objects are owned by the current user (`O:<sid>`) and use a
+//! protected DACL (`D:P`) with explicit ACEs for the current user and, for
+//! files and directories, LOCAL SYSTEM. Existing objects are updated with
+//! `OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION |
+//! PROTECTED_DACL_SECURITY_INFORMATION`; no inherited
 //! Users/Everyone/Authenticated Users access remains.
 
 use crate::sys::{OwnedHandle, last_error, wide_with_nul};
@@ -26,17 +29,18 @@ use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, ACE_HEADER, GetSecurityDescriptorControl, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Security::{
-    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetTokenInformation,
-    PROTECTED_DACL_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, PSID, SECURITY_ATTRIBUTES,
-    TOKEN_QUERY, TOKEN_USER, TokenUser,
+    ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
+    GetTokenInformation, OWNER_SECURITY_INFORMATION, PROTECTED_DACL_SECURITY_INFORMATION,
+    PSECURITY_DESCRIPTOR, PSID, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
     FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeClientProcessId;
+use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_QUERY_LIMITED_INFORMATION,
+    GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken,
 };
 
 /// A security descriptor allocated by SDDL conversion and freed with `LocalFree`.
@@ -84,15 +88,32 @@ impl SecurityDescriptor {
         if present == 0 || dacl.is_null() {
             return Err(io::Error::other("security descriptor has no DACL"));
         }
+        let mut owner: PSID = ptr::null_mut();
+        let mut owner_defaulted = 0;
+        // SAFETY: `self.0` is valid and the out pointers are valid. The owner
+        // pointer stays alive inside `self` for the SetNamedSecurityInfoW call.
+        let ok = unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut owner_defaulted) };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        if owner.is_null() {
+            return Err(io::Error::other("security descriptor has no owner"));
+        }
         let wide = wide_with_nul(path.as_os_str())?;
-        // SAFETY: `wide` is NUL-terminated and `dacl` remains alive in
-        // `self` for the duration of the call.
+        // MSDN requires OWNER_SECURITY_INFORMATION alongside DACL flags when
+        // replacing the owner; PROTECTED_DACL_SECURITY_INFORMATION blocks
+        // inherited ACEs. Passing the explicit owner makes "owner-only" hold
+        // for pre-existing objects too, or fails closed if we lack permission.
+        // SAFETY: `wide` is NUL-terminated and both `owner` and `dacl` remain
+        // alive in `self` for the duration of the call.
         let status = unsafe {
             SetNamedSecurityInfoW(
                 wide.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
+                OWNER_SECURITY_INFORMATION
+                    | DACL_SECURITY_INFORMATION
+                    | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
                 ptr::null_mut(),
                 dacl,
                 ptr::null_mut(),
@@ -117,15 +138,16 @@ impl Drop for SecurityDescriptor {
     }
 }
 
-/// Protected DACL for a directory or file: current user and LOCAL SYSTEM only.
+/// Owner plus protected DACL for a directory or file: current user and LOCAL
+/// SYSTEM only, with the current user explicitly set as owner.
 pub(crate) fn owner_only_sddl(user_sid: &str, directory: bool) -> String {
     let inheritance = if directory { "OICI" } else { "" };
-    format!("D:P(A;{inheritance};FA;;;SY)(A;{inheritance};FA;;;{user_sid})")
+    format!("O:{user_sid}D:P(A;{inheritance};FA;;;SY)(A;{inheritance};FA;;;{user_sid})")
 }
 
-/// Protected DACL for a named pipe: current user only.
+/// Owner plus protected DACL for a named pipe: current user only.
 pub(crate) fn pipe_sddl(user_sid: &str) -> String {
-    format!("D:P(A;;GA;;;{user_sid})")
+    format!("O:{user_sid}D:P(A;;GA;;;{user_sid})")
 }
 
 pub(crate) fn current_user_sid() -> io::Result<String> {
@@ -202,31 +224,68 @@ pub(crate) fn sid_to_string(sid: PSID) -> io::Result<String> {
     Ok(value)
 }
 
-/// Resolve the user SID of the process connected to the client end of a pipe.
-pub(crate) fn client_process_sid(pipe: HANDLE) -> io::Result<String> {
-    let mut process_id = 0u32;
-    // SAFETY: `pipe` is a connected server-side named pipe handle and
-    // `process_id` is a valid out pointer.
-    let ok = unsafe { GetNamedPipeClientProcessId(pipe, &mut process_id) };
-    if ok == 0 || process_id == 0 {
-        return Err(last_error());
+struct RevertGuard {
+    active: bool,
+}
+
+impl RevertGuard {
+    fn revert(&mut self) -> io::Result<()> {
+        // SAFETY: RevertToSelf ends impersonation on this thread. Calling it
+        // when no impersonation is active is harmless.
+        let ok = unsafe { RevertToSelf() };
+        if ok == 0 {
+            return Err(last_error());
+        }
+        self.active = false;
+        Ok(())
     }
-    // SAFETY: OpenProcess only requests query rights and returns NULL on
-    // failure; the handle is wrapped and closed below.
-    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, process_id) };
-    if process.is_null() {
-        return Err(last_error());
+}
+
+impl Drop for RevertGuard {
+    fn drop(&mut self) {
+        if self.active {
+            // SAFETY: Best-effort revert on every early-return or unwind path.
+            unsafe {
+                RevertToSelf();
+            }
+        }
     }
-    let process = OwnedHandle::new(process);
+}
+
+/// Impersonate the connected named pipe client and return its user SID.
+///
+/// Always calls `RevertToSelf` before returning, including on failure, and
+/// fails closed if impersonation, `OpenThreadToken`, SID lookup, or
+/// `RevertToSelf` fails.
+pub(crate) fn impersonated_client_sid(pipe: HANDLE) -> io::Result<String> {
+    let mut guard = RevertGuard { active: true };
+    // SAFETY: `pipe` is a connected server-side named pipe handle.
+    let ok = unsafe { ImpersonateNamedPipeClient(pipe) };
+    if ok == 0 {
+        let error = last_error();
+        // Returning drops `guard`, which calls RevertToSelf even here.
+        return Err(error);
+    }
     let mut token: HANDLE = ptr::null_mut();
-    // SAFETY: `process` is a valid process handle and `token` is a valid out
-    // pointer.
-    let ok = unsafe { OpenProcessToken(process.raw(), TOKEN_QUERY, &mut token) };
+    // SAFETY: This thread is impersonating the pipe client. OpenAsSelf=TRUE
+    // performs the access check against the process context rather than the
+    // client's impersonation context, avoiding recursive access failures.
+    let ok = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) };
     if ok == 0 || token.is_null() {
-        return Err(last_error());
+        let error = last_error();
+        let _ = guard.revert();
+        return Err(error);
     }
     let token = OwnedHandle::new(token);
-    token_user_sid(token.raw())
+    let sid = token_user_sid(token.raw());
+    // Close the token handle before reverting to self.
+    drop(token);
+    let reverted = guard.revert();
+    match (sid, reverted) {
+        (Ok(sid), Ok(())) => Ok(sid),
+        (Err(error), _) => Err(error),
+        (Ok(_), Err(error)) => Err(error),
+    }
 }
 
 fn existing_attributes(path: &Path) -> io::Result<Option<u32>> {
@@ -323,9 +382,11 @@ pub(crate) fn apply_owner_only_dacl(path: &Path) -> io::Result<()> {
     descriptor.apply_dacl_to_path(path)
 }
 
-/// Test helper: inspect the protected flag and explicit ACEs of a path's DACL.
+/// Test helper: inspect the owner, protected flag, and explicit ACEs of a
+/// path's security descriptor.
 #[cfg(test)]
 pub(crate) struct DaclSummary {
+    pub(crate) owner: String,
     pub(crate) protected: bool,
     pub(crate) entries: Vec<(String, u8, u8)>,
 }
@@ -335,13 +396,14 @@ pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
     let wide = wide_with_nul(path.as_os_str())?;
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
+    let mut owner: PSID = ptr::null_mut();
     // SAFETY: `wide` is NUL-terminated and all out pointers are valid.
     let status = unsafe {
         GetNamedSecurityInfoW(
             wide.as_ptr(),
             SE_FILE_OBJECT,
-            DACL_SECURITY_INFORMATION,
-            ptr::null_mut(),
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
             ptr::null_mut(),
             &mut dacl,
             ptr::null_mut(),
@@ -351,6 +413,10 @@ pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
+    if owner.is_null() {
+        return Err(io::Error::other("security descriptor has no owner"));
+    }
+    let owner = sid_to_string(owner)?;
     struct FreeDescriptor(PSECURITY_DESCRIPTOR);
     impl Drop for FreeDescriptor {
         fn drop(&mut self) {
@@ -405,7 +471,11 @@ pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
         entries.push((sid_string, header.AceType, header.AceFlags));
         offset += ace_size;
     }
-    Ok(DaclSummary { protected, entries })
+    Ok(DaclSummary {
+        owner,
+        protected,
+        entries,
+    })
 }
 
 #[cfg(test)]
@@ -415,12 +485,16 @@ mod tests {
     #[test]
     fn sddl_is_protected_and_limited_to_expected_principals() {
         let dir = owner_only_sddl("S-1-5-21-1", true);
-        assert_eq!(dir, "D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-1)");
+        assert_eq!(
+            dir,
+            "O:S-1-5-21-1D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-1)"
+        );
         let file = owner_only_sddl("S-1-5-21-1", false);
-        assert_eq!(file, "D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-21-1)");
+        assert_eq!(file, "O:S-1-5-21-1D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-21-1)");
         let pipe = pipe_sddl("S-1-5-21-1");
-        assert_eq!(pipe, "D:P(A;;GA;;;S-1-5-21-1)");
+        assert_eq!(pipe, "O:S-1-5-21-1D:P(A;;GA;;;S-1-5-21-1)");
         for sddl in [dir, file, pipe] {
+            assert!(sddl.starts_with("O:S-1-5-21-1D:P"));
             assert!(!sddl.contains(";;;WD)"));
             assert!(!sddl.contains(";;;BU)"));
             assert!(!sddl.contains(";;;AU)"));

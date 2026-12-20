@@ -192,8 +192,12 @@ pub fn encode_environment_block(environment: &Environment) -> io::Result<Vec<u16
 /// Description of a helper or viewer process to launch.
 ///
 /// The environment starts as [`Environment::sanitized`] so credential
-/// variables are never inherited accidentally. Arguments are normal caller
-/// input; never place secrets in them.
+/// variables are never inherited accidentally. `Debug` prints only
+/// environment variable *names* (values are redacted), but still prints the
+/// program path and arguments; never place secrets or credentials in
+/// arguments or environment values. Pass non-secret connection parameters such
+/// as a pipe name, and store/retrieve credentials through DPAPI-protected
+/// owner-only files instead.
 #[derive(Clone, Debug)]
 pub struct ProcessSpec {
     program: PathBuf,
@@ -213,13 +217,19 @@ impl ProcessSpec {
         }
     }
 
-    /// Append one command-line argument (never a secret).
+    /// Append one command-line argument.
+    ///
+    /// Arguments are visible in the process command line; never pass secrets
+    /// or credentials here.
     pub fn arg(mut self, arg: impl Into<OsString>) -> Self {
         self.args.push(arg.into());
         self
     }
 
-    /// Append command-line arguments (never secrets).
+    /// Append command-line arguments.
+    ///
+    /// Arguments are visible in the process command line; never pass secrets
+    /// or credentials here.
     pub fn args<I, S>(mut self, args: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -411,6 +421,9 @@ impl ChildProcess {
 
 /// Launch `spec` with a sanitized explicit environment, no inherited handles,
 /// `CREATE_NO_WINDOW`, and a kill-on-close Job Object.
+///
+/// The spec's arguments are passed on the Windows command line; callers must
+/// never put secrets in them.
 pub fn spawn(spec: &ProcessSpec) -> io::Result<ChildProcess> {
     #[cfg(windows)]
     {
