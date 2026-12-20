@@ -566,6 +566,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "omsubsys-input"
+version = "0.1.0"
+dependencies = [
+ "omsubsys-viewer",
+ "windows-sys",
+ "x11-bridge-protocol",
+]
+
+[[package]]
 name = "omsubsys-viewer"
 version = "0.1.0"
 dependencies = [

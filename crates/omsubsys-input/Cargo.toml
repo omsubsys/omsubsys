@@ -1,0 +1,17 @@
+[package]
+name = "omsubsys-input"
+version = "0.1.0"
+edition = "2024"
+description = "Windows keyboard, pointer and held-input mapping for omsubsys remote windows"
+license = "MIT"
+
+[dependencies]
+omsubsys-viewer = { path = "../omsubsys-viewer" }
+x11-bridge-protocol = { git = "https://github.com/omsubsys/x11-bridge.git", rev = "68b738944eedebe4882bff5d2009108c08752b59" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = [
+    "Win32_Foundation",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Input_Ime",
+] }

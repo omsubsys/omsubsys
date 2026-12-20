@@ -1,0 +1,722 @@
+//! Testable input engine used by the Windows viewer host.
+
+use crate::keys::{
+    KeyStroke, ModifierState, char_to_stroke, compose_dead, dead_spacing, is_lock_vkey,
+    is_modifier_vkey, keysym_for_vkey, keysyms, normalize_dead,
+};
+use crate::layout::{KeyboardLayout, RawTranslation};
+use crate::pointer::{
+    MAX_WHEEL_NOTCHES_PER_EVENT, PixelPoint, PixelSize, PointerButton, PointerMapper, ViewMetrics,
+    WHEEL_DELTA,
+};
+use crate::queue::{DEFAULT_QUEUE_CAPACITY, InputQueue};
+use crate::state::{HeldKey, InputState, KeyEvent};
+use x11_bridge_protocol::messages::Input;
+
+/// Result of offering host input to the engine.
+pub type InputResult = Result<(), UnsupportedInput>;
+
+/// Host input the engine refuses to send incorrectly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UnsupportedInput {
+    /// Full IME composition is unsupported; composition keys are suppressed
+    /// until the caller commits final text through `text_input`.
+    ImeComposition,
+    /// Character cannot be represented by a US level-zero keysym.
+    Character(char),
+    /// No layout character or bridge navigation/function keysym exists.
+    UnknownKey { vkey: u16, scancode: u16 },
+    /// Side mouse buttons have no bridge-safe X11 core button number.
+    PointerButton(PointerButton),
+    /// Horizontal wheel events are rejected because the pinned agent accepts
+    /// only core buttons 1 through 5 and treats 6/7 as a protocol error.
+    HorizontalWheel,
+    /// No frame/view metrics have been installed yet.
+    NoFrame,
+    /// Pointer is in the letterbox margin or outside the rendered frame.
+    OutsideFrame,
+    /// Window is not focused.
+    NotFocused,
+    /// Window is hidden.
+    Hidden,
+    /// Window detached; input is permanently ignored until reset.
+    Detached,
+    /// A protocol error occurred; input is ignored until reset.
+    ProtocolError,
+    /// Ordered input queue is full; high-priority releases were queued and
+    /// the caller must drain before sending more input.
+    QueueOverflow,
+}
+
+impl std::fmt::Display for UnsupportedInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ImeComposition => write!(f, "IME composition is unsupported"),
+            Self::Character(c) => write!(f, "character {c:?} is not bridge-representable"),
+            Self::UnknownKey { vkey, scancode } => {
+                write!(f, "unknown key vkey=0x{vkey:02x} scancode=0x{scancode:02x}")
+            }
+            Self::PointerButton(button) => write!(f, "pointer button {button:?} is unsupported"),
+            Self::HorizontalWheel => write!(f, "horizontal wheel is unsupported"),
+            Self::NoFrame => write!(f, "no remote frame geometry"),
+            Self::OutsideFrame => write!(f, "pointer outside rendered frame"),
+            Self::NotFocused => write!(f, "window is not focused"),
+            Self::Hidden => write!(f, "window is hidden"),
+            Self::Detached => write!(f, "window is detached"),
+            Self::ProtocolError => write!(f, "input blocked after protocol error"),
+            Self::QueueOverflow => write!(f, "input queue overflowed; drain releases"),
+        }
+    }
+}
+
+impl std::error::Error for UnsupportedInput {}
+
+/// Stateful keyboard/pointer mapper and bounded bridge input queue.
+pub struct InputEngine<L: KeyboardLayout> {
+    layout: L,
+    queue: InputQueue,
+    state: InputState,
+    pointer: Option<PointerMapper>,
+    last_client: Option<(i32, i32)>,
+    last_mapped: Option<PixelPoint>,
+    wheel_y_accum: i32,
+}
+
+impl<L: KeyboardLayout> InputEngine<L> {
+    /// Creates an unfocused engine with a bounded ordered queue.
+    pub fn new(layout: L, queue_capacity: usize) -> Self {
+        Self {
+            layout,
+            queue: InputQueue::new(queue_capacity),
+            state: InputState::new(),
+            pointer: None,
+            last_client: None,
+            last_mapped: None,
+            wheel_y_accum: 0,
+        }
+    }
+
+    /// Creates an engine with [`DEFAULT_QUEUE_CAPACITY`].
+    pub fn with_default_queue(layout: L) -> Self {
+        Self::new(layout, DEFAULT_QUEUE_CAPACITY)
+    }
+
+    pub fn layout(&self) -> &L {
+        &self.layout
+    }
+
+    /// Replaces the active layout (for example after `WM_INPUTLANGCHANGE`).
+    pub fn set_layout(&mut self, layout: L) {
+        self.layout = layout;
+        self.state.pending_dead = None;
+    }
+
+    pub fn state(&self) -> &InputState {
+        &self.state
+    }
+
+    pub fn queue_capacity(&self) -> usize {
+        self.queue.capacity()
+    }
+
+    pub fn queue_len(&self) -> usize {
+        self.queue.len()
+    }
+
+    pub fn is_overflowed(&self) -> bool {
+        self.queue.is_overflowed()
+    }
+
+    pub fn last_frame_point(&self) -> Option<PixelPoint> {
+        self.last_mapped
+    }
+
+    pub fn last_client_position(&self) -> Option<(i32, i32)> {
+        self.last_client
+    }
+
+    /// Installs the current remote frame size and physical-pixel client metrics.
+    pub fn set_view(&mut self, frame: PixelSize, metrics: ViewMetrics) {
+        self.pointer = Some(PointerMapper::new(frame, metrics));
+        self.last_mapped = None;
+        self.wheel_y_accum = 0;
+        self.queue.clear_pending_motion();
+    }
+
+    /// Takes all queued bridge input in sending order and clears overflow.
+    pub fn drain(&mut self) -> Vec<Input> {
+        self.queue.drain()
+    }
+
+    pub fn drain_into(&mut self, out: &mut Vec<Input>) {
+        self.queue.drain_into(out);
+    }
+
+    /// Resets terminal/error state for a fresh connection or window.
+    pub fn reset(&mut self) {
+        let capacity = self.queue.capacity();
+        self.queue = InputQueue::new(capacity);
+        self.state = InputState::new();
+        self.last_client = None;
+        self.last_mapped = None;
+        self.wheel_y_accum = 0;
+    }
+
+    fn ready(&self) -> InputResult {
+        if self.state.detached {
+            return Err(UnsupportedInput::Detached);
+        }
+        if self.state.faulted {
+            return Err(UnsupportedInput::ProtocolError);
+        }
+        if self.queue.is_overflowed() {
+            return Err(UnsupportedInput::QueueOverflow);
+        }
+        if !self.state.visible {
+            return Err(UnsupportedInput::Hidden);
+        }
+        if !self.state.focused {
+            return Err(UnsupportedInput::NotFocused);
+        }
+        Ok(())
+    }
+
+    fn trigger_overflow(&mut self) -> InputResult {
+        self.queue.clear_pending_motion();
+        self.wheel_y_accum = 0;
+        self.last_mapped = None;
+        let releases = self.state.release_events();
+        for event in releases {
+            self.queue.push_priority(event);
+        }
+        self.queue.mark_overflowed();
+        Err(UnsupportedInput::QueueOverflow)
+    }
+
+    fn commit_events(&mut self, events: Vec<Input>) -> InputResult {
+        if events.is_empty() {
+            return Ok(());
+        }
+        if self.queue.push_batch(&events) {
+            Ok(())
+        } else {
+            self.trigger_overflow()
+        }
+    }
+
+    fn desired_shift(&self) -> bool {
+        let host = self.state.modifiers.shift;
+        for key in self.state.held_keys.iter().rev() {
+            if let Some(required) = key.char_shift
+                && required != host
+            {
+                return required;
+            }
+        }
+        host
+    }
+
+    fn apply_guest_shift(&mut self, events: &mut Vec<Input>, target: bool) {
+        if self.state.guest_modifiers.shift != target {
+            events.push(Input::Key {
+                keysym: keysyms::SHIFT_L,
+                pressed: target,
+            });
+            self.state.guest_modifiers.shift = target;
+        }
+    }
+
+    fn keysym_active(&self, keysym: u32) -> bool {
+        self.state
+            .held_keys
+            .iter()
+            .any(|key| key.emitted && key.keysym == keysym)
+    }
+
+    fn queue_frame_motion(&mut self, point: PixelPoint) {
+        if self.last_mapped != Some(point) {
+            self.last_mapped = Some(point);
+            self.queue.push_motion(point.x, point.y);
+        }
+    }
+
+    /// Updates host modifier state and emits explicit guest modifier presses
+    /// or releases. Duplicate states emit nothing.
+    pub fn set_modifiers(&mut self, modifiers: ModifierState) -> InputResult {
+        self.ready()?;
+        if self.state.modifiers == modifiers {
+            let target = self.desired_shift();
+            if self.state.guest_modifiers.shift == target {
+                return Ok(());
+            }
+        }
+        self.state.modifiers = modifiers;
+        let targets = modifiers.guest_targets();
+        let mut events = Vec::new();
+        let shift_target = self.desired_shift();
+        self.apply_guest_shift(&mut events, shift_target);
+        if self.state.guest_modifiers.control != targets.control {
+            events.push(Input::Key {
+                keysym: keysyms::CONTROL_L,
+                pressed: targets.control,
+            });
+            self.state.guest_modifiers.control = targets.control;
+        }
+        if self.state.guest_modifiers.alt != targets.alt {
+            events.push(Input::Key {
+                keysym: keysyms::ALT_L,
+                pressed: targets.alt,
+            });
+            self.state.guest_modifiers.alt = targets.alt;
+        }
+        if self.state.guest_modifiers.meta != targets.meta {
+            events.push(Input::Key {
+                keysym: keysyms::SUPER_L,
+                pressed: targets.meta,
+            });
+            self.state.guest_modifiers.meta = targets.meta;
+        }
+        self.commit_events(events)
+    }
+
+    /// Handles a Windows key press (including host auto-repeat messages).
+    /// Duplicate key-downs for a held physical key are ignored.
+    pub fn key_down(&mut self, event: KeyEvent) -> InputResult {
+        self.ready()?;
+        if self.state.ime_composing {
+            return Err(UnsupportedInput::ImeComposition);
+        }
+        if self.state.held_keys.iter().any(|key| key.physical == event) {
+            return Ok(());
+        }
+        if is_modifier_vkey(event.vkey) || is_lock_vkey(event.vkey) {
+            return Ok(());
+        }
+        if let Some(keysym) = keysym_for_vkey(event.vkey, event.extended) {
+            self.state.pending_dead = None;
+            return self.press_named_key(event, keysym);
+        }
+        let modifiers = self.state.modifiers;
+        let translation = if modifiers.is_shortcut() {
+            self.layout
+                .translate(event.scancode, event.vkey, modifiers.without_shortcuts())
+        } else {
+            self.layout.translate(event.scancode, event.vkey, modifiers)
+        };
+        match translation {
+            RawTranslation::None => {
+                self.state.held_keys.push(HeldKey::suppressed(event));
+                Err(UnsupportedInput::UnknownKey {
+                    vkey: event.vkey,
+                    scancode: event.scancode,
+                })
+            }
+            RawTranslation::DeadLayout => {
+                self.state.pending_dead = None;
+                self.state.held_keys.push(HeldKey::suppressed(event));
+                Ok(())
+            }
+            RawTranslation::Dead(dead) => {
+                self.state.pending_dead = Some(normalize_dead(dead));
+                self.state.held_keys.push(HeldKey::suppressed(event));
+                Ok(())
+            }
+            RawTranslation::Text(text) => self.press_text(event, &text),
+        }
+    }
+
+    /// Handles a Windows key release. Duplicate releases for unknown or
+    /// already released keys are ignored.
+    pub fn key_up(&mut self, event: KeyEvent) -> InputResult {
+        self.ready()?;
+        if is_modifier_vkey(event.vkey) || is_lock_vkey(event.vkey) {
+            return Ok(());
+        }
+        let Some(index) = self
+            .state
+            .held_keys
+            .iter()
+            .position(|key| key.physical == event)
+        else {
+            return Ok(());
+        };
+        let held = self.state.held_keys.remove(index);
+        if !held.emitted || held.keysym == 0 {
+            return Ok(());
+        }
+        let mut events = vec![Input::Key {
+            keysym: held.keysym,
+            pressed: false,
+        }];
+        let target = self.desired_shift();
+        self.apply_guest_shift(&mut events, target);
+        self.commit_events(events)
+    }
+
+    fn press_named_key(&mut self, event: KeyEvent, keysym: u32) -> InputResult {
+        if self.keysym_active(keysym) {
+            self.state.held_keys.push(HeldKey::suppressed(event));
+            return Ok(());
+        }
+        let mut events = Vec::new();
+        let target = self.desired_shift();
+        self.apply_guest_shift(&mut events, target);
+        events.push(Input::Key {
+            keysym,
+            pressed: true,
+        });
+        self.commit_events(events)?;
+        self.state.held_keys.push(HeldKey {
+            physical: event,
+            keysym,
+            emitted: true,
+            char_shift: None,
+        });
+        Ok(())
+    }
+
+    fn press_text(&mut self, event: KeyEvent, text: &str) -> InputResult {
+        let mut chars: Vec<char> = Vec::new();
+        if let Some(dead) = self.state.pending_dead.take() {
+            let mut iter = text.chars();
+            if let Some(first) = iter.next() {
+                if let Some(composed) = compose_dead(dead, first) {
+                    chars.push(composed);
+                } else {
+                    chars.push(dead_spacing(dead));
+                    chars.push(first);
+                }
+                chars.extend(iter);
+            } else {
+                chars.push(dead_spacing(dead));
+            }
+        } else {
+            chars.extend(text.chars());
+        }
+        if chars.is_empty() {
+            self.state.held_keys.push(HeldKey::suppressed(event));
+            return Ok(());
+        }
+        let mut strokes: Vec<KeyStroke> = Vec::with_capacity(chars.len());
+        for c in chars {
+            match char_to_stroke(c) {
+                Some(stroke) => strokes.push(stroke),
+                None => {
+                    self.state.held_keys.push(HeldKey::suppressed(event));
+                    return Err(UnsupportedInput::Character(c));
+                }
+            }
+        }
+        if strokes.len() == 1 {
+            self.press_single_stroke(event, strokes[0])
+        } else {
+            self.tap_strokes(event, &strokes)
+        }
+    }
+
+    fn press_single_stroke(&mut self, event: KeyEvent, stroke: KeyStroke) -> InputResult {
+        if self.keysym_active(stroke.keysym) {
+            self.state.held_keys.push(HeldKey {
+                physical: event,
+                keysym: stroke.keysym,
+                emitted: false,
+                char_shift: None,
+            });
+            return Ok(());
+        }
+        let mut events = Vec::new();
+        let target = if stroke.shift != self.state.modifiers.shift {
+            stroke.shift
+        } else {
+            self.desired_shift()
+        };
+        self.apply_guest_shift(&mut events, target);
+        events.push(Input::Key {
+            keysym: stroke.keysym,
+            pressed: true,
+        });
+        self.commit_events(events)?;
+        self.state.held_keys.push(HeldKey {
+            physical: event,
+            keysym: stroke.keysym,
+            emitted: true,
+            char_shift: Some(stroke.shift),
+        });
+        Ok(())
+    }
+
+    fn tap_strokes(&mut self, event: KeyEvent, strokes: &[KeyStroke]) -> InputResult {
+        self.state.held_keys.push(HeldKey::suppressed(event));
+        let mut events = Vec::with_capacity(strokes.len() * 4 + 1);
+        for stroke in strokes {
+            self.apply_guest_shift(&mut events, stroke.shift);
+            events.push(Input::Key {
+                keysym: stroke.keysym,
+                pressed: true,
+            });
+            events.push(Input::Key {
+                keysym: stroke.keysym,
+                pressed: false,
+            });
+        }
+        let target = self.desired_shift();
+        self.apply_guest_shift(&mut events, target);
+        self.commit_events(events)
+    }
+
+    /// Types committed text (for example an IME result or clipboard fallback)
+    /// as level-zero base keysyms with explicit Shift taps. All characters are
+    /// validated first so unsupported text is never partially sent.
+    pub fn text_input(&mut self, text: &str) -> InputResult {
+        self.ready()?;
+        if self.state.ime_composing {
+            return Err(UnsupportedInput::ImeComposition);
+        }
+        self.state.pending_dead = None;
+        if text.is_empty() {
+            return Ok(());
+        }
+        let mut strokes = Vec::new();
+        for c in text.chars() {
+            match char_to_stroke(c) {
+                Some(stroke) => strokes.push(stroke),
+                None => return Err(UnsupportedInput::Character(c)),
+            }
+        }
+        let mut events = Vec::with_capacity(strokes.len() * 4 + 1);
+        for stroke in strokes {
+            self.apply_guest_shift(&mut events, stroke.shift);
+            events.push(Input::Key {
+                keysym: stroke.keysym,
+                pressed: true,
+            });
+            events.push(Input::Key {
+                keysym: stroke.keysym,
+                pressed: false,
+            });
+        }
+        let target = self.desired_shift();
+        self.apply_guest_shift(&mut events, target);
+        self.commit_events(events)
+    }
+
+    /// Marks unsupported full IME composition active or finished. While active
+    /// key presses are suppressed and reported as `ImeComposition`.
+    pub fn set_ime_composing(&mut self, composing: bool) {
+        self.state.ime_composing = composing;
+        if composing {
+            self.state.pending_dead = None;
+        }
+    }
+
+    /// Maps physical client pointer motion. Motion in letterbox margins is
+    /// ignored unless a pointer button is held, in which case it clamps to the
+    /// frame edge to keep drags alive.
+    pub fn pointer_motion(&mut self, client_x: i32, client_y: i32) -> InputResult {
+        self.ready()?;
+        self.last_client = Some((client_x, client_y));
+        let Some(mapper) = self.pointer else {
+            return Err(UnsupportedInput::NoFrame);
+        };
+        let dragging = !self.state.held_buttons.is_empty();
+        let mapped = if dragging {
+            mapper.map_clamped(client_x, client_y)
+        } else {
+            mapper.map_inside(client_x, client_y)
+        };
+        let Some(point) = mapped else {
+            return Ok(());
+        };
+        self.queue_frame_motion(point);
+        Ok(())
+    }
+
+    /// Handles a host pointer button press or release. Presses must land
+    /// inside the rendered frame; releases and drags clamp to the frame edge.
+    pub fn pointer_button(
+        &mut self,
+        client_x: i32,
+        client_y: i32,
+        button: PointerButton,
+        pressed: bool,
+    ) -> InputResult {
+        self.ready()?;
+        let Some(number) = button.x11_button() else {
+            return Err(UnsupportedInput::PointerButton(button));
+        };
+        let Some(mapper) = self.pointer else {
+            return Err(UnsupportedInput::NoFrame);
+        };
+        self.last_client = Some((client_x, client_y));
+        if pressed {
+            if self.state.held_buttons.contains(&number) {
+                return Ok(());
+            }
+            let Some(point) = mapper.map_inside(client_x, client_y) else {
+                return Err(UnsupportedInput::OutsideFrame);
+            };
+            self.queue_frame_motion(point);
+            let events = [Input::Button {
+                button: number,
+                pressed: true,
+            }];
+            if !self.queue.push_batch(&events) {
+                return self.trigger_overflow();
+            }
+            self.state.held_buttons.push(number);
+            Ok(())
+        } else {
+            let Some(index) = self.state.held_buttons.iter().position(|b| *b == number) else {
+                return Ok(());
+            };
+            if let Some(point) = mapper.map_clamped(client_x, client_y) {
+                self.queue_frame_motion(point);
+            }
+            let events = [Input::Button {
+                button: number,
+                pressed: false,
+            }];
+            if !self.queue.push_batch(&events) {
+                return self.trigger_overflow();
+            }
+            self.state.held_buttons.remove(index);
+            Ok(())
+        }
+    }
+
+    /// Handles a Windows wheel event in `WHEEL_DELTA` (120) units.
+    ///
+    /// Vertical wheel notches emit X11 buttons 4 (up, positive delta) and 5
+    /// (down, negative delta) as immediate press/release pairs. Sub-notch
+    /// touchpad deltas accumulate. Horizontal deltas are rejected because the
+    /// pinned bridge agent accepts only core buttons 1 through 5.
+    pub fn pointer_wheel(
+        &mut self,
+        client_x: i32,
+        client_y: i32,
+        delta_x: i16,
+        delta_y: i16,
+    ) -> InputResult {
+        self.ready()?;
+        if delta_x != 0 {
+            return Err(UnsupportedInput::HorizontalWheel);
+        }
+        if delta_y == 0 {
+            return Ok(());
+        }
+        let Some(mapper) = self.pointer else {
+            return Err(UnsupportedInput::NoFrame);
+        };
+        self.last_client = Some((client_x, client_y));
+        let Some(point) = mapper.map_inside(client_x, client_y) else {
+            return Err(UnsupportedInput::OutsideFrame);
+        };
+        let total = self.wheel_y_accum + i32::from(delta_y);
+        let signed_notches = if total.abs() >= WHEEL_DELTA {
+            total / WHEEL_DELTA
+        } else {
+            0
+        };
+        let (notches, remainder) = if signed_notches.unsigned_abs() > MAX_WHEEL_NOTCHES_PER_EVENT {
+            (MAX_WHEEL_NOTCHES_PER_EVENT, 0)
+        } else {
+            (
+                signed_notches.unsigned_abs(),
+                total - signed_notches * WHEEL_DELTA,
+            )
+        };
+        self.wheel_y_accum = remainder;
+        if notches == 0 {
+            return Ok(());
+        }
+        let button = if signed_notches > 0 { 4 } else { 5 };
+        let mut events = Vec::with_capacity(notches as usize * 2);
+        for _ in 0..notches {
+            events.push(Input::Button {
+                button,
+                pressed: true,
+            });
+            events.push(Input::Button {
+                button,
+                pressed: false,
+            });
+        }
+        self.queue_frame_motion(point);
+        if self.queue.push_batch(&events) {
+            Ok(())
+        } else {
+            self.trigger_overflow()
+        }
+    }
+
+    /// Marks the window focused. Input is ignored while unfocused.
+    pub fn focus_gained(&mut self) {
+        if self.state.detached || self.state.faulted {
+            return;
+        }
+        self.state.focused = true;
+    }
+
+    /// Marks focus loss and appends synthetic release-all events.
+    pub fn focus_lost(&mut self) -> InputResult {
+        if !self.state.focused {
+            return Ok(());
+        }
+        self.state.focused = false;
+        self.append_release_all();
+        Ok(())
+    }
+
+    /// Shows the window again after it was hidden.
+    pub fn window_shown(&mut self) {
+        if self.state.detached || self.state.faulted {
+            return;
+        }
+        self.state.visible = true;
+    }
+
+    /// Marks the window hidden (minimised/unmapped) and releases held input.
+    pub fn window_hidden(&mut self) -> InputResult {
+        if !self.state.visible {
+            return Ok(());
+        }
+        self.state.visible = false;
+        self.append_release_all();
+        Ok(())
+    }
+
+    /// Marks the window detached and releases held input. Terminal until
+    /// [`InputEngine::reset`].
+    pub fn detach(&mut self) -> InputResult {
+        if self.state.detached {
+            return Ok(());
+        }
+        self.state.detached = true;
+        self.state.focused = false;
+        self.state.visible = false;
+        self.append_release_all();
+        Ok(())
+    }
+
+    /// Handles a bridge/protocol error by releasing held input and blocking
+    /// further input until [`InputEngine::reset`].
+    pub fn protocol_error(&mut self) -> InputResult {
+        if self.state.faulted {
+            return Ok(());
+        }
+        self.state.faulted = true;
+        self.state.focused = false;
+        self.append_release_all();
+        Ok(())
+    }
+
+    fn append_release_all(&mut self) {
+        self.queue.clear_pending_motion();
+        self.wheel_y_accum = 0;
+        self.last_mapped = None;
+        let events = self.state.release_events();
+        for event in events {
+            self.queue.push_priority(event);
+        }
+    }
+}
