@@ -2,8 +2,9 @@
 //! Direct2D presentation.
 //!
 //! Rendering and window code live in `renderer`/`window`/`dpi` and never
-//! reference Windows Reactor. `stream::StreamBackend` is the seam OMS-11 plugs
-//! into: backends push `StreamEvent`s through an `EventSink` whose wake
+//! reference Windows Reactor. `stream::StreamBackend` is the backend seam:
+//! `DirectBackend` drives the real x11-bridge streams and `SyntheticBackend`
+//! drives the demo, pushing `StreamEvent`s through an `EventSink` whose wake
 //! callback posts a private thread message to this UI thread.
 
 pub mod control;
@@ -14,10 +15,11 @@ pub mod renderer;
 pub mod taskbar;
 mod window;
 
+use crate::backend::{DirectBackend, DirectOptions, LaunchTarget, resolve_launch_target};
 use crate::cli::RunOptions;
 use crate::control::{
-    ControlBackend, ControlError, ControlState, LifecycleEvent, Reply, Request, ViewerStatus,
-    select_reopen_target,
+    ControlBackend, ControlError, ControlState, ErrorCode, ErrorReport, LifecycleEvent, Reply,
+    Request, ViewerStatus, select_reopen_target,
 };
 use crate::lifecycle::{StreamEvent, StreamId, ViewerAction, ViewerModel, WindowId};
 use crate::stream::{
@@ -27,6 +29,7 @@ use crate::stream::{
 use crate::taskbar::ViewerIdentity;
 use control::{ControlNotifier, ControlServer};
 use job::JobGuard;
+use omsubsys_core::Platform;
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::rc::Rc;
@@ -75,6 +78,7 @@ pub(crate) struct HostInner {
     windows: HashMap<WindowId, HWND>,
     backends: HashMap<StreamId, Box<dyn StreamBackend>>,
     events: Receiver<StreamEvent>,
+    event_sink: EventSink,
     control_events: Receiver<HostControlEvent>,
     control: Option<ControlServer>,
     control_notifier: Option<ControlNotifier>,
@@ -82,7 +86,25 @@ pub(crate) struct HostInner {
     identity: Option<ViewerIdentity>,
     taskbar: Option<taskbar::TaskbarHost>,
     job: Option<JobGuard>,
+    launch_platform: Option<Arc<dyn Platform>>,
+    launch_target: Option<LaunchTarget>,
+    next_stream_id: u64,
     finished: bool,
+}
+
+impl HostInner {
+    fn allocate_stream_id(&mut self) -> StreamId {
+        self.next_stream_id = self.next_stream_id.saturating_add(1);
+        StreamId::new(self.next_stream_id)
+    }
+
+    fn record_error(&mut self, report: ErrorReport) {
+        self.control_state
+            .apply(LifecycleEvent::ErrorReported(report.clone()));
+        if let Some(notifier) = &self.control_notifier {
+            notifier.error_reported(report);
+        }
+    }
 }
 
 impl HostInner {
@@ -200,6 +222,7 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         windows: HashMap::new(),
         backends: HashMap::new(),
         events: receiver,
+        event_sink: sink.clone(),
         control_events,
         control: None,
         control_notifier: None,
@@ -207,6 +230,9 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         identity: effective_identity.clone(),
         taskbar,
         job: Some(job),
+        launch_platform: None,
+        launch_target: None,
+        next_stream_id: 0,
         finished: false,
     }));
 
@@ -248,6 +274,50 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
             return Err(error);
         }
         host.borrow_mut().backends.insert(stream, Box::new(backend));
+    } else if let Some(identity) = host.borrow().identity.clone() {
+        // Real launch: resolve the saved machine/endpoint with the Windows
+        // SSH platform and start the direct x11-bridge backend.
+        let platform: Arc<dyn Platform> = match omsubsys_windows_ssh::WindowsSshPlatform::new() {
+            Ok(platform) => Arc::new(platform),
+            Err(error) => {
+                let message = format!("Could not prepare Windows SSH access: {error}");
+                report_sync_launch_failure(&host, &message);
+                teardown(&host);
+                return Err(message);
+            }
+        };
+        match resolve_launch_target(
+            platform.as_ref(),
+            &identity.machine_identity,
+            &identity.app_id,
+            identity.app_name.as_deref(),
+            options.host.as_deref(),
+            None,
+        ) {
+            Ok(target) => {
+                let mut inner = host.borrow_mut();
+                inner.launch_platform = Some(platform);
+                inner.launch_target = Some(target);
+                if let Err(error) = start_direct_backend(&mut inner) {
+                    drop(inner);
+                    report_sync_launch_failure(&host, &error);
+                    teardown(&host);
+                    return Err(error);
+                }
+                inner
+                    .control_state
+                    .apply(LifecycleEvent::LaunchRequested { viewer_pid: None });
+                inner.control_state.apply(LifecycleEvent::Opened {
+                    viewer_pid: std::process::id(),
+                });
+            }
+            Err(error) => {
+                let message = format!("Could not launch {}: {error}", identity.app_id);
+                report_sync_launch_failure(&host, &message);
+                teardown(&host);
+                return Err(message);
+            }
+        }
     }
 
     // Settle start-up. With no streams or pending backends this emits Exit
@@ -304,6 +374,29 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         Some(error) => Err(error),
         None => Ok(()),
     }
+}
+
+fn report_sync_launch_failure(host: &HostRef, message: &str) {
+    let report = ErrorReport::sanitized("launch", message);
+    let mut inner = host.borrow_mut();
+    inner.record_error(report);
+}
+
+fn start_direct_backend(inner: &mut HostInner) -> Result<StreamId, String> {
+    let platform = inner
+        .launch_platform
+        .clone()
+        .ok_or_else(|| "launch target is not configured".to_owned())?;
+    let target = inner
+        .launch_target
+        .clone()
+        .ok_or_else(|| "launch target is not configured".to_owned())?;
+    let stream = inner.allocate_stream_id();
+    inner.model.expect_stream(stream);
+    let mut backend = DirectBackend::new(platform, DirectOptions::new(stream, target));
+    backend.start(BackendContext::new(inner.event_sink.clone()))?;
+    inner.backends.insert(stream, Box::new(backend));
+    Ok(stream)
 }
 
 fn drain_events(host: &HostRef) {
@@ -390,25 +483,46 @@ fn handle_control_event(host: &HostRef, request: Request) -> Result<Reply, Contr
                 });
             }
             let windows = inner.model.window_count() as u32;
-            let duplicate = windows > 0 || inner.model.active_stream_count() > 0;
+            let duplicate = crate::backend::launch_is_duplicate(&inner.model, inner.backends.len());
             if duplicate {
                 inner.control_state.apply(LifecycleEvent::LaunchRequested {
                     viewer_pid: Some(std::process::id()),
                 });
                 inner.control_state.record_duplicate_launch();
+                let target = inner
+                    .model
+                    .windows()
+                    .next()
+                    .and_then(|(id, _)| inner.windows.get(&id).copied());
+                drop(inner);
+                if let Some(hwnd) = target {
+                    taskbar::restore_window(hwnd);
+                }
             } else {
                 inner
                     .control_state
                     .apply(LifecycleEvent::LaunchRequested { viewer_pid: None });
-            }
-            let target = inner
-                .model
-                .windows()
-                .next()
-                .and_then(|(id, _)| inner.windows.get(&id).copied());
-            drop(inner);
-            if duplicate && let Some(hwnd) = target {
-                taskbar::restore_window(hwnd);
+                let launch = if inner.launch_target.is_some() && inner.launch_platform.is_some() {
+                    start_direct_backend(&mut inner)
+                } else {
+                    Err(
+                        "This viewer has no launch target. Start a new viewer for the app."
+                            .to_owned(),
+                    )
+                };
+                match launch {
+                    Ok(_) => inner.control_state.apply(LifecycleEvent::Opened {
+                        viewer_pid: std::process::id(),
+                    }),
+                    Err(message) => {
+                        let report = ErrorReport::sanitized("launch", &message);
+                        inner.record_error(report.clone());
+                        return Err(ControlError::ServerError {
+                            code: ErrorCode::LaunchFailed,
+                            message: report.message,
+                        });
+                    }
+                }
             }
             Ok(Reply::LaunchAccepted {
                 viewer_pid: std::process::id(),
@@ -617,6 +731,10 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
                     backend.command(StreamCommand::DetachStream { stream });
                     backend.shutdown();
                 }
+            }
+            ViewerAction::ReportError { stage, message } => {
+                let report = ErrorReport::sanitized(&stage, &message);
+                host.borrow_mut().record_error(report);
             }
             ViewerAction::Exit => {
                 teardown(host);

@@ -143,6 +143,40 @@ pub struct ErrorReport {
 }
 
 impl ErrorReport {
+    /// Builds a report that is safe to send over the control channel and show
+    /// in launcher UI, replacing control characters/newlines and truncating on
+    /// UTF-8 boundaries to the protocol limits.
+    pub fn sanitized(stage: &str, message: &str) -> Self {
+        fn clean(text: &str, limit: usize, fallback: &str) -> String {
+            let mut cleaned = String::new();
+            for character in text.chars() {
+                let character = if character.is_control() && character != '\t' {
+                    ' '
+                } else {
+                    character
+                };
+                if cleaned.len() + character.len_utf8() > limit {
+                    break;
+                }
+                cleaned.push(character);
+            }
+            let trimmed = cleaned.trim();
+            if trimmed.is_empty() {
+                fallback.to_owned()
+            } else {
+                trimmed.to_owned()
+            }
+        }
+        Self {
+            stage: clean(stage, MAX_ERROR_STAGE_BYTES, "launch"),
+            message: clean(
+                message,
+                MAX_ERROR_MESSAGE_BYTES,
+                "Remote application failed.",
+            ),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), String> {
         if self.stage.is_empty() || self.stage.len() > MAX_ERROR_STAGE_BYTES {
             return Err(format!(
@@ -707,6 +741,7 @@ pub trait ControlBackend: Send + Sync {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Notification {
     CloseDetached { window: Option<u64> },
+    ErrorReported { report: ErrorReport },
     ViewerExited { exit_code: Option<u32> },
 }
 
@@ -714,6 +749,10 @@ impl Notification {
     pub fn into_message(self) -> Message {
         match self {
             Self::CloseDetached { window } => Message::CloseDetached { window },
+            Self::ErrorReported { report } => Message::ReportError {
+                stage: report.stage,
+                message: report.message,
+            },
             Self::ViewerExited { exit_code } => Message::ViewerExited { exit_code },
         }
     }

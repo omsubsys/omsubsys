@@ -373,6 +373,17 @@ unsafe extern "system" fn window_proc(
                     let size = state.client_size();
                     state.resize(size);
                     let _ = InvalidateRect(Some(hwnd), None, false);
+                    let mut inner = state.host.borrow_mut();
+                    if let Some(stream) = inner.model.window(state.id).map(|window| window.stream())
+                        && let Some(backend) = inner.backends.get_mut(&stream)
+                    {
+                        backend.command(crate::stream::StreamCommand::SyncViewport {
+                            stream,
+                            window: state.id,
+                            size,
+                            live_resize: false,
+                        });
+                    }
                 }
             }
             LRESULT(0)

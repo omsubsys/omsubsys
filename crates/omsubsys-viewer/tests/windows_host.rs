@@ -252,6 +252,7 @@ fn synthetic_viewer_opens_multiple_windows_and_exits() {
         frame_size: PixelSize::new(320, 180),
         hide_cycle: true,
         identity: Some(identity.clone()),
+        host: None,
     };
     run(&options).expect("synthetic viewer run");
     // A graceful run must have removed its single-instance endpoint metadata.

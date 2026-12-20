@@ -2,7 +2,7 @@
 use crate::{
     guest_server,
     host::Host,
-    host_model::HostModel,
+    host_model::{HostModel, MachineKind, ResolvedEndpoint},
     platform::{Platform, SshMode},
     transport::Task,
     window_stream::WindowStream,
@@ -28,10 +28,20 @@ for ext in Composite DAMAGE X-Resource XTEST; do
 done
 "#;
 
+#[cfg(test)]
 fn ssh(platform: &dyn Platform, p: &Host, args: &[&str]) -> Result<Command, String> {
     ssh_with_display(platform, p, args, None)
 }
 
+fn ssh_endpoint(
+    platform: &dyn Platform,
+    endpoint: &ResolvedEndpoint,
+    args: &[&str],
+) -> Result<Command, String> {
+    ssh_endpoint_with_display(platform, endpoint, args, None)
+}
+
+#[cfg(test)]
 fn ssh_with_display(
     platform: &dyn Platform,
     p: &Host,
@@ -39,34 +49,52 @@ fn ssh_with_display(
     display: Option<(u32, u32)>,
 ) -> Result<Command, String> {
     let endpoint = HostModel::new(platform).resolve_host(p);
+    ssh_endpoint_with_display(platform, &endpoint, args, display)
+}
+
+/// Build the direct x11-bridge SSH command for a resolved endpoint.
+///
+/// VM endpoints use the guest-side desktop wrapper and host display sizing
+/// exactly like legacy `vm://` hosts; static SSH endpoints use the plain
+/// agent command.
+fn ssh_endpoint_with_display(
+    platform: &dyn Platform,
+    endpoint: &ResolvedEndpoint,
+    args: &[&str],
+    display: Option<(u32, u32)>,
+) -> Result<Command, String> {
+    let is_vm = endpoint.machine.kind == MachineKind::Vm;
     let mut cmd = platform
-        .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
+        .try_ssh_endpoint_command(endpoint, SshMode::Interactive)
         .map_err(|error| error.to_string())?;
-    let mut remote = match p {
-        Host::Ssh(_) => String::from(
-            r#"agent="$HOME/.local/bin/x11-bridge-agent"; [ -x "$agent" ] || agent=$(command -v x11-bridge-agent)
-[ -x "$agent" ] || { echo 'Install the current x11-bridge-agent in ~/.local/bin on Linux.' >&2; exit 1; }
-"#,
-        ),
-        Host::LocalVm { .. } => String::from(
+    let mut remote = if is_vm {
+        String::from(
             r#"agent="$HOME/.local/bin/x11-bridge-agent"
 [ -x "$agent" ] || { echo 'Use Set up access in Manage Machines to install the bridge agent.' >&2; exit 1; }
 "#,
-        ),
+        )
+    } else {
+        String::from(
+            r#"agent="$HOME/.local/bin/x11-bridge-agent"; [ -x "$agent" ] || agent=$(command -v x11-bridge-agent)
+[ -x "$agent" ] || { echo 'Install the current x11-bridge-agent in ~/.local/bin on Linux.' >&2; exit 1; }
+"#,
+        )
     };
-    if matches!(p, Host::LocalVm { .. }) && args == ["list"] {
+    if is_vm && args == ["list"] {
         remote.push_str(VM_XWAYLAND_CHECK);
     }
-    if matches!(p, Host::LocalVm { .. }) && matches!(args[0], "open" | "attach-app") {
+    if is_vm
+        && args
+            .first()
+            .is_some_and(|arg| matches!(*arg, "open" | "attach-app"))
+    {
         remote.push_str("exec /usr/bin/python3 -c");
         push_shell_arg(&mut remote, include_str!("remote/vm_apps.py"));
         remote.push_str(r#" "$agent""#);
     } else {
         remote.push_str(r#"exec "$agent" --desktop"#);
     }
-    let args = if let (Host::LocalVm { .. }, Some((width, height)), ["open", rest @ ..]) =
-        (p, display, args)
-    {
+    let args = if let (true, Some((width, height)), ["open", rest @ ..]) = (is_vm, display, args) {
         push_shell_arg(&mut remote, "open");
         push_shell_arg(&mut remote, &format!("--host-display={width}x{height}"));
         rest
@@ -128,8 +156,21 @@ pub fn catalogue(platform: &dyn Platform, host: &Host) -> Result<Task<Vec<App>>,
     if guest_server::enabled(platform) {
         return guest_server::catalogue(platform, host);
     }
-    let mut command = ssh(platform, host, &["list"])?;
-    if matches!(host, Host::LocalVm { .. }) {
+    let endpoint = HostModel::new(platform).resolve_host(host);
+    catalogue_endpoint(platform, &endpoint)
+}
+
+/// Direct x11-bridge catalogue for a resolved endpoint.
+///
+/// Unlike [`catalogue`], this always uses the direct bridge agent and does not
+/// consult the optional guest-server marker; callers that support guest-server
+/// mode select it before resolving an endpoint.
+pub fn catalogue_endpoint(
+    platform: &dyn Platform,
+    endpoint: &ResolvedEndpoint,
+) -> Result<Task<Vec<App>>, String> {
+    let mut command = ssh_endpoint(platform, endpoint, &["list"])?;
+    if endpoint.machine.kind == MachineKind::Vm {
         // Keep the local OpenSSH diagnostics used for retry detection consistent.
         command.env("LC_ALL", "C");
     }
@@ -307,7 +348,21 @@ pub fn watch(
     app: &App,
     display: Option<(u32, u32)>,
 ) -> Result<Watch, String> {
-    let command = ssh_with_display(platform, p, &["open", token, &app.id], display)?;
+    let endpoint = HostModel::new(platform).resolve_host(p);
+    watch_endpoint(platform, &endpoint, token, app, display)
+}
+
+/// Open (or reconnect to) an application through the direct x11-bridge agent
+/// and watch for its X11 window ids.
+pub fn watch_endpoint(
+    platform: &dyn Platform,
+    endpoint: &ResolvedEndpoint,
+    token: &str,
+    app: &App,
+    display: Option<(u32, u32)>,
+) -> Result<Watch, String> {
+    let command =
+        ssh_endpoint_with_display(platform, endpoint, &["open", token, &app.id], display)?;
     let (tx, windows) = mpsc::sync_channel(64);
     let task = Task::spawn_on(platform, command, move |stdout, _keep_stdin_open| {
         let mut reader = BufReader::new(stdout);
@@ -335,11 +390,23 @@ pub fn stream(
     xid: u32,
     app: &App,
 ) -> Result<WindowStream, String> {
+    let endpoint = HostModel::new(platform).resolve_host(p);
+    stream_endpoint(platform, &endpoint, token, xid, app)
+}
+
+/// Attach one window stream connection to a discovered X11 window.
+pub fn stream_endpoint(
+    platform: &dyn Platform,
+    endpoint: &ResolvedEndpoint,
+    token: &str,
+    xid: u32,
+    app: &App,
+) -> Result<WindowStream, String> {
     WindowStream::start_on(
         platform,
-        ssh(
+        ssh_endpoint(
             platform,
-            p,
+            endpoint,
             &["attach-app", token, &xid.to_string(), &app.id],
         )?,
     )

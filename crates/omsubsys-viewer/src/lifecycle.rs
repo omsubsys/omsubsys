@@ -58,6 +58,13 @@ pub enum StreamEvent {
     Mapped { window: WindowId, mapped: bool },
     /// The guest destroyed the window.
     WindowDestroyed { window: WindowId },
+    /// An actionable launch or stream failure for the host/launcher to surface
+    /// before the stream closes and its ghost windows are torn down.
+    Error {
+        stream: StreamId,
+        stage: String,
+        message: String,
+    },
     /// The remote connection ended (or the synthetic source finished).
     StreamClosed { stream: StreamId },
 }
@@ -101,6 +108,12 @@ pub enum ViewerAction {
     /// connection without terminating the remote application.
     DetachStream {
         stream: StreamId,
+    },
+    /// Surface an actionable error through the control channel and local
+    /// viewer state.
+    ReportError {
+        stage: String,
+        message: String,
     },
     /// No streams or windows remain: tear down and exit cleanly.
     Exit,
@@ -257,6 +270,16 @@ impl ViewerModel {
                 } else {
                     Vec::new()
                 }
+            }
+            StreamEvent::Error {
+                stream,
+                stage,
+                message,
+            } => {
+                if self.closed_streams.contains(&stream) {
+                    return Vec::new();
+                }
+                vec![ViewerAction::ReportError { stage, message }]
             }
             StreamEvent::StreamClosed { stream } => {
                 let known = self.pending_streams.remove(&stream) | self.streams.remove(&stream);

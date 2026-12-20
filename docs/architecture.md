@@ -22,7 +22,7 @@ types under `omsubsys::core` and direct module names (`omsubsys::remote`,
 | `host_model` | Saved-machine identity (`MachineIdentity`, `MachineKind`), endpoint resolution (`HostModel`, `ResolvedEndpoint`, `EndpointSpec`), dynamic VM address provider seam (`VmAddressProvider`, `StaticVmAddresses`), validated host-key fingerprints (`HostKeyFingerprint` using the OMS-3 validator), seed-derived per-VM pins (`HostModel::seed_host_key_pin`, `SeedHostKeyPin`), pinned host-key store (`HostKeyStore`, `VerifiedHostKey`), and structured connection state/failures (`ConnectionTracker`, `ConnectionState`, `ConnectionStage`, `ConnectionFailure`). |
 | `platform` | The `Platform` trait boundary: random tokens, SSH command construction from a `Host` or a resolved endpoint (including the strict dynamic-VM host-key options documented on `ssh_endpoint_command`), VM SSH key and per-VM known_hosts directory (`vm_ssh_directory`), config path, atomic writes, private directories and private-file permission checks. |
 | `transport` | `Task<T>` child-process worker lifecycle and polling, `Connection` state and `Reachability` probing. |
-| `remote` | `App`, desktop catalogue parsing and `Catalogue` retry flow, icon streaming, `Watch`, window-stream launch, shell-argument quoting and Linux bundle installation. |
+| `remote` | `App`, desktop catalogue parsing and `Catalogue` retry flow, icon streaming, `Watch`, window-stream launch, shell-argument quoting and Linux bundle installation. Endpoint variants (`catalogue_endpoint`, `watch_endpoint`, `stream_endpoint`) run the direct x11-bridge catalogue/open/watch flows against a resolved `ResolvedEndpoint`; legacy `Host` entry points resolve through `HostModel::resolve_host` and delegate to them. |
 | `window_stream` | Bridge window connection, latest-frame/title/clipboard `Update`, control delivery, input batching, clipboard forwarding and viewport resize settling. |
 | `guest_server` | Versioned guest-server control protocol: handshake, catalogue, attach/hold/close, stream command validation and revision marker. |
 | `clipboard` | `ClipboardSync` focus/echo/stale-copy state for plain-text clipboard exchange. |
@@ -150,11 +150,20 @@ where possible and gates Win32 code behind `cfg(windows)`:
 - `crates/omsubsys-viewer`: native Windows viewer host for one opened remote
   app. Platform-neutral modules own geometry/frames/rendering/lifecycle, taskbar
   identity derivation (`taskbar.rs`), icon validation/cache/fallback
-  (`icon.rs`), and the control-channel protocol/handshake/state model
-  (`control.rs`). The Windows layer (`platform/windows/{mod,window,renderer,dpi,job,taskbar,icon,control}.rs`)
+  (`icon.rs`), the control-channel protocol/handshake/state model
+  (`control.rs`), and the direct x11-bridge stream backend (`backend.rs`).
+  `backend.rs` resolves a saved machine/endpoint + desktop id through
+  `HostModel`, runs core catalogue -> open/watch, opens one `WindowStream` per
+  discovered X11 window, maps bridge title/frame/hidden/remap/destroy/disconnect
+  states into `StreamEvent`/`ViewerAction`, keeps resize settling/control
+  ordering in the shared core `WindowStream`, and detaches local SSH connections
+  without closing the remote app. The Windows layer
+  (`platform/windows/{mod,window,renderer,dpi,job,taskbar,icon,control}.rs`)
   creates Win32/Direct2D windows, applies per-app AppUserModelIDs and window
   icons, converts cached icons to HICON, runs the current-user control pipe
-  server, and handles launch/reopen/close-detach/error/exit control requests.
+  server, forwards `WM_SIZE` viewport updates to the backend, wires real
+  launches through `WindowsSshPlatform` after control ownership is established,
+  and handles launch/reopen/close-detach/error/exit control requests.
 - `crates/omsubsys-core`: shared catalogue, icon streaming (`remote::icons` /
   `icons.py`), window stream and host model used by both clients; the viewer
   reuses the existing guest-side icon fetch rather than defining a second guest
@@ -174,5 +183,9 @@ rather than deleted, and cleanup removes only the endpoint owned by the same
 PID and token. The accept loop keeps one pending listening instance at a time
 and bounds concurrent handler threads. Launcher single-instance launch/reopen
 probes the live endpoint, cleans stale dead/invalid metadata, and only spawns
-when no live owner exists. See `crates/omsubsys-viewer/README.md` for the
-message set and Windows hardware validation still required.
+when no live owner exists. Subscribed launcher connections receive close-detach,
+additive `ReportError` error-notification frames and viewer-exited messages;
+stream launch failures are reported with `catalogue`/`launch`/`stream` stages,
+sanitized to the protocol limits, while duplicate launches restore the existing
+owner. See `crates/omsubsys-viewer/README.md` for the message set and Windows
+hardware validation still required.

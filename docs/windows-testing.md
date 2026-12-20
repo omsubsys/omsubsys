@@ -46,7 +46,11 @@ in them fail both Windows jobs.
 
 These hosted jobs do not require Docker Desktop, Hyper-V, a logged-in
 interactive desktop or elevated privileges. They run as a standard
-non-interactive runner user against an ephemeral VM.
+non-interactive runner user against an ephemeral VM. The portable direct
+x11-bridge backend tests in `crates/omsubsys-viewer/tests/direct_backend.rs`
+use an in-process fake `Platform` and synthetic bridge agent, so they run here
+on both Windows targets; `tests/windows_direct.rs` compiles but skips cleanly
+unless the Linux SSH/X11 fixture environment variables are present.
 
 ### Caching
 

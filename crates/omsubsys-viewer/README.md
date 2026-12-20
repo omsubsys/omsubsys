@@ -16,8 +16,9 @@ Platform-neutral modules (unit-tested on the macOS development host):
 | `src/render.rs` | Software reference compositor using the same geometry and texel-centre nearest-neighbour mapping as the Direct2D renderer. |
 | `src/lifecycle.rs` | `ViewerModel` state machine: streams, windows, titles, mapped/hidden state, latest frames, close-to-detach, exit-when-idle, `ViewerAction`s. |
 | `src/job_model.rs` | Pure child-process ownership policy and lifecycle (`JobPolicy::VIEWER`, `JobAction`, `JobModel`). |
-| `src/stream.rs` | Backend seam: `StreamEvent`, `StreamBackend`, `BackendContext`, `EventSink`, `ChildProcessOwner`, and the `SyntheticBackend` demo/test source. |
-| `src/cli.rs` | Argument parsing, `--machine-id`/`--app-id`/`--app-name` identity flags and `--help`/`--version` text. |
+| `src/stream.rs` | Backend seam: `StreamEvent`, `StreamBackend`, `BackendContext`, `EventSink`, `ChildProcessOwner`, `StreamCommand` and the `SyntheticBackend` demo/test source. |
+| `src/backend.rs` | Direct x11-bridge stream backend (`DirectBackend`): saved-machine/endpoint launch resolution through `HostModel`, core catalogue -> open/watch -> one `WindowStream` per discovered X11 window, bridge event mapping, detach/shutdown ownership and actionable launch/stream failures. |
+| `src/cli.rs` | Argument parsing, `--machine-id`/`--app-id`/`--app-name` identity flags, optional `--host` direct destination and `--help`/`--version` text. |
 | `src/taskbar.rs` | Per-app taskbar identity: deterministic AppUserModelID and storage key from machine + desktop app id, launcher AUMID distinctness, display-name/title sanitization, relaunch command quoting, `TaskbarApplication`. |
 | `src/icon.rs` | Desktop icon validation (PNG/ICO/BMP/XPM), owner-only AppData cache encoding, deterministic raster fallback, and `fetch_remote_icons` wrapper over the existing `omsubsys-core` guest-side icon streaming (`remote::icons` / `icons.py`). |
 | `src/control.rs` | Versioned length-prefixed JSON control protocol, token handshake, endpoint metadata record, single-instance attach decisions, reopen target selection and launcher lifecycle/error state model. |
@@ -42,10 +43,21 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
    thread, creates this thread's message queue, creates the kill-on-close Job
    Object, and constructs a `ViewerModel` plus any configured `StreamBackend`s.
    Backends receive an `EventSink` (an event channel + wake callback) and a
-   `BackendContext` carrying a `JobHandle` as `ChildProcessOwner`.
+   `BackendContext` carrying a `JobHandle` as `ChildProcessOwner` (the direct
+   backend routes every SSH child through `WindowsSshPlatform::spawn`, which
+   already owns each child in a kill-on-close Job Object and exposes standard
+   pipes through `Platform::spawn`).
 2. `ViewerModel::settle()` emits `Exit` immediately when no streams were
    expected, so a viewer launched without streams returns `Ok(())` without
-   creating a window or entering the loop.
+   creating a window or entering the loop. For a real app identity (`--app-id`
+   with `--machine-id`, without `--synthetic`) the host resolves the launch
+   target after owning the control endpoint: `--host` wins when supplied,
+   otherwise the saved machine in `%LOCALAPPDATA%\omsubsys\omarchy-launchpad.machines.json`
+   (the same path convention as macOS `target.with_extension("machines.json")`)
+   is matched by identity, with a legacy `--machine-id` SSH destination fallback.
+   `HostModel::describe`/`HostModel::resolve_host` produce the
+   `ResolvedEndpoint` used by the direct backend; managed VM profiles use
+   `HostModel::resolve` when a `VmAddressProvider` is supplied (OMS-23).
 3. Backends send `StreamEvent`s from their own threads. `EventSink::send`
    pushes onto an `mpsc` channel and calls the wake callback, which posts a
    private thread message (`WM_APP + 1`) to the UI thread. The UI loop drains
@@ -76,7 +88,10 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
    forwards detach commands to the backend. Closing the last window of the
    last stream emits `Exit`, which tears the viewer down cleanly. `StreamClosed`
    from a backend destroys that stream's windows, releases the backend and
-   exits when nothing remains.
+   exits when nothing remains. `StreamEvent::Error` produces a `ReportError`
+   action that records the sanitized `ErrorReport` in `ControlState` and
+   broadcasts an `ErrorReported` notification to subscribed launcher
+   connections before `StreamClosed` tears down any ghost windows.
 8. Teardown destroys remaining host windows, shuts down backends (joining
    their threads), then terminates remaining job children and closes the job
    handle. The viewer itself is not in the job, so graceful shutdown does not
@@ -86,7 +101,52 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
    ignored, so a console-free launch with missing standard handles cannot
    panic; exit codes remain the reliable interface.
 
-### Backend contract for OMS-11
+### Direct x11-bridge backend (OMS-11)
+
+`DirectBackend` implements the backend seam over the shared core and the
+platform SSH adapter. On Windows the host builds one `WindowsSshPlatform` and
+passes it to the backend for its whole lifetime; the platform adapter builds
+strict per-machine `ssh.exe` commands and spawns every SSH/bridge child in a
+kill-on-close Job Object with console suppression. Portable tests inject a fake
+`Platform` and synthetic in-process x11-bridge agent instead of a real network.
+
+- **Launch flow:** one worker thread runs `remote::catalogue_endpoint` to
+  validate the desktop id (and get its display name), generates a 32-hex launch
+  token, then runs `remote::watch_endpoint` (`open token app.id`) to watch for
+  X11 window ids. Every discovered xid opens an independent
+  `remote::stream_endpoint` (`attach-app token xid app.id`) `WindowStream`
+  connection; `WindowId` packs the stream id and a monotonic per-stream window
+  index so ids are never reused.
+- **Protocol mapping:** each `WindowStream` keeps the core latest-frame/title
+  update coalescing, ordered input/resize control delivery and 100 ms
+  viewport resize settling. `Update.title` becomes `TitleChanged`, a frame
+  becomes `Frame` (and remaps a hidden window through the lifecycle model),
+  `Hidden`/`Pause` becomes `Mapped { mapped: false }` (`HideWindow`),
+  a clean `Destroyed` stream end becomes `WindowDestroyed`, and an SSH/protocol
+  error becomes an actionable `StreamEvent::Error` followed by
+  `StreamClosed` so all windows for the stream are destroyed. The watch ending
+  without any capturable window is reported as a launch failure instead of
+  leaving a pending stream alive.
+- **Viewport updates:** `StreamCommand::SyncViewport` carries the Win32
+  client size on `WM_SIZE`; the backend stores the latest viewport and calls
+  `WindowStream::sync_controls` on each poll so resize settling works without
+  new host events.
+- **Detach and ownership:** `DetachWindow` drops only that window's local
+  `WindowStream` (`request_close` + `detach`) so the remote app window keeps
+  running; `DetachStream`/`Shutdown` drops the watch task and every local
+  window connection without sending a remote close. Dropping a core task
+  terminates its SSH child tree, and a viewer crash closes the per-child job
+  handles. Closing the last host window on the viewer therefore detaches
+  locally and a fresh viewer launch/reopen reattaches to the still-running app.
+- **Failures:** launch phases use distinct stages (`catalogue`, `launch`,
+  `stream`), preserve the bounded SSH stderr diagnostics from the core task
+  and are sanitized to the control protocol's single-line limits before
+  `StreamEvent::Error`/`ControlState`/`Notification::ErrorReported`. A
+  synchronous control `Launch` failure also returns `ErrorCode::LaunchFailed`.
+  Duplicate `Launch` requests target the existing owner and restore its first
+  window instead of spawning a second backend/process.
+
+### Backend seam contract
 
 - `StreamId` identifies one connection and must be unique for the lifetime of
   a viewer. `ViewerModel` remembers closed stream ids; late `StreamAttached`
@@ -96,9 +156,10 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
   monotonic counter or `(stream, remote handle)` packed into the `u64`. Ids
   must not be reused after a window is destroyed or detached. Events for
   unknown window ids are ignored.
-- Every child process spawned by the backend (SSH, bridge helpers) must be
-  assigned through `BackendContext::children` (a `ChildProcessOwner`, backed
-  by the Windows `JobHandle`) so a crash or clean exit terminates it.
+- Backends must own every child process (SSH, bridge helpers) for the viewer's
+  lifetime. `BackendContext::children` remains available for backends that
+  spawn raw `std::process::Child` values; the direct backend instead uses the
+  platform adapter's supervised kill-on-close Job Object per SSH child.
 - `DetachWindow` / `DetachStream` mean the user closed host windows: release
   local resources for that window/connection without terminating the remote
   application.
@@ -120,8 +181,12 @@ child process they spawn (SSH, bridge helpers) through
   them (or spawn suspended and resume after assignment) to keep the
   pre-assignment window short.
 
-The synthetic backend does not spawn child processes; OMS-11's real backend
-must use `BackendContext::children` for its SSH/bridge processes.
+The synthetic backend does not spawn child processes. The direct backend
+routes SSH/bridge spawns through `WindowsSshPlatform::spawn`, which creates a
+kill-on-close Job Object around each supervised child and exposes its pipes via
+`Platform::spawn`; dropping the core task or crashing the viewer closes those
+handles and terminates the child tree. `BackendContext::children` remains the
+seam for any future backend that spawns raw `std::process::Child` values.
 
 ### Taskbar identity, icons and the control channel (OMS-14)
 
@@ -167,8 +232,10 @@ must use `BackendContext::children` for its SSH/bridge processes.
   `Envelope { version: 1, message }` capped at 64 KiB; partial frame buffers and
   serialized token payloads are zeroized on error/drop. Messages cover launch
   requests, open/reopen (restore a specific or primary window), close-detach,
-  error reporting, ping/status, subscribe, close-detached and viewer-exited
-  notifications.
+  error reporting, ping/status, subscribe, close-detached, error-reported and
+  viewer-exited notifications. A subscribed connection receives error reports
+  as a `ReportError { stage, message }` frame alongside `CloseDetached` and
+  `ViewerExited` (an additive notification over the existing frame).
 - **Single instance and cleanup:** `omsubsys-windows::NamedMutex` provides a
   current-user-only `Local\` named mutex (kernel-released on process exit); the
   viewer/launcher hold a per-app lock around probe, publish and cleanup so only
@@ -267,6 +334,13 @@ Covered by host tests:
   no-child close, crash semantics.
 - Synthetic backend: 2 windows, frame count, title update, hide cycle, detach
   commands and wake callback.
+- Direct x11-bridge backend (`tests/direct_backend.rs`, in-process fake
+  `Platform` + synthetic bridge agent, runs on macOS and Windows): saved-machine
+  resolution + catalogue -> open/watch -> one stream per window, multi-window
+  frames/titles, hide/remap/destroy, latest-frame and resize-settle behaviour,
+  close-to-detach and reopen, sibling window detach, dropped-connection error
+  and ghost-window cleanup, catalogue/open/no-window launch failures, duplicate
+  launch targeting the existing owner and sanitized error notifications.
 
 Compile checks for the Windows host and Windows integration tests:
 
@@ -276,8 +350,10 @@ cargo check -p omsubsys-viewer --target aarch64-pc-windows-msvc --tests
 cargo clippy -p omsubsys-viewer --target x86_64-pc-windows-msvc --all-targets -- -D warnings
 ```
 
-Windows integration tests live in `tests/windows_host.rs` (host/job/DPI) and
-`tests/windows_control.rs` (taskbar identity + control channel):
+Windows integration tests live in `tests/windows_host.rs` (host/job/DPI),
+`tests/windows_control.rs` (taskbar identity + control channel) and
+`tests/windows_direct.rs` (skipped unless the Linux SSH/X11 fixture env vars
+from `omsubsys-windows-ssh` are set; validated on Windows hardware):
 
 - `viewer_without_streams_exits_cleanly` runs the host without a UI.
 - `per_monitor_dpi_awareness_is_enabled` calls `enable_per_monitor_v2()` and
@@ -293,6 +369,11 @@ Windows integration tests live in `tests/windows_host.rs` (host/job/DPI) and
 - `synthetic_viewer_opens_multiple_windows_and_exits` is `#[ignore]` because it
   needs an interactive desktop; run it on Windows with
   `cargo test -p omsubsys-viewer -- --ignored`.
+- `tests/windows_direct.rs::direct_backend_captures_fixture_window_and_detaches_cleanly`
+  compiles on both Windows targets and skips cleanly when
+  `OMSUBSYS_WINDOWS_SSH_FIXTURE_CONFIG`/`OMSUBSYS_WINDOWS_SSH_FIXTURE_KNOWN_HOSTS`
+  are absent; with the disposable Linux X11 fixture configured it exercises the
+  real Windows OpenSSH direct launch/pixels/detach path.
 
 ## What is not verified on macOS
 
@@ -324,28 +405,34 @@ validation still required:
    concurrent start/cleanup serialization, bounded accept-loop shutdown with idle
    clients, stale metadata cleanup after killing a viewer and exit notifications
    to a subscriber.
-6. Once OMS-11 plugs in the real backend: run
-   `omsubsys-viewer.exe --synthetic` (or a real remote app), note the viewer
-   PID and the `ssh`/bridge child PIDs in Task Manager or `wmic process get
-   ParentProcessId,ProcessId,Name`, then run `taskkill /F /PID <viewer-pid>`
-   and confirm the child PIDs disappear within a second from the kill-on-close
-   job. Also confirm closing the last window detaches without terminating the
-   remote app.
+6. Real direct backend validation on Windows hardware/fixture (OMS-15):
+   configure the Linux SSH/X11 fixture environment from `omsubsys-windows-ssh`
+   and run `cargo test -p omsubsys-viewer --test windows_direct` (or launch
+   `omsubsys-viewer.exe --machine-id ssh:<alias> --app-id <fixture.desktop>
+   --host <alias>`), confirm the discovered windows appear, capture pixels,
+   hide/remap, and closing the last window leaves the guest app running. Note
+   the viewer PID and `ssh.exe` child PIDs in Task Manager or
+   `wmic process get ParentProcessId,ProcessId,Name`, then run
+   `taskkill /F /PID <viewer-pid>` and confirm the SSH children disappear
+   within a second through their kill-on-close Job Objects. Host-key/auth/
+   catalogue failure notifications to a subscribed launcher and taskbar
+   relaunch from saved `machines.json` also need this hardware/fixture run.
 
 ## Follow-ups
 
-- **OMS-11**: implement `StreamBackend` for the real SSH/bridge window stream
-  (e.g. `x11-bridge` protocol), map its window/frame/title/mapped/destroyed
-  events onto `StreamEvent`, assign child processes through
-  `BackendContext::children`, and handle `DetachWindow`/`DetachStream` by
-  closing the local connection while leaving the remote app running. The
-  current host uses the synthetic backend only. A `Launch` control request that
-  arrives before streams exist is acknowledged as non-duplicate; OMS-11 should
-  start the requested stream backend there (and report spawn failures through
-  the existing `Error` reply / close-detach notifications).
+- **OMS-15 hardware/fixture validation:** run `tests/windows_direct.rs` and the
+  ignored interactive control/backend tests against the Linux X11 fixture on
+  Windows hardware, including real pixels, hide/remap, kill-on-close child
+  cleanup and launcher error notification.
+- **OMS-23 / managed VMs:** implement the Windows `VmAddressProvider`; the
+  launch resolver already accepts one and will call `HostModel::resolve` for
+  managed VM profiles instead of reporting that address discovery is
+  unavailable.
 - **OMS-16 / launcher integration**: call `taskbar::ViewerIdentity` and
   `platform::windows::control::launch_or_reopen` from the launcher, pass
-  `--machine-id`/`--app-id`/`--app-name` when spawning a viewer, fetch icons with
+  `--machine-id`/`--app-id`/`--app-name` (and optionally `--host`, or rely on
+  the saved `machines.json` entry matching the identity) when spawning a viewer,
+  subscribe to `ErrorReported` notifications, fetch icons with
   `icon::fetch_remote_icons` and cache them via `IconCache::store_catalogue`,
   and consume `ControlSubscription` notifications / `ControlState` in the
   launcher UI.

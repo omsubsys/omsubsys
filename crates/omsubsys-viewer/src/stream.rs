@@ -1,10 +1,11 @@
 //! Backend seam between remote connections and the viewer host.
 //!
 //! A backend produces `StreamEvent`s through an `EventSink` and accepts
-//! detach commands. OMS-11 will plug the SSH/bridge window stream into
-//! `StreamBackend`; this crate ships a deterministic synthetic backend for
-//! demos and host tests. The Windows host wakes its UI loop from the sink's
-//! wake callback (`PostThreadMessageW`) so backends never touch window code.
+//! detach commands. `backend::DirectBackend` implements the direct
+//! SSH/x11-bridge window stream; this module also ships a deterministic
+//! synthetic backend for demos and host tests. The Windows host wakes its UI
+//! loop from the sink's wake callback (`PostThreadMessageW`) so backends never
+//! touch window code.
 
 use crate::frame::synthetic_frame;
 use crate::geometry::PixelSize;
@@ -26,6 +27,15 @@ pub enum StreamCommand {
     /// Tear down the local connection to this stream without terminating the
     /// remote application.
     DetachStream { stream: StreamId },
+    /// Offer the latest host client viewport for resize negotiation. Backends
+    /// feed this to `WindowStream::sync_controls` so resize settling and input
+    /// ordering stay in the shared core.
+    SyncViewport {
+        stream: StreamId,
+        window: WindowId,
+        size: PixelSize,
+        live_resize: bool,
+    },
 }
 
 /// Wake hook combining an event channel with a UI-thread wakeup.
@@ -308,6 +318,7 @@ fn wait_or_handle(
                     return false;
                 }
             }
+            Ok(Control::Command(StreamCommand::SyncViewport { .. })) => {}
             Err(RecvTimeoutError::Timeout) => return !active.is_empty(),
             Err(RecvTimeoutError::Disconnected) => return false,
         }

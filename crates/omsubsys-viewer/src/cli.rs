@@ -2,6 +2,7 @@
 
 use crate::geometry::PixelSize;
 use crate::taskbar::ViewerIdentity;
+use omsubsys_core::Host;
 use std::time::Duration;
 
 pub const USAGE: &str = "\
@@ -22,6 +23,8 @@ OPTIONS:
     --machine-id <ID>      Machine identity for taskbar grouping and single instance
     --app-id <ID>          Remote desktop app id (required for real apps)
     --app-name <NAME>      Remote app display name for taskbar/Alt-Tab surfaces
+    --host <DEST>          SSH destination or vm://user:port for a direct launch
+                           (otherwise the saved machine for --machine-id is used)
     -h, --help             Print this help
     -V, --version          Print the version
 ";
@@ -36,6 +39,9 @@ pub struct RunOptions {
     /// Per-app taskbar/control identity; configured for real apps and
     /// defaulted for the synthetic demo so the control channel is exercised.
     pub identity: Option<ViewerIdentity>,
+    /// Optional SSH/VM host destination for a real launch. When absent the
+    /// viewer looks up the saved machine matching `identity.machine_identity`.
+    pub host: Option<String>,
 }
 
 impl Default for RunOptions {
@@ -47,6 +53,7 @@ impl Default for RunOptions {
             frame_size: PixelSize::new(640, 360),
             hide_cycle: false,
             identity: None,
+            host: None,
         }
     }
 }
@@ -71,6 +78,7 @@ where
     let mut machine_id: Option<String> = None;
     let mut app_id: Option<String> = None;
     let mut app_name: Option<String> = None;
+    let mut host: Option<String> = None;
     let mut iter = args.into_iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
@@ -104,6 +112,11 @@ where
             "--machine-id" => machine_id = Some(next_value(&mut iter, "--machine-id")?),
             "--app-id" => app_id = Some(next_value(&mut iter, "--app-id")?),
             "--app-name" => app_name = Some(next_value(&mut iter, "--app-name")?),
+            "--host" => {
+                let value = next_value(&mut iter, "--host")?;
+                Host::parse(&value).map_err(|error| format!("invalid --host: {error}"))?;
+                host = Some(value);
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -117,6 +130,13 @@ where
             .map_err(|error| format!("invalid identity option: {error}"))?;
         options.identity = Some(identity);
     }
+    if host.is_some() && options.identity.is_none() {
+        return Err("--host requires --app-id and --machine-id".into());
+    }
+    if host.is_some() && options.synthetic {
+        return Err("--host cannot be used with --synthetic".into());
+    }
+    options.host = host;
     Ok(CliAction::Run(options))
 }
 
@@ -195,6 +215,7 @@ mod tests {
                 frame_size: PixelSize::new(320, 240),
                 hide_cycle: true,
                 identity: None,
+                host: None,
             })
         );
     }
@@ -226,6 +247,48 @@ mod tests {
         assert!(parse(&["--synthetic", "--windows"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
         assert!(parse(&["--frame-width=320"]).is_err());
+    }
+
+    #[test]
+    fn host_flag_requires_a_real_app_identity() {
+        let action = parse(&[
+            "--machine-id",
+            "ssh:user@studio",
+            "--app-id",
+            "paint.desktop",
+            "--host",
+            "user@studio",
+        ])
+        .expect("valid launch");
+        let CliAction::Run(options) = action else {
+            panic!("expected run");
+        };
+        assert_eq!(options.host.as_deref(), Some("user@studio"));
+        assert!(!options.synthetic);
+        assert!(parse(&["--host", "studio"]).is_err());
+        assert!(
+            parse(&[
+                "--synthetic",
+                "--machine-id",
+                "studio",
+                "--app-id",
+                "app.desktop",
+                "--host",
+                "studio"
+            ])
+            .is_err()
+        );
+        assert!(
+            parse(&[
+                "--machine-id",
+                "studio",
+                "--app-id",
+                "app.desktop",
+                "--host",
+                "-bad"
+            ])
+            .is_err()
+        );
     }
 
     #[test]

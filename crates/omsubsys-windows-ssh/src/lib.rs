@@ -30,7 +30,7 @@
 //!   [`omsubsys_core::host_model`] endpoint/identity model.
 //!
 //! See `README.md` for security properties, fixture test invocation and
-//! remaining OMS-11/OMS-16 integration work.
+//! remaining OMS-16 integration work.
 
 pub mod error;
 pub mod known_hosts;

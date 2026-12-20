@@ -580,9 +580,11 @@ version = "0.1.0"
 dependencies = [
  "omsubsys-core",
  "omsubsys-windows",
+ "omsubsys-windows-ssh",
  "serde",
  "serde_json",
  "windows",
+ "x11-bridge-protocol",
  "zeroize",
 ]
 

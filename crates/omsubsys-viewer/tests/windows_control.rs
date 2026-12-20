@@ -229,6 +229,17 @@ fn control_handshake_reopen_subscribe_and_single_instance_dedup() {
             .expect("close notification"),
         omsubsys_viewer::control::Notification::CloseDetached { window: Some(5) }
     );
+    let report = ErrorReport {
+        stage: "launch".into(),
+        message: "host key was rejected".into(),
+    };
+    server.notifier().error_reported(report.clone());
+    assert_eq!(
+        subscription
+            .next_notification()
+            .expect("error notification"),
+        omsubsys_viewer::control::Notification::ErrorReported { report }
+    );
 
     server.shutdown();
     let exit_notification = subscription.next_notification().expect("exit notification");

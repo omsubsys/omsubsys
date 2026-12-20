@@ -144,8 +144,7 @@ with `-F`. Command-line options as well as the generated config enforce:
   intentionally trust the user's existing `known_hosts` entries in addition to
   the dedicated file; VMs trust only their dedicated endpoint known_hosts file.
 - **Non-goals:** implementing Hyper-V VM discovery (OMS-23), provisioning
-  identity keys/known_hosts contents (OMS-24), the viewer window backend
-  (OMS-11), or launcher UI (OMS-16).
+  identity keys/known_hosts contents (OMS-24), or launcher UI (OMS-16).
 
 ## Verification status
 
@@ -214,20 +213,25 @@ is no TOFU path and `mark_connected` rejects unverified or mismatched proofs.
 `endpoint.identity_file`/`known_hosts_file`/`host_key_alias`, and keep
 `PreparedMachine.dedicated_known_hosts` equal to the VM endpoint's actual
 per-VM known_hosts path (without creating an unused machine-dir file). Core
-`remote::catalogue`/watch/stream still take legacy `Host` and resolve through
-`HostModel::resolve_host`; OMS-11/16 should use `probe_endpoint`/
+`remote::catalogue`/watch/stream keep their legacy `Host` entry points and
+resolve through `HostModel::resolve_host`; the endpoint variants
+(`catalogue_endpoint`, `watch_endpoint`, `stream_endpoint`) operate on a
+`ResolvedEndpoint` directly. The Windows viewer's `DirectBackend` uses those
+endpoint flows with `WindowsSshPlatform`, whose `try_ssh_endpoint_command`/
+`spawn` enforce the strict per-machine config and kill-on-close Job Objects for
+every SSH child. OMS-16 launcher flows should use `probe_endpoint`/
 `endpoint_command` with the `ResolvedEndpoint` from
-`ConnectionTracker::begin_connect`. If OMS-8 follow-ups add endpoint-based
-catalogue/stream helpers, wire those here; the adapter already consumes the
-endpoint fields directly.
+`ConnectionTracker::begin_connect`.
 
 ## Follow-up wiring (OMS-11 / OMS-16 / OMS-24)
 
-- **OMS-11 viewer backend:** use `WindowStream::start_on(platform, command)`
-  (already routed from core `remote::stream` / guest-server attach) and
-  `prepare`/`endpoint_command` for dynamic endpoints. Closing or dropping the
-  window stream drops the core task through `Platform::spawn`, closing the job
-  and terminating SSH/bridge progeny.
+- **OMS-11 viewer backend (landed):** the viewer `DirectBackend` uses core
+  `catalogue_endpoint`/`watch_endpoint`/`stream_endpoint` with
+  `WindowsSshPlatform`, opening one `WindowStream::start_on` connection per
+  window. Closing or dropping the window stream drops the core task through
+  `Platform::spawn`, closing the job and terminating SSH/bridge progeny while
+  leaving the remote app running. Windows-hardware/fixture validation remains
+  OMS-15.
 - **OMS-16 launcher:** implement launcher state from OMS-8
   `ConnectionTracker`/`ConnectionState`; drive connects with
   `HostModel::seed_host_key_pin` + `SeedHostKeyPin::install` for managed VMs,

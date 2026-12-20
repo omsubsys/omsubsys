@@ -7,6 +7,7 @@
 //! host is compile-checked for `x86_64-pc-windows-msvc` and
 //! `aarch64-pc-windows-msvc` and must be validated on Windows hardware.
 
+pub mod backend;
 pub mod cli;
 pub mod control;
 pub mod frame;

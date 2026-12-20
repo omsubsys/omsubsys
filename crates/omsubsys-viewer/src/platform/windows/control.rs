@@ -850,6 +850,11 @@ impl ControlNotifier {
             .broadcast(Notification::CloseDetached { window });
     }
 
+    pub fn error_reported(&self, report: crate::control::ErrorReport) {
+        self.shared
+            .broadcast(Notification::ErrorReported { report });
+    }
+
     pub fn viewer_exited(&self, exit_code: Option<u32>) {
         self.shared
             .broadcast(Notification::ViewerExited { exit_code });
@@ -1017,6 +1022,9 @@ impl ControlSubscription {
         }
         match envelope.message {
             Message::CloseDetached { window } => Ok(Notification::CloseDetached { window }),
+            Message::ReportError { stage, message } => Ok(Notification::ErrorReported {
+                report: crate::control::ErrorReport { stage, message },
+            }),
             Message::ViewerExited { exit_code } => Ok(Notification::ViewerExited { exit_code }),
             Message::Error { code, message } => Err(ControlError::ServerError { code, message }),
             _ => Err(ControlError::Protocol(
