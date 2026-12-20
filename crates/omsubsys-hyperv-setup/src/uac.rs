@@ -81,10 +81,10 @@ fn validate_helper_program(path: &Path) -> Result<(), UacLaunchError> {
         && bytes[0].is_ascii_alphabetic()
         && bytes[1] == b':'
         && matches!(bytes[2], b'\\' | b'/');
-    let unc_absolute = text.starts_with(r"\\") && bytes.len() > 2;
-    if !drive_absolute && !unc_absolute {
+    if !drive_absolute {
         return Err(UacLaunchError::InvalidProgram(
-            "path must be an absolute Windows drive or UNC path".to_owned(),
+            "path must be a local absolute Windows drive path (UNC/network/device paths are rejected)"
+                .to_owned(),
         ));
     }
     if text

@@ -14,8 +14,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::helper::HelperExitStatus;
+use crate::helper::{HelperError, HelperExitStatus, decode_exit_code};
 use crate::model::{CapabilityReport, CapabilityStatus, IssueCode};
+use crate::uac::UacLaunchError;
 use omsubsys_windows::AppData;
 
 /// Schema version of the persisted setup-state record.
@@ -47,7 +48,12 @@ pub enum SetupErrorCode {
     HelperCancelled,
     HelperUsage,
     HelperUnsupportedHost,
+    HelperUnsupportedPlatform,
     HelperPolicyBlocked,
+    HelperInvalidProgram,
+    HelperSpawnFailed,
+    HelperWaitFailed,
+    HelperUnknownExitCode,
     EnableFailed,
     GrantFailed,
     ProbeFailed,
@@ -419,6 +425,80 @@ impl SetupMachine {
         self.record.reboot_required = false;
         self.record.sign_out_required = false;
         Ok(&self.record.state)
+    }
+
+    /// Decode and apply a helper process exit code while `Enabling`.
+    ///
+    /// Success codes update reboot/sign-out requirements; failure codes map
+    /// to their distinct [`SetupErrorCode`] via [`map_helper_error_to_setup`]
+    /// and move the state to `Error`.
+    pub fn on_helper_exit_code(&mut self, code: i32) -> Result<&SetupState, SetupError> {
+        match decode_exit_code(code) {
+            Ok(status) => self.on_helper_exit(&status),
+            Err(error) => {
+                self.require_enabling("on_helper_exit_code")?;
+                let setup_code = map_helper_error_to_setup(&error);
+                self.on_failure(setup_code, error.to_string())
+            }
+        }
+    }
+
+    /// Apply a failed UAC launch/wait while `Enabling`.
+    ///
+    /// Cancellation, invalid helper path, spawn failure, wait failure and
+    /// unsupported platform each keep a distinct [`SetupErrorCode`] via
+    /// [`map_uac_error_to_setup`].
+    pub fn on_launch_failure(&mut self, error: &UacLaunchError) -> Result<&SetupState, SetupError> {
+        self.require_enabling("on_launch_failure")?;
+        let setup_code = map_uac_error_to_setup(error);
+        self.on_failure(setup_code, error.to_string())
+    }
+
+    fn require_enabling(&self, action: &'static str) -> Result<(), SetupError> {
+        if self.record.state == SetupState::Enabling {
+            Ok(())
+        } else {
+            Err(SetupError::InvalidTransition {
+                from: self.record.state.clone(),
+                action,
+            })
+        }
+    }
+}
+
+/// Map a decoded helper failure to its persisted setup error code.
+///
+/// Exit-code mapping: 2 -> `HelperUsage`, 3 -> `HelperNotElevated`,
+/// 4 -> `HelperUnsupportedHost`, 20 -> `EnableFailed`, 21 -> `GrantFailed`,
+/// 22 -> `HelperPolicyBlocked`, 23 -> `ProbeFailed`; unknown codes map to
+/// `HelperUnknownExitCode`. `HelperError::UnsupportedPlatform` maps to
+/// `HelperUnsupportedPlatform`.
+pub fn map_helper_error_to_setup(error: &HelperError) -> SetupErrorCode {
+    match error {
+        HelperError::InvalidArguments(_) => SetupErrorCode::HelperUsage,
+        HelperError::NotElevated => SetupErrorCode::HelperNotElevated,
+        HelperError::UnsupportedPlatform => SetupErrorCode::HelperUnsupportedPlatform,
+        HelperError::UnsupportedHost(_) => SetupErrorCode::HelperUnsupportedHost,
+        HelperError::PolicyBlocked(_) => SetupErrorCode::HelperPolicyBlocked,
+        HelperError::ProbeFailed(_) => SetupErrorCode::ProbeFailed,
+        HelperError::EnableFailed(_) => SetupErrorCode::EnableFailed,
+        HelperError::GrantFailed(_) => SetupErrorCode::GrantFailed,
+        HelperError::UnknownExitCode(_) => SetupErrorCode::HelperUnknownExitCode,
+    }
+}
+
+/// Map a UAC launch/wait error to its persisted setup error code.
+///
+/// `Cancelled` -> `HelperCancelled`, `InvalidProgram` ->
+/// `HelperInvalidProgram`, `Spawn` -> `HelperSpawnFailed`, `Wait` ->
+/// `HelperWaitFailed`, `UnsupportedPlatform` -> `HelperUnsupportedPlatform`.
+pub fn map_uac_error_to_setup(error: &UacLaunchError) -> SetupErrorCode {
+    match error {
+        UacLaunchError::InvalidProgram(_) => SetupErrorCode::HelperInvalidProgram,
+        UacLaunchError::Cancelled => SetupErrorCode::HelperCancelled,
+        UacLaunchError::Spawn(_) => SetupErrorCode::HelperSpawnFailed,
+        UacLaunchError::Wait(_) => SetupErrorCode::HelperWaitFailed,
+        UacLaunchError::UnsupportedPlatform => SetupErrorCode::HelperUnsupportedPlatform,
     }
 }
 

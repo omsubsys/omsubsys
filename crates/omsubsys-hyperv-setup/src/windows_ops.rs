@@ -69,6 +69,9 @@ mod dism_ffi {
         pub custom_property_count: u32,
     }
 
+    // Windows SDK import library `dismapi.lib` (DLL `dismapi.dll`), linked
+    // against the declarations below.
+    #[link(name = "dismapi")]
     unsafe extern "system" {
         pub(super) fn DismInitialize(
             log_level: i32,

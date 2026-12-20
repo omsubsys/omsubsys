@@ -49,6 +49,6 @@ pub use model::{
 pub use probe::{ProbeError, probe_host};
 pub use state::{
     AppDataSetupStore, FileSetupStore, SetupError, SetupErrorCode, SetupMachine, SetupRecord,
-    SetupState, SetupStore, UnsupportedReason,
+    SetupState, SetupStore, UnsupportedReason, map_helper_error_to_setup, map_uac_error_to_setup,
 };
 pub use uac::{ElevatedProcess, UacLaunch, UacLaunchError, build_uac_launch};

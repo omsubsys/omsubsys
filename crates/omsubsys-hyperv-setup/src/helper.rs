@@ -360,14 +360,8 @@ where
     }
 }
 
-/// Run the helper CLI, print structured JSON to stdout/stderr and return the
-/// process exit code.
-pub fn run_helper_cli<I, S>(args: I, ops: &impl HelperOperations) -> i32
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    match execute_helper(args, ops) {
+fn print_helper_outcome(result: Result<HelperResult, HelperError>) -> i32 {
+    match result {
         Ok(result) => {
             match serde_json::to_string(&result) {
                 Ok(json) => println!("{json}"),
@@ -387,34 +381,19 @@ where
     }
 }
 
-/// Non-Windows placeholder operations: never elevated, always unsupported.
-pub struct UnsupportedHelperOps;
-
-impl HelperOperations for UnsupportedHelperOps {
-    fn is_elevated(&self) -> bool {
-        false
-    }
-
-    fn status(&self) -> Result<HelperStatus, HelperError> {
-        Err(HelperError::UnsupportedPlatform)
-    }
-
-    fn probe_report(&self) -> Result<CapabilityReport, HelperError> {
-        Err(HelperError::UnsupportedPlatform)
-    }
-
-    fn enable_hyperv(&self) -> Result<EnableOutcome, HelperError> {
-        Err(HelperError::UnsupportedPlatform)
-    }
-
-    fn grant_user(&self) -> Result<GrantOutcome, HelperError> {
-        Err(HelperError::UnsupportedPlatform)
-    }
+/// Run the helper CLI, print structured JSON to stdout/stderr and return the
+/// process exit code.
+pub fn run_helper_cli<I, S>(args: I, ops: &impl HelperOperations) -> i32
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    print_helper_outcome(execute_helper(args, ops))
 }
 
 /// Entry point used by the helper binary; selects the native Windows
-/// operations on Windows and a fail-closed unsupported implementation
-/// elsewhere.
+/// operations on Windows and reports a consistent unsupported-platform result
+/// elsewhere (invalid arguments still produce the usage exit code).
 pub fn run_native_helper<I, S>(args: I) -> i32
 where
     I: IntoIterator<Item = S>,
@@ -427,6 +406,9 @@ where
     }
     #[cfg(not(windows))]
     {
-        run_helper_cli(args, &UnsupportedHelperOps)
+        match parse_helper_args(args) {
+            Ok(_) => print_helper_outcome(Err(HelperError::UnsupportedPlatform)),
+            Err(error) => print_helper_outcome(Err(error)),
+        }
     }
 }

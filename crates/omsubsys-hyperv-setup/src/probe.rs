@@ -527,15 +527,21 @@ mod windows {
         elevation.TokenIsElevated != 0
     }
 
-    fn local_group_member_sids(
+    /// Check whether `user_sid` is a direct member of the local group.
+    ///
+    /// The SID pointers returned by `NetLocalGroupGetMembers` point into the
+    /// NetAPI-allocated buffer, so every `EqualSid` comparison happens while
+    /// that buffer is still alive and the buffer is freed once afterwards.
+    fn local_group_contains_sid(
         group_name_wide: &[u16],
-    ) -> Result<Vec<*mut std::ffi::c_void>, ProbeError> {
+        user_sid: PSID,
+    ) -> Result<bool, ProbeError> {
         let mut buffer: *mut u8 = ptr::null_mut();
         let mut entries_read = 0u32;
         let mut total_entries = 0u32;
         let mut resume = 0usize;
         // SAFETY: All pointers are valid; buffer is allocated by NetAPI and
-        // freed below.
+        // freed on every path below.
         let status = unsafe {
             NetLocalGroupGetMembers(
                 ptr::null(),
@@ -557,23 +563,30 @@ mod windows {
             }
             // ERROR_NO_SUCH_ALIAS = 1376; NERR_GroupNotFound = 2220.
             if status == 1_376 || status == 2_220 {
-                return Ok(Vec::new());
+                return Ok(false);
             }
             return Err(win32_error("NetLocalGroupGetMembers", status));
         }
-        let mut sids = Vec::with_capacity(entries_read as usize);
+        let mut found = false;
         if !buffer.is_null() {
-            // SAFETY: NetAPI returned `entries_read` LOCALGROUP_MEMBERS_INFO_0 entries.
+            // SAFETY: NetAPI returned `entries_read`
+            // LOCALGROUP_MEMBERS_INFO_0 entries whose SID pointers are valid
+            // until NetApiBufferFree below; `user_sid` is live in the caller.
             for index in 0..entries_read as usize {
                 let entry = unsafe { *(buffer.cast::<LOCALGROUP_MEMBERS_INFO_0>().add(index)) };
-                sids.push(entry.lgrmi0_sid);
+                // SAFETY: Both SIDs are valid while the NetAPI buffer and
+                // caller-owned token buffer are alive.
+                if unsafe { EqualSid(entry.lgrmi0_sid, user_sid) != 0 } {
+                    found = true;
+                    break;
+                }
             }
             // SAFETY: buffer was allocated by NetLocalGroupGetMembers.
             unsafe {
                 NetApiBufferFree(buffer.cast());
             }
         }
-        Ok(sids)
+        Ok(found)
     }
 
     fn group_name_from_sid(sid: PSID) -> Result<Vec<u16>, ProbeError> {
@@ -620,16 +633,13 @@ mod windows {
         }
         let user_buffer = token_information(token, TokenUser)?;
         // SAFETY: TokenUser returns a TOKEN_USER at the buffer start whose
-        // Sid points into the same live buffer.
+        // Sid points into the same live buffer, which stays alive for the
+        // duration of `local_group_contains_sid`.
         let user_sid = unsafe { (*(user_buffer.as_ptr() as *const TOKEN_USER)).User.Sid };
-        let members = local_group_member_sids(&group_name)?;
-        Ok(members.into_iter().any(|member_sid| {
-            // SAFETY: Both SIDs are valid while their owners are alive.
-            unsafe { EqualSid(member_sid, user_sid) != 0 }
-        }))
+        local_group_contains_sid(&group_name, user_sid)
     }
 
-    fn detect_user() -> Result<UserStatus, ProbeError> {
+    pub(super) fn detect_user() -> Result<UserStatus, ProbeError> {
         let token = open_current_process_token()?;
         let elevation_buffer = token_information(&token, TokenElevation)?;
         // SAFETY: TokenElevation returns a TOKEN_ELEVATION at buffer start.
@@ -757,7 +767,7 @@ mod windows {
                 .iter()
                 .find(|(name, _)| name.eq_ignore_ascii_case(required))
                 .map(|(_, state)| *state)
-                .unwrap_or(FeatureState::Disabled);
+                .unwrap_or(FeatureState::Unknown);
             features.push(FeatureStatus {
                 name: (*required).to_owned(),
                 state,
@@ -855,6 +865,7 @@ mod windows {
 mod tests {
     use super::*;
     use crate::evaluate::evaluate_host;
+    use crate::probe::windows::detect_user;
 
     #[test]
     fn probe_feature_query_names_match_required_features() {
@@ -866,6 +877,22 @@ mod tests {
                 .all(|name| name.starts_with("Microsoft-Hyper-V-"))
         );
         assert_eq!(is_process_elevated(), is_process_elevated());
+    }
+
+    #[test]
+    fn local_group_membership_probe_compares_sids_while_buffer_is_live() {
+        let user = detect_user().expect("detect_user on Windows");
+        // Group membership result depends on the CI account; the important
+        // property is that the SID comparison completes without touching the
+        // freed NetAPI buffer and produces consistent booleans.
+        let again = detect_user().expect("detect_user on Windows (second call)");
+        assert_eq!(user.is_elevated, again.is_elevated);
+        assert_eq!(user.is_admin, again.is_admin);
+        assert_eq!(user.has_hyperv_admin_token, again.has_hyperv_admin_token);
+        assert_eq!(
+            user.in_hyperv_administrators_group,
+            again.in_hyperv_administrators_group
+        );
     }
 
     #[test]

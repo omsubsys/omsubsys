@@ -4,6 +4,8 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use omsubsys_hyperv_setup::evaluate_host;
+#[cfg(not(windows))]
+use omsubsys_hyperv_setup::helper::run_native_helper;
 use omsubsys_hyperv_setup::helper::{
     EXIT_ENABLE_FAILED, EXIT_GRANT_FAILED, EXIT_NOT_ELEVATED, EXIT_OK, EXIT_POLICY_BLOCKED,
     EXIT_PROBE_FAILED, EXIT_REBOOT_AND_SIGN_OUT_REQUIRED, EXIT_REBOOT_REQUIRED,
@@ -657,6 +659,160 @@ fn setup_can_await_reboot_then_sign_out_then_ready() {
 }
 
 #[test]
+fn awaiting_reboot_resume_with_remaining_work_requires_elevation_again() {
+    let mut machine = SetupMachine::new();
+    machine.on_probe(&report_for(&needs_elevation_snapshot()));
+    machine.begin_setup().unwrap();
+    let reboot = decode_exit_code(EXIT_REBOOT_REQUIRED).unwrap();
+    assert_eq!(
+        machine.on_helper_exit(&reboot).unwrap(),
+        &SetupState::AwaitingReboot
+    );
+    assert!(machine.record().reboot_required);
+
+    // Still pending before the restart.
+    assert_eq!(
+        machine.on_probe(&report_with_status(CapabilityStatus::RebootRequired)),
+        &SetupState::AwaitingReboot
+    );
+
+    // After restart, remaining setup work (features/rights/services) sends the
+    // machine back to NeedsElevation, and setup can be launched again.
+    assert_eq!(
+        machine.on_probe(&report_for(&needs_elevation_snapshot())),
+        &SetupState::NeedsElevation
+    );
+    assert!(!machine.record().reboot_required);
+    assert!(!machine.record().sign_out_required);
+    machine.begin_setup().unwrap();
+    assert_eq!(machine.state(), &SetupState::Enabling);
+    let ok = decode_exit_code(EXIT_OK).unwrap();
+    assert_eq!(machine.on_helper_exit(&ok).unwrap(), &SetupState::Ready);
+}
+
+#[test]
+fn awaiting_reboot_with_sign_out_flag_resumes_to_needs_elevation_if_work_remains() {
+    let mut machine = SetupMachine::new();
+    machine.on_probe(&report_with_status(CapabilityStatus::SetupRequired));
+    machine.begin_setup().unwrap();
+    let both = decode_exit_code(EXIT_REBOOT_AND_SIGN_OUT_REQUIRED).unwrap();
+    assert_eq!(
+        machine.on_helper_exit(&both).unwrap(),
+        &SetupState::AwaitingReboot
+    );
+    assert!(machine.record().reboot_required);
+    assert!(machine.record().sign_out_required);
+
+    // If after the restart the host still needs setup (e.g. grant did not
+    // complete), persisted flags clear and a new elevation is requested.
+    assert_eq!(
+        machine.on_probe(&report_with_status(CapabilityStatus::SetupRequired)),
+        &SetupState::NeedsElevation
+    );
+    assert!(!machine.record().reboot_required);
+    assert!(!machine.record().sign_out_required);
+    machine.begin_setup().unwrap();
+    assert_eq!(machine.state(), &SetupState::Enabling);
+}
+
+#[test]
+fn helper_failed_status_and_exit_codes_map_to_distinct_error_codes() {
+    // Explicit success=false status is handled as an enable failure.
+    let mut machine = SetupMachine::new();
+    machine.on_probe(&report_with_status(CapabilityStatus::SetupRequired));
+    machine.begin_setup().unwrap();
+    let failed = HelperExitStatus {
+        success: false,
+        reboot_required: true,
+        sign_out_required: true,
+    };
+    match machine.on_helper_exit(&failed).unwrap() {
+        SetupState::Error { code, message } => {
+            assert_eq!(*code, SetupErrorCode::EnableFailed);
+            assert!(message.contains("failure"));
+        }
+        other => panic!("expected Error, got {other:?}"),
+    }
+    assert!(!machine.record().reboot_required);
+    assert!(!machine.record().sign_out_required);
+
+    let cases = [
+        (EXIT_USAGE, SetupErrorCode::HelperUsage),
+        (EXIT_NOT_ELEVATED, SetupErrorCode::HelperNotElevated),
+        (EXIT_UNSUPPORTED_HOST, SetupErrorCode::HelperUnsupportedHost),
+        (EXIT_ENABLE_FAILED, SetupErrorCode::EnableFailed),
+        (EXIT_GRANT_FAILED, SetupErrorCode::GrantFailed),
+        (EXIT_POLICY_BLOCKED, SetupErrorCode::HelperPolicyBlocked),
+        (EXIT_PROBE_FAILED, SetupErrorCode::ProbeFailed),
+        (9_999, SetupErrorCode::HelperUnknownExitCode),
+    ];
+    for (exit_code, expected) in cases {
+        let mut machine = SetupMachine::new();
+        machine.on_probe(&report_with_status(CapabilityStatus::SetupRequired));
+        machine.begin_setup().unwrap();
+        match machine.on_helper_exit_code(exit_code).unwrap() {
+            SetupState::Error { code, message } => {
+                assert_eq!(*code, expected, "exit code {exit_code}");
+                assert!(!message.trim().is_empty());
+            }
+            other => panic!("exit code {exit_code}: expected Error, got {other:?}"),
+        }
+        assert!(!machine.record().reboot_required);
+        assert!(!machine.record().sign_out_required);
+    }
+
+    // Failure helper methods require Enabling.
+    let mut not_enabling = SetupMachine::new();
+    assert!(matches!(
+        not_enabling.on_helper_exit_code(EXIT_ENABLE_FAILED),
+        Err(SetupError::InvalidTransition { .. })
+    ));
+}
+
+#[test]
+fn uac_launch_failures_map_to_distinct_error_codes() {
+    let cases = [
+        (UacLaunchError::Cancelled, SetupErrorCode::HelperCancelled),
+        (
+            UacLaunchError::InvalidProgram("bad path".to_owned()),
+            SetupErrorCode::HelperInvalidProgram,
+        ),
+        (
+            UacLaunchError::Spawn("spawn failed".to_owned()),
+            SetupErrorCode::HelperSpawnFailed,
+        ),
+        (
+            UacLaunchError::Wait("wait failed".to_owned()),
+            SetupErrorCode::HelperWaitFailed,
+        ),
+        (
+            UacLaunchError::UnsupportedPlatform,
+            SetupErrorCode::HelperUnsupportedPlatform,
+        ),
+    ];
+    for (error, expected) in cases {
+        let mut machine = SetupMachine::new();
+        machine.on_probe(&report_with_status(CapabilityStatus::SetupRequired));
+        machine.begin_setup().unwrap();
+        match machine.on_launch_failure(&error).unwrap() {
+            SetupState::Error { code, message } => {
+                assert_eq!(*code, expected, "{error:?}");
+                assert!(!message.trim().is_empty());
+            }
+            other => panic!("{error:?}: expected Error, got {other:?}"),
+        }
+        assert!(!machine.record().reboot_required);
+        assert!(!machine.record().sign_out_required);
+    }
+
+    let mut not_enabling = SetupMachine::new();
+    assert!(matches!(
+        not_enabling.on_launch_failure(&UacLaunchError::Cancelled),
+        Err(SetupError::InvalidTransition { .. })
+    ));
+}
+
+#[test]
 fn helper_success_without_restart_reaches_ready_and_is_idempotent() {
     let mut machine = SetupMachine::new();
     machine.on_probe(&report_for(&needs_elevation_snapshot()));
@@ -778,6 +934,20 @@ fn probe_is_unsupported_off_windows() {
         probe_host().unwrap_err(),
         omsubsys_hyperv_setup::ProbeError::UnsupportedPlatform
     );
+}
+
+#[cfg(not(windows))]
+#[test]
+fn non_windows_native_helper_reports_unsupported_platform_and_usage() {
+    assert_eq!(run_native_helper(["--status"]), EXIT_UNSUPPORTED_HOST);
+    assert_eq!(
+        run_native_helper(["--enable-hyperv"]),
+        EXIT_UNSUPPORTED_HOST
+    );
+    assert_eq!(run_native_helper(["--grant-user"]), EXIT_UNSUPPORTED_HOST);
+    assert_eq!(run_native_helper(["--setup"]), EXIT_UNSUPPORTED_HOST);
+    assert_eq!(run_native_helper(["--bogus"]), EXIT_USAGE);
+    assert_eq!(run_native_helper(Vec::<String>::new()), EXIT_USAGE);
 }
 
 // ---------------------------------------------------------------------------
@@ -1063,12 +1233,10 @@ fn uac_launch_uses_fixed_runas_verb_and_exact_command_flag() {
         assert_eq!(launch.parameters().split_whitespace().count(), 1);
     }
     let unc = r"\\server\share\omsubsys-hyperv-helper.exe";
-    assert_eq!(
-        build_uac_launch(unc, HelperCommand::Setup)
-            .unwrap()
-            .parameters(),
-        "--setup"
-    );
+    assert!(matches!(
+        build_uac_launch(unc, HelperCommand::Setup).unwrap_err(),
+        UacLaunchError::InvalidProgram(_)
+    ));
 }
 
 #[test]
@@ -1078,6 +1246,9 @@ fn uac_launch_rejects_relative_non_exe_and_unsafe_paths() {
         "omsubsys-hyperv-helper.exe",
         r".\omsubsys-hyperv-helper.exe",
         r"C:omsubsys-hyperv-helper.exe",
+        r"\\server\share\omsubsys-hyperv-helper.exe",
+        r"\\?\C:\Program Files\omsubsys\helper.exe",
+        r"\\.\C:\Program Files\omsubsys\helper.exe",
         r"C:\Program Files\omsubsys\helper.bat",
         r"C:\Program Files\omsubsys\helper.cmd",
         r"C:\Program Files\omsubsys\helper.ps1",

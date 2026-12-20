@@ -41,14 +41,14 @@ The Windows probe reads only non-localized values; it never parses localized
 | --- | --- | --- |
 | Edition / build / UBR | `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion` values `EditionID`, `ProductName`, `CurrentBuildNumber`/`CurrentBuild`, `UBR` | `EditionID` is classified in `WindowsEdition::classify`; Pro/Enterprise are supported, Home gets the explicit SSH-only explanation. |
 | Architecture | `GetNativeSystemInfo` | `x86_64` and `aarch64` supported. |
-| Hyper-V features | WMI `Win32_OptionalFeature` (`InstallState`: 1 enabled, 2/3 disabled/absent, otherwise unknown) for `Microsoft-Hyper-V-Hypervisor`, `Microsoft-Hyper-V-Services`, `Microsoft-Hyper-V-Management-Clients` | Queried through typed COM interfaces in the `windows` crate; no command output parsing. |
+| Hyper-V features | WMI `Win32_OptionalFeature` (`InstallState`: 1 enabled, 2/3 disabled/absent, otherwise unknown) for `Microsoft-Hyper-V-Hypervisor`, `Microsoft-Hyper-V-Services`, `Microsoft-Hyper-V-Management-Clients` | Queried through typed COM interfaces in the `windows` crate; no command output parsing. A missing query row maps to `Unknown` (not `Disabled`) so it fails closed into setup/unknown-state handling. |
 | Firmware virtualization | `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` | Disabled -> unsupported with a UEFI/BIOS next action. |
 | Required services | `OpenSCManagerW` / `OpenServiceW` / `QueryServiceStatusEx` for `vmms` and `hvhost` | Missing services map to `NotInstalled`, access failures to `Unknown`. |
 | Memory | `GlobalMemoryStatusEx` | Requires at least 8 GiB total and 2 GiB currently available. |
 | Disk | `GetDiskFreeSpaceExW` on the per-user LocalAppData volume | Requires at least 20 GiB free. |
-| Pending reboot | Registry keys `Component Based Servicing\RebootPending`, `RebootInProgress`, `WindowsUpdate\Auto Update\RebootRequired`, and `Session Manager\PendingFileRenameOperations` | Any hit requires a restart before setup/VM use. |
-| User / VM rights | Token elevation and `CheckTokenMembership` for Administrators (`S-1-5-32-544`) and Hyper-V Administrators (`S-1-5-32-578`); direct local group membership via `LookupAccountSidW` (localized group name resolved from SID) + `NetLocalGroupGetMembers` | `in_group && !token_has_group` means the user must sign out and back in. |
-| Policy | Registry `HKLM\SOFTWARE\Policies\Microsoft\Windows\Hyper-V` values `DenyVmCreation`, `DisableHyperV`, `HypervisorEnabled = 0`, and `HKLM\SOFTWARE\Policies\Omsubsys\DisableLocalVms != 0` | Policy-blocked hosts keep SSH machines but report local VMs unavailable. WDAC/AppLocker rule evaluation is not inferred from key presence (to avoid false positives); `PolicyStatus::applocker_blocks_hyperv` is available for integration/enterprise policy probes. |
+| Pending reboot | Registry keys `Component Based Servicing\RebootPending`, `RebootInProgress`, `WindowsUpdate\Auto Update\RebootRequired`, and `Session Manager\PendingFileRenameOperations` | Any hit requires a restart before setup/VM use. Registry read errors are currently treated fail-open (as no pending reboot); this is noted for hardware hardening review. |
+| User / VM rights | Token elevation and `CheckTokenMembership` on the current process primary token for Administrators (`S-1-5-32-544`) and Hyper-V Administrators (`S-1-5-32-578`); direct local group membership via `LookupAccountSidW` (localized group name resolved from SID) + `NetLocalGroupGetMembers` | `in_group && !token_has_group` means the user must sign out and back in. Local-group SID comparisons run against the `NetLocalGroupGetMembers` buffer before `NetApiBufferFree` (no SID pointers escape the buffer lifetime). The probe intentionally checks the process primary token; if thread impersonation is added later, revisit token selection. |
+| Policy | Registry `HKLM\SOFTWARE\Policies\Microsoft\Windows\Hyper-V` values `DenyVmCreation`, `DisableHyperV`, `HypervisorEnabled = 0`, and `HKLM\SOFTWARE\Policies\Omsubsys\DisableLocalVms != 0` | Policy-blocked hosts keep SSH machines but report local VMs unavailable. Registry read errors are treated fail-open (as not denied). WDAC/AppLocker rule evaluation is not inferred from key presence (to avoid false positives); `PolicyStatus::applocker_blocks_hyperv` is available for integration/enterprise policy probes. |
 
 `evaluate_host` returns a `CapabilityReport` with:
 
@@ -132,8 +132,8 @@ in the helper. User-facing usage: `omsubsys-hyperv-helper (--status |
 | --- | --- |
 | `0` | Success; no restart/sign-out required (`--status` always uses 0 on success). |
 | `2` | Invalid arguments / usage error. |
-| `3` | Helper process is not elevated. |
-| `4` | Unsupported host/platform (including Windows 11 Home). |
+| `3` | Helper process is not elevated (Windows helper). |
+| `4` | Unsupported host/platform (including Windows 11 Home; on non-Windows hosts valid commands also return 4 after argument parsing). |
 | `10` | Setup applied; restart required. |
 | `11` | Grant applied; sign out required. |
 | `12` | Setup applied; restart and sign-out required. |
@@ -144,10 +144,34 @@ in the helper. User-facing usage: `omsubsys-hyperv-helper (--status |
 
 `HelperResult` is printed as JSON on stdout; `HelperError` is printed as JSON on
 stderr. The launcher decodes exit codes with `decode_exit_code` and feeds the
-resulting `HelperExitStatus` into `SetupMachine::on_helper_exit`.
+resulting `HelperExitStatus` into `SetupMachine::on_helper_exit`, or uses the
+convenience methods `SetupMachine::on_helper_exit_code(code)` and
+`SetupMachine::on_launch_failure(&UacLaunchError)` so distinct failures keep
+distinct `SetupErrorCode`s. Failure mapping (also in
+`map_helper_error_to_setup` / `map_uac_error_to_setup`):
+
+| Source | `SetupErrorCode` |
+| --- | --- |
+| Exit 2 / `HelperError::InvalidArguments` | `HelperUsage` |
+| Exit 3 / `HelperError::NotElevated` | `HelperNotElevated` |
+| Exit 4 / `HelperError::UnsupportedHost` | `HelperUnsupportedHost` |
+| `HelperError::UnsupportedPlatform` / `UacLaunchError::UnsupportedPlatform` | `HelperUnsupportedPlatform` |
+| Exit 20 / `HelperError::EnableFailed` | `EnableFailed` |
+| Exit 21 / `HelperError::GrantFailed` | `GrantFailed` |
+| Exit 22 / `HelperError::PolicyBlocked` | `HelperPolicyBlocked` |
+| Exit 23 / `HelperError::ProbeFailed` | `ProbeFailed` |
+| Unknown exit code | `HelperUnknownExitCode` |
+| `UacLaunchError::Cancelled` | `HelperCancelled` |
+| `UacLaunchError::InvalidProgram` | `HelperInvalidProgram` |
+| `UacLaunchError::Spawn` | `HelperSpawnFailed` |
+| `UacLaunchError::Wait` | `HelperWaitFailed` |
 
 ### `--enable-hyperv` details
 
+* Links against the Windows SDK DISM import library via
+  `#[link(name = "dismapi")]` (`dismapi.lib`; DLL `dismapi.dll`). The helper
+  build fails at link time if the SDK import library is absent rather than
+  silently dropping the DISM calls.
 * Opens a DISM online-image session for `DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}`.
 * Checks the three required features through `DismGetFeatureInfo`; if all are
   installed the operation is an idempotent no-op apart from starting services.
@@ -170,15 +194,17 @@ resulting `HelperExitStatus` into `SetupMachine::on_helper_exit`.
 
 ## UAC launch and medium-integrity boundary
 
-`build_uac_launch(helper_path, HelperCommand)` accepts only an absolute Windows
-drive or UNC path ending in `.exe` (no relative components, control characters
-or shell-special characters) plus the `HelperCommand` enum. Parameters are
-derived from the enum's fixed flag; there is no API to append arbitrary
-arguments. On Windows `UacLaunch::launch()` calls `ShellExecuteExW` with
-`lpVerb = "runas"`, `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`, the validated
-exe path and the one fixed parameter. `ERROR_CANCELLED` maps to
-`UacLaunchError::Cancelled`; the returned `ElevatedProcess` waits on the helper
-handle and returns its exit code.
+`build_uac_launch(helper_path, HelperCommand)` accepts only a local absolute
+Windows drive path (`<drive>:\...` or `<drive>:/...`) ending in `.exe`; UNC,
+network and `\\?\`/`\\.\` device paths are rejected, as are relative components,
+control characters, shell-special characters and non-`.exe` files. It also takes
+the `HelperCommand` enum only. Parameters are derived from the enum's fixed
+flag; there is no API to append arbitrary arguments. On Windows
+`UacLaunch::launch()` calls `ShellExecuteExW` with `lpVerb = "runas"`,
+`SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`, the validated local exe path and
+the one fixed parameter. `ERROR_CANCELLED` maps to `UacLaunchError::Cancelled`;
+the returned `ElevatedProcess` waits on the helper handle and returns its exit
+code.
 
 Security properties:
 
@@ -213,43 +239,59 @@ cargo clippy -p omsubsys-hyperv-setup --all-targets --locked --target aarch64-pc
 
 ## Verification status and Windows hardware validation still needed
 
-Host tests (macOS, 35 integration tests) cover the pure model/evaluator for
+Host tests (macOS, 40 integration tests) cover the pure model/evaluator for
 Windows 11 Home, Pro ready, Enterprise ready, virtualization disabled, policy
 denial (VM creation and AppLocker), low memory/disk, missing/unknown features,
 pending reboot, pending feature reboot, stopped/missing services, missing user
 rights and pending sign-out; every blocked report fails
 `require_local_vm_ready()` and carries non-empty explanation/next action.
 State-machine tests cover unsupported mapping, `NeedsElevation -> Enabling ->
-AwaitingReboot -> resume -> Ready`, `AwaitingSignOut -> resume -> Ready`, combined
-reboot+sign-out, idempotent `Ready`, invalid transitions, error recovery,
+AwaitingReboot -> resume -> Ready`, `AwaitingReboot -> resume ->
+NeedsElevation/Enabling` when setup work remains (including a combined
+reboot+sign-out record), `AwaitingSignOut -> resume -> Ready`, idempotent
+`Ready`, invalid transitions, explicit `success = false` helper status, distinct
+failure mappings for every helper exit code and `UacLaunchError`, error recovery,
 malformed/wrong-schema/unknown-field records and file persistence. Helper tests
 cover the fixed parser rejecting extra/unknown/arbitrary arguments, elevation
 refusal before actions, Home/policy preflight blocking without mutation,
 setup/enable/grant/status results, action error mapping and all exit codes. UAC
-tests cover `runas` verb and fixed parameter construction, invalid path
-rejection, and off-Windows `UnsupportedPlatform`.
+tests cover `runas` verb and fixed parameter construction, local-only path
+validation (relative, UNC, device, non-`.exe` and unsafe paths rejected), and
+off-Windows `UnsupportedPlatform`.
 
 Both `x86_64-pc-windows-msvc` and `aarch64-pc-windows-msvc` are compile-checked
-with all targets and clippy `-D warnings`; their `#[cfg(windows)]` probe/helper
-tests are compile-verified only, with hardware-dependent tests marked
-`#[ignore]`. **None of the real Windows probe, DISM enable, UAC launch, service
-start, group membership or reboot/sign-out transitions have been executed on the
-macOS authoring host.** They require Windows 11 Pro/Enterprise hardware (the
+with all targets and clippy `-D warnings`. Stub-linker verification with
+`cargo rustc -p omsubsys-hyperv-setup --bin omsubsys-hyperv-helper --target
+x86_64-pc-windows-msvc --locked -- --print link-args` confirms `dismapi.lib`,
+`/MANIFEST:EMBED` and `/MANIFESTINPUT:...hyperv-helper.manifest` are passed to
+`link.exe`; execution stops only because `link.exe` is unavailable on the macOS
+host. The `#[cfg(windows)]` probe/helper tests are compile-verified only, with
+hardware-dependent tests marked `#[ignore]`; the new local-group membership
+probe test is non-ignored and will run on Windows CI.
+
+**None of the real Windows probe, DISM enable, UAC launch, service start, group
+membership or reboot/sign-out transitions have been executed on the macOS
+authoring host.** They require Windows 11 Pro/Enterprise hardware (the
 self-hosted `windows-hardware` workflow) and still need validation for:
 
 * WMI `Win32_OptionalFeature` queries as a standard (non-elevated) user,
-  including non-English Windows and both x64 and ARM64;
+  including non-English Windows and both x64 and ARM64, and missing-row ->
+  `Unknown` behavior;
 * `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` accuracy with firmware
   virtualization on/off (x64 VT-x/AMD-V and ARM64);
-* registry pending-reboot keys after DISM feature enable and Windows Update;
+* registry pending-reboot/policy keys and their read permissions after DISM
+  feature enable and Windows Update; confirm whether registry read errors should
+  stay fail-open or become fail-closed;
+* actual `link.exe` link with `dismapi.lib` (Windows SDK import library) and
+  embedded manifest validation for the helper binary;
 * DISM `DismEnableFeature` behaviour and HRESULT/restart reporting for
-  `Microsoft-Hyper-V` on Windows 11 Pro/Enterprise, and embedded manifest
-  linking with `link.exe`;
+  `Microsoft-Hyper-V` on Windows 11 Pro/Enterprise;
 * `ShellExecuteExW("runas")` UAC prompt, cancellation, exit code propagation and
   waiting; helper manifest embedding and later Authenticode signing;
 * `LookupAccountSidW` localized group name resolution, `NetLocalGroupAddMembers`
   idempotency, token refresh after sign-out, and a real standard-user UAC
-  over-the-shoulder credential flow;
+  over-the-shoulder credential flow; confirm primary-token vs impersonation-token
+  expectations for the launcher context;
 * service start/stop transitions after reboot and behavior with Core Isolation /
   other hypervisor conflicts;
 * actual policy registry values used by managed fleets and whether AppLocker/WDAC
@@ -267,8 +309,9 @@ self-hosted `windows-hardware` workflow) and still need validation for:
   `AppDataSetupStore`, show each issue's explanation/next action (with SSH
   machines offered on Home and policy-blocked PCs), launch
   `build_uac_launch(helper_path, HelperCommand::Setup)` only after
-  `begin_setup`, decode the helper exit code into `on_helper_exit`, and keep the
-  launcher/viewer medium integrity.
+  `begin_setup`, feed helper exits through `on_helper_exit_code` and UAC
+  failures through `on_launch_failure` so distinct error codes are preserved,
+  and keep the launcher/viewer medium integrity.
 * **Packaging/signing:** ship `omsubsys-hyperv-helper.exe` alongside the app,
   verify its Authenticode signature in release tooling, and validate the
   embedded `requireAdministrator` manifest on the hardware workflow.
