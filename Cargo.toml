@@ -5,6 +5,10 @@ edition = "2024"
 description = "Native macOS launcher for seamless remote X11 applications over SSH"
 license = "MIT"
 
+[workspace]
+resolver = "3"
+members = [".", "crates/omsubsys-vm-contract"]
+
 [dependencies]
 x11-bridge-protocol = { git = "https://github.com/omsubsys/x11-bridge.git", rev = "68b738944eedebe4882bff5d2009108c08752b59" }
 
