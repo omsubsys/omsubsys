@@ -27,6 +27,11 @@ one library so neither UI reimplements or weakens them.
   ACEs solely for the current user and LOCAL SYSTEM and no inherited ACEs
   (`Ok(false)` for policy mismatch, errors for missing/inspection failures);
   `verify_owner_only(path)` wraps it as `Ok(())`/`PermissionDenied`.
+  `inspect_dacl` validates ACE/SID byte bounds with a portable pure parser
+  before any `ACCESS_ALLOWED_ACE` cast or `IsValidSid`/`GetLengthSid` call
+  (malformed/truncated ACLs fail closed), frees the descriptor on every error
+  path after `GetNamedSecurityInfoW`, and rejects both inherited (0x10) and
+  inherit-only (0x08) ACEs in the owner-only verifier.
 - **Secrets (`secret`)** — `Secret` and `SecretString` redact `Debug` output and
   zeroize memory on drop. `protect_secret` / `unprotect_secret` use per-user
   DPAPI (`CryptProtectData` / `CryptUnprotectData`) with

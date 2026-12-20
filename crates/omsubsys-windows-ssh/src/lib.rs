@@ -38,7 +38,10 @@ mod operation;
 mod platform;
 
 pub use error::{STDERR_TAIL_LIMIT, SshError, SshErrorKind, classify_failure, stderr_tail};
-pub use known_hosts::{format_known_hosts_entry, host_pattern, validate_known_hosts_contents};
+pub use known_hosts::{
+    format_known_hosts_entry, host_pattern, validate_known_hosts_contents,
+    validate_known_hosts_for_pattern,
+};
 pub use operation::SshOperation;
 pub use platform::{
     AgentSetting, DEFAULT_PRODUCT, PreparedMachine, WINDOWS_AGENT_PIPE, WindowsSshOptions,

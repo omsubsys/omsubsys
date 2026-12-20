@@ -27,6 +27,8 @@
 
 #[cfg(windows)]
 mod acl;
+#[cfg(any(windows, test))]
+mod acl_bounds;
 pub mod appdata;
 #[cfg(windows)]
 mod dpapi;

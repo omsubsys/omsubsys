@@ -25,11 +25,17 @@ neither UI reimplements or weakens them.
   - `endpoint_command(&ResolvedEndpoint, SshMode)` is the fallible command
     builder; `probe(&Host)` / `probe_endpoint(&ResolvedEndpoint)` and
     `catalogue(&Host)` return poll-based `SshOperation<T>` handles.
-  - `write_known_hosts(&ResolvedEndpoint, &str)` derives the endpoint's exact
-    expected host/alias pattern and writes validated pinned host-key contents to
-    its dedicated known_hosts path. `write_known_hosts_for_pattern(...)` accepts
-    an explicit expected pattern; `expected_known_hosts_pattern(...)` exposes
-    that derivation for provisioning/fixtures.
+  - `write_known_hosts(&ResolvedEndpoint, &str)` validates pinned host-key
+    contents (always rejecting broad patterns) and writes them to the dedicated
+    known_hosts path. For VM endpoints it also requires the exact endpoint
+    pattern (`HostKeyAlias` for dynamic VMs, local host:port for legacy VMs);
+    for static SSH hosts without `HostKeyAlias` it does not require the alias
+    pattern because the included user SSH config may resolve an alias to
+    another `HostName`/`Port` (for example `studio` -> `[example.com]:2222`).
+    `write_known_hosts_for_pattern(...)` enforces an explicit expected pattern
+    (use it with a resolved static host pattern when known), and
+    `expected_known_hosts_pattern(...)` exposes the endpoint derivation for
+    dynamic/legacy VMs.
   - `ssh_command` / `ssh_endpoint_command` satisfy the core trait; the fallible
     `try_ssh_endpoint_command` is what core remote/stream/probe callers use so
     preparation failures propagate as errors. The infallible trait methods
@@ -38,7 +44,8 @@ neither UI reimplements or weakens them.
   - `Platform::private_file(path, metadata)` verifies regular-file metadata plus
     `omsubsys_windows::path_has_owner_only_acl(path)` (owner current user,
     protected DACL, only explicit allow ACEs for current user + LOCAL SYSTEM, no
-    inherited ACEs); any error returns `false`.
+    inherited or inherit-only ACEs); malformed/truncated ACLs fail closed and
+    any error returns `false`.
 - **`locate_openssh()` / `find_openssh(...)`** — finds
   `%SystemRoot%\System32\OpenSSH\ssh.exe` first, then `ssh.exe` entries on
   `PATH`, returning `SshError::OpenSshNotFound` with the searched paths when
@@ -62,8 +69,9 @@ neither UI reimplements or weakens them.
   pinned entry formatting, and strict validation of written known_hosts content.
   Pinned validation rejects trust-broadening patterns: wildcards (`*`, `?`,
   `!`), comma lists, hashed hosts (`|1|`), and `@cert-authority`/`@revoked` (or
-  other `@...`) markers, and `validate_known_hosts_for_pattern` requires every
-  entry to match one exact expected host/alias pattern.
+  other `@...`) markers. `validate_known_hosts_contents` and
+  `validate_known_hosts_for_pattern` are re-exported at the crate root; the
+  latter requires every entry to match one exact expected host/alias pattern.
 - **`AgentSetting`** — `WindowsAgent` (default, `\\.\pipe\openssh-ssh-agent`
   via `IdentityAgent`), `Custom(String)` or `None`. VMs always use
   `IdentityAgent none`.
@@ -231,10 +239,12 @@ endpoint fields directly.
   `ssh_endpoint_command` is the infallible trait fallback that returns a
   deterministic no-exec failure sentinel on preparation failure.
 - **OMS-24 VM provisioning:** use `HostModel::seed_host_key_pin` and
-  `SeedHostKeyPin::install` (or `write_known_hosts`/
+  `SeedHostKeyPin::install` (or VM `write_known_hosts`/
   `write_known_hosts_for_pattern`) to write the alias-keyed pin under
   `vm_ssh_directory()/machines/<host_key_alias>/known_hosts`; the exact pattern
-  for a dynamic VM is `[omsubsys-vm-<workspace>]:<port>`. Tighten the VM client
+  for a dynamic VM is `[omsubsys-vm-<workspace>]:<port>`. For static SSH
+  hosts, pass the resolved user-config `HostName`/`Port` pattern explicitly to
+  `write_known_hosts_for_pattern` when exact pattern validation is desired. Tighten the VM client
   private key with `omsubsys_windows::protect_ssh_private_key`. For AppData
   cleanup, product directories are owner-only and tagged by product name (tests
   use unique products). `Platform::private_file` now verifies real owner-only

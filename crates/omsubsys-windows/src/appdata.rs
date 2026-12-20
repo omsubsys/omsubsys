@@ -193,7 +193,8 @@ pub fn path_has_owner_only_acl(path: &Path) -> io::Result<bool> {
         let mut seen_current = false;
         let mut seen_system = false;
         for (sid, ace_type, flags) in &summary.entries {
-            if *ace_type != 0 || flags & 0x10 != 0 {
+            // Reject inherited ACEs (0x10) and inherit-only ACEs (0x08).
+            if *ace_type != 0 || flags & (0x10 | 0x08) != 0 {
                 return Ok(false);
             }
             if sid == &current {

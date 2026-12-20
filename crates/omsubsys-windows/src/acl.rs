@@ -24,7 +24,7 @@ use windows_sys::Win32::Security::Authorization::{
     SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
-    ACCESS_ALLOWED_ACE, ACE_HEADER, GetSecurityDescriptorControl, SE_DACL_PROTECTED,
+    ACCESS_ALLOWED_ACE, GetLengthSid, GetSecurityDescriptorControl, IsValidSid, SE_DACL_PROTECTED,
 };
 use windows_sys::Win32::Security::{
     ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl, GetSecurityDescriptorOwner,
@@ -408,20 +408,30 @@ pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
     if status != ERROR_SUCCESS {
         return Err(io::Error::from_raw_os_error(status as i32));
     }
-    if owner.is_null() {
-        return Err(io::Error::other("security descriptor has no owner"));
-    }
-    let owner = sid_to_string(owner)?;
     struct FreeDescriptor(PSECURITY_DESCRIPTOR);
     impl Drop for FreeDescriptor {
         fn drop(&mut self) {
-            // SAFETY: Descriptor was allocated by GetNamedSecurityInfoW.
-            unsafe {
-                LocalFree(self.0 as HLOCAL);
+            if !self.0.is_null() {
+                // SAFETY: Descriptor was allocated by GetNamedSecurityInfoW.
+                unsafe {
+                    LocalFree(self.0 as HLOCAL);
+                }
             }
         }
     }
+    // Free the descriptor on every later error path (missing owner, SID
+    // conversion or malformed ACL failures).
     let _guard = FreeDescriptor(descriptor);
+    if owner.is_null() {
+        return Err(io::Error::other("security descriptor has no owner"));
+    }
+    // SAFETY: `owner` is the owner SID pointer inside the live descriptor.
+    if unsafe { IsValidSid(owner) } == 0 {
+        return Err(io::Error::other(
+            "security descriptor owner is not a valid SID",
+        ));
+    }
+    let owner = sid_to_string(owner)?;
     let mut control = 0u16;
     let mut revision = 0u32;
     // SAFETY: `descriptor` is a valid security descriptor.
@@ -433,38 +443,51 @@ pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
     if dacl.is_null() {
         return Err(io::Error::other("security descriptor has no DACL"));
     }
-    // SAFETY: `dacl` points to a valid ACL inside the descriptor allocation.
+    // SAFETY: `dacl` points to an ACL inside the descriptor allocation and
+    // its `AclSize` describes the bytes available for that ACL.
     let acl = unsafe { &*dacl };
-    let base = dacl as *const u8;
     let acl_size = acl.AclSize as usize;
-    let mut offset = size_of::<ACL>();
-    let mut entries = Vec::with_capacity(acl.AceCount as usize);
-    for _ in 0..acl.AceCount {
-        if offset + size_of::<ACE_HEADER>() > acl_size {
-            return Err(io::Error::other("truncated ACL entry"));
-        }
-        // SAFETY: Bounds were checked against AclSize and `base` points to
-        // the ACL allocation.
-        let header = unsafe { &*(base.add(offset) as *const ACE_HEADER) };
-        let ace_size = header.AceSize as usize;
-        if ace_size < size_of::<ACE_HEADER>() || offset + ace_size > acl_size {
-            return Err(io::Error::other("invalid ACL entry size"));
-        }
-        let sid = if header.AceType == 0 {
-            // SAFETY: ACCESS_ALLOWED_ACE_TYPE (0) has an ACCESS_ALLOWED_ACE
-            // layout with the SID at SidStart.
-            let ace = unsafe { &*(base.add(offset) as *const ACCESS_ALLOWED_ACE) };
-            &ace.SidStart as *const u32 as PSID
-        } else {
-            ptr::null_mut()
+    if acl_size < size_of::<ACL>() {
+        return Err(io::Error::other("truncated ACL header"));
+    }
+    let base = dacl as *const u8;
+    // SAFETY: `dacl` points to a live ACL allocation of `AclSize` bytes; all
+    // ACE/SID offsets are bounds-checked below before any further pointer use.
+    let acl_bytes = unsafe { slice::from_raw_parts(base, acl_size) };
+    let spans = crate::acl_bounds::parse_acl_aces(
+        acl_bytes,
+        acl.AceCount,
+        size_of::<ACCESS_ALLOWED_ACE>(),
+        std::mem::offset_of!(ACCESS_ALLOWED_ACE, SidStart),
+    )?;
+    let mut entries = Vec::with_capacity(spans.len());
+    for span in spans {
+        let sid_string = match span.sid_offset {
+            Some(offset) => {
+                if offset >= acl_bytes.len() {
+                    return Err(io::Error::other("ACL SID offset exceeds ACL bounds"));
+                }
+                // SAFETY: `parse_acl_aces` verified that the SID (including
+                // its header, sub-authority array and capacity) fits inside
+                // this ACL allocation.
+                let sid = acl_bytes[offset..].as_ptr() as PSID;
+                // SAFETY: `sid` is a validated pointer within `acl_bytes`.
+                if unsafe { IsValidSid(sid) } == 0 {
+                    return Err(io::Error::other("ACL entry contains an invalid SID"));
+                }
+                // SAFETY: `IsValidSid` succeeded for a SID within bounds.
+                let sid_length = unsafe { GetLengthSid(sid) } as usize;
+                if sid_length == 0
+                    || sid_length != span.sid_length
+                    || sid_length > span.sid_capacity
+                {
+                    return Err(io::Error::other("ACL entry SID exceeds ACE bounds"));
+                }
+                sid_to_string(sid)?
+            }
+            None => String::new(),
         };
-        let sid_string = if sid.is_null() {
-            String::new()
-        } else {
-            sid_to_string(sid)?
-        };
-        entries.push((sid_string, header.AceType, header.AceFlags));
-        offset += ace_size;
+        entries.push((sid_string, span.ace_type, span.ace_flags));
     }
     Ok(DaclSummary {
         owner,

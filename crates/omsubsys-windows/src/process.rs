@@ -727,14 +727,42 @@ fn create_kill_on_close_job() -> io::Result<crate::sys::OwnedHandle> {
 }
 
 #[cfg(windows)]
+fn wait_child_bounded(child: &mut std::process::Child, timeout: std::time::Duration) {
+    let deadline = std::time::Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => return,
+            Ok(None) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            _ => return,
+        }
+    }
+}
+
+#[cfg(windows)]
 fn terminate_suspended_child(child: &mut std::process::Child) {
     use std::os::windows::io::AsRawHandle;
     // SAFETY: `child` is a live suspended process owned by this call and its
     // raw process handle is valid.
-    unsafe {
-        windows_sys::Win32::System::Threading::TerminateProcess(child.as_raw_handle().cast(), 1);
+    let terminated = unsafe {
+        windows_sys::Win32::System::Threading::TerminateProcess(child.as_raw_handle().cast(), 1)
+    };
+    if terminated == 0 {
+        let _ = child.kill();
     }
-    let _ = child.wait();
+    wait_child_bounded(child, std::time::Duration::from_secs(5));
+}
+
+#[cfg(windows)]
+fn terminate_job_child(job: &crate::sys::OwnedHandle, child: &mut std::process::Child) {
+    // SAFETY: `job` is a live Job Object handle owned by the caller.
+    let terminated =
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.raw(), 1) };
+    if terminated == 0 {
+        let _ = child.kill();
+    }
+    wait_child_bounded(child, std::time::Duration::from_secs(5));
 }
 
 #[cfg(windows)]
@@ -770,34 +798,27 @@ fn spawn_supervised_windows(command: &mut std::process::Command) -> io::Result<S
         return Err(error);
     }
     if let Err(error) = resume_suspended_process(pid) {
-        // SAFETY: `job` owns the suspended child; terminating the job closes it.
-        unsafe {
-            windows_sys::Win32::System::JobObjects::TerminateJobObject(job.raw(), 1);
-        }
-        let _ = child.wait();
+        terminate_job_child(&job, &mut child);
         return Err(error);
     }
     let stdin = match child.stdin.take() {
         Some(stdin) => stdin,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_job_child(&job, &mut child);
             return Err(io::Error::other("supervised child stdin pipe is missing"));
         }
     };
     let stdout = match child.stdout.take() {
         Some(stdout) => stdout,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_job_child(&job, &mut child);
             return Err(io::Error::other("supervised child stdout pipe is missing"));
         }
     };
     let stderr = match child.stderr.take() {
         Some(stderr) => stderr,
         None => {
-            let _ = child.kill();
-            let _ = child.wait();
+            terminate_job_child(&job, &mut child);
             return Err(io::Error::other("supervised child stderr pipe is missing"));
         }
     };

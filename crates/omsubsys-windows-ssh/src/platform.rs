@@ -3,7 +3,7 @@
 
 use crate::{
     SshError, SshOperation,
-    known_hosts::{host_pattern, validate_known_hosts_for_pattern},
+    known_hosts::{host_pattern, validate_known_hosts_contents, validate_known_hosts_for_pattern},
 };
 use omsubsys_core::{
     host::Host,
@@ -747,8 +747,11 @@ impl WindowsSshPlatform {
         ))
     }
 
-    /// Expected OpenSSH known_hosts host pattern for `endpoint`: the stable
-    /// `HostKeyAlias` when present, otherwise the endpoint host and port.
+    /// Endpoint-derived OpenSSH known_hosts host pattern: the stable
+    /// `HostKeyAlias` when present, otherwise the endpoint host and port. For
+    /// static SSH aliases whose included user config resolves a different
+    /// `HostName`/`Port`, callers that need the resolved pattern should pass it
+    /// explicitly to [`write_known_hosts_for_pattern`](Self::write_known_hosts_for_pattern).
     pub fn expected_known_hosts_pattern(
         &self,
         endpoint: &ResolvedEndpoint,
@@ -760,15 +763,38 @@ impl WindowsSshPlatform {
         }
     }
 
-    /// Write validated pinned host-key contents matching the endpoint's
-    /// expected host/alias pattern to its dedicated known_hosts file.
+    /// Write validated pinned host-key contents to the dedicated known_hosts
+    /// file for `endpoint`.
+    ///
+    /// Broad patterns (wildcards, lists, hashed hosts, trust markers) are
+    /// always rejected. VM endpoints (dynamic with `HostKeyAlias` and legacy
+    /// local VMs) additionally require every entry to match the exact
+    /// endpoint pattern. Static SSH hosts only require exact non-broadening
+    /// patterns because their included user SSH config may resolve an alias to
+    /// a different `HostName`/`Port` (for example `studio` ->
+    /// `[example.com]:2222`); use
+    /// [`write_known_hosts_for_pattern`](Self::write_known_hosts_for_pattern)
+    /// when the caller knows the resolved pattern.
     pub fn write_known_hosts(
         &self,
         endpoint: &ResolvedEndpoint,
         contents: &str,
     ) -> Result<PathBuf, SshError> {
-        let expected = self.expected_known_hosts_pattern(endpoint)?;
-        self.write_known_hosts_for_pattern(endpoint, &expected, contents)
+        validate_endpoint(endpoint)?;
+        match endpoint.machine.kind {
+            MachineKind::Vm => {
+                let expected = self.expected_known_hosts_pattern(endpoint)?;
+                self.write_known_hosts_for_pattern(endpoint, &expected, contents)
+            }
+            MachineKind::Remote if endpoint.host_key_alias.is_some() => {
+                let expected = self.expected_known_hosts_pattern(endpoint)?;
+                self.write_known_hosts_for_pattern(endpoint, &expected, contents)
+            }
+            MachineKind::Remote => {
+                validate_known_hosts_contents(contents)?;
+                self.write_known_hosts_file(endpoint, contents)
+            }
+        }
     }
 
     /// Write validated pinned host-key contents to the dedicated known_hosts
@@ -782,6 +808,14 @@ impl WindowsSshPlatform {
     ) -> Result<PathBuf, SshError> {
         validate_endpoint(endpoint)?;
         validate_known_hosts_for_pattern(contents, expected_pattern)?;
+        self.write_known_hosts_file(endpoint, contents)
+    }
+
+    fn write_known_hosts_file(
+        &self,
+        endpoint: &ResolvedEndpoint,
+        contents: &str,
+    ) -> Result<PathBuf, SshError> {
         let target = self.dedicated_known_hosts_path(endpoint);
         if let Some(parent) = target.parent()
             && !parent.as_os_str().is_empty()
@@ -1482,7 +1516,10 @@ mod tests {
         let platform = fixture_platform(&root);
         let host = Host::parse("studio").unwrap();
         let endpoint = HostModel::new(&platform).resolve_host(&host);
-        let line = "studio ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n";
+        // The fixture user config resolves the `studio` alias to
+        // HostName example.com / Port 2222, so OpenSSH's known_hosts pattern is
+        // [example.com]:2222 rather than `studio`.
+        let line = "[example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n";
         let path = platform.write_known_hosts(&endpoint, line).unwrap();
         assert_eq!(
             path,
@@ -1497,10 +1534,9 @@ mod tests {
                 .write_known_hosts(&endpoint, "not a key\n")
                 .is_err()
         );
-        // Wrong host pattern, wildcards, lists, hashed hosts and trust markers
-        // are rejected for pinned files.
+        // Wildcards, lists, hashed hosts and trust markers are rejected for
+        // static pinned files too.
         for bad in [
-            "[example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
             "*.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
             "studio,other ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
             "|1|hash==|salt== ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
@@ -1512,11 +1548,31 @@ mod tests {
                 "expected rejection for {bad:?}"
             );
         }
-        let line = "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n";
+        // Explicit resolved-pattern matching accepts the resolved static host
+        // and rejects a truly mismatched pattern.
+        assert!(
+            platform
+                .write_known_hosts_for_pattern(&endpoint, "[example.com]:2222", line)
+                .is_ok()
+        );
         assert!(
             platform
                 .write_known_hosts_for_pattern(&endpoint, "studio", line)
                 .is_err()
+        );
+        assert!(
+            platform
+                .write_known_hosts_for_pattern(
+                    &endpoint,
+                    "[example.com]:2222",
+                    "other.example ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n"
+                )
+                .is_err()
+        );
+        let line = "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n";
+        assert!(
+            platform.write_known_hosts(&endpoint, line).is_ok(),
+            "static host validation must not require the alias pattern"
         );
 
         let changed = crate::error::classify_failure(
@@ -1536,6 +1592,15 @@ mod tests {
 
         let vm_endpoint =
             HostModel::new(&platform).resolve_host(&Host::parse("vm://guest:2222").unwrap());
+        assert!(
+            platform
+                .write_known_hosts(
+                    &vm_endpoint,
+                    "[example.com]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n"
+                )
+                .is_err(),
+            "VM pins enforce the exact endpoint pattern"
+        );
         let path = platform.write_known_hosts(&vm_endpoint, line).unwrap();
         assert_eq!(path, platform.vm_ssh_directory().join("known_hosts"));
         assert_eq!(fs::read_to_string(path).unwrap(), line);
@@ -1728,13 +1793,17 @@ mod tests {
                 .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
                 .is_err()
         );
-        let command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
+        let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
         assert_ne!(command.get_program(), platform.ssh_program());
         assert!(
             command
                 .get_program()
                 .to_string_lossy()
                 .contains("ssh-config-preparation-failed")
+        );
+        assert!(
+            command.spawn().is_err(),
+            "prepare-failure sentinel must deterministically fail to spawn"
         );
         fs::remove_dir_all(root).unwrap();
     }

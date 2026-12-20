@@ -145,8 +145,8 @@ pub trait Platform: Send + Sync {
     fn create_private_dir(&self, path: &Path) -> io::Result<()>;
     /// Whether `path`/`metadata` name a private file according to the platform
     /// policy. Unix checks owner-only mode bits; Windows verifies a regular
-    /// non-reparse file with an owner-only protected DACL (see
-    /// [`omsubsys_windows::path_has_owner_only_acl`] equivalent in the Windows
+    /// non-reparse file with an owner-only protected DACL (see the
+    /// `omsubsys_windows::path_has_owner_only_acl` equivalent in the Windows
     /// adapter).
     fn private_file(&self, path: &Path, metadata: &Metadata) -> bool;
     /// Spawn a transport command with piped stdio.
