@@ -1,0 +1,30 @@
+[package]
+name = "omsubsys-viewer"
+version = "0.1.0"
+edition = "2024"
+description = "Native Windows viewer host for omsubsys remote application windows"
+license = "MIT"
+
+[lib]
+name = "omsubsys_viewer"
+path = "src/lib.rs"
+
+[[bin]]
+name = "omsubsys-viewer"
+path = "src/main.rs"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.0", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_System_Com",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_Security",
+    "Win32_System_Threading",
+    "Win32_UI_HiDpi",
+    "Win32_UI_WindowsAndMessaging",
+] }

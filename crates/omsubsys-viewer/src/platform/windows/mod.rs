@@ -1,0 +1,395 @@
+//! Win32 viewer host: job ownership, window creation, message loop and
+//! Direct2D presentation.
+//!
+//! Rendering and window code live in `renderer`/`window`/`dpi` and never
+//! reference Windows Reactor. `stream::StreamBackend` is the seam OMS-11 plugs
+//! into: backends push `StreamEvent`s through an `EventSink` whose wake
+//! callback posts a private thread message to this UI thread.
+
+pub mod dpi;
+pub mod job;
+pub mod renderer;
+mod window;
+
+use crate::cli::RunOptions;
+use crate::lifecycle::{StreamEvent, StreamId, ViewerAction, ViewerModel, WindowId};
+use crate::stream::{
+    BackendContext, ChildProcessOwner, EventSink, StreamBackend, StreamCommand, SyntheticBackend,
+    SyntheticOptions,
+};
+use job::JobGuard;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver};
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{
+    COINIT, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize,
+};
+use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::WindowsAndMessaging::{
+    DestroyWindow, DispatchMessageW, GetMessageW, MSG, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, TranslateMessage, WM_APP,
+};
+
+const WAKE_MESSAGE: u32 = WM_APP + 1;
+
+/// Shared UI-thread state referenced by the message loop and each window.
+pub(crate) struct HostInner {
+    pub(crate) model: ViewerModel,
+    windows: HashMap<WindowId, HWND>,
+    backends: HashMap<StreamId, Box<dyn StreamBackend>>,
+    events: Receiver<StreamEvent>,
+    job: Option<JobGuard>,
+    finished: bool,
+}
+
+impl HostInner {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.finished
+    }
+
+    /// Removes `hwnd` from the live-window map; returns whether it was there.
+    pub(crate) fn remove_host_window(&mut self, id: WindowId, hwnd: HWND) -> bool {
+        if self.windows.get(&id) == Some(&hwnd) {
+            self.windows.remove(&id);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+type HostRef = Rc<RefCell<HostInner>>;
+
+struct ComGuard {
+    uninitialize: bool,
+}
+
+impl ComGuard {
+    fn init() -> Self {
+        // SAFETY: No reserved pointer; COM apartment is initialized on this
+        // UI thread before Direct2D is used. S_OK (and S_FALSE) must be
+        // balanced with CoUninitialize; RPC_E_CHANGED_MODE must not.
+        let result = unsafe {
+            CoInitializeEx(
+                None,
+                COINIT(COINIT_APARTMENTTHREADED.0 | COINIT_DISABLE_OLE1DDE.0),
+            )
+        };
+        Self {
+            uninitialize: result.is_ok(),
+        }
+    }
+}
+
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.uninitialize {
+            // SAFETY: Balances the successful CoInitializeEx in `init`.
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+/// Creates the job, configures the DPI awareness, starts configured backends
+/// and runs the Win32 message loop until no streams or windows remain.
+///
+/// With no streams configured this returns `Ok(())` without creating a
+/// window. Any error leaves the job closed so child processes are terminated.
+pub fn run(options: &RunOptions) -> Result<(), String> {
+    let _dpi_aware_v2 = dpi::enable_per_monitor_v2();
+    let _com = ComGuard::init();
+
+    // Create this thread's message queue before any backend can post to it.
+    // SAFETY: PM_NOREMOVE with a valid local MSG only initialises the queue.
+    unsafe {
+        let mut msg = MSG::default();
+        let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+    }
+    let thread_id = unsafe { GetCurrentThreadId() };
+    let (sender, receiver) = mpsc::channel();
+    let sink = EventSink::new(sender, move || {
+        // SAFETY: Posting to our own UI thread is safe from any thread; the
+        // queue exists and the thread id stays valid while the loop runs.
+        let _ = unsafe { PostThreadMessageW(thread_id, WAKE_MESSAGE, WPARAM(0), LPARAM(0)) };
+    });
+
+    let job = JobGuard::create()?;
+    let child_owner: Arc<dyn ChildProcessOwner> = Arc::new(job.handle());
+    let mut model = ViewerModel::new();
+    let mut backends: HashMap<StreamId, Box<dyn StreamBackend>> = HashMap::new();
+
+    if options.synthetic {
+        let stream = StreamId::new(1);
+        model.expect_stream(stream);
+        let synthetic_options = SyntheticOptions {
+            stream,
+            windows: options.synthetic_windows,
+            frames: options.synthetic_frames,
+            frame_size: options.frame_size,
+            interval: RunOptions::SYNTHETIC_INTERVAL,
+            hide_cycle: options.hide_cycle,
+        };
+        let mut backend = SyntheticBackend::new(synthetic_options);
+        // On start failure dropping `job` closes the kill-on-close handle
+        // and terminates any child processes.
+        backend.start(BackendContext::with_children(
+            sink.clone(),
+            child_owner.clone(),
+        ))?;
+        backends.insert(stream, Box::new(backend));
+    }
+
+    let host: HostRef = Rc::new(RefCell::new(HostInner {
+        model,
+        windows: HashMap::new(),
+        backends,
+        events: receiver,
+        job: Some(job),
+        finished: false,
+    }));
+
+    // Settle start-up. With no streams or pending backends this emits Exit
+    // and tears down immediately, exiting cleanly without opening a window.
+    let settle_actions = host.borrow_mut().model.settle();
+    execute_actions(&host, settle_actions);
+    if host.borrow().is_finished() {
+        return Ok(());
+    }
+
+    if let Err(error) = window::register_class() {
+        teardown(&host);
+        return Err(error);
+    }
+
+    let mut loop_error: Option<String> = None;
+    loop {
+        drain_events(&host);
+        if host.borrow().is_finished() {
+            break;
+        }
+        let mut msg = MSG::default();
+        // SAFETY: Standard GetMessage loop on this thread's queue.
+        let result = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        if result.0 == 0 {
+            // WM_QUIT
+            break;
+        }
+        if result.0 < 0 {
+            loop_error = Some(format!(
+                "GetMessageW failed: {}",
+                windows::core::Error::from_thread()
+            ));
+            break;
+        }
+        if msg.hwnd.0.is_null() {
+            if msg.message == WAKE_MESSAGE {
+                drain_events(&host);
+            }
+            continue;
+        }
+        // SAFETY: msg was filled by GetMessageW and targets one of our
+        // windows on this UI thread.
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+
+    teardown(&host);
+    match loop_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
+}
+
+fn drain_events(host: &HostRef) {
+    loop {
+        let batch: Vec<StreamEvent> = {
+            let inner = host.borrow();
+            inner.events.try_iter().collect()
+        };
+        if batch.is_empty() {
+            return;
+        }
+        let mut actions = Vec::new();
+        {
+            let mut inner = host.borrow_mut();
+            if inner.finished {
+                return;
+            }
+            for event in batch {
+                actions.extend(inner.model.handle(event));
+            }
+        }
+        execute_actions(host, actions);
+        if host.borrow().is_finished() {
+            return;
+        }
+    }
+}
+
+pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
+    for action in actions {
+        if host.borrow().is_finished() {
+            return;
+        }
+        match action {
+            ViewerAction::CreateWindow {
+                window: id,
+                title,
+                mapped,
+            } => {
+                if host.borrow().windows.contains_key(&id) {
+                    continue;
+                }
+                match window::create_host_window(host.clone(), id, &title, mapped) {
+                    Ok(hwnd) => {
+                        host.borrow_mut().windows.insert(id, hwnd);
+                    }
+                    Err(_) => {
+                        // Creation failed: forget the window in the model so
+                        // it cannot keep the viewer alive forever.
+                        let follow_up = {
+                            let mut inner = host.borrow_mut();
+                            inner
+                                .model
+                                .handle(StreamEvent::WindowDestroyed { window: id })
+                        };
+                        execute_actions(host, follow_up);
+                    }
+                }
+            }
+            ViewerAction::SetTitle { window: id, title } => {
+                let hwnd = host.borrow().windows.get(&id).copied();
+                if let Some(hwnd) = hwnd {
+                    window::set_title(hwnd, &title);
+                }
+            }
+            ViewerAction::PresentFrame { window: id } => {
+                let present = {
+                    let inner = host.borrow();
+                    let hwnd = inner.windows.get(&id).copied();
+                    let frame = inner
+                        .model
+                        .window(id)
+                        .and_then(|window| window.latest_frame().cloned());
+                    let sequence = inner
+                        .model
+                        .window(id)
+                        .map(|window| window.frame_sequence())
+                        .unwrap_or(0);
+                    (hwnd, frame, sequence)
+                };
+                if let (Some(hwnd), Some(frame), sequence) = present {
+                    window::present_frame(hwnd, id, frame, sequence);
+                }
+            }
+            ViewerAction::ShowWindow { window: id } => {
+                let hwnd = host.borrow().windows.get(&id).copied();
+                if let Some(hwnd) = hwnd {
+                    window::show(hwnd, true);
+                }
+            }
+            ViewerAction::HideWindow { window: id } => {
+                let hwnd = host.borrow().windows.get(&id).copied();
+                if let Some(hwnd) = hwnd {
+                    window::show(hwnd, false);
+                }
+            }
+            ViewerAction::DestroyWindow { window: id } => {
+                let hwnd = host.borrow_mut().windows.remove(&id);
+                if let Some(hwnd) = hwnd {
+                    // SAFETY: `hwnd` is one of our live windows; WM_DESTROY
+                    // sees the id absent from the map and does not re-enter
+                    // the model.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+            }
+            ViewerAction::ReleaseStream { stream } => {
+                let backend = host.borrow_mut().backends.remove(&stream);
+                if let Some(mut backend) = backend {
+                    backend.shutdown();
+                }
+            }
+            ViewerAction::DetachWindow { stream, window: id } => {
+                // Take the backend out of the map while calling into it so a
+                // re-entrant event cannot observe the map borrowed.
+                let mut backend = host.borrow_mut().backends.remove(&stream);
+                if let Some(backend_ref) = backend.as_mut() {
+                    backend_ref.command(StreamCommand::DetachWindow { stream, window: id });
+                }
+                let finished = {
+                    let mut inner = host.borrow_mut();
+                    if inner.finished {
+                        true
+                    } else {
+                        if let Some(backend_ref) = backend.take() {
+                            inner.backends.insert(stream, backend_ref);
+                        }
+                        false
+                    }
+                };
+                if finished && let Some(mut backend_ref) = backend {
+                    backend_ref.shutdown();
+                }
+            }
+            ViewerAction::DetachStream { stream } => {
+                let backend = host.borrow_mut().backends.remove(&stream);
+                if let Some(mut backend) = backend {
+                    backend.command(StreamCommand::DetachStream { stream });
+                    backend.shutdown();
+                }
+            }
+            ViewerAction::Exit => {
+                teardown(host);
+                return;
+            }
+        }
+    }
+}
+
+/// Destroys all host windows, stops backends and closes the job. Idempotent.
+pub(crate) fn teardown(host: &HostRef) {
+    let (hwnds, mut backends, job) = {
+        let mut inner = host.borrow_mut();
+        inner.finished = true;
+        let hwnds: Vec<HWND> = inner.windows.drain().map(|(_, hwnd)| hwnd).collect();
+        let backends: Vec<Box<dyn StreamBackend>> =
+            inner.backends.drain().map(|(_, backend)| backend).collect();
+        let job = inner.job.take();
+        (hwnds, backends, job)
+    };
+
+    for hwnd in hwnds {
+        // SAFETY: `hwnd` was a live viewer window, removed from the map
+        // before destruction so WM_DESTROY will not re-enter the model.
+        unsafe {
+            let _ = DestroyWindow(hwnd);
+        }
+    }
+    for backend in backends.iter_mut() {
+        backend.shutdown();
+    }
+    if let Some(mut job) = job {
+        let _ = job.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_options_have_no_synthetic_stream() {
+        assert!(!RunOptions::default().synthetic);
+        assert_eq!(
+            crate::geometry::PixelSize::new(640, 360),
+            RunOptions::default().frame_size
+        );
+    }
+}
