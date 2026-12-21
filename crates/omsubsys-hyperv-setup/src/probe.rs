@@ -72,8 +72,9 @@ mod windows {
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, EqualSid, GetTokenInformation, LookupAccountSidW, PSID,
-        TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
+        CheckTokenMembership, DuplicateToken, EqualSid, GetTokenInformation, LookupAccountSidW,
+        PSID, SecurityIdentification, TOKEN_DUPLICATE, TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER,
+        TokenElevation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Registry::{
@@ -438,7 +439,13 @@ mod windows {
         let mut token: HANDLE = ptr::null_mut();
         // SAFETY: GetCurrentProcess returns a valid pseudo-handle and `token`
         // is a valid out pointer.
-        let ok = unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) };
+        let ok = unsafe {
+            OpenProcessToken(
+                GetCurrentProcess(),
+                TOKEN_QUERY | TOKEN_DUPLICATE,
+                &mut token,
+            )
+        };
         if ok == 0 || token.is_null() {
             return Err(last_error("OpenProcessToken"));
         }
@@ -516,9 +523,23 @@ mod windows {
 
     fn token_is_member(token: &TokenHandle, sid_text: &str) -> Result<bool, ProbeError> {
         let raw_sid = sid_from_string(sid_text)?;
+        let mut impersonation: HANDLE = ptr::null_mut();
+        // SAFETY: `token.0` is a valid primary token opened with TOKEN_DUPLICATE.
+        let duplicated =
+            unsafe { DuplicateToken(token.0, SecurityIdentification, &mut impersonation) };
+        if duplicated == 0 || impersonation.is_null() {
+            let error = last_error("DuplicateToken");
+            // SAFETY: `raw_sid` was allocated by ConvertStringSidToSidW.
+            unsafe {
+                LocalFree(raw_sid as HLOCAL);
+            }
+            return Err(error);
+        }
+        let impersonation = TokenHandle(impersonation);
         let mut member = 0i32;
-        // SAFETY: `token.0` is valid, `raw_sid` is a valid SID.
-        let ok = unsafe { CheckTokenMembership(token.0, raw_sid, &mut member) };
+        // SAFETY: `impersonation.0` is a valid impersonation token and
+        // `raw_sid` is a valid SID.
+        let ok = unsafe { CheckTokenMembership(impersonation.0, raw_sid, &mut member) };
         // SAFETY: `raw_sid` was allocated by ConvertStringSidToSidW.
         unsafe {
             LocalFree(raw_sid as HLOCAL);
