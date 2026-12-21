@@ -156,7 +156,14 @@ impl Storage {
                 {
                     fs::create_dir_all(parent)?;
                 }
-                fs::write(path, contents)
+                #[cfg(windows)]
+                {
+                    omsubsys_windows::write_private_file(path, contents)
+                }
+                #[cfg(not(windows))]
+                {
+                    fs::write(path, contents)
+                }
             }
         }
     }
