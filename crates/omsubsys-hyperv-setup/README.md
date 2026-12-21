@@ -227,8 +227,8 @@ Security properties:
   fails closed with exit code 3; actions are preflighted against the capability
   report and refuse Home, unsupported, policy-blocked or probe-failed hosts
   without mutating anything.
-* The helper binary is built with an embedded `requireAdministrator` manifest
-  (`hyperv-helper.manifest` via `build.rs`) for normal UAC launch; the runtime
+* The helper binary is built with an embedded `requireAdministrator` UAC
+  manifest (`/MANIFESTUAC` via `build.rs`) for normal UAC launch; the runtime
   elevation check remains as defence in depth if a binary is run without the
   manifest. Authenticode signing is **not** yet wired into the release
   pipeline and must be added before distribution.
@@ -275,8 +275,9 @@ with all targets and clippy `-D warnings`. Stub-linker verification with
 `cargo rustc -p omsubsys-hyperv-setup --bin omsubsys-hyperv-helper --target
 x86_64-pc-windows-msvc --locked -- --print link-args` confirms `dismapi.lib`
 is **absent** from the linker arguments while `/MANIFEST:EMBED` and
-`/MANIFESTINPUT:...hyperv-helper.manifest` remain present; execution stops only
-because `link.exe` is unavailable on the macOS host. The `#[cfg(windows)]`
+`/MANIFESTUAC:level='requireAdministrator' uiAccess='false'` remain present;
+execution stops only because `link.exe` is unavailable on the macOS host. The
+`#[cfg(windows)]`
 probe/helper tests are compile-verified only, with hardware-dependent tests
 marked `#[ignore]`; the local-group membership probe test and the
 `dismapi_dll_loads_at_runtime_and_exports_resolve` runtime loader test are
