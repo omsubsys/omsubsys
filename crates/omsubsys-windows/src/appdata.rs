@@ -339,7 +339,14 @@ fn validate_relative(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     let raw = path.to_string_lossy();
-    if raw.contains('\\') || raw.contains(':') || raw.bytes().any(|byte| byte == 0) {
+    #[cfg(not(windows))]
+    if raw.contains('\\') {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains a forbidden Windows path character",
+        ));
+    }
+    if raw.contains(':') || raw.bytes().any(|byte| byte == 0) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "path contains a forbidden Windows path character",
@@ -398,17 +405,20 @@ mod tests {
     #[test]
     fn relative_paths_cannot_escape_the_root() {
         assert!(validate_relative(Path::new("keys/id_ed25519")).is_ok());
+        #[cfg(windows)]
+        assert!(validate_relative(Path::new("keys\\id_ed25519")).is_ok());
         for bad in [
             "",
             "/absolute",
             "../escape",
             "keys/../../escape",
             "C:/absolute",
-            "keys\\id_ed25519",
             "./keys",
         ] {
             assert!(validate_relative(Path::new(bad)).is_err(), "{bad}");
         }
+        #[cfg(not(windows))]
+        assert!(validate_relative(Path::new("keys\\id_ed25519")).is_err());
     }
 
     #[cfg(not(windows))]
