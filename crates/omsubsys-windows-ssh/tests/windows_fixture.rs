@@ -527,13 +527,15 @@ fn fixture_cancellation_and_drop_return_structured_errors_and_kill_ssh() {
 
 #[test]
 fn job_object_kills_child_and_descendants_when_owner_drops() {
+    use std::os::windows::process::CommandExt;
+
     let mut command =
         Command::new(env::var_os("COMSPEC").unwrap_or_else(|| std::ffi::OsString::from("cmd.exe")));
-    command.args([
-        "/d",
-        "/c",
-        r#"powershell.exe -NoProfile -NonInteractive -Command "Write-Output $PID; Start-Sleep -Seconds 30""#,
-    ]);
+    command
+        .args(["/d", "/c"])
+        .raw_arg(
+            r#"powershell.exe -NoProfile -NonInteractive -Command "Write-Output $PID; Start-Sleep -Seconds 30""#,
+        );
     let environment = omsubsys_windows::Environment::sanitized();
     command.env_clear();
     for (key, value) in environment.iter() {
