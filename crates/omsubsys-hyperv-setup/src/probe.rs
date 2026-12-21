@@ -72,8 +72,8 @@ mod windows {
     };
     use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
     use windows_sys::Win32::Security::{
-        CheckTokenMembership, EqualSid, GetTokenInformation, LookupAccountSidW, PSID, TOKEN_QUERY,
-        TOKEN_USER, TokenElevation, TokenUser,
+        CheckTokenMembership, EqualSid, GetTokenInformation, LookupAccountSidW, PSID,
+        TOKEN_ELEVATION, TOKEN_QUERY, TOKEN_USER, TokenElevation, TokenUser,
     };
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Registry::{
@@ -483,6 +483,26 @@ mod windows {
         Ok(buffer)
     }
 
+    fn token_is_elevated(token: &TokenHandle) -> Result<bool, ProbeError> {
+        let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
+        let mut returned = 0u32;
+        // SAFETY: TokenElevation requires an exactly-sized TOKEN_ELEVATION
+        // buffer; a null-buffer size probe fails with ERROR_BAD_LENGTH.
+        let ok = unsafe {
+            GetTokenInformation(
+                token.0,
+                TokenElevation,
+                (&mut elevation as *mut TOKEN_ELEVATION).cast(),
+                size_of::<TOKEN_ELEVATION>() as u32,
+                &mut returned,
+            )
+        };
+        if ok == 0 {
+            return Err(last_error("GetTokenInformation(TokenElevation)"));
+        }
+        Ok(elevation.TokenIsElevated != 0)
+    }
+
     fn sid_from_string(sid: &str) -> Result<PSID, ProbeError> {
         let wide = wide_nul(sid);
         let mut raw: PSID = ptr::null_mut();
@@ -513,13 +533,7 @@ mod windows {
         let Ok(token) = open_current_process_token() else {
             return false;
         };
-        let Ok(buffer) = token_information(&token, TokenElevation) else {
-            return false;
-        };
-        // SAFETY: TokenElevation returns a TOKEN_ELEVATION at the buffer start.
-        let elevation =
-            unsafe { *(buffer.as_ptr() as *const windows_sys::Win32::Security::TOKEN_ELEVATION) };
-        elevation.TokenIsElevated != 0
+        token_is_elevated(&token).unwrap_or(false)
     }
 
     /// Check whether `user_sid` is a direct member of the local group.
@@ -636,13 +650,7 @@ mod windows {
 
     pub(super) fn detect_user() -> Result<UserStatus, ProbeError> {
         let token = open_current_process_token()?;
-        let elevation_buffer = token_information(&token, TokenElevation)?;
-        // SAFETY: TokenElevation returns a TOKEN_ELEVATION at buffer start.
-        let is_elevated = unsafe {
-            (*(elevation_buffer.as_ptr() as *const windows_sys::Win32::Security::TOKEN_ELEVATION))
-                .TokenIsElevated
-                != 0
-        };
+        let is_elevated = token_is_elevated(&token)?;
         let is_admin = token_is_member(&token, ADMINISTRATORS_SID)?;
         let has_hyperv_admin_token = token_is_member(&token, HYPERV_ADMINS_SID)?;
         let in_hyperv_administrators_group = local_group_contains_current_user(&token)?;
