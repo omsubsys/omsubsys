@@ -20,7 +20,7 @@ use windows_sys::Win32::Foundation::{
 };
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
-    SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SetNamedSecurityInfoW,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, GetLengthSid, GetSecurityDescriptorControl, IsValidSid, SE_DACL_PROTECTED,
@@ -36,7 +36,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
+    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Threading::{
@@ -75,7 +75,7 @@ impl SecurityDescriptor {
         }
     }
 
-    fn apply_dacl(&self, handle: &OwnedHandle) -> io::Result<()> {
+    fn apply_dacl(&self, path: &Path) -> io::Result<()> {
         let mut present = 0;
         let mut dacl: *mut ACL = ptr::null_mut();
         let mut defaulted = 0;
@@ -91,7 +91,7 @@ impl SecurityDescriptor {
         let mut owner: PSID = ptr::null_mut();
         let mut owner_defaulted = 0;
         // SAFETY: `self.0` is valid and the out pointers are valid. The owner
-        // pointer stays alive inside `self` for the SetSecurityInfo call.
+        // pointer stays alive inside `self` for the SetNamedSecurityInfoW call.
         let ok = unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut owner_defaulted) };
         if ok == 0 {
             return Err(last_error());
@@ -103,10 +103,12 @@ impl SecurityDescriptor {
         // replacing the owner; PROTECTED_DACL_SECURITY_INFORMATION blocks
         // inherited ACEs. Passing the explicit owner makes "owner-only" hold
         // for pre-existing objects too, or fails closed if we lack permission.
-        // SAFETY: The handle is live and owner and dacl remain alive in self.
+        let wide = wide_with_nul(path.as_os_str())?;
+        // SAFETY: The path is NUL-terminated and owner and dacl remain live
+        // in self. The caller keeps the checked path open without delete sharing.
         let status = unsafe {
-            SetSecurityInfo(
-                handle.raw(),
+            SetNamedSecurityInfoW(
+                wide.as_ptr(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION
                     | DACL_SECURITY_INFORMATION
@@ -360,18 +362,14 @@ pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
     if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
         return Err(error);
     }
-    let (handle, existing) = open_existing(
-        path,
-        WRITE_DAC | WRITE_OWNER,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-    )?;
+    let (_checked, existing) = open_existing(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
     if existing & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "path exists and is not a directory",
         ));
     }
-    descriptor.apply_dacl(&handle)
+    descriptor.apply_dacl(path)
 }
 
 /// Create a brand-new file with an owner-only protected DACL.
@@ -401,11 +399,7 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<OwnedHandle> {
 
 /// Reject reparse points and apply an owner-only protected DACL to an object.
 pub(crate) fn apply_owner_only_dacl(path: &Path, file_only: bool) -> io::Result<()> {
-    let (handle, attributes) = open_existing(
-        path,
-        WRITE_DAC | WRITE_OWNER,
-        FILE_SHARE_READ | FILE_SHARE_WRITE,
-    )?;
+    let (_checked, attributes) = open_existing(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
     let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     if file_only && directory {
         return Err(io::Error::new(
@@ -415,7 +409,7 @@ pub(crate) fn apply_owner_only_dacl(path: &Path, file_only: bool) -> io::Result<
     }
     let user_sid = current_user_sid()?;
     let descriptor = SecurityDescriptor::from_sddl(&owner_only_sddl(&user_sid, directory))?;
-    descriptor.apply_dacl(&handle)
+    descriptor.apply_dacl(path)
 }
 
 /// Owner, protected flag, and explicit ACEs of a path's security descriptor.
