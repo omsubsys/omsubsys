@@ -1,15 +1,20 @@
 //! Win32 top-level window class, window procedure and per-window state.
 
+use super::clipboard as win_clipboard;
 use super::dpi;
+use super::placement;
 use super::renderer::{RenderError, Renderer};
 use super::{HostInner, execute_actions};
 use crate::frame::Frame;
-use crate::geometry::{Dpi, LogicalSize, PixelSize};
+use crate::geometry::{Dpi, PixelSize};
 use crate::lifecycle::WindowId;
+use crate::resize::{ResizeAction, ResizePolicy};
+use crate::stream::StreamCommand;
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::rc::Rc;
 use std::sync::{Arc, OnceLock};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     ERROR_CLASS_ALREADY_EXISTS, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM,
 };
@@ -18,19 +23,21 @@ use windows::Win32::Graphics::Gdi::{
     PAINTSTRUCT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::UI::HiDpi::{AdjustWindowRectExForDpi, GetDpiForSystem};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW,
-    GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, IDC_ARROW, LoadCursorW, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOZORDER, SetWindowLongPtrW, SetWindowPos,
-    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED,
-    WM_ERASEBKGND, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SIZE, WNDCLASSEXW, WS_OVERLAPPEDWINDOW,
+    CREATESTRUCTW, CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, GWLP_USERDATA,
+    GetClientRect, GetWindowLongPtrW, IDC_ARROW, KillTimer, LoadCursorW, RegisterClassExW,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SIZE_RESTORED, SW_HIDE, SW_SHOW, SetTimer, SetWindowLongPtrW,
+    SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WM_CLIPBOARDUPDATE, WM_CLOSE, WM_CREATE,
+    WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE,
+    WM_KILLFOCUS, WM_NCCREATE, WM_NCDESTROY, WM_PAINT, WM_SETFOCUS, WM_SIZE, WM_TIMER, WNDCLASSEXW,
+    WS_OVERLAPPEDWINDOW,
 };
 use windows::core::PCWSTR;
 
 const WINDOW_CLASS_NAME: &str = "OmsubsysViewerWindow";
 const DEFAULT_CLIENT_LOGICAL_WIDTH: u32 = 960;
 const DEFAULT_CLIENT_LOGICAL_HEIGHT: u32 = 640;
+const RESIZE_TIMER_ID: usize = 1;
 
 /// Per-window UI state stored in `GWLP_USERDATA`.
 pub(crate) struct WindowState {
@@ -42,6 +49,10 @@ pub(crate) struct WindowState {
     renderer: Option<Renderer>,
     frame: Option<Arc<Frame>>,
     frame_sequence: u64,
+    resize_policy: ResizePolicy,
+    timer_armed: bool,
+    was_minimized: bool,
+    was_maximized: bool,
     freed: Rc<Cell<bool>>,
 }
 
@@ -56,6 +67,10 @@ impl WindowState {
             renderer: None,
             frame: None,
             frame_sequence: 0,
+            resize_policy: ResizePolicy::new(),
+            timer_armed: false,
+            was_minimized: false,
+            was_maximized: false,
             freed,
         }
     }
@@ -174,56 +189,10 @@ pub(crate) fn register_class() -> Result<(), String> {
         .clone()
 }
 
-/// Computes the initial outer window size for a 960x640 logical client area
-/// at the current system DPI. `AdjustWindowRectExForDpi` adds the standard
-/// `WS_OVERLAPPEDWINDOW` frame and title bar for that DPI.
-fn initial_window_size() -> (i32, i32) {
-    let fallback = (
-        DEFAULT_CLIENT_LOGICAL_WIDTH as i32,
-        DEFAULT_CLIENT_LOGICAL_HEIGHT as i32,
-    );
-    // SAFETY: Argument-free query of the system DPI configuration.
-    let raw_dpi = unsafe { GetDpiForSystem() };
-    let dpi_value = if raw_dpi == 0 { 96 } else { raw_dpi };
-    let dpi = dpi::dpi_from_value(dpi_value);
-    let client = dpi.logical_to_physical(LogicalSize::new(
-        DEFAULT_CLIENT_LOGICAL_WIDTH,
-        DEFAULT_CLIENT_LOGICAL_HEIGHT,
-    ));
-    let (Ok(width), Ok(height)) = (i32::try_from(client.width), i32::try_from(client.height))
-    else {
-        return fallback;
-    };
-    let mut rect = RECT {
-        left: 0,
-        top: 0,
-        right: width,
-        bottom: height,
-    };
-    // SAFETY: `rect` is an initialized local and the style matches the
-    // CreateWindowExW call below so the adjusted size yields the requested
-    // client area.
-    let adjusted = unsafe {
-        AdjustWindowRectExForDpi(
-            &mut rect,
-            WS_OVERLAPPEDWINDOW,
-            false,
-            WINDOW_EX_STYLE(0),
-            dpi_value,
-        )
-    };
-    if adjusted.is_ok() {
-        let outer_width = rect.right.saturating_sub(rect.left);
-        let outer_height = rect.bottom.saturating_sub(rect.top);
-        if outer_width > 0 && outer_height > 0 {
-            return (outer_width, outer_height);
-        }
-    }
-    (width, height)
-}
-
 /// Creates a standard decorated top-level window with normal minimize,
-/// maximize, resize and Snap layout behaviour.
+/// maximize, resize and Snap layout behaviour. The initial size is a
+/// 960x640 logical client area at the active monitor's DPI, centered on that
+/// monitor's work area and clamped so it is never off-screen.
 pub(crate) fn create_host_window(
     host: Rc<RefCell<HostInner>>,
     id: WindowId,
@@ -236,7 +205,16 @@ pub(crate) fn create_host_window(
     let state_ptr = Box::into_raw(state);
     let class_name = wide(WINDOW_CLASS_NAME);
     let title_wide = wide(title);
-    let (window_width, window_height) = initial_window_size();
+    let active_dpi = placement::active_dpi();
+    let (window_width, window_height) = placement::initial_window_size(
+        DEFAULT_CLIENT_LOGICAL_WIDTH,
+        DEFAULT_CLIENT_LOGICAL_HEIGHT,
+        active_dpi,
+    );
+    let initial =
+        placement::rect_to_win(placement::initial_window_rect(window_width, window_height));
+    let initial_width = initial.right.saturating_sub(initial.left);
+    let initial_height = initial.bottom.saturating_sub(initial.top);
     // SAFETY: GetModuleHandleW with a null module name returns the executable
     // module handle; `None` is a valid Param<PCWSTR>.
     let instance = unsafe {
@@ -254,10 +232,10 @@ pub(crate) fn create_host_window(
             PCWSTR::from_raw(class_name.as_ptr()),
             PCWSTR::from_raw(title_wide.as_ptr()),
             WS_OVERLAPPEDWINDOW,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            window_width,
-            window_height,
+            initial.left,
+            initial.top,
+            initial_width,
+            initial_height,
             None,
             None,
             Some(instance),
@@ -324,12 +302,79 @@ pub(crate) fn present_frame(hwnd: HWND, id: WindowId, frame: Arc<Frame>, sequenc
     }
 }
 
+fn timer_millis(duration: Duration) -> u32 {
+    let millis = duration
+        .as_nanos()
+        .saturating_add(999_999)
+        .checked_div(1_000_000)
+        .unwrap_or(1)
+        .max(1);
+    u32::try_from(millis).unwrap_or(u32::MAX)
+}
+
+fn cancel_resize_timer(hwnd: HWND, state: &mut WindowState) {
+    if state.timer_armed {
+        // SAFETY: `hwnd` is the live window owning this timer id.
+        let _ = unsafe { KillTimer(Some(hwnd), RESIZE_TIMER_ID) };
+        state.timer_armed = false;
+    }
+}
+
+fn arm_resize_timer(hwnd: HWND, state: &mut WindowState, duration: Duration) {
+    // SAFETY: `hwnd` is a live window on this UI thread; a null timer proc
+    // posts WM_TIMER to the window's message queue (no callback re-entry).
+    let armed = unsafe { SetTimer(Some(hwnd), RESIZE_TIMER_ID, timer_millis(duration), None) } != 0;
+    state.timer_armed = armed;
+}
+
+fn send_viewport(state: &WindowState, size: PixelSize) {
+    let stream = state
+        .host
+        .borrow()
+        .model
+        .window(state.id)
+        .map(|window| window.stream());
+    let Some(stream) = stream else {
+        return;
+    };
+    let mut inner = state.host.borrow_mut();
+    if let Some(backend) = inner.backends.get_mut(&stream) {
+        backend.command(StreamCommand::SyncViewport {
+            stream,
+            window: state.id,
+            size,
+            live_resize: false,
+        });
+    }
+}
+
+fn apply_resize_action(hwnd: HWND, state: &mut WindowState, action: ResizeAction) {
+    match action {
+        ResizeAction::Idle => cancel_resize_timer(hwnd, state),
+        ResizeAction::Wait(remaining) => arm_resize_timer(hwnd, state, remaining),
+        ResizeAction::Send(size) => {
+            cancel_resize_timer(hwnd, state);
+            send_viewport(state, size);
+        }
+    }
+}
+
 // SAFETY: `ptr` is installed in GWLP_USERDATA during WM_NCCREATE and cleared
 // before the state is dropped in WM_NCDESTROY. Messages are delivered on the
 // UI thread only.
 unsafe fn state_from_hwnd(hwnd: HWND) -> Option<*mut WindowState> {
     let ptr = unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *mut WindowState;
     if ptr.is_null() { None } else { Some(ptr) }
+}
+
+fn window_host_and_id(hwnd: HWND) -> Option<(Rc<RefCell<HostInner>>, WindowId)> {
+    // SAFETY: Reads the live WindowState stored in GWLP_USERDATA on this UI
+    // thread; callers only use the cloned host handle and id.
+    unsafe {
+        let ptr = state_from_hwnd(hwnd)?;
+        let state = &*ptr;
+        Some((state.host.clone(), state.id))
+    }
 }
 
 unsafe extern "system" fn window_proc(
@@ -362,57 +407,152 @@ unsafe extern "system" fn window_proc(
                     state.viewport = state.client_size();
                 }
             }
+            win_clipboard::register_listener(hwnd);
             LRESULT(0)
         }
         WM_SIZE => {
-            // SAFETY: Updating the window's renderer and invalidating the
-            // dirty region do not re-enter this window procedure.
+            let minimized = wparam.0 == SIZE_MINIMIZED as usize;
+            let maximized = wparam.0 == SIZE_MAXIMIZED as usize;
+            let restored = wparam.0 == SIZE_RESTORED as usize;
+            // SAFETY: Updating the window's renderer, resize policy and timer
+            // does not re-enter this window procedure; SetWindowPos for
+            // off-screen clamping happens after the mutable borrow ends.
+            let restored_from_state = unsafe {
+                if let Some(ptr) = state_from_hwnd(hwnd) {
+                    let state = &mut *ptr;
+                    let size = if minimized {
+                        PixelSize::default()
+                    } else {
+                        state.client_size()
+                    };
+                    state.resize(size);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    let action = if minimized {
+                        state.resize_policy.invalidated()
+                    } else {
+                        state.resize_policy.resized(size, Instant::now())
+                    };
+                    apply_resize_action(hwnd, state, action);
+                    if minimized {
+                        state.was_minimized = true;
+                        state.was_maximized = false;
+                        false
+                    } else if maximized {
+                        state.was_maximized = true;
+                        state.was_minimized = false;
+                        false
+                    } else if restored {
+                        let was_suspended = state.was_minimized || state.was_maximized;
+                        state.was_minimized = false;
+                        state.was_maximized = false;
+                        was_suspended
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            // Only restore/leaving maximize clamps off-screen windows.
+            // Normal resize/move keeping the window where the user put it is
+            // left to WM_EXITSIZEMOVE and WM_DISPLAYCHANGE.
+            if restored_from_state {
+                placement::ensure_window_on_screen(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_ENTERSIZEMOVE => {
+            // SAFETY: Per-window state pointer is live until WM_NCDESTROY.
             unsafe {
                 if let Some(ptr) = state_from_hwnd(hwnd) {
                     let state = &mut *ptr;
-                    let size = state.client_size();
-                    state.resize(size);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                    let mut inner = state.host.borrow_mut();
-                    if let Some(stream) = inner.model.window(state.id).map(|window| window.stream())
-                        && let Some(backend) = inner.backends.get_mut(&stream)
-                    {
-                        backend.command(crate::stream::StreamCommand::SyncViewport {
-                            stream,
-                            window: state.id,
-                            size,
-                            live_resize: false,
-                        });
-                    }
+                    state.resize_policy.begin_live_resize();
+                    cancel_resize_timer(hwnd, state);
                 }
             }
             LRESULT(0)
         }
-        WM_DPICHANGED => {
-            // SAFETY: wparam carries the new DPI; lparam points to the
-            // suggested RECT owned by the system for this message. Update
-            // state first, then release the raw reference before
-            // SetWindowPos, which may synchronously deliver WM_SIZE.
-            let dpi_value = ((wparam.0 >> 16) & 0xffff) as u32;
+        WM_EXITSIZEMOVE => {
+            // SAFETY: Same UI-thread WindowState ownership as WM_SIZE.
             unsafe {
                 if let Some(ptr) = state_from_hwnd(hwnd) {
-                    (*ptr).dpi = dpi::dpi_from_value(dpi_value);
+                    let state = &mut *ptr;
+                    let action = state.resize_policy.end_live_resize(Instant::now());
+                    apply_resize_action(hwnd, state, action);
                 }
-                let suggested_ptr = lparam.0 as *const RECT;
-                if !suggested_ptr.is_null() {
-                    let suggested = *suggested_ptr;
-                    let width = suggested.right.saturating_sub(suggested.left);
-                    let height = suggested.bottom.saturating_sub(suggested.top);
-                    let _ = SetWindowPos(
-                        hwnd,
-                        None,
-                        suggested.left,
-                        suggested.top,
-                        width,
-                        height,
-                        SWP_NOZORDER | SWP_NOACTIVATE,
-                    );
+            }
+            placement::ensure_window_on_screen(hwnd);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if wparam.0 == RESIZE_TIMER_ID {
+                // SAFETY: Same UI-thread WindowState ownership as WM_SIZE;
+                // the policy timer is one-shot and re-armed/replaced here.
+                unsafe {
+                    if let Some(ptr) = state_from_hwnd(hwnd) {
+                        let state = &mut *ptr;
+                        let action = state.resize_policy.timer(Instant::now());
+                        apply_resize_action(hwnd, state, action);
+                    }
                 }
+                return LRESULT(0);
+            }
+            // SAFETY: Default handling for any other timer.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_DPICHANGED => {
+            let x_dpi = (wparam.0 & 0xffff) as u32;
+            let y_dpi = ((wparam.0 >> 16) & 0xffff) as u32;
+            let new_dpi = dpi::dpi_from_xy(x_dpi, y_dpi);
+            // Copy the system suggestion before releasing the borrow or calling
+            // SetWindowPos, which may synchronously deliver WM_SIZE.
+            let suggested = if lparam.0 != 0 {
+                // SAFETY: lparam points to a RECT owned by the system for this
+                // message.
+                Some(unsafe { *(lparam.0 as *const RECT) })
+            } else {
+                None
+            };
+            // SAFETY: Per-window state pointer is live until WM_NCDESTROY.
+            unsafe {
+                if let Some(ptr) = state_from_hwnd(hwnd) {
+                    (*ptr).dpi = new_dpi;
+                }
+            }
+            if let Some(suggested) = suggested {
+                placement::apply_dpi_suggested_rect(hwnd, suggested);
+            }
+            LRESULT(0)
+        }
+        WM_DISPLAYCHANGE => {
+            // A monitor may have been removed or rearranged: bring restored
+            // windows back onto the nearest remaining work area.
+            placement::ensure_window_on_screen(hwnd);
+            LRESULT(0)
+        }
+        WM_SETFOCUS => {
+            if let Some((host, id)) = window_host_and_id(hwnd) {
+                win_clipboard::focus_gained(&host, id, hwnd);
+            }
+            // SAFETY: Default focus handling on this UI-thread window.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_KILLFOCUS => {
+            let new_focus = if wparam.0 == 0 {
+                None
+            } else {
+                Some(HWND(wparam.0 as *mut c_void))
+            };
+            let host = window_host_and_id(hwnd).map(|(host, _)| host);
+            if let Some(host) = host {
+                win_clipboard::focus_lost(&host, hwnd, new_focus);
+            }
+            // SAFETY: Default focus handling on this UI-thread window.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_CLIPBOARDUPDATE => {
+            if let Some((host, id)) = window_host_and_id(hwnd) {
+                win_clipboard::clipboard_updated(&host, id, hwnd);
             }
             LRESULT(0)
         }
@@ -464,6 +604,15 @@ unsafe extern "system" fn window_proc(
             LRESULT(0)
         }
         WM_DESTROY => {
+            // Stop the clipboard listener and resize timer before the window
+            // state is reclaimed. Removing a non-registered listener is safe.
+            win_clipboard::unregister_listener(hwnd);
+            // SAFETY: Per-window state pointer is live until WM_NCDESTROY.
+            unsafe {
+                if let Some(ptr) = state_from_hwnd(hwnd) {
+                    cancel_resize_timer(hwnd, &mut *ptr);
+                }
+            }
             // If the window is being destroyed outside execute_actions (for
             // example by the system), treat it as a detached window so the
             // model and stream do not leak.
@@ -497,8 +646,12 @@ unsafe extern "system" fn window_proc(
                 let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut WindowState;
                 let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 if !ptr.is_null() {
-                    let boxed = Box::from_raw(ptr);
+                    let mut boxed = Box::from_raw(ptr);
                     boxed.freed.set(true);
+                    if boxed.timer_armed {
+                        let _ = KillTimer(Some(hwnd), RESIZE_TIMER_ID);
+                        boxed.timer_armed = false;
+                    }
                     let host = boxed.host.clone();
                     let id = boxed.id;
                     {

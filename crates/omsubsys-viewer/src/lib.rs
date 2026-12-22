@@ -2,14 +2,17 @@
 
 pub mod backend;
 pub mod cli;
+pub mod clipboard;
 pub mod control;
 pub mod frame;
 pub mod geometry;
 pub mod icon;
 pub mod job_model;
 pub mod lifecycle;
+pub mod placement;
 pub mod platform;
 pub mod render;
+pub mod resize;
 pub mod stream;
 pub mod taskbar;
 

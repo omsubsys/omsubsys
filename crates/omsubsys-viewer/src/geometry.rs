@@ -406,6 +406,7 @@ mod tests {
 
         let at_150 = ViewMetrics::from_logical(logical, Dpi::uniform(144));
         let fit_150 = at_150.aspect_fit(frame).expect("fits");
+        // 1200x900 client: dest height = round(1200 * 360 / 640) = 675, y = (900 - 675) / 2 = 112.
         assert_eq!(fit_150.dest, PixelRect::new(0, 112, 1200, 675));
         assert!((fit_150.scale - fit_100.scale * 1.5).abs() < 1e-9);
 
@@ -435,5 +436,66 @@ mod tests {
         );
         assert_eq!(at_200.pointer_to_frame(frame, 14, 2), None);
         assert_eq!(at_200.pointer_to_frame(frame, 5, 2), None);
+    }
+
+    #[test]
+    fn pointer_mapping_matches_guest_point_at_100_150_200_and_across_monitors() {
+        let frame = PixelSize::new(640, 360);
+        let logical = LogicalSize::new(800, 600);
+
+        // Tester clicks the centre and a quarter point of the rendered frame
+        // on every scaling level; physical client sizes scale with the monitor
+        // DPI while the guest point stays the same (no double scaling).
+        for dpi in [96u32, 144, 192] {
+            let metrics = ViewMetrics::from_logical(logical, Dpi::uniform(dpi));
+            let scale = f64::from(dpi) / 96.0;
+            assert_eq!(
+                metrics.client,
+                PixelSize::new(
+                    (f64::from(800) * scale).round() as u32,
+                    (f64::from(600) * scale).round() as u32
+                )
+            );
+            // Fit at 800x600 logical is (0, 75, 800, 450) at 100%.
+            let center_x = (400.0 * scale).round() as u32;
+            let center_y = (300.0 * scale).round() as u32;
+            let quarter_x = (200.0 * scale).round() as u32;
+            let quarter_y = (187.5 * scale).round() as u32;
+            assert_eq!(
+                metrics.pointer_to_frame(frame, center_x, center_y),
+                Some(PixelPoint { x: 320, y: 180 }),
+                "centre at {dpi} DPI"
+            );
+            assert_eq!(
+                metrics.pointer_to_frame(frame, quarter_x, quarter_y),
+                Some(PixelPoint { x: 160, y: 90 }),
+                "quarter point at {dpi} DPI"
+            );
+            // Top letterbox margin above the fitted frame is rejected.
+            let fit = metrics.aspect_fit(frame).expect("fits");
+            assert!(fit.dest.y > 0, "letterbox at {dpi} DPI");
+            assert_eq!(
+                metrics.pointer_to_frame(frame, center_x, fit.dest.y - 1),
+                None,
+                "top letterbox at {dpi} DPI"
+            );
+        }
+
+        // Dragging from a 100% monitor to a 150% monitor changes the physical
+        // client size; ViewMetrics built from the physical client pixels and
+        // the new DPI maps scaled physical points to the identical guest point
+        // without applying DPI scaling a second time.
+        let on_100 = ViewMetrics::new(PixelSize::new(800, 600), Dpi::uniform(96));
+        let on_150 = ViewMetrics::new(PixelSize::new(1200, 900), Dpi::uniform(144));
+        let on_200 = ViewMetrics::new(PixelSize::new(1600, 1200), Dpi::uniform(192));
+        let cases: [(ViewMetrics, f64); 3] = [(on_100, 1.0), (on_150, 1.5), (on_200, 2.0)];
+        for (metrics, scale) in cases {
+            let x = (600.0 * scale).round() as u32;
+            let y = (300.0 * scale).round() as u32;
+            assert_eq!(
+                metrics.pointer_to_frame(frame, x, y),
+                Some(PixelPoint { x: 480, y: 180 })
+            );
+        }
     }
 }

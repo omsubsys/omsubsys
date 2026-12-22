@@ -514,7 +514,7 @@ impl SessionState {
 
             // Poll every window stream and apply the latest viewport to the
             // shared resize-settle logic.
-            if let Err(failure) = self.poll_windows(sink, app, machine_name) {
+            if let Err(failure) = self.poll_windows(stream, sink, app, machine_name) {
                 return SessionEnd::Closed {
                     failure: Some(failure),
                 };
@@ -566,6 +566,18 @@ impl SessionState {
                 {
                     runtime.viewport = (f64::from(size.width), f64::from(size.height));
                     runtime.live_resize = live_resize;
+                }
+                false
+            }
+            BackendControl::Command(StreamCommand::SendClipboard {
+                stream: target,
+                window,
+                text,
+            }) => {
+                if target == stream
+                    && let Some(runtime) = self.windows.get(&window)
+                {
+                    runtime.stream.send_clipboard(text);
                 }
                 false
             }
@@ -642,6 +654,7 @@ impl SessionState {
 
     fn poll_windows(
         &mut self,
+        stream_id: StreamId,
         sink: &EventSink,
         app: &App,
         machine_name: &str,
@@ -680,6 +693,12 @@ impl SessionState {
                                 .map_err(|error| Failure::new(STREAM_STAGE, format!("{error}")))?;
                             runtime.mapped = true;
                             events.push(StreamEvent::Frame { window, frame });
+                        }
+                        if let Some(text) = update.clipboard {
+                            events.push(StreamEvent::Clipboard {
+                                stream: stream_id,
+                                text,
+                            });
                         }
                         runtime
                             .stream

@@ -30,6 +30,13 @@ impl ClipboardSync {
         self.remote = Some(text);
     }
 
+    /// Record that the local pasteboard changed outside this sync (for
+    /// example a clipboard-update notification). Any remote text received
+    /// earlier is stale and must not overwrite the newer local copy.
+    pub fn local_changed(&mut self) {
+        self.remote = None;
+    }
+
     /// Record the pasteboard change count after writing remote text.
     pub fn written(&mut self, change_count: isize) {
         self.seen = Some(change_count);
@@ -55,6 +62,12 @@ mod tests {
         // A local copy made while unfocused beats an older X11 copy.
         sync.remote = Some("stale".into());
         assert!(sync.focus(2));
+        assert_eq!(sync.take_remote(Some("mac")), None);
+
+        // A clipboard-update notification also discards stale remote text
+        // without marking a new local sequence as seen.
+        sync.receive("stale".into());
+        sync.local_changed();
         assert_eq!(sync.take_remote(Some("mac")), None);
     }
 }

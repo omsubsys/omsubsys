@@ -14,7 +14,10 @@ Platform-neutral modules (unit-tested on the macOS development host):
 | `src/geometry.rs` | Integer centered aspect-fit geometry, letterboxing, DPI logical/physical conversion, pointer-to-frame mapping, `ViewMetrics`. |
 | `src/frame.rs` | Straight-alpha RGBA8 `Frame`, validation, premultiplied BGRA (`PBGRA`) conversion for Direct2D, latest-frame `FrameSlot`, deterministic `synthetic_frame`. |
 | `src/render.rs` | Software reference compositor using the same geometry and texel-centre nearest-neighbour mapping as the Direct2D renderer. |
-| `src/lifecycle.rs` | `ViewerModel` state machine: streams, windows, titles, mapped/hidden state, latest frames, close-to-detach, exit-when-idle, `ViewerAction`s. |
+| `src/lifecycle.rs` | `ViewerModel` state machine: streams, windows, titles, mapped/hidden state, latest frames, guest clipboard events, close-to-detach, exit-when-idle, `ViewerAction`s. |
+| `src/clipboard.rs` | Focus-aware plain-text clipboard state wrapping core `ClipboardSync`: local sequence change tracking, offer on focus gain, apply remote text on focus loss, echo suppression, stale remote invalidation, write-failure retry state. |
+| `src/placement.rs` | Signed virtual-desktop rectangles: work-area clamping preserving size where possible, centering on an active monitor, nearest/largest-overlap monitor selection for disconnected monitors, DPI-suggested rectangle clamping. |
+| `src/resize.rs` | Fake-clock-testable viewport resize policy: 100 ms settle matching core `RESIZE_SETTLE`, live-resize suppression until release, dimension/payload validation, zero/minimize cancellation and restore recovery. |
 | `src/job_model.rs` | Pure child-process ownership policy and lifecycle (`JobPolicy::VIEWER`, `JobAction`, `JobModel`). |
 | `src/stream.rs` | Backend seam: `StreamEvent`, `StreamBackend`, `BackendContext`, `EventSink`, `ChildProcessOwner`, `StreamCommand` and the `SyntheticBackend` demo/test source. |
 | `src/backend.rs` | Direct x11-bridge stream backend (`DirectBackend`): saved-machine/endpoint launch resolution through `HostModel`, core catalogue -> open/watch -> one `WindowStream` per discovered X11 window, bridge event mapping, detach/shutdown ownership and actionable launch/stream failures. |
@@ -28,9 +31,11 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
 | Path | Responsibility |
 | --- | --- |
 | `src/platform/windows/mod.rs` | Job creation, backend start-up, shared UI-thread state, action execution, message loop (`GetMessageW`), teardown. |
-| `src/platform/windows/window.rs` | Window class registration, `WS_OVERLAPPEDWINDOW` creation, per-window `WindowState` in `GWLP_USERDATA`, window procedure. |
+| `src/platform/windows/window.rs` | Window class registration, centered `WS_OVERLAPPEDWINDOW` creation on the active monitor, per-window `WindowState` in `GWLP_USERDATA`, window procedure for paint, DPI, display changes, focus/clipboard, resize policy timers and close-to-detach. |
+| `src/platform/windows/clipboard.rs` | Win32 `CF_UNICODETEXT` clipboard read/write with clipboard-busy retries and `HGLOBAL` ownership/leak safety, `WM_CLIPBOARDUPDATE` listener registration and focus-gain/loss/changed wiring into `ClipboardState`. |
+| `src/platform/windows/placement.rs` | Win32 monitor/work-area adapters: `MonitorFromWindow`/`MonitorFromPoint`/`MonitorFromRect`, `GetMonitorInfoW`/`SystemParametersInfoW`, `GetDpiForMonitor`, `AdjustWindowRectExForDpi`, active-monitor initial rectangle, `WM_DPICHANGED` clamping and `SetWindowPos` off-screen recovery. |
 | `src/platform/windows/renderer.rs` | `ID2D1Factory` + `ID2D1HwndRenderTarget` pinned to 96 DPI (1 DIP = 1 physical client pixel), premultiplied BGRA frame upload, letterboxed `DrawBitmap`, resize and device-loss recovery. |
-| `src/platform/windows/dpi.rs` | Per-monitor DPI awareness v2 via `SetProcessDpiAwarenessContext` (fallback `SetProcessDPIAware`) and `GetDpiForWindow` helpers. |
+| `src/platform/windows/dpi.rs` | Per-monitor DPI awareness v2 via `SetProcessDpiAwarenessContext` (fallback `SetProcessDPIAware`), `GetDpiForWindow` and per-axis `WM_DPICHANGED` DPI parsing helpers. |
 | `src/platform/windows/job.rs` | `JobGuard` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `JobHandle` for backends to assign children, and graceful termination/close. |
 | `src/platform/windows/taskbar.rs` | Process `SetCurrentProcessExplicitAppUserModelID`, per-window `PKEY_AppUserModel_ID`/relaunch properties, `WM_SETICON` big/small icon application, and restore/foreground activation. |
 | `src/platform/windows/icon.rs` | PNG/BMP/ICO to `HICON` conversion through WIC or icon resources, GDI raster fallback `HICON`, and `OwnedIcon` cleanup. |
@@ -68,16 +73,26 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
    standard non-client handling through `DefWindowProcW`), so normal minimize,
    restore, maximize, resize and Windows 11 Snap layouts come from the OS.
    The initial outer size is computed from a 960x640 logical client area at
-   the system DPI with `AdjustWindowRectExForDpi`, so the window starts at a
-   consistent logical size on scaled displays; `WM_SIZE` and `WM_DPICHANGED`
-   then keep Direct2D and fit geometry in physical pixels. `WM_SIZE` resizes
-   the Direct2D target; `WM_PAINT` clears black and draws the latest frame
-   into the integer aspect-fit destination rectangle.
-5. `WM_DPICHANGED` stores the new DPI and applies the system-suggested window
-   rectangle with `SetWindowPos`; the resulting `WM_SIZE` resizes the renderer
-   in physical pixels. The renderer stays pinned at 96 DPI and geometry is
-   computed in physical client pixels, so there is no double scaling on DPI
-   changes.
+   the active monitor's DPI with `AdjustWindowRectExForDpi`; the window is
+   centered on that monitor's work area and clamped so it fits smaller
+   monitors and its title bar is always reachable. `WM_SIZE` and
+   `WM_DPICHANGED` then keep Direct2D and fit geometry in physical pixels.
+   `WM_SIZE` resizes the Direct2D target immediately for live visual
+   resizing; `WM_PAINT` clears black and draws the latest frame into the
+   integer aspect-fit destination rectangle.
+5. `WM_DPICHANGED` stores the new per-axis DPI and clamps the system-suggested
+   window rectangle into the target monitor work area before `SetWindowPos`;
+   the resulting `WM_SIZE` resizes the renderer in physical pixels. The
+   renderer stays pinned at 96 DPI and geometry is computed in physical client
+   pixels (`ViewMetrics` + `aspect_fit`), so rendering and pointer mapping use
+   the same coordinates at 100%, 150% and 200% scaling without double
+   scaling. `WM_DISPLAYCHANGE`, restore/minimize recovery and
+   `WM_EXITSIZEMOVE` clamp windows from disconnected/off-screen monitors onto
+   the nearest remaining work area via the pure `placement` helpers.
+   Pointer-to-frame mapping is available through
+   `ViewMetrics::pointer_to_frame`/`aspect_fit` in physical client pixels;
+   sending mouse/keyboard input messages from the Win32 procedure remains the
+   input-integration follow-up.
 6. Title changes call `SetWindowTextW`. Unmapped guest windows are created
    hidden (`SW_HIDE`) and shown/hidden with `ShowWindow` as they map/unmap;
    they remain alive with their latest frame. A frame arriving for an unmapped
@@ -127,10 +142,15 @@ kill-on-close Job Object with console suppression. Portable tests inject a fake
   `StreamClosed` so all windows for the stream are destroyed. The watch ending
   without any capturable window is reported as a launch failure instead of
   leaving a pending stream alive.
-- **Viewport updates:** `StreamCommand::SyncViewport` carries the Win32
-  client size on `WM_SIZE`; the backend stores the latest viewport and calls
-  `WindowStream::sync_controls` on each poll so resize settling works without
-  new host events.
+- **Viewport updates:** the host `ResizePolicy` validates and debounces Win32
+  client sizes before sending `StreamCommand::SyncViewport` (see OMS-13
+  below); the backend stores the latest settled viewport and calls
+  `WindowStream::sync_controls` on each poll so core resize settling and
+  protocol payload validation remain a second defense without new host events.
+- **Clipboard:** guest `Update.clipboard` becomes `StreamEvent::Clipboard`,
+  handled by `ViewerModel` as `ViewerAction::ReceiveClipboard`; host local
+  clipboard offers travel as `StreamCommand::SendClipboard` and are forwarded
+  to the target window's core `WindowStream::send_clipboard`.
 - **Detach and ownership:** `DetachWindow` drops only that window's local
   `WindowStream` (`request_close` + `detach`) so the remote app window keeps
   running; `DetachStream`/`Shutdown` drops the watch task and every local
@@ -155,6 +175,63 @@ kill-on-close Job Object with console suppression. Portable tests inject a fake
   also returns `ErrorCode::LaunchFailed`. Duplicate `Launch` requests target the
   existing owner and restore its first window instead of spawning a second
   backend/process.
+
+### Clipboard sync, DPI, placement and viewport resizing (OMS-13)
+
+- **Clipboard focus machine:** `clipboard::ClipboardState` wraps the shared
+  core `ClipboardSync`. The Win32 host registers each window as a clipboard
+  format listener (`AddClipboardFormatListener`/`RemoveClipboardFormatListener`)
+  and reads `GetClipboardSequenceNumber`. On `WM_SETFOCUS` local Unicode text
+  is offered to the focused window's stream only when the local sequence
+  number changed since this state last saw it (so unchanged text is never
+  echoed). On `WM_KILLFOCUS` leaving the viewer (switching between viewer
+  windows does not count) pending remote text is written unless the local
+  clipboard already contains it. `WM_CLIPBOARDUPDATE` notifications generated
+  by our own write are ignored, external local copies invalidate pending
+  remote text and are offered while focused, and an unfocused local copy is
+  offered on the next focus gain, so stale remote text can never overwrite a
+  newer local copy. The note about newer local copies relies on core
+  `ClipboardSync::local_changed` clearing remote text received earlier.
+- **Win32 Unicode clipboard:** `platform/windows/clipboard.rs` opens the
+  clipboard with bounded retries while another process holds it, reads
+  `CF_UNICODETEXT` through `GetClipboardData`/`GlobalLock`/`GlobalSize` with
+  balanced unlock and `CloseClipboard` guard, and writes with
+  `GlobalAlloc(GMEM_MOVEABLE)` + `EmptyClipboard` + `SetClipboardData`,
+  freeing the `HGLOBAL` on every failure path and handing ownership to the
+  system only on success. A failed write re-queues the remote text in the
+  focus state so a later focus cycle retries it.
+- **DPI and placement:** `enable_per_monitor_v2` runs before COM/windows;
+  initial outer size uses `AdjustWindowRectExForDpi` at the active monitor's
+  `GetDpiForMonitor` DPI (falling back to system DPI), centered on the active
+  monitor work area (`GetMonitorInfoW`, falling back to
+  `SystemParametersInfoW(SPI_GETWORKAREA)`). Pure `placement` functions clamp
+  signed multi-monitor rectangles, preserve size where it fits, shrink to
+  smaller monitors, choose the largest-overlap or nearest monitor when a
+  window is off-screen/disconnected, and clamp `WM_DPICHANGED` suggestions.
+  `WM_DISPLAYCHANGE`, restore/minimize recovery and `WM_EXITSIZEMOVE` apply
+  the same clamping without moving windows during live drags. Direct2D stays
+  pinned at 96 DPI with physical-pixel client coordinates; `WM_DPICHANGED`
+  updates the stored DPI and applies the clamped suggested rectangle, and
+  the frame/pointer geometry uses the physical client size so there is no
+  double scaling.
+- **Resize/viewport policy:** `ResizePolicy` coalesces normal `WM_SIZE`
+  changes and emits the final viewport once its size has been unchanged for
+  `RESIZE_SETTLE` (100 ms, matching core `Delivery::sync_viewport`). A host
+  `WM_TIMER` (`RESIZE_TIMER_ID`, one-shot re-armed with the remaining
+  interval) flushes the settled size as `StreamCommand::SyncViewport` only if
+  it changed; no polling or busy loop is involved. `WM_ENTERSIZEMOVE` marks
+  live resizing and cancels the timer while local Direct2D rendering still
+  resizes immediately; `WM_EXITSIZEMOVE` either sends immediately when the
+  last size change is already older than 100 ms or arms the remaining settle
+  timer, so the guest never receives unstable intermediate sizes. Invalid
+  dimensions (zero-sized/minimized, over 16384 px, or payloads over the
+  32 MiB protocol limit) are rejected and cancel pending sends. Minimizing or
+  a zero-size cancels pending work without forgetting the last settled size;
+  restoring to that size sends nothing, while restoring to a different size
+  schedules a fresh settle. The backend/core `WindowStream::sync_controls`
+  still applies its own `RESIZE_SETTLE`, deduplication and payload checks
+  before the guest `Resize` message, so the guest gets one settled size per
+  change.
 
 ### Backend seam contract
 
@@ -344,8 +421,21 @@ Covered by host tests:
   no-child close, crash semantics.
 - Synthetic backend: 2 windows, frame count, title update, hide cycle, detach
   commands and wake callback.
+- Clipboard focus state (`src/clipboard.rs`): offer-on-change, echo and
+  unchanged suppression, remote apply on focus loss, newer local copy beating
+  stale remote while focused and unfocused, write-failure requeue/retry.
+- Placement and resize policy (`src/placement.rs`, `src/resize.rs`):
+  multi-monitor/negative-coordinate/smaller-monitor/disconnected-monitor
+  clamping, DPI-suggested clamping, 100/150/200% initial sizes, stable
+  settle, rapid coalescing, live resize suppression and release settle,
+  invalid dimension/payload rejection and minimize/restore recovery.
+- Pointer geometry (`src/geometry.rs`): aspect-fit pointer-to-frame mapping
+  at 100%, 150% and 200% and across monitors with different physical client
+  sizes/DPI, letterbox rejection, plus the existing 100/200% render/DPI
+  tests.
 - Direct x11-bridge backend (`tests/direct_backend.rs`, in-process fake
-  `Platform` + synthetic bridge agent, runs on macOS and Windows): saved-machine
+  `Platform` + synthetic bridge agent, runs on macOS and Windows): guest
+  clipboard events and host `SendClipboard` controls, saved-machine
   resolution + catalogue -> open/watch -> one stream per window, multi-window
   frames/titles, hide/remap/destroy, latest-frame and resize-settle behaviour,
   close-to-detach and reopen, sibling window detach, dropped-connection error
@@ -407,7 +497,15 @@ validation still required:
    and confirm `job_handle_assigns_child_and_shutdown_terminates_it`,
    `job_kill_on_close_cleans_up_child_after_parent_termination` and
    `per_monitor_dpi_awareness_is_enabled` pass.
-5. OMS-14 taskbar/control validation on Windows hardware: launch two synthetic
+5. OMS-13 clipboard/DPI/resize/placement validation on Windows hardware:
+   exercise copy/paste both directions (including unchanged text and a busy
+   clipboard), move/resize/maximize/restore across 100%, 150% and 200%
+   monitors, disconnect a monitor with a window on it, minimize/zero-size and
+   restore, and confirm frames render in the correct physical client area,
+   pointer mapping lands on the same guest point, the guest receives one
+   settled resize after dragging, and windows stay reachable on the active
+   monitor.
+6. OMS-14 taskbar/control validation on Windows hardware: launch two synthetic
    or real viewers with different `--machine-id`/`--app-id` values plus the
    launcher and confirm distinct taskbar groups/Alt-Tab labels, grouped windows
    per app, the app icon (including an uncached/XPM fallback) and that reopening
@@ -418,7 +516,7 @@ validation still required:
    concurrent start/cleanup serialization, bounded accept-loop shutdown with idle
    clients, stale metadata cleanup after killing a viewer and exit notifications
    to a subscriber.
-6. Real direct backend validation on Windows hardware/fixture (OMS-15):
+7. Real direct backend validation on Windows hardware/fixture (OMS-15):
    configure the Linux SSH/X11 fixture environment from `omsubsys-windows-ssh`
    and run `cargo test -p omsubsys-viewer --test windows_direct` (or launch
    `omsubsys-viewer.exe --machine-id ssh:<alias> --app-id <fixture.desktop>
@@ -449,10 +547,18 @@ validation still required:
   `icon::fetch_remote_icons` and cache them via `IconCache::store_catalogue`,
   and consume `ControlSubscription` notifications / `ControlState` in the
   launcher UI.
-- **OMS-12 / OMS-13 / OMS-25**: input/pointer/keyboard forwarding, clipboard,
-  resize negotiation and reconnect UX (using `ViewMetrics::pointer_to_frame` and
-  the backend seam), plus Windows packaging (application manifest embedding if
-  a manifest-based DPI declaration is preferred over the runtime API, icon,
-  signing). Real taskbar grouping/Alt-Tab/icon rendering, WIC/GDI icon
-  conversion and the interactive end-to-end control test still require Windows
-  hardware validation.
+- **OMS-12 / OMS-25 input and packaging:** wire the `omsubsys-input` Win32
+  keyboard/IME/pointer helpers into the viewer `WndProc` and backend input
+  commands (using `ViewMetrics::pointer_to_frame`/`PointerMapper` in the
+  same physical client pixels), plus Windows packaging (application manifest
+  embedding if a manifest-based DPI declaration is preferred over the runtime
+  API, icon, signing). Real taskbar grouping/Alt-Tab/icon rendering, WIC/GDI
+  icon conversion and the interactive end-to-end control test still require
+  Windows hardware validation.
+- **OMS-13 hardware validation:** on Windows hardware, verify real clipboard
+  copy/paste both directions with clipboard-busy contention, echo suppression
+  and multiple viewer windows; focus/restore/move windows across 100/150/200%
+  monitors with different DPI and clipboard/pointer behaviour; drag-resize,
+  maximize/restore, minimize/restore, zero-size/Snap states and disconnected
+  monitor placement. Host tests cover the pure state machines and Win32 code
+  is compile-checked for both x64 and arm64 targets only.

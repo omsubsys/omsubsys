@@ -2,10 +2,12 @@
 //!
 //! Backends publish events through `EventSink`. A private thread message wakes the UI.
 
+pub mod clipboard;
 pub mod control;
 pub mod dpi;
 mod icon;
 pub mod job;
+pub mod placement;
 pub mod renderer;
 pub mod taskbar;
 mod window;
@@ -14,6 +16,7 @@ use crate::backend::{
     DirectBackend, DirectOptions, LaunchTarget, resolve_launch_target, start_registered_backend,
 };
 use crate::cli::RunOptions;
+use crate::clipboard::ClipboardState;
 use crate::control::{
     ControlBackend, ControlError, ControlState, ErrorCode, ErrorReport, LifecycleEvent, Reply,
     Request, ViewerStatus, select_reopen_target,
@@ -85,6 +88,8 @@ pub(crate) struct HostInner {
     job: Option<JobGuard>,
     launch_platform: Option<Arc<dyn Platform>>,
     launch_target: Option<LaunchTarget>,
+    pub(crate) clipboard: ClipboardState,
+    focused_window: Option<WindowId>,
     next_stream_id: u64,
     finished: bool,
 }
@@ -229,6 +234,8 @@ pub fn run(options: &RunOptions) -> Result<(), String> {
         job: Some(job),
         launch_platform: None,
         launch_target: None,
+        clipboard: ClipboardState::new(),
+        focused_window: None,
         next_stream_id: 0,
         finished: false,
     }));
@@ -744,6 +751,9 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
             ViewerAction::ReportError { stage, message } => {
                 let report = ErrorReport::sanitized(&stage, &message);
                 host.borrow_mut().record_error(report);
+            }
+            ViewerAction::ReceiveClipboard { text } => {
+                host.borrow_mut().clipboard.receive_remote(text);
             }
             ViewerAction::Exit => {
                 teardown(host);

@@ -31,6 +31,14 @@ pub enum StreamCommand {
         size: PixelSize,
         live_resize: bool,
     },
+    /// Offer local clipboard text to the guest app attached to `window`.
+    /// Backends forward this through the core `WindowStream::send_clipboard`
+    /// path (protocol capability and size checks stay in core).
+    SendClipboard {
+        stream: StreamId,
+        window: WindowId,
+        text: String,
+    },
 }
 
 /// Wake hook combining an event channel with a UI-thread wakeup.
@@ -311,7 +319,9 @@ fn wait_or_handle(
                     return false;
                 }
             }
-            Ok(Control::Command(StreamCommand::SyncViewport { .. })) => {}
+            Ok(Control::Command(
+                StreamCommand::SyncViewport { .. } | StreamCommand::SendClipboard { .. },
+            )) => {}
             Err(RecvTimeoutError::Timeout) => return !active.is_empty(),
             Err(RecvTimeoutError::Disconnected) => return false,
         }

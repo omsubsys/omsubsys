@@ -1224,6 +1224,49 @@ fn viewport_updates_reach_ordered_resize_after_settle_and_latest_frame_wins() {
 }
 
 #[test]
+fn clipboard_text_flows_both_directions_through_the_direct_backend() {
+    let (platform, remote) = new_platform();
+    remote.set_catalogue(&[("paint.desktop", "Paint")]);
+    remote.add_window(311, WindowScript::new("Clipboard", 1, 1, [7, 7, 7, 255]));
+    let target = paint_target(&platform, "paint.desktop", "Paint");
+    let mut harness = Harness::start(Arc::clone(&platform), StreamId::new(5), target);
+    harness.pump_until(Duration::from_secs(3), |harness| {
+        harness
+            .window_by_title("Clipboard")
+            .is_some_and(|(_, window)| window.frame_sequence() >= 1)
+    });
+    let window = harness.window_by_title("Clipboard").expect("window").0;
+
+    // Guest copy -> StreamEvent::Clipboard -> model ReceiveClipboard action.
+    assert!(remote.send_to_window(311, Message::Clipboard("from guest ✓".into())));
+    harness.pump_until(Duration::from_secs(3), |harness| {
+        harness.events.iter().any(|event| {
+            *event
+                == StreamEvent::Clipboard {
+                    stream: harness.stream,
+                    text: "from guest ✓".into(),
+                }
+        })
+    });
+    assert!(harness.actions.contains(&ViewerAction::ReceiveClipboard {
+        text: "from guest ✓".into()
+    }));
+
+    // Host offer -> StreamCommand::SendClipboard -> protocol Clipboard control.
+    harness.backend.command(StreamCommand::SendClipboard {
+        stream: harness.stream,
+        window,
+        text: "from host ✓".into(),
+    });
+    let sent = wait_until(Duration::from_secs(2), || {
+        remote.observed_controls().iter().any(|(xid, message)| {
+            *xid == 311 && *message == Message::Clipboard("from host ✓".into())
+        })
+    });
+    assert!(sent, "guest never received the host clipboard text");
+}
+
+#[test]
 fn closing_viewer_detaches_without_closing_app_and_reopen_captures_it_again() {
     let (platform, remote) = new_platform();
     remote.set_catalogue(&[("paint.desktop", "Paint")]);

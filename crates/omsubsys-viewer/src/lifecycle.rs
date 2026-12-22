@@ -62,6 +62,8 @@ pub enum StreamEvent {
     },
     /// The remote connection ended (or the synthetic source finished).
     StreamClosed { stream: StreamId },
+    /// A guest client copied plain text to the X11 clipboard.
+    Clipboard { stream: StreamId, text: String },
 }
 
 /// Side effects the host executes for the model.
@@ -109,6 +111,10 @@ pub enum ViewerAction {
     ReportError {
         stage: String,
         message: String,
+    },
+    /// Offer guest clipboard text to the host clipboard focus state machine.
+    ReceiveClipboard {
+        text: String,
     },
     /// No streams or windows remain: tear down and exit cleanly.
     Exit,
@@ -309,6 +315,14 @@ impl ViewerModel {
                 actions.push(ViewerAction::ReleaseStream { stream });
                 self.maybe_finish(&mut actions);
                 actions
+            }
+            StreamEvent::Clipboard { stream, text } => {
+                if self.closed_streams.contains(&stream) {
+                    return Vec::new();
+                }
+                self.pending_streams.remove(&stream);
+                self.streams.insert(stream);
+                vec![ViewerAction::ReceiveClipboard { text }]
             }
         }
     }
@@ -998,6 +1012,34 @@ mod tests {
         model.expect_stream(StreamId::new(3));
         assert_eq!(model.handle(window_created(3, 30, true)).len(), 1);
         assert_eq!(model.window_count(), 1);
+    }
+
+    #[test]
+    fn clipboard_events_emit_actions_only_for_open_streams() {
+        let mut model = ViewerModel::new();
+        model.expect_stream(StreamId::new(1));
+        let actions = model.handle(StreamEvent::Clipboard {
+            stream: StreamId::new(1),
+            text: "hello".into(),
+        });
+        assert_eq!(
+            actions,
+            vec![ViewerAction::ReceiveClipboard {
+                text: "hello".into()
+            }]
+        );
+        assert_eq!(model.active_stream_count(), 1);
+
+        model.handle(StreamEvent::StreamClosed {
+            stream: StreamId::new(1),
+        });
+        assert_eq!(
+            model.handle(StreamEvent::Clipboard {
+                stream: StreamId::new(1),
+                text: "late".into()
+            }),
+            Vec::new()
+        );
     }
 
     #[test]
