@@ -50,6 +50,6 @@ jobs:
         run: |
           opencode run --standalone --archived \
             --agent reviewer \
-            --model opencode/claude-sonnet-5-5 \
+            --model opencode-go/deepseek-v4.1-flash \
             --file .opencode-review.diff \
             "Review this pull request diff for correctness, regressions, security issues, and missing tests. Report findings by severity with file and line references."
