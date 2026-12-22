@@ -448,11 +448,6 @@ pub fn sign_manifest(
     signing_key: &SigningKey,
 ) -> Result<SignedManifest, ContractError> {
     manifest.validate()?;
-    let signature = ManifestSignature {
-        algorithm: SignatureAlgorithm::Ed25519,
-        key_id: key_id.to_owned(),
-        signature_hex: String::new(),
-    };
     if !is_valid_key_id(key_id) {
         return Err(ContractError::InvalidField {
             field: "signature.key_id",
@@ -465,8 +460,9 @@ pub fn sign_manifest(
     Ok(SignedManifest {
         manifest: manifest.clone(),
         signature: ManifestSignature {
+            algorithm: SignatureAlgorithm::Ed25519,
+            key_id: key_id.to_owned(),
             signature_hex: encode_lower_hex(&ed25519_signature.to_bytes()),
-            ..signature
         },
     })
 }
@@ -545,8 +541,9 @@ impl TrustedKeys {
     }
 
     pub fn insert_entry(&mut self, entry: &TrustedKeyEntry) -> Result<(), ContractError> {
-        let _ = entry.algorithm;
-        self.insert(&entry.key_id, &entry.public_key_hex)
+        match entry.algorithm {
+            SignatureAlgorithm::Ed25519 => self.insert(&entry.key_id, &entry.public_key_hex),
+        }
     }
 
     /// Parse a trusted key set JSON document.

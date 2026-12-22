@@ -147,16 +147,20 @@ impl fmt::Debug for ElevatedProcess {
 }
 
 impl ElevatedProcess {
-    /// Wait for the helper to exit and return its process exit code.
+    /// Wait up to 15 minutes for the helper to exit. Run this on a worker
+    /// thread. Timing out closes the handle while Windows setup may continue.
     pub fn wait_exit_code(self) -> Result<i32, UacLaunchError> {
         #[cfg(windows)]
         {
-            use windows_sys::Win32::Foundation::{GetLastError, WAIT_FAILED};
-            use windows_sys::Win32::System::Threading::{
-                GetExitCodeProcess, INFINITE, WaitForSingleObject,
-            };
+            use windows_sys::Win32::Foundation::{GetLastError, WAIT_FAILED, WAIT_TIMEOUT};
+            use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
             // SAFETY: `self.handle` is a live process handle owned by self.
-            let wait = unsafe { WaitForSingleObject(self.handle.raw(), INFINITE) };
+            let wait = unsafe { WaitForSingleObject(self.handle.raw(), 15 * 60 * 1000) };
+            if wait == WAIT_TIMEOUT {
+                return Err(UacLaunchError::Wait(
+                    "Hyper-V setup is still running after 15 minutes".into(),
+                ));
+            }
             if wait == WAIT_FAILED {
                 // SAFETY: GetLastError has no preconditions.
                 let error = unsafe { GetLastError() };

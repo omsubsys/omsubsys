@@ -68,23 +68,6 @@ impl<T: Send + 'static> SshOperation<T> {
                 host: self.host.clone(),
             }));
         }
-        if self.started.elapsed() >= self.timeout {
-            // Capture diagnostics before dropping the task (which terminates
-            // the child process tree).
-            let stderr_tail = self
-                .task
-                .as_ref()
-                .map(Task::stderr_tail)
-                .unwrap_or_default();
-            self.task = None;
-            self.finished = true;
-            return Some(Err(SshError::Timeout {
-                host: self.host.clone(),
-                operation: self.operation,
-                timeout: self.timeout,
-                stderr_tail,
-            }));
-        }
         let Some(task) = self.task.as_ref() else {
             self.finished = true;
             return Some(Err(SshError::Cancelled {
@@ -108,6 +91,17 @@ impl<T: Send + 'static> SshOperation<T> {
                     exit_code,
                     self.connect_timeout,
                 )))
+            }
+            None if self.started.elapsed() >= self.timeout => {
+                let stderr_tail = task.stderr_tail();
+                self.task = None;
+                self.finished = true;
+                Some(Err(SshError::Timeout {
+                    host: self.host.clone(),
+                    operation: self.operation,
+                    timeout: self.timeout,
+                    stderr_tail,
+                }))
             }
             None => None,
         }

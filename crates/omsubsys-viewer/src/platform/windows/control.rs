@@ -494,12 +494,23 @@ impl Drop for SubscriberGuard {
 }
 
 impl ServerShared {
-    fn subscribe(&self, sender: Sender<Notification>) {
+    fn subscribe(self: &Arc<Self>, sender: Sender<Notification>) -> Option<SubscriberGuard> {
         let mut subscribers = self
             .hub
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if self.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        let mut count = self
+            .subscriber_count
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *count += 1;
         subscribers.push(sender);
+        Some(SubscriberGuard {
+            shared: Arc::clone(self),
+        })
     }
 
     fn broadcast(&self, notification: Notification) {
@@ -565,16 +576,8 @@ fn handle_connection(mut connection: PipeConnection, shared: Arc<ServerShared>) 
         }
         if matches!(request, Request::Subscribe) {
             let (sender, receiver) = mpsc::channel();
-            shared.subscribe(sender);
-            {
-                let mut count = shared
-                    .subscriber_count
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                *count += 1;
-            }
-            let _guard = SubscriberGuard {
-                shared: Arc::clone(&shared),
+            let Some(_guard) = shared.subscribe(sender) else {
+                return;
             };
             // Register before acknowledging so notifications cannot race the
             // Subscribed reply.

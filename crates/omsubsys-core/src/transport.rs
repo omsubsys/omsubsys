@@ -95,7 +95,9 @@ impl<T: Send + 'static> Task<T> {
         let reader_tail = stderr_tail.clone();
         let (tx, done) = mpsc::channel();
         thread::spawn(move || {
-            let errors = thread::spawn(move || {
+            let (errors_done, errors) = mpsc::channel();
+            let reader_output = reader_tail.clone();
+            thread::spawn(move || {
                 let mut stderr = stderr;
                 let mut buf = [0; 1024];
                 loop {
@@ -117,23 +119,26 @@ impl<T: Send + 'static> Task<T> {
                         Err(_) => break,
                     }
                 }
-                let tail = reader_tail
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner());
-                String::from_utf8_lossy(&tail).trim().to_owned()
+                let _ = errors_done.send(());
             });
             let result = work(stdout, stdin);
-            if result.is_err() {
-                let _ = process.terminate();
-            }
+            // Give SSH time to report a remote exit code after the protocol
+            // reader sees EOF, then terminate if the child is still running.
+            let grace = Instant::now() + Duration::from_millis(100);
             let status = loop {
                 match process.try_wait() {
-                    Ok(None) => (),
+                    Ok(None) => {
+                        if result.is_err() && Instant::now() >= grace {
+                            let _ = process.terminate();
+                        }
+                    }
                     other => break other,
                 }
                 thread::sleep(Duration::from_millis(20));
             };
-            let detail = errors.join().unwrap_or_default();
+            // A descendant can hold stderr open after the child exits.
+            let _ = errors.recv_timeout(Duration::from_millis(100));
+            let detail = stderr_message(&reader_output);
             let exit_code = match &status {
                 Ok(Some(code)) => *code,
                 _ => None,
@@ -170,11 +175,7 @@ impl<T: Send + 'static> Task<T> {
 
     /// Bounded stderr tail captured so far (safe to call while running).
     pub fn stderr_tail(&self) -> String {
-        let tail = self
-            .stderr_tail
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        String::from_utf8_lossy(&tail).trim().to_owned()
+        stderr_message(&self.stderr_tail)
     }
 
     /// Structured completion result including the child exit code.
@@ -188,6 +189,11 @@ impl<T: Send + 'static> Task<T> {
             })),
         }
     }
+}
+
+fn stderr_message(tail: &Mutex<Vec<u8>>) -> String {
+    let tail = tail.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    String::from_utf8_lossy(&tail).trim().to_owned()
 }
 
 impl<T> Drop for Task<T> {
@@ -276,6 +282,29 @@ impl Reachability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn protocol_eof_preserves_the_child_exit_code() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec 1>&-; sleep 0.04; exit 75"]);
+        let task = Task::<()>::spawn(command, |mut output, _| {
+            use std::io::Read;
+            output.read_exact(&mut [0])?;
+            Ok(())
+        })
+        .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let failure = loop {
+            if let Some(result) = task.poll_result() {
+                break result.unwrap_err();
+            }
+            assert!(Instant::now() < deadline, "transport did not complete");
+            thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(failure.exit_code(), Some(75));
+        assert!(failure.vm_is_starting());
+    }
 
     #[test]
     fn classifies_vm_startup_failures_from_exit_code_and_transport_text() {

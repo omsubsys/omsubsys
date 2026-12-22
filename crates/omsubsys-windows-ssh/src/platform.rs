@@ -160,7 +160,18 @@ impl Storage {
                 {
                     omsubsys_windows::write_private_file(path, contents)
                 }
-                #[cfg(not(windows))]
+                #[cfg(unix)]
+                {
+                    use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                    fs::OpenOptions::new()
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o600)
+                        .open(path)?
+                        .write_all(contents)
+                }
+                #[cfg(not(any(windows, unix)))]
                 {
                     fs::write(path, contents)
                 }
@@ -611,7 +622,8 @@ impl WindowsSshPlatform {
         mode: SshMode,
     ) -> Result<Command, SshError> {
         let prepared = self.prepare(endpoint)?;
-        Ok(self.build_command(endpoint, &prepared, mode))
+        let known_hosts = known_hosts_list(&prepared.known_hosts_files)?;
+        Ok(self.build_command(endpoint, &prepared, mode, &known_hosts))
     }
 
     fn build_command(
@@ -619,6 +631,7 @@ impl WindowsSshPlatform {
         endpoint: &ResolvedEndpoint,
         prepared: &PreparedMachine,
         mode: SshMode,
+        known_hosts: &str,
     ) -> Command {
         let is_vm = prepared.kind == MachineKind::Vm;
         let mut command = Command::new(&self.ssh_program);
@@ -644,7 +657,6 @@ impl WindowsSshPlatform {
             .arg("-oControlPath=none")
             .arg("-oUpdateHostKeys=no")
             .arg("-oGlobalKnownHostsFile=NUL");
-        let known_hosts = known_hosts_list(&prepared.known_hosts_files).unwrap_or_default();
         command
             .arg("-o")
             .arg(format!("UserKnownHostsFile={known_hosts}"));
@@ -1083,10 +1095,16 @@ impl Platform for WindowsSshPlatform {
                 && !metadata.file_type().is_symlink()
                 && omsubsys_windows::path_has_owner_only_acl(path).unwrap_or(false)
         }
-        #[cfg(not(windows))]
+        #[cfg(unix)]
         {
+            use std::os::unix::fs::PermissionsExt;
             let _ = path;
-            metadata.is_file()
+            metadata.is_file() && metadata.permissions().mode() & 0o077 == 0
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            let _ = (path, metadata);
+            false
         }
     }
 
@@ -1642,6 +1660,12 @@ mod tests {
         platform.create_private_dir(&dir).unwrap();
         assert!(dir.is_dir());
         assert!(platform.private_file(&file, &fs::metadata(&file).unwrap()));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!platform.private_file(&file, &fs::metadata(&file).unwrap()));
+        }
         assert!(!platform.private_file(&root, &fs::metadata(&root).unwrap()));
 
         // The trait SSH command uses the same per-machine configuration.

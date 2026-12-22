@@ -371,16 +371,7 @@ pub fn server_handshake<S: Read + Write>(
             "viewer pid must be nonzero".into(),
         ));
     }
-    let envelope = match read_envelope(stream) {
-        Ok(envelope) => envelope,
-        Err(ProtocolError::Eof) => return Err(HandshakeError::Protocol(ProtocolError::Eof)),
-        Err(error) => {
-            let _ = error;
-            return Err(HandshakeError::Protocol(ProtocolError::Malformed(
-                "unreadable hello".into(),
-            )));
-        }
-    };
+    let envelope = read_envelope(stream).map_err(HandshakeError::Protocol)?;
     if envelope.version != PROTOCOL_VERSION {
         send_hello_rejection(stream, RejectReason::ProtocolMismatch);
         return Err(HandshakeError::Protocol(ProtocolError::VersionMismatch {

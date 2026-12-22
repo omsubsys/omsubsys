@@ -164,7 +164,11 @@ impl KeyboardLayout for Win32Layout {
                 })
                 .map(normalize_dead);
             self.pending_dead.set(dead);
-            RawTranslation::DeadLayout
+            if dead.is_some() {
+                RawTranslation::DeadLayout
+            } else {
+                RawTranslation::None
+            }
         } else {
             // No translation: clear any pending dead accent so a dead key
             // followed by a non-character key cannot leak into a later key.

@@ -24,6 +24,7 @@ pub const EXIT_ENABLE_FAILED: i32 = 20;
 pub const EXIT_GRANT_FAILED: i32 = 21;
 pub const EXIT_POLICY_BLOCKED: i32 = 22;
 pub const EXIT_PROBE_FAILED: i32 = 23;
+const EXIT_UNKNOWN_FAILURE: i32 = 24;
 
 /// The complete fixed helper command surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -56,7 +57,7 @@ impl HelperCommand {
 
 /// Errors from argument parsing, elevation checks, preflight or helper actions.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(tag = "error", rename_all = "snake_case")]
+#[serde(tag = "error", content = "message", rename_all = "snake_case")]
 pub enum HelperError {
     InvalidArguments(String),
     NotElevated,
@@ -79,7 +80,7 @@ impl HelperError {
             Self::ProbeFailed(_) => EXIT_PROBE_FAILED,
             Self::EnableFailed(_) => EXIT_ENABLE_FAILED,
             Self::GrantFailed(_) => EXIT_GRANT_FAILED,
-            Self::UnknownExitCode(_) => EXIT_ENABLE_FAILED,
+            Self::UnknownExitCode(_) => EXIT_UNKNOWN_FAILURE,
         }
     }
 }
@@ -289,7 +290,19 @@ pub fn decode_exit_code(code: i32) -> Result<HelperExitStatus, HelperError> {
 /// privileged mutation is attempted.
 fn preflight(ops: &impl HelperOperations) -> Result<(), HelperError> {
     let report = ops.probe_report()?;
-    if report.status != CapabilityStatus::Unsupported {
+    if let Some(issue) = report
+        .issues
+        .iter()
+        .find(|issue| issue.code == IssueCode::HyperVFeatureStateUnknown)
+    {
+        return Err(HelperError::ProbeFailed(issue.explanation.clone()));
+    }
+    if matches!(
+        report.status,
+        CapabilityStatus::SetupRequired
+            | CapabilityStatus::SignOutRequired
+            | CapabilityStatus::Ready
+    ) {
         return Ok(());
     }
     let policy_issue = report.issues.iter().find(|issue| {
@@ -362,7 +375,12 @@ fn print_helper_outcome(result: Result<HelperResult, HelperError>) -> i32 {
             match serde_json::to_string(&result) {
                 Ok(json) => println!("{json}"),
                 Err(error) => {
-                    eprintln!("{{\"error\":\"serialization_failed\",\"message\":\"{error}\"}}")
+                    let fallback = serde_json::json!({
+                        "error": "serialization_failed",
+                        "message": error.to_string(),
+                    });
+                    eprintln!("{fallback}");
+                    return EXIT_PROBE_FAILED;
                 }
             }
             result.exit_code()
@@ -402,9 +420,6 @@ where
     }
     #[cfg(not(windows))]
     {
-        match parse_helper_args(args) {
-            Ok(_) => print_helper_outcome(Err(HelperError::UnsupportedPlatform)),
-            Err(error) => print_helper_outcome(Err(error)),
-        }
+        print_helper_outcome(parse_helper_args(args).and(Err(HelperError::UnsupportedPlatform)))
     }
 }

@@ -657,7 +657,9 @@ impl<L: KeyboardLayout> InputEngine<L> {
     ///
     /// Vertical wheel notches emit X11 buttons 4 (up, positive delta) and 5
     /// (down, negative delta) as immediate press/release pairs. Sub-notch
-    /// touchpad deltas accumulate. Horizontal deltas are rejected because the
+    /// touchpad deltas accumulate. Letterbox margins ignore wheel input.
+    /// Each event has a cap on whole notches to keep the queue bounded.
+    /// Horizontal deltas are rejected because the
     /// pinned bridge agent accepts only core buttons 1 through 5.
     pub fn pointer_wheel(
         &mut self,
@@ -681,20 +683,11 @@ impl<L: KeyboardLayout> InputEngine<L> {
             return Err(UnsupportedInput::OutsideFrame);
         };
         let total = self.wheel_y_accum + i32::from(delta_y);
-        let signed_notches = if total.abs() >= WHEEL_DELTA {
-            total / WHEEL_DELTA
-        } else {
-            0
-        };
-        let (notches, remainder) = if signed_notches.unsigned_abs() > MAX_WHEEL_NOTCHES_PER_EVENT {
-            (MAX_WHEEL_NOTCHES_PER_EVENT, 0)
-        } else {
-            (
-                signed_notches.unsigned_abs(),
-                total - signed_notches * WHEEL_DELTA,
-            )
-        };
-        self.wheel_y_accum = remainder;
+        let signed_notches = total / WHEEL_DELTA;
+        let notches = signed_notches
+            .unsigned_abs()
+            .min(MAX_WHEEL_NOTCHES_PER_EVENT);
+        self.wheel_y_accum = total % WHEEL_DELTA;
         if notches == 0 {
             return Ok(());
         }

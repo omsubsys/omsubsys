@@ -117,6 +117,14 @@ pub fn parse_ssh_ed25519_public_key(
     if STANDARD.encode(&wire) != base64 {
         return Err(invalid("base64 payload is not canonical"));
     }
+    let key_bytes: [u8; 32] = wire[key_offset + 4..]
+        .try_into()
+        .map_err(|_| invalid("wire payload key length is not 32 bytes"))?;
+    let key =
+        VerifyingKey::from_bytes(&key_bytes).map_err(|_| invalid("invalid Ed25519 public key"))?;
+    if key.is_weak() {
+        return Err(invalid("Ed25519 public key is weak"));
+    }
     let digest = Sha256::digest(&wire);
     let fingerprint_sha256 = format!("SHA256:{}", STANDARD_NO_PAD.encode(digest));
     Ok(ParsedEd25519PublicKey {

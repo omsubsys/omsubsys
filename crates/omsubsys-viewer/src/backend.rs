@@ -205,7 +205,8 @@ enum BackendControl {
 }
 
 /// Direct x11-bridge backend: one catalogue/watch connection plus one
-/// `WindowStream` per discovered app window.
+/// `WindowStream` per discovered app window. The Windows platform supervises
+/// each SSH child and its descendants in its own kill-on-close Job Object.
 pub struct DirectBackend {
     platform: Arc<dyn Platform>,
     options: DirectOptions,
@@ -229,6 +230,8 @@ impl StreamBackend for DirectBackend {
         if self.thread.is_some() {
             return Err("direct backend already started".into());
         }
+        u32::try_from(self.options.stream.0)
+            .map_err(|_| "stream ID exceeds the window ID range")?;
         let (sender, receiver) = mpsc::channel();
         let platform = Arc::clone(&self.platform);
         let options = self.options.clone();
@@ -740,8 +743,10 @@ fn wait_task<T: Send + 'static>(
             .poll_interval
             .min(deadline.saturating_duration_since(now));
         match control.recv_timeout(wait) {
-            Ok(BackendControl::Shutdown)
-            | Ok(BackendControl::Command(StreamCommand::DetachStream { .. })) => {
+            Ok(BackendControl::Shutdown) => return WaitOutcome::Cancelled,
+            Ok(BackendControl::Command(StreamCommand::DetachStream { stream }))
+                if stream == options.stream =>
+            {
                 return WaitOutcome::Cancelled;
             }
             Ok(_) => {}

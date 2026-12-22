@@ -126,6 +126,8 @@ impl DifferencingDiskSpec {
     }
 
     /// Validate the spec against the pinned base image it must use as parent.
+    /// Parent paths use the canonical lowercase digest file name on every
+    /// platform, matching the image cache layout.
     pub fn validate_against(&self, base: &BaseImageRef) -> Result<(), ContractError> {
         base.validate()?;
         self.validate()?;
@@ -168,6 +170,10 @@ fn validate_absolute_path(field: &'static str, path: &str) -> Result<(), Contrac
     }
     if path.chars().any(char::is_control) {
         return Err(invalid("must not contain control characters"));
+    }
+    let normalized = path.replace('\\', "/");
+    if normalized.starts_with("//?/") || normalized.starts_with("//./") {
+        return Err(invalid("must not use a Windows device namespace"));
     }
     if !is_absolute_any(path) {
         return Err(invalid("must be an absolute path"));

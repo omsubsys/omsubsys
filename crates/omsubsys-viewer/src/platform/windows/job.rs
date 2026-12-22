@@ -5,21 +5,40 @@
 
 use crate::job_model::{ChildKind, JobAction, JobModel};
 use crate::stream::ChildProcessOwner;
+use std::collections::BTreeMap;
 use std::ffi::c_void;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, WAIT_OBJECT_0,
+};
 use windows::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
     JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
     SetInformationJobObject, TerminateJobObject,
 };
-use windows::Win32::System::Threading::GetProcessId;
+use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessId, WaitForSingleObject};
 use windows::core::PCWSTR;
 
 struct JobShared {
     handle: Option<HANDLE>,
     model: JobModel,
+    children: BTreeMap<u32, OwnedHandle>,
+}
+
+impl JobShared {
+    fn reap_children(&mut self) {
+        self.children.retain(|pid, process| {
+            // SAFETY: process is an owned handle open for synchronization.
+            let exited =
+                unsafe { WaitForSingleObject(HANDLE(process.as_raw_handle()), 0) } == WAIT_OBJECT_0;
+            if exited {
+                self.model.child_exited(*pid);
+            }
+            !exited
+        });
+    }
 }
 
 // SAFETY: The raw job handle is only read or closed while holding the mutex,
@@ -38,8 +57,9 @@ pub struct JobHandle {
 impl JobHandle {
     /// Assigns an already-open process handle to the job and records it.
     ///
-    /// `process` needs `PROCESS_SET_QUOTA` and `PROCESS_TERMINATE` access.
-    /// A process handle from `std::process::Child::as_raw_handle()` has it.
+    /// `process` needs `PROCESS_SET_QUOTA`, `PROCESS_TERMINATE`, query and
+    /// synchronization access. The handle must stay valid during assignment.
+    /// A process handle from `std::process::Child::as_raw_handle()` has these rights.
     pub fn assign_process(&self, process: HANDLE, kind: ChildKind) -> Result<(), String> {
         let mut shared = self
             .shared
@@ -48,17 +68,39 @@ impl JobHandle {
         let Some(job) = shared.handle else {
             return Err("job is already closed".into());
         };
-        // SAFETY: The job handle is live while the mutex is held and shutdown
-        // cannot close it concurrently; `process` is a caller-owned live
-        // process handle.
+        shared.reap_children();
+        let mut duplicate = HANDLE::default();
+        // SAFETY: DuplicateHandle validates the input handle. The destination
+        // is a live out pointer, and both process handles are the current process.
         unsafe {
-            AssignProcessToJobObject(job, process)
-                .map_err(|error| format!("AssignProcessToJobObject failed: {error}"))?;
-            let pid = GetProcessId(process);
-            if pid != 0 {
-                let _ = shared.model.register_child(pid, kind);
-            }
+            let current = GetCurrentProcess();
+            DuplicateHandle(
+                current,
+                process,
+                current,
+                &mut duplicate,
+                0,
+                false,
+                DUPLICATE_SAME_ACCESS,
+            )
         }
+        .map_err(|error| format!("Could not track viewer child: {error}"))?;
+        // SAFETY: DuplicateHandle succeeded and transferred this handle.
+        let process_handle = unsafe { OwnedHandle::from_raw_handle(duplicate.0) };
+        // SAFETY: The job handle is live while the mutex is held; the process
+        // handle was just duplicated.
+        let pid = unsafe { GetProcessId(HANDLE(process_handle.as_raw_handle())) };
+        if pid == 0 {
+            return Err(format!(
+                "Could not identify viewer child: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: Both handles remain live while assignment is in progress.
+        unsafe { AssignProcessToJobObject(job, HANDLE(process_handle.as_raw_handle())) }
+            .map_err(|error| format!("AssignProcessToJobObject failed: {error}"))?;
+        let _ = shared.model.register_child(pid, kind);
+        shared.children.insert(pid, process_handle);
         Ok(())
     }
 
@@ -67,16 +109,16 @@ impl JobHandle {
     /// Assign the child immediately after spawning it. If it starts suspended,
     /// resume it after assignment.
     pub fn assign_child_process(&self, child: &Child, kind: ChildKind) -> Result<(), String> {
-        use std::os::windows::io::AsRawHandle;
         self.assign_process(HANDLE(child.as_raw_handle()), kind)
     }
 
     pub fn child_count(&self) -> usize {
-        self.shared
+        let mut shared = self
+            .shared
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .model
-            .child_count()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        shared.reap_children();
+        shared.model.child_count()
     }
 }
 
@@ -118,6 +160,7 @@ impl JobGuard {
                 shared: Arc::new(Mutex::new(JobShared {
                     handle: Some(handle),
                     model: JobModel::new(),
+                    children: BTreeMap::new(),
                 })),
             })
         }
@@ -132,11 +175,12 @@ impl JobGuard {
 
     /// Snapshot of the job ownership model, for tests and diagnostics.
     pub fn model(&self) -> JobModel {
-        self.shared
+        let mut shared = self
+            .shared
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .model
-            .clone()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        shared.reap_children();
+        shared.model.clone()
     }
 
     /// Graceful shutdown: ask the kernel to terminate any children still in
@@ -147,7 +191,9 @@ impl JobGuard {
             .shared
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
+        shared.reap_children();
         let actions = shared.model.shutdown();
+        shared.children.clear();
         if let Some(handle) = shared.handle.take() {
             for action in &actions {
                 match action {
@@ -155,11 +201,15 @@ impl JobGuard {
                         // SAFETY: `handle` is a live job handle held under the
                         // mutex; terminating the job is safe after backends
                         // were stopped.
-                        let _ = unsafe { TerminateJobObject(handle, *exit_code) };
+                        if let Err(error) = unsafe { TerminateJobObject(handle, *exit_code) } {
+                            eprintln!("Viewer job termination failed: {error}");
+                        }
                     }
                     JobAction::CloseHandle => {
                         // SAFETY: This is the last owned handle to the job.
-                        let _ = unsafe { CloseHandle(handle) };
+                        if let Err(error) = unsafe { CloseHandle(handle) } {
+                            eprintln!("Closing the viewer job failed: {error}");
+                        }
                     }
                 }
             }

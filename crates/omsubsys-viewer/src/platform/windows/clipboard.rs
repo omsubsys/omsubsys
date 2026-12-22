@@ -212,12 +212,9 @@ pub(crate) fn focus_lost(
     // Moving between two viewer windows is not leaving the app's clipboard
     // focus; the shared host clipboard state stays focused.
     if let Some(new_focus) = new_focus
-        && !new_focus.0.is_null()
-        && inner
-            .windows
-            .values()
-            .any(|candidate| *candidate == new_focus)
+        && let Some((&window, _)) = inner.windows.iter().find(|(_, hwnd)| **hwnd == new_focus)
     {
+        inner.focused_window = Some(window);
         return;
     }
     inner.focused_window = None;
@@ -238,7 +235,6 @@ pub(crate) fn focus_lost(
 /// focused guest when applicable.
 pub(crate) fn clipboard_updated(
     host: &std::rc::Rc<std::cell::RefCell<crate::platform::windows::HostInner>>,
-    window: WindowId,
     hwnd: HWND,
 ) {
     let offer = {
@@ -250,7 +246,8 @@ pub(crate) fn clipboard_updated(
     };
     if let Some(text) = offer {
         let mut inner = host.borrow_mut();
-        let target = inner.focused_window.unwrap_or(window);
-        send_to_window(&mut inner, target, text);
+        if let Some(target) = inner.focused_window {
+            send_to_window(&mut inner, target, text);
+        }
     }
 }

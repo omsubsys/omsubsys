@@ -99,7 +99,7 @@ impl Renderer {
             factory,
             target,
             bitmap: None,
-            viewport: PixelSize::new(width, height),
+            viewport,
         })
     }
 
@@ -110,7 +110,11 @@ impl Renderer {
     /// Resizes the render target to the new physical client size. The bitmap
     /// is dropped because device-dependent resources are recreated on paint.
     pub fn resize(&mut self, viewport: PixelSize) -> Result<(), RenderError> {
-        if viewport.is_empty() || viewport == self.viewport {
+        if viewport.is_empty() {
+            self.viewport = viewport;
+            return Ok(());
+        }
+        if viewport == self.viewport {
             return Ok(());
         }
         let size = D2D_SIZE_U {
@@ -145,9 +149,10 @@ impl Renderer {
                     Ok(bitmap) => {
                         self.bitmap = Some(UploadedBitmap { bitmap, sequence });
                     }
-                    Err(_) => {
-                        self.bitmap = None;
+                    Err(error) if error.code().0 == D2DERR_RECREATE_TARGET_CODE => {
+                        return Err(RenderError::RecreateTarget);
                     }
+                    Err(_) => self.bitmap = None,
                 }
             }
         }
@@ -205,7 +210,10 @@ impl Renderer {
             dpiX: 96.0,
             dpiY: 96.0,
         };
-        let pitch = frame.width().saturating_mul(4);
+        let pitch = frame
+            .width()
+            .checked_mul(4)
+            .ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
         // SAFETY: `pixels` is tightly packed BGRA8 (4 bytes per pixel) and
         // lives until CreateBitmap returns; Direct2D copies the source data.
         unsafe {

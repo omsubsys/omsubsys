@@ -5,7 +5,9 @@
 //! unelevated. Authenticode signing happens later in the release pipeline.
 
 fn main() {
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows")
+        || std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+    {
         return;
     }
     println!("cargo:rustc-link-arg-bin=omsubsys-hyperv-helper=/MANIFEST:EMBED");

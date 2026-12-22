@@ -49,9 +49,9 @@ pub(crate) fn validate_sha256(value: &str) -> Result<(), ContractError> {
     if is_lower_hex(value, 64) {
         Ok(())
     } else {
-        Err(ContractError::InvalidSha256(format!(
-            "expected 64 lowercase hexadecimal characters, got `{value}`"
-        )))
+        Err(ContractError::InvalidSha256(
+            "expected 64 lowercase hexadecimal characters".into(),
+        ))
     }
 }
 

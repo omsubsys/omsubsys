@@ -52,6 +52,15 @@ pub(crate) fn is_process_elevated() -> bool {
     windows::is_process_elevated()
 }
 
+/// Resolve the local name for a SID that remains valid during the lookup.
+#[cfg(windows)]
+pub(crate) unsafe fn group_name_from_sid(
+    sid: windows_sys::Win32::Security::PSID,
+) -> Result<Vec<u16>, ProbeError> {
+    // SAFETY: The caller guarantees the SID remains live for this call.
+    unsafe { windows::group_name_from_sid(sid) }
+}
+
 /// Feature names queried through WMI, exposed for probe tests.
 pub fn required_feature_names() -> &'static [&'static str] {
     &REQUIRED_HYPERV_FEATURES
@@ -78,7 +87,8 @@ mod windows {
     };
     use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
     use windows_sys::Win32::System::Registry::{
-        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, REG_DWORD, REG_EXPAND_SZ, REG_SZ, RegCloseKey,
+        RegOpenKeyExW, RegQueryValueExW,
     };
     use windows_sys::Win32::System::Services::{
         CloseServiceHandle, OpenSCManagerW, OpenServiceW, QueryServiceStatusEx, SC_MANAGER_CONNECT,
@@ -143,8 +153,15 @@ mod windows {
         let subkey = wide_nul(subkey);
         let mut key: HKEY = ptr::null_mut();
         // SAFETY: `subkey` is NUL-terminated and `key` is a valid out pointer.
-        let status =
-            unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, subkey.as_ptr(), 0, KEY_READ, &mut key) };
+        let status = unsafe {
+            RegOpenKeyExW(
+                HKEY_LOCAL_MACHINE,
+                subkey.as_ptr(),
+                0,
+                KEY_QUERY_VALUE,
+                &mut key,
+            )
+        };
         match status {
             ERROR_SUCCESS if !key.is_null() => Ok(Some(RegKey(key))),
             ERROR_FILE_NOT_FOUND => Ok(None),
@@ -214,9 +231,12 @@ mod windows {
         let Some(key) = reg_open(subkey)? else {
             return Ok(None);
         };
-        let Some((_, data)) = reg_query_raw(&key, value)? else {
+        let Some((kind, data)) = reg_query_raw(&key, value)? else {
             return Ok(None);
         };
+        if !matches!(kind, REG_SZ | REG_EXPAND_SZ) || !data.len().is_multiple_of(2) {
+            return Err(ProbeError::windows(value, "invalid registry string value"));
+        }
         let units: Vec<u16> = data
             .as_chunks::<2>()
             .0
@@ -234,28 +254,27 @@ mod windows {
         let Some(key) = reg_open(subkey)? else {
             return Ok(None);
         };
-        let Some((_, data)) = reg_query_raw(&key, value)? else {
+        let Some((kind, data)) = reg_query_raw(&key, value)? else {
             return Ok(None);
         };
-        if data.len() < 4 {
-            return Ok(None);
+        let bytes: [u8; 4] = data
+            .try_into()
+            .map_err(|_| ProbeError::windows(value, "invalid registry DWORD size"))?;
+        if kind != REG_DWORD {
+            return Err(ProbeError::windows(value, "expected a registry DWORD"));
         }
-        Ok(Some(u32::from_le_bytes([
-            data[0], data[1], data[2], data[3],
-        ])))
+        Ok(Some(u32::from_le_bytes(bytes)))
     }
 
-    fn reg_key_exists(subkey: &str) -> bool {
-        matches!(reg_open(subkey), Ok(Some(_)))
+    fn reg_key_exists(subkey: &str) -> Result<bool, ProbeError> {
+        Ok(reg_open(subkey)?.is_some())
     }
 
-    fn reg_value_exists(subkey: &str, value: &str) -> bool {
-        match reg_open(subkey) {
-            Ok(Some(key)) => {
-                matches!(reg_query_raw(&key, value), Ok(Some((_, data))) if !data.is_empty())
-            }
-            _ => false,
-        }
+    fn reg_value_exists(subkey: &str, value: &str) -> Result<bool, ProbeError> {
+        let Some(key) = reg_open(subkey)? else {
+            return Ok(false);
+        };
+        Ok(reg_query_raw(&key, value)?.is_some_and(|(_, data)| !data.is_empty()))
     }
 
     fn detect_architecture() -> HostArchitecture {
@@ -318,38 +337,27 @@ mod windows {
         })
     }
 
-    fn detect_pending_reboot() -> bool {
-        reg_key_exists(PENDING_REBOOT_CBS_KEY)
-            || reg_key_exists(PENDING_REBOOT_CBS_IP_KEY)
-            || reg_key_exists(PENDING_REBOOT_WU_KEY)
-            || reg_value_exists(SESSION_MANAGER_KEY, "PendingFileRenameOperations")
+    fn detect_pending_reboot() -> Result<bool, ProbeError> {
+        Ok(reg_key_exists(PENDING_REBOOT_CBS_KEY)?
+            || reg_key_exists(PENDING_REBOOT_CBS_IP_KEY)?
+            || reg_key_exists(PENDING_REBOOT_WU_KEY)?
+            || reg_value_exists(SESSION_MANAGER_KEY, "PendingFileRenameOperations")?)
     }
 
-    fn detect_policy() -> PolicyStatus {
-        let local_vm_creation_denied = reg_dword(HYPERV_POLICY_KEY, "DenyVmCreation")
-            .ok()
-            .flatten()
+    fn detect_policy() -> Result<PolicyStatus, ProbeError> {
+        let local_vm_creation_denied = reg_dword(HYPERV_POLICY_KEY, "DenyVmCreation")?
             .is_some_and(|value| value != 0)
-            || reg_dword(HYPERV_POLICY_KEY, "DisableHyperV")
-                .ok()
-                .flatten()
-                .is_some_and(|value| value != 0)
-            || reg_dword(HYPERV_POLICY_KEY, "HypervisorEnabled")
-                .ok()
-                .flatten()
-                .is_some_and(|value| value == 0)
-            || reg_dword(OMSUBSYS_POLICY_KEY, "DisableLocalVms")
-                .ok()
-                .flatten()
-                .is_some_and(|value| value != 0);
+            || reg_dword(HYPERV_POLICY_KEY, "DisableHyperV")?.is_some_and(|value| value != 0)
+            || reg_dword(HYPERV_POLICY_KEY, "HypervisorEnabled")?.is_some_and(|value| value == 0)
+            || reg_dword(OMSUBSYS_POLICY_KEY, "DisableLocalVms")?.is_some_and(|value| value != 0);
         // WDAC/AppLocker rule evaluation is intentionally not inferred from
         // registry key presence to avoid false positives; explicit policy
         // denials surface through the keys above and integration callers can
         // set `applocker_blocks_hyperv` in a supplied snapshot.
-        PolicyStatus {
+        Ok(PolicyStatus {
             local_vm_creation_denied,
             applocker_blocks_hyperv: false,
-        }
+        })
     }
 
     fn detect_services() -> Result<Vec<ServiceStatus>, ProbeError> {
@@ -452,13 +460,13 @@ mod windows {
         Ok(TokenHandle(token))
     }
 
-    fn token_information(
-        token: &TokenHandle,
-        class: windows_sys::Win32::Security::TOKEN_INFORMATION_CLASS,
-    ) -> Result<Vec<usize>, ProbeError> {
+    // TokenUser needs pointer alignment. Its SID points inside this allocation
+    // and is valid only while the allocation is alive.
+    fn token_user_information(token: &TokenHandle) -> Result<Vec<usize>, ProbeError> {
         let mut needed = 0u32;
         // SAFETY: First call queries the required byte size only.
-        let ok = unsafe { GetTokenInformation(token.0, class, ptr::null_mut(), 0, &mut needed) };
+        let ok =
+            unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut needed) };
         if ok == 0 {
             // SAFETY: GetLastError has no preconditions.
             let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
@@ -466,10 +474,10 @@ mod windows {
                 return Err(win32_error("GetTokenInformation(size)", code));
             }
         }
-        if needed == 0 {
+        if (needed as usize) < size_of::<TOKEN_USER>() {
             return Err(ProbeError::windows(
                 "GetTokenInformation",
-                "returned zero size",
+                "returned a truncated TOKEN_USER",
             ));
         }
         let words = (needed as usize).div_ceil(size_of::<usize>());
@@ -478,7 +486,7 @@ mod windows {
         let ok = unsafe {
             GetTokenInformation(
                 token.0,
-                class,
+                TokenUser,
                 buffer.as_mut_ptr().cast(),
                 needed,
                 &mut needed,
@@ -619,13 +627,32 @@ mod windows {
         Ok(found)
     }
 
-    fn group_name_from_sid(sid: PSID) -> Result<Vec<u16>, ProbeError> {
-        let mut name = vec![0u16; 256];
-        let mut domain = vec![0u16; 256];
-        let mut name_len = name.len() as u32;
-        let mut domain_len = domain.len() as u32;
-        let mut sid_type = 0i32;
-        // SAFETY: All buffers are valid and sized by their counters.
+    pub(super) unsafe fn group_name_from_sid(sid: PSID) -> Result<Vec<u16>, ProbeError> {
+        let mut name_len = 0;
+        let mut domain_len = 0;
+        let mut sid_type = 0;
+        // SAFETY: The caller supplies a live SID. Null buffers query required lengths.
+        let ok = unsafe {
+            LookupAccountSidW(
+                ptr::null(),
+                sid,
+                ptr::null_mut(),
+                &mut name_len,
+                ptr::null_mut(),
+                &mut domain_len,
+                &mut sid_type,
+            )
+        };
+        if ok == 0 {
+            // SAFETY: GetLastError has no preconditions.
+            let code = unsafe { windows_sys::Win32::Foundation::GetLastError() };
+            if code != ERROR_INSUFFICIENT_BUFFER {
+                return Err(win32_error("LookupAccountSidW(size)", code));
+            }
+        }
+        let mut name = vec![0; name_len as usize];
+        let mut domain = vec![0; domain_len as usize];
+        // SAFETY: The caller's SID is live and each buffer has its reported size.
         let ok = unsafe {
             LookupAccountSidW(
                 ptr::null(),
@@ -641,13 +668,14 @@ mod windows {
             return Err(last_error("LookupAccountSidW"));
         }
         name.truncate(name_len as usize);
-        let text = String::from_utf16_lossy(&name);
-        Ok(wide_nul(&text))
+        name.push(0);
+        Ok(name)
     }
 
     fn local_group_contains_current_user(token: &TokenHandle) -> Result<bool, ProbeError> {
         let group_sid = sid_from_string(HYPERV_ADMINS_SID)?;
-        let group_name = match group_name_from_sid(group_sid) {
+        // SAFETY: group_sid is live until LocalFree below.
+        let group_name = match unsafe { group_name_from_sid(group_sid) } {
             Ok(name) => name,
             Err(error) => {
                 // SAFETY: group_sid was allocated by ConvertStringSidToSidW.
@@ -661,7 +689,7 @@ mod windows {
         unsafe {
             LocalFree(group_sid as HLOCAL);
         }
-        let user_buffer = token_information(token, TokenUser)?;
+        let user_buffer = token_user_information(token)?;
         // SAFETY: TokenUser returns a TOKEN_USER at the buffer start whose
         // Sid points into the same live buffer, which stays alive for the
         // duration of `local_group_contains_sid`.
@@ -863,8 +891,8 @@ mod windows {
         let services = detect_services()?;
         let memory = detect_memory()?;
         let disk = detect_disk()?;
-        let pending_reboot = detect_pending_reboot();
-        let policy = detect_policy();
+        let pending_reboot = detect_pending_reboot()?;
+        let policy = detect_policy()?;
         let user = detect_user()?;
         Ok(HostSnapshot {
             edition,

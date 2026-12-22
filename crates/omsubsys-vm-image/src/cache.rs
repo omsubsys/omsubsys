@@ -51,7 +51,7 @@ pub struct Progress {
     /// Offset the current/last HTTP attempt resumed from (`0` for a fresh
     /// download).
     pub resumed_from: u64,
-    /// Smoothed transfer rate over bytes fetched during this install call.
+    /// Average transfer rate over this install call, including retry waits.
     pub rate_bytes_per_sec: f64,
 }
 
@@ -1099,9 +1099,9 @@ impl BaseImageCache {
                     actual: new_len,
                 });
             }
-            if options.space_check_interval_bytes == 0
-                || since_space_check.saturating_add(read) >= options.space_check_interval_bytes
-            {
+            let checked_space =
+                since_space_check.saturating_add(read) >= options.space_check_interval_bytes;
+            if checked_space {
                 let available = space.available_bytes(probe_path)?;
                 let required = expected
                     .saturating_sub(current_len)
@@ -1113,7 +1113,6 @@ impl BaseImageCache {
                         available,
                     });
                 }
-                since_space_check = 0;
             }
             if let Err(error) = file.write_all(&buffer[..read as usize]) {
                 let _ = file.set_len(current_len);
@@ -1123,7 +1122,11 @@ impl BaseImageCache {
                 )));
             }
             current_len = new_len;
-            since_space_check = since_space_check.saturating_add(read);
+            since_space_check = if checked_space {
+                0
+            } else {
+                since_space_check.saturating_add(read)
+            };
             tracker.transferred = tracker.transferred.saturating_add(read);
             if let Some(callback) = &options.progress {
                 callback(Progress {

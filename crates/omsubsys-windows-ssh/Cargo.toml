@@ -2,6 +2,7 @@
 name = "omsubsys-windows-ssh"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Windows OpenSSH transport, strict per-machine configuration and process lifecycle for omsubsys"
 license = "MIT"
 

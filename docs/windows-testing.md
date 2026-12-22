@@ -65,8 +65,8 @@ upload artifacts or use repository secrets on pull requests.
 These checks need an interactive desktop session or a hypervisor and therefore
 never run on hosted runners. They are manual (`workflow_dispatch`) and target a
 self-hosted runner labelled `[self-hosted, windows, x64]`: a Windows 11 Pro
-machine with Hyper-V enabled, an interactive logged-in desktop session, Rust
-and the Windows SDK/linker installed.
+machine with Hyper-V enabled, Rust and the Windows SDK/linker installed.
+Start the runner elevated in a logged-in desktop session.
 
 Checks that belong here:
 
@@ -81,7 +81,7 @@ Checks that belong here:
 Convention: hardware-only and interactive tests must be marked `#[ignore]` (or
 gated behind a feature/environment check) so hosted `cargo test` skips them.
 The hardware workflow runs `cargo test --workspace --exclude omsubsys --locked
--- --include-ignored` on the self-hosted machine. If a test can run hosted, keep
+-- --include-ignored --test-threads=1` on the self-hosted machine. If a test can run hosted, keep
 it in the normal test suite instead.
 
 ## Where release evidence is recorded

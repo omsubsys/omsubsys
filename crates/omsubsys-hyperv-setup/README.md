@@ -45,10 +45,10 @@ The Windows probe reads only non-localized values; it never parses localized
 | Firmware virtualization | `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` | Disabled -> unsupported with a UEFI/BIOS next action. |
 | Required services | `OpenSCManagerW` / `OpenServiceW` / `QueryServiceStatusEx` for `vmms` and `hvhost` | Missing services map to `NotInstalled`, access failures to `Unknown`. |
 | Memory | `GlobalMemoryStatusEx` | Requires at least 8 GiB total and 2 GiB currently available. |
-| Disk | `GetDiskFreeSpaceExW` on the per-user LocalAppData volume | Requires at least 20 GiB free. |
-| Pending reboot | Registry keys `Component Based Servicing\RebootPending`, `RebootInProgress`, `WindowsUpdate\Auto Update\RebootRequired`, and `Session Manager\PendingFileRenameOperations` | Any hit requires a restart before setup/VM use. Registry read errors are currently treated fail-open (as no pending reboot); this is noted for hardware hardening review. |
+| Disk | `GetDiskFreeSpaceExW` on the per-user LocalAppData volume | Requires at least 20 GiB free. The result describes the calling account's profile volume, which can differ when UAC uses another account. |
+| Pending reboot | Registry keys `Component Based Servicing\RebootPending`, `RebootInProgress`, `WindowsUpdate\Auto Update\RebootRequired`, and `Session Manager\PendingFileRenameOperations` | Any hit requires a restart before setup/VM use. Unreadable registry state produces a probe error. |
 | User / VM rights | Token elevation and `CheckTokenMembership` on the current process primary token for Administrators (`S-1-5-32-544`) and Hyper-V Administrators (`S-1-5-32-578`); direct local group membership via `LookupAccountSidW` (localized group name resolved from SID) + `NetLocalGroupGetMembers` | `in_group && !token_has_group` means the user must sign out and back in. Local-group SID comparisons run against the `NetLocalGroupGetMembers` buffer before `NetApiBufferFree` (no SID pointers escape the buffer lifetime). The probe intentionally checks the process primary token; if thread impersonation is added later, revisit token selection. |
-| Policy | Registry `HKLM\SOFTWARE\Policies\Microsoft\Windows\Hyper-V` values `DenyVmCreation`, `DisableHyperV`, `HypervisorEnabled = 0`, and `HKLM\SOFTWARE\Policies\Omsubsys\DisableLocalVms != 0` | Policy-blocked hosts keep SSH machines but report local VMs unavailable. Registry read errors are treated fail-open (as not denied). WDAC/AppLocker rule evaluation is not inferred from key presence (to avoid false positives); `PolicyStatus::applocker_blocks_hyperv` is available for integration/enterprise policy probes. |
+| Policy | Registry `HKLM\SOFTWARE\Policies\Microsoft\Windows\Hyper-V` values `DenyVmCreation`, `DisableHyperV`, `HypervisorEnabled = 0`, and `HKLM\SOFTWARE\Policies\Omsubsys\DisableLocalVms != 0` | Policy-blocked hosts keep SSH machines but report local VMs unavailable. Unreadable or malformed policy values produce a probe error. WDAC/AppLocker rule evaluation is not inferred from key presence (to avoid false positives); `PolicyStatus::applocker_blocks_hyperv` is available for integration/enterprise policy probes. |
 
 `evaluate_host` returns a `CapabilityReport` with:
 
@@ -297,8 +297,7 @@ self-hosted `windows-hardware` workflow) and still need validation for:
 * `IsProcessorFeaturePresent(PF_VIRT_FIRMWARE_ENABLED)` accuracy with firmware
   virtualization on/off (x64 VT-x/AMD-V and ARM64);
 * registry pending-reboot/policy keys and their read permissions after DISM
-  feature enable and Windows Update; confirm whether registry read errors should
-  stay fail-open or become fail-closed;
+  feature enable and Windows Update, and diagnostics when a read fails;
 * actual `link.exe` link (with no `dismapi.lib`) and embedded manifest validation
   for the helper binary on GitHub-hosted Windows runners;
 * DISM `DismEnableFeature` behaviour and HRESULT/restart reporting for

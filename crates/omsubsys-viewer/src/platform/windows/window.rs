@@ -532,8 +532,8 @@ unsafe extern "system" fn window_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_CLIPBOARDUPDATE => {
-            if let Some((host, id)) = window_host_and_id(hwnd) {
-                win_clipboard::clipboard_updated(&host, id, hwnd);
+            if let Some((host, _)) = window_host_and_id(hwnd) {
+                win_clipboard::clipboard_updated(&host, hwnd);
             }
             LRESULT(0)
         }

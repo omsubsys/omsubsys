@@ -529,8 +529,8 @@ fn handle_control_event(host: &HostRef, request: Request) -> Result<Reply, Contr
                         inner.model.settle()
                     }
                 };
+                drop(inner);
                 if !settle_actions.is_empty() {
-                    drop(inner);
                     execute_actions(host, settle_actions);
                 }
                 if let Some(message) = launch_error {

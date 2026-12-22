@@ -11,7 +11,8 @@ use windows::Win32::UI::WindowsAndMessaging::SetProcessDPIAware;
 /// created, falling back to system DPI awareness on older Windows versions.
 ///
 /// This is the runtime equivalent of a `dpiAwareness` manifest entry; it must
-/// run before the first window is created and only once per process.
+/// run before the first window is created and only once per process. The
+/// return value reports whether either best-effort API call succeeded.
 pub fn enable_per_monitor_v2() -> bool {
     // SAFETY: Pure process-wide DPI configuration with no pointer arguments.
     unsafe {

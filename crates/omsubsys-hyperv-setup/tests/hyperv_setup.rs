@@ -1134,6 +1134,27 @@ fn helper_preflight_blocks_home_and_policy_without_mutating() {
 }
 
 #[test]
+fn helper_preflight_blocks_restart_pending_and_unknown_features() {
+    let mut snapshot = ready_snapshot();
+    snapshot.pending_reboot = true;
+    let ops = FakeOps::elevated_for(report_for(&snapshot));
+    assert!(matches!(
+        execute_helper(["--setup"], &ops),
+        Err(HelperError::UnsupportedHost(_))
+    ));
+    assert_eq!(*ops.calls.borrow(), vec!["probe"]);
+
+    snapshot.pending_reboot = false;
+    snapshot.hyperv_features[0].state = FeatureState::Unknown;
+    let ops = FakeOps::elevated_for(report_for(&snapshot));
+    assert!(matches!(
+        execute_helper(["--setup"], &ops),
+        Err(HelperError::ProbeFailed(_))
+    ));
+    assert_eq!(*ops.calls.borrow(), vec!["probe"]);
+}
+
+#[test]
 fn helper_action_errors_map_to_structured_exit_codes() {
     let mut ops = FakeOps::elevated_for(report_with_status(CapabilityStatus::SetupRequired));
     ops.enable = Err(HelperError::EnableFailed("dism failed".to_owned()));

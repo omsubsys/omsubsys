@@ -270,10 +270,11 @@ pub fn classify_failure(
 ) -> SshError {
     let tail = stderr_tail(message, STDERR_TAIL_LIMIT);
     let lower = message.to_ascii_lowercase();
-    if message.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
+    if lower.contains("remote host identification has changed")
         || lower.contains("host key has changed")
-        || lower.contains("host key for") && lower.contains("has changed")
-        || lower.contains("remote host identification has changed")
+        || lower
+            .lines()
+            .any(|line| line.contains("host key for") && line.contains("has changed"))
     {
         return SshError::HostKeyChanged {
             host: host.to_owned(),
@@ -281,8 +282,9 @@ pub fn classify_failure(
         };
     }
     if lower.contains("host key verification failed")
-        || lower.contains("host key is known")
-        || lower.contains("no host key is known")
+        || lower
+            .lines()
+            .any(|line| line.starts_with("no ") && line.contains("host key is known"))
         || lower.contains("host key not found")
         || lower.contains("does not match the host key")
     {

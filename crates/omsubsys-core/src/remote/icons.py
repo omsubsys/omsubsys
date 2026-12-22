@@ -94,6 +94,7 @@ def main():
             info = lookup(theme, icon, size, 0)
             if not info:
                 return None
+            # c_char_p copies the borrowed filename to Python bytes.
             icon = filename(info)
             unref(info)
         if not icon:

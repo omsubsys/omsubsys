@@ -20,7 +20,13 @@ impl Host {
         if let Some(address) = target.strip_prefix("vm://") {
             let (user, port) = address.rsplit_once(':').ok_or("Expected vm://user:port")?;
             let port: u16 = port.parse().map_err(|_| "Invalid VM SSH port")?;
-            if port == 0 || !valid_ssh_component(user, b"_-.") {
+            if port == 0
+                || !user
+                    .as_bytes()
+                    .first()
+                    .is_some_and(|byte| byte.is_ascii_alphanumeric() || *byte == b'_')
+                || !valid_ssh_component(user, b"_-.")
+            {
                 return Err("Invalid VM account or port".into());
             }
             return Ok(Self::LocalVm {
@@ -78,11 +84,11 @@ mod tests {
 
     #[test]
     fn vm_and_ssh_destinations_keep_their_own_syntax_and_diagnostics() {
-        let vm = Host::parse(" vm://.guest_1-a:02222\n").unwrap();
+        let vm = Host::parse(" vm://guest_1-a:02222\n").unwrap();
         assert!(matches!(
             vm,
             Host::LocalVm { target, user, port }
-                if target == "vm://.guest_1-a:02222" && user == ".guest_1-a" && port == 2222
+                if target == "vm://guest_1-a:02222" && user == "guest_1-a" && port == 2222
         ));
         let ssh = Host::parse(" .guest_1-a@fd00::1\n").unwrap();
         assert_eq!(ssh.name(), ".guest_1-a@fd00::1");
@@ -108,6 +114,7 @@ mod tests {
             "vm://",
             "vm://:22",
             "vm://-bad:22",
+            "vm://.bad:22",
             "vm://a@elsewhere:22",
             "vm://guest:0",
             "vm://guest:65536",

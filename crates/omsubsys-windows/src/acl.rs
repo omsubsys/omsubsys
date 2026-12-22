@@ -252,18 +252,16 @@ impl Drop for RevertGuard {
 
 /// Impersonate the connected named pipe client and return its user SID.
 ///
-/// Always calls `RevertToSelf` before returning, including on failure, and
-/// fails closed if impersonation, `OpenThreadToken`, SID lookup, or
+/// Always calls `RevertToSelf` after successful impersonation and fails
+/// closed if impersonation, `OpenThreadToken`, SID lookup, or
 /// `RevertToSelf` fails.
 pub(crate) fn impersonated_client_sid(pipe: HANDLE) -> io::Result<String> {
-    let mut guard = RevertGuard { active: true };
     // SAFETY: `pipe` is a connected server-side named pipe handle.
     let ok = unsafe { ImpersonateNamedPipeClient(pipe) };
     if ok == 0 {
-        let error = last_error();
-        // Returning drops `guard`, which calls RevertToSelf even here.
-        return Err(error);
+        return Err(last_error());
     }
+    let mut guard = RevertGuard { active: true };
     let mut token: HANDLE = ptr::null_mut();
     // SAFETY: This thread is impersonating the pipe client. OpenAsSelf=TRUE
     // performs the access check against the process context rather than the

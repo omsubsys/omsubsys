@@ -70,14 +70,15 @@ impl FirstBootSeed {
                 "expected 1-63 lowercase ASCII letters, digits or hyphens, not starting or ending with '-'",
             ));
         }
-        parse_ssh_ed25519_public_key(
+        let client_key = parse_ssh_ed25519_public_key(
             "guest.authorized_ssh_public_key",
             &self.guest.authorized_ssh_public_key,
         )?;
 
-        let _ = self.sudo.scheme;
-        validate_sha512_crypt(&self.sudo.password_hash)
-            .map_err(|reason| seed_field("sudo.password_hash", &reason))?;
+        match self.sudo.scheme {
+            SudoHashScheme::Sha512Crypt => validate_sha512_crypt(&self.sudo.password_hash)
+                .map_err(|reason| seed_field("sudo.password_hash", &reason))?,
+        }
 
         if !self.sshd.enabled {
             return Err(seed_field("sshd.enabled", "sshd must be enabled"));
@@ -96,7 +97,16 @@ impl FirstBootSeed {
         }
 
         let _ = self.guest_host_key.algorithm;
-        parse_ssh_ed25519_public_key("guest_host_key.public_key", &self.guest_host_key.public_key)?;
+        let host_key = parse_ssh_ed25519_public_key(
+            "guest_host_key.public_key",
+            &self.guest_host_key.public_key,
+        )?;
+        if host_key.base64 == client_key.base64 {
+            return Err(seed_field(
+                "guest_host_key.public_key",
+                "must differ from the authorized client key",
+            ));
+        }
         if self.guest_host_key.private_key_file != SEED_HOST_PRIVATE_KEY_FILE {
             return Err(seed_field(
                 "guest_host_key.private_key_file",

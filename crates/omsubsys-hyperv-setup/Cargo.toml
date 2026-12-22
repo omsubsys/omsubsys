@@ -2,6 +2,7 @@
 name = "omsubsys-hyperv-setup"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Hyper-V host capability checks and elevated one-time setup helper for omsubsys local VMs"
 license = "MIT"
 

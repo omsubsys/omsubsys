@@ -1227,7 +1227,10 @@ mod tests {
         // A different seed host key for the same machine cannot replace the
         // installed pin or known_hosts file.
         let mut other_seed = fixture_seed();
-        other_seed.guest_host_key.public_key = other_seed.guest.authorized_ssh_public_key.clone();
+        let other_key = omsubsys_vm_contract::SigningKey::from_bytes(&[0x45; 32]);
+        other_seed.guest_host_key.public_key =
+            omsubsys_vm_contract::encode_ssh_ed25519_public_key(&other_key.verifying_key(), None)
+                .unwrap();
         let other_pin = model.seed_host_key_pin(&machine, &other_seed).unwrap();
         assert_ne!(other_pin.fingerprint(), pin.fingerprint());
         let before = fs::read(&pin.known_hosts_file).unwrap();

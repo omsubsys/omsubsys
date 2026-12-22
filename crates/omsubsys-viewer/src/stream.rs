@@ -180,6 +180,8 @@ impl StreamBackend for SyntheticBackend {
         if self.thread.is_some() {
             return Err("synthetic backend already started".into());
         }
+        u32::try_from(self.options.stream.0)
+            .map_err(|_| "stream ID exceeds the window ID range")?;
         let (sender, receiver) = mpsc::channel();
         let options = self.options.clone();
         let sink = context.sink;
@@ -236,12 +238,12 @@ fn run_synthetic(options: SyntheticOptions, sink: EventSink, control: Receiver<C
         });
     }
 
-    let hide_at = options.hide_cycle.then_some(options.frames / 3);
+    let hide_at = (options.hide_cycle && options.frames >= 4).then_some(options.frames / 3);
     let show_at = hide_at.map(|tick| tick.saturating_add(2));
     let mut hidden = false;
 
     for tick in 0..options.frames {
-        if !wait_or_handle(&control, &mut active, options.interval) {
+        if !wait_or_handle(&control, stream, &mut active, options.interval) {
             return;
         }
         if hidden_at_tick(hide_at, tick) {
@@ -300,6 +302,7 @@ fn hidden_show_tick(show_at: Option<u32>, tick: u32) -> bool {
 /// Returns `false` when the thread should stop.
 fn wait_or_handle(
     control: &Receiver<Control>,
+    stream: StreamId,
     active: &mut Vec<ActiveWindow>,
     interval: Duration,
 ) -> bool {
@@ -312,16 +315,21 @@ fn wait_or_handle(
         let remaining = deadline - now;
         match control.recv_timeout(remaining) {
             Ok(Control::Shutdown) => return false,
-            Ok(Control::Command(StreamCommand::DetachStream { .. })) => return false,
-            Ok(Control::Command(StreamCommand::DetachWindow { window, .. })) => {
+            Ok(Control::Command(StreamCommand::DetachStream { stream: target }))
+                if target == stream =>
+            {
+                return false;
+            }
+            Ok(Control::Command(StreamCommand::DetachWindow {
+                stream: target,
+                window,
+            })) if target == stream => {
                 active.retain(|entry| entry.id != window);
                 if active.is_empty() {
                     return false;
                 }
             }
-            Ok(Control::Command(
-                StreamCommand::SyncViewport { .. } | StreamCommand::SendClipboard { .. },
-            )) => {}
+            Ok(Control::Command(_)) => {}
             Err(RecvTimeoutError::Timeout) => return !active.is_empty(),
             Err(RecvTimeoutError::Disconnected) => return false,
         }

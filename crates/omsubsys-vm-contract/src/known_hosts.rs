@@ -101,9 +101,6 @@ fn validate_pin_host(host: &str) -> Result<(), ContractError> {
     if host.parse::<Ipv4Addr>().is_ok() || host.parse::<Ipv6Addr>().is_ok() {
         return Ok(());
     }
-    if host.len() > 253 {
-        return Err(invalid("hostname must be at most 253 characters"));
-    }
     let valid = host.split('.').all(|label| {
         !label.is_empty()
             && label.len() <= 63

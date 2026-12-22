@@ -59,6 +59,17 @@ jobs:
             Write-Host "No non-root workspace crates present yet; skipping hardware tests."
           }
 
+      - name: Verify the hardware runner session
+        if: steps.portable.outputs.present == 'true'
+        shell: pwsh
+        run: |
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if (-not [Environment]::UserInteractive -or
+              -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "Start the self-hosted runner elevated in a logged-in desktop session."
+          }
+
       - name: Run interactive desktop and Hyper-V tests
         if: steps.portable.outputs.present == 'true'
-        run: cargo test --workspace --exclude omsubsys --locked -- --include-ignored
+        run: cargo test --workspace --exclude omsubsys --locked -- --include-ignored --test-threads=1

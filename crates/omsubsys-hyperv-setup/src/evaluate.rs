@@ -122,11 +122,11 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
         issues.push(issue(
             IssueCode::LowDisk,
             format!(
-                "Only {} GiB is free on the system drive; local VMs require at least {} GiB free for the base image and VM disks.",
+                "Only {} GiB is free on the LocalAppData volume; local VMs require at least {} GiB free for the base image and VM disks.",
                 gib_text(snapshot.disk.available_bytes),
                 gib_text(MIN_FREE_DISK_BYTES)
             ),
-            "Free disk space on the system drive, then reopen omsubsys.",
+            "Free disk space on the LocalAppData volume, then reopen omsubsys.",
         ));
     }
     if !issues.is_empty() {
@@ -172,10 +172,10 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
                 "Could not determine the state of required Hyper-V features: {}.",
                 unknown.join(", ")
             ),
-            "Run the one-time Hyper-V setup or check Windows Optional Features, then reopen omsubsys.",
+            "Check Windows Optional Features, then reopen omsubsys.",
         ));
     }
-    if !features_missing && !pending_reboot.is_empty() {
+    if !pending_reboot.is_empty() {
         issues.push(issue(
             IssueCode::HyperVFeatureEnablePendingReboot,
             format!(

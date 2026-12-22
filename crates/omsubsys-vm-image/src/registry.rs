@@ -122,6 +122,11 @@ impl ImageRegistry {
         path: &Path,
         installed_at_unix_secs: u64,
     ) -> InstalledImage {
+        let installed_at_unix_secs = self
+            .images
+            .iter()
+            .find(|image| image.architecture == base.architecture && image.sha256 == base.sha256)
+            .map_or(installed_at_unix_secs, |image| image.installed_at_unix_secs);
         self.images.retain(|image| {
             !(image.architecture == base.architecture && image.sha256 == base.sha256)
         });

@@ -28,8 +28,17 @@ pub fn render_reference_rows(
 ) -> (Vec<u8>, usize) {
     let width = viewport.width as usize;
     let height = viewport.height as usize;
-    let pixel_count = width.saturating_mul(height);
-    let mut pixels = Vec::with_capacity(pixel_count * 4);
+    let Some(byte_count) = width
+        .checked_mul(height)
+        .and_then(|count| count.checked_mul(4))
+    else {
+        return (Vec::new(), width);
+    };
+    let mut pixels = Vec::new();
+    if pixels.try_reserve_exact(byte_count).is_err() {
+        return (pixels, width);
+    }
+    let pixel_count = byte_count / 4;
     for _ in 0..pixel_count {
         pixels.extend_from_slice(&[background[0], background[1], background[2], 255]);
     }
@@ -57,8 +66,11 @@ pub fn pixel_bgra(buffer: &[u8], viewport: PixelSize, x: u32, y: u32) -> Option<
     if x >= viewport.width || y >= viewport.height {
         return None;
     }
-    let index = ((y as usize) * (viewport.width as usize) + (x as usize)) * 4;
-    let px = buffer.get(index..index + 4)?;
+    let index = (y as usize)
+        .checked_mul(viewport.width as usize)?
+        .checked_add(x as usize)?
+        .checked_mul(4)?;
+    let px = buffer.get(index..index.checked_add(4)?)?;
     Some([px[0], px[1], px[2], px[3]])
 }
 

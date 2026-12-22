@@ -184,6 +184,7 @@ pub struct Catalogue {
     next_attempt: Instant,
     task: Option<Task<Vec<App>>>,
     waiting_for_vm: bool,
+    done: bool,
 }
 
 impl Catalogue {
@@ -197,14 +198,19 @@ impl Catalogue {
             next_attempt: started,
             task: Some(task),
             waiting_for_vm: false,
+            done: false,
         })
     }
 
     pub fn poll(&mut self) -> Option<Result<Vec<App>, String>> {
+        if self.done {
+            return None;
+        }
         let now = Instant::now();
         let vm = matches!(self.host, Host::LocalVm { .. });
         if now - self.started >= Duration::from_secs(if vm { 60 } else { 30 }) {
             self.task = None;
+            self.done = true;
             return Some(Err(if vm && self.waiting_for_vm {
                 "Timed out waiting for Omarchy's SSH service and desktop. Sign in to Omarchy if needed and try again.".into()
             } else {
@@ -234,13 +240,17 @@ impl Catalogue {
                             self.host.name()
                         );
                     }
+                    self.done = true;
                     return Some(result.map_err(|error| error.message().to_owned()));
                 }
             }
         } else if now >= self.next_attempt {
             match catalogue(self.platform.as_ref(), &self.host) {
                 Ok(task) => self.task = Some(task),
-                Err(error) => return Some(Err(error)),
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
             }
         }
         None
@@ -266,7 +276,10 @@ pub fn install_linux_bundle(
         let sent = io::copy(&mut archive, &mut stdin);
         drop(stdin);
         io::copy(&mut stdout, &mut io::sink())?;
-        sent.map(|_| ())
+        match sent {
+            Err(error) if error.kind() != io::ErrorKind::BrokenPipe => Err(error),
+            _ => Ok(()),
+        }
     })
 }
 
@@ -376,8 +389,9 @@ pub fn watch_endpoint(
                 .and_then(|s| s.parse::<u32>().ok())
                 .filter(|id| *id != 0)
                 .ok_or_else(|| io::Error::other("Invalid X11 window ID from agent."))?;
-            tx.try_send(id)
-                .map_err(|_| io::Error::other("Too many pending windows."))?;
+            if tx.send(id).is_err() {
+                return Ok(());
+            }
         }
     })?;
     Ok(Watch { task, windows })
@@ -419,6 +433,29 @@ mod tests {
 
     fn remote_shell(command: &Command) -> &str {
         command.get_args().last().unwrap().to_str().unwrap()
+    }
+
+    #[test]
+    fn catalogue_timeout_is_reported_once() {
+        let platform = Arc::new(TestPlatform::new());
+        let started = Instant::now() - Duration::from_secs(60);
+        let mut catalogue = Catalogue {
+            platform,
+            host: Host::parse("vm://guest:2222").unwrap(),
+            started,
+            next_attempt: started,
+            task: None,
+            waiting_for_vm: true,
+            done: false,
+        };
+        assert!(
+            catalogue
+                .poll()
+                .unwrap()
+                .unwrap_err()
+                .contains("Timed out waiting")
+        );
+        assert!(catalogue.poll().is_none());
     }
 
     #[test]

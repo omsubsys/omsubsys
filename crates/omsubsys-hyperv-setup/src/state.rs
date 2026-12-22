@@ -193,17 +193,18 @@ impl SetupStore for FileSetupStore {
             .duration_since(UNIX_EPOCH)
             .map(|duration| duration.as_nanos())
             .unwrap_or(0);
+        static NEXT_TEMP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let serial = NEXT_TEMP.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut temp_name = file_name.to_os_string();
-        temp_name.push(format!(".{}.{nanos}.tmp", std::process::id()));
+        temp_name.push(format!(".{}.{nanos}.{serial}.tmp", std::process::id()));
         let temp_path = parent.join(temp_name);
-        let write_result = (|| -> io::Result<()> {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            let mut file = options.open(&temp_path)?;
-            file.write_all(&json)?;
-            file.sync_all()?;
-            Ok(())
-        })();
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(map_io_error)?;
+        let write_result = file.write_all(&json).and_then(|()| file.sync_all());
+        drop(file);
         if let Err(error) = write_result {
             let _ = fs::remove_file(&temp_path);
             return Err(map_io_error(error));
@@ -340,7 +341,8 @@ impl SetupMachine {
         &self.record.state
     }
 
-    /// Apply a fresh capability report, resuming persisted reboot/sign-out
+    /// Apply a fresh capability report, replacing any prior unsupported state
+    /// when the operator has remedied the cause, and resuming reboot/sign-out
     /// requirements without re-elevating unnecessarily.
     pub fn on_probe(&mut self, report: &CapabilityReport) -> &SetupState {
         let (state, reboot_required, sign_out_required) = next_state(&self.record, report);
@@ -508,14 +510,22 @@ fn next_state(previous: &SetupRecord, report: &CapabilityReport) -> (SetupState,
             // A user who was granted Hyper-V Administrators rights may still
             // be waiting for sign-out; don't prompt UAC again while persisted
             // state proves the grant happened.
-            let only_rights_issue = !report.issues.is_empty()
-                && report
-                    .issues
-                    .iter()
-                    .all(|issue| issue.code == IssueCode::UserLacksVmManagementRights);
+            let waiting_for_rights = report.issues.iter().any(|issue| {
+                matches!(
+                    issue.code,
+                    IssueCode::UserLacksVmManagementRights | IssueCode::SignOutPending
+                )
+            }) && report.issues.iter().all(|issue| {
+                matches!(
+                    issue.code,
+                    IssueCode::UserLacksVmManagementRights
+                        | IssueCode::SignOutPending
+                        | IssueCode::RequiredServiceNotRunning
+                )
+            });
             if previous.state == SetupState::AwaitingSignOut
                 && previous.sign_out_required
-                && only_rights_issue
+                && waiting_for_rights
             {
                 (SetupState::AwaitingSignOut, false, true)
             } else {

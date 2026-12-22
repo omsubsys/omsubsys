@@ -117,17 +117,23 @@ fn decode_with_wic(bytes: &[u8]) -> Option<HICON> {
 /// Builds the safe placeholder icon entirely through GDI (no image decoder).
 pub fn fallback_icon(seed: &str) -> Option<HICON> {
     let raster = fallback_raster(seed, 64);
+    if !raster.is_valid() {
+        return None;
+    }
     let mut bgra = Vec::with_capacity(raster.pixels.len());
     for pixel in raster.pixels.as_chunks::<4>().0 {
         bgra.extend_from_slice(&[pixel[2], pixel[1], pixel[0], pixel[3]]);
     }
-    // SAFETY: `bgra` is a local BGRA buffer of width*height*4 bytes.
-    unsafe { bgra_to_hicon(raster.width as i32, raster.height as i32, &bgra) }
+    bgra_to_hicon(raster.width as i32, raster.height as i32, &bgra)
 }
 
 /// Creates a 32bpp icon with an all-zero mask bitmap from top-down BGRA pixels.
-unsafe fn bgra_to_hicon(width: i32, height: i32, bgra: &[u8]) -> Option<HICON> {
-    if width <= 0 || height <= 0 || bgra.len() != (width as usize) * (height as usize) * 4 {
+fn bgra_to_hicon(width: i32, height: i32, bgra: &[u8]) -> Option<HICON> {
+    let len = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?
+        .checked_mul(4)?;
+    if len == 0 || bgra.len() != len {
         return None;
     }
     let info = BITMAPINFO {
@@ -138,7 +144,7 @@ unsafe fn bgra_to_hicon(width: i32, height: i32, bgra: &[u8]) -> Option<HICON> {
             biPlanes: 1,
             biBitCount: 32,
             biCompression: 0,
-            biSizeImage: bgra.len() as u32,
+            biSizeImage: u32::try_from(len).ok()?,
             ..Default::default()
         },
         ..Default::default()

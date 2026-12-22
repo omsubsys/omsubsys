@@ -138,6 +138,8 @@ impl fmt::Display for HostArchitecture {
 #[serde(rename_all = "snake_case")]
 pub enum FeatureState {
     Enabled,
+    /// Used by snapshot providers that can report per-feature pending state.
+    /// The native WMI probe uses the separate machine-wide reboot signal.
     EnablePendingReboot,
     Disabled,
     Unknown,

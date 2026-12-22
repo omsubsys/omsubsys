@@ -355,7 +355,7 @@ fn validate_relative(path: &Path) -> io::Result<PathBuf> {
     let mut clean = PathBuf::new();
     for component in path.components() {
         match component {
-            Component::Normal(name) if !name.is_empty() => clean.push(name),
+            Component::Normal(name) if valid_relative_name(name) => clean.push(name),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -371,6 +371,31 @@ fn validate_relative(path: &Path) -> io::Result<PathBuf> {
         ));
     }
     Ok(clean)
+}
+
+fn valid_relative_name(name: &std::ffi::OsStr) -> bool {
+    let name = name.to_string_lossy();
+    if name.is_empty() || name.ends_with([' ', '.']) {
+        return false;
+    }
+    let stem = name
+        .split('.')
+        .next()
+        .unwrap_or_default()
+        .trim_end()
+        .to_ascii_uppercase();
+    !matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) && !stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|suffix| {
+            matches!(
+                suffix,
+                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+            )
+        })
 }
 
 fn resolve_relative(root: &Path, relative: &Path) -> io::Result<PathBuf> {
@@ -414,6 +439,11 @@ mod tests {
             "keys/../../escape",
             "C:/absolute",
             "./keys",
+            "keys/NUL",
+            "keys/con.txt",
+            "keys/LPT²",
+            "keys/name. ",
+            "keys/.. /other",
         ] {
             assert!(validate_relative(Path::new(bad)).is_err(), "{bad}");
         }

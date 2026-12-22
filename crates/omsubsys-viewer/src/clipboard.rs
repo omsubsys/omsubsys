@@ -58,7 +58,9 @@ impl ClipboardState {
                 }
             }
             None => {
-                // Leave the sequence unseen and re-read on a later event.
+                // The newer local clipboard supersedes pending guest text
+                // even when Windows temporarily prevents reading its value.
+                // Leave the sequence unseen so the next event can retry.
                 self.sync.local_changed();
                 None
             }

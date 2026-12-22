@@ -16,7 +16,7 @@ use windows_sys::Win32::NetworkManagement::NetManagement::{
     LOCALGROUP_MEMBERS_INFO_3, NetLocalGroupAddMembers,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
-use windows_sys::Win32::Security::{LookupAccountSidW, PSID};
+use windows_sys::Win32::Security::PSID;
 use windows_sys::Win32::System::RemoteDesktop::{
     ProcessIdToSessionId, WTS_CURRENT_SERVER_HANDLE, WTSDomainName, WTSFreeMemory,
     WTSQuerySessionInformationW, WTSUserName,
@@ -35,6 +35,7 @@ use crate::probe::{ProbeError, probe_host};
 const ONLINE_IMAGE: &str = "DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}";
 const HYPERV_PARENT_FEATURE: &str = "Microsoft-Hyper-V";
 const DISM_STATE_INSTALLED: i32 = 4;
+const DISM_STATE_INSTALL_PENDING: i32 = 5;
 /// `HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED)` (3010).
 const HRESULT_REBOOT_REQUIRED: i32 = 0x8007_0BC2_u32 as i32;
 
@@ -298,6 +299,17 @@ fn all_required_features_installed(session: &DismSession) -> bool {
 
 fn enable_hyperv_native() -> Result<EnableOutcome, HelperError> {
     let session = open_dism_session()?;
+    for name in REQUIRED_HYPERV_FEATURES {
+        let (state, _) = dism_feature(&session, name).map_err(|hr| {
+            HelperError::EnableFailed(format!("DismGetFeatureInfo({name}): {}", hresult_text(hr)))
+        })?;
+        if state == DISM_STATE_INSTALL_PENDING {
+            return Ok(EnableOutcome {
+                already_enabled: false,
+                reboot_required: true,
+            });
+        }
+    }
     if all_required_features_installed(&session) {
         start_required_services()?;
         return Ok(EnableOutcome {
@@ -474,7 +486,7 @@ fn interactive_session_user() -> Result<String, HelperError> {
 
 fn valid_account_component(text: &str) -> bool {
     !text.is_empty()
-        && text.len() <= 256
+        && text.encode_utf16().count() <= 256
         && !text
             .chars()
             .any(|ch| ch.is_control() || matches!(ch, '\\' | '/' | '\0'))
@@ -491,36 +503,13 @@ fn localized_group_name(sid_text: &str) -> Result<Vec<u16>, HelperError> {
             last_os_error()
         )));
     }
-    let mut name = vec![0u16; 256];
-    let mut domain = vec![0u16; 256];
-    let mut name_len = name.len() as u32;
-    let mut domain_len = domain.len() as u32;
-    let mut sid_type = 0i32;
-    // SAFETY: `raw_sid` is a valid SID and the name/domain buffers are writable.
-    let ok = unsafe {
-        LookupAccountSidW(
-            ptr::null(),
-            raw_sid,
-            name.as_mut_ptr(),
-            &mut name_len,
-            domain.as_mut_ptr(),
-            &mut domain_len,
-            &mut sid_type,
-        )
-    };
-    // SAFETY: `raw_sid` was allocated by ConvertStringSidToSidW.
+    // SAFETY: raw_sid is live until LocalFree below.
+    let result = unsafe { crate::probe::group_name_from_sid(raw_sid) };
+    // SAFETY: raw_sid was allocated by ConvertStringSidToSidW.
     unsafe {
         windows_sys::Win32::Foundation::LocalFree(raw_sid.cast());
     }
-    if ok == 0 {
-        return Err(HelperError::GrantFailed(format!(
-            "LookupAccountSidW({sid_text}) failed: {}",
-            last_os_error()
-        )));
-    }
-    name.truncate(name_len as usize);
-    let group_name = String::from_utf16_lossy(&name);
-    Ok(wide_nul(&group_name))
+    result.map_err(|error| HelperError::GrantFailed(error.to_string()))
 }
 
 fn grant_user_native() -> Result<GrantOutcome, HelperError> {
@@ -550,6 +539,9 @@ fn grant_user_native() -> Result<GrantOutcome, HelperError> {
             already_member: true,
             sign_out_required: true,
         }),
+        1376 | 2220 | 2221 => Err(HelperError::GrantFailed(
+            "Hyper-V Administrators group is unavailable. Enable Hyper-V and finish any pending restart before granting access.".to_owned(),
+        )),
         code => Err(HelperError::GrantFailed(format!(
             "NetLocalGroupAddMembers failed: {}",
             io::Error::from_raw_os_error(code as i32)

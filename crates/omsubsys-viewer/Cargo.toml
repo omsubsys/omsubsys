@@ -2,6 +2,7 @@
 name = "omsubsys-viewer"
 version = "0.1.0"
 edition = "2024"
+rust-version.workspace = true
 description = "Native Windows viewer host for omsubsys remote application windows"
 license = "MIT"
 
