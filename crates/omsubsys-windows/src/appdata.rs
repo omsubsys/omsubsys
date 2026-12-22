@@ -491,7 +491,7 @@ mod tests {
                 let path = std::env::temp_dir()
                     .join(format!("omsubsys-windows-test-{}", token.expose_secret()));
                 fs::create_dir(&path).unwrap();
-                crate::acl::apply_owner_only_dacl(&path, true).unwrap();
+                protect_owner_only(&path).unwrap();
                 Self(path)
             }
         }
