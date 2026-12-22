@@ -332,7 +332,9 @@ pub struct CapabilityReport {
     pub ssh_machines_available: bool,
     /// True only when every local-VM prerequisite is satisfied.
     pub local_vms_available: bool,
-    /// Whether the current process token can manage Hyper-V VMs already.
+    /// Whether the probing process token has VM management rights. An
+    /// elevated helper's result does not describe the launcher token. Use
+    /// `local_vms_available` to check whether all prerequisites were met.
     pub can_manage_vms: bool,
 }
 

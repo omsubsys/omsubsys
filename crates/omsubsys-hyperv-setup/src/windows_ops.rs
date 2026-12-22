@@ -34,6 +34,7 @@ use crate::probe::{ProbeError, probe_host};
 
 const ONLINE_IMAGE: &str = "DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}";
 const HYPERV_PARENT_FEATURE: &str = "Microsoft-Hyper-V";
+const DISM_PACKAGE_NONE: i32 = 0;
 const DISM_STATE_INSTALLED: i32 = 4;
 const DISM_STATE_INSTALL_PENDING: i32 = 5;
 /// `HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED)` (3010).
@@ -327,12 +328,12 @@ fn enable_hyperv_native() -> Result<EnableOutcome, HelperError> {
         (session.api.enable_feature)(
             session.session,
             feature.as_ptr(),
-            ptr::null(),
-            0,
-            1,
-            ptr::null(),
-            0,
-            1,
+            ptr::null(),       // Identifier
+            DISM_PACKAGE_NONE, // DismPackageIdentifier
+            1,                 // LimitAccess
+            ptr::null(),       // SourcePaths
+            0,                 // SourcePathCount
+            1,                 // EnableAll
             ptr::null_mut(),
             ptr::null(),
             ptr::null_mut(),

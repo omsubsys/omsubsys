@@ -206,11 +206,12 @@ impl Transport for HttpTransport {
 fn map_ureq_transport(error: ureq::Transport) -> TransportError {
     use ureq::ErrorKind;
 
-    let source = std::error::Error::source(&error);
+    let sources =
+        || std::iter::successors(std::error::Error::source(&error), |cause| cause.source());
     let is_tls_failure = error
         .message()
         .is_some_and(|message| message.contains("native_tls"))
-        || source.is_some_and(|source| source.downcast_ref::<ureq::native_tls::Error>().is_some());
+        || sources().any(|source| source.is::<ureq::native_tls::Error>());
     let description = || describe_transport(&error);
 
     match error.kind() {
@@ -229,12 +230,14 @@ fn map_ureq_transport(error: ureq::Transport) -> TransportError {
         }
         ErrorKind::BadStatus | ErrorKind::BadHeader => TransportError::Protocol(description()),
         ErrorKind::Io => {
-            if let Some(source) = source
-                && let Some(io_error) = source.downcast_ref::<io::Error>()
-                && matches!(
-                    io_error.kind(),
-                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
-                )
+            if sources()
+                .filter_map(|source| source.downcast_ref::<io::Error>())
+                .any(|error| {
+                    matches!(
+                        error.kind(),
+                        io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                    )
+                })
             {
                 return TransportError::Timeout;
             }

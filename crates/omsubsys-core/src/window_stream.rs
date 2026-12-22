@@ -5,7 +5,8 @@ use std::{
     process::Command,
     sync::{
         Arc, Mutex,
-        mpsc::{self, SyncSender, TrySendError},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
     time::{Duration, Instant},
@@ -183,8 +184,18 @@ impl WindowStream {
                 CAP_CAPTURE | CAP_INPUT,
                 CAP_RESIZE | CAP_CLIPBOARD,
             )?;
+            let reader_done = Arc::new(AtomicBool::new(false));
+            let writer_stop = Arc::clone(&reader_done);
             thread::spawn(move || {
-                while let Ok(control) = controls.recv() {
+                while !writer_stop.load(Ordering::Relaxed) {
+                    let control = match controls.recv_timeout(Duration::from_millis(25)) {
+                        Ok(control) => control,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    if writer_stop.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let result = match control {
                         Control::Input(batch) => {
                             batch.into_iter().try_for_each(|event| writer.input(event))
@@ -207,14 +218,20 @@ impl WindowStream {
                     }
                 }
             });
-            while let Some(event) = reader.next_event()? {
-                if !state.lock().unwrap().record(event) {
-                    return Ok(());
+            let outcome = (|| {
+                while let Some(event) = reader.next_event()? {
+                    if !state.lock().unwrap().record(event) {
+                        return Ok(());
+                    }
                 }
-            }
-            Err(io::Error::other(
-                "Window connection closed. Check SSH access to the host.",
-            ))
+                Err(io::Error::other(
+                    "Window connection closed. Check SSH access to the host.",
+                ))
+            })();
+            // Close stdin on a terminal event so SSH can finish even while
+            // the viewer still owns the stream and its controls sender.
+            reader_done.store(true, Ordering::Relaxed);
+            outcome
         };
         let task = match platform {
             Some(platform) => Task::spawn_on(platform, command, work)?,
@@ -241,11 +258,12 @@ impl WindowStream {
         if self.closing.get() {
             return Ok(None);
         }
-        let mut connection = self.connection.borrow_mut();
-        let Some(connection) = connection.as_mut() else {
+        let mut active = self.connection.borrow_mut();
+        let Some(connection) = active.as_mut() else {
             return Ok(None);
         };
         if let Some(done) = connection.task.poll() {
+            active.take();
             return done.map(|()| None);
         }
         if connection.delivery.overloaded {

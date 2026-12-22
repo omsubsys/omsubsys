@@ -2,6 +2,7 @@
 //! logic shared by the macOS and Windows clients. Platform SSH invocation,
 //! randomness, paths and secure file handling are supplied through [`platform::Platform`].
 pub mod clipboard;
+pub mod geometry;
 pub mod guest_server;
 pub mod host;
 pub mod host_model;

@@ -302,6 +302,7 @@ pub fn unsupported_reason(report: &CapabilityReport) -> Option<UnsupportedReason
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SetupMachine {
     record: SetupRecord,
+    helper_in_flight: bool,
 }
 
 impl Default for SetupMachine {
@@ -314,12 +315,16 @@ impl SetupMachine {
     pub fn new() -> Self {
         Self {
             record: SetupRecord::new(),
+            helper_in_flight: false,
         }
     }
 
     pub fn from_record(record: SetupRecord) -> Result<Self, SetupError> {
         record.validate()?;
-        Ok(Self { record })
+        Ok(Self {
+            record,
+            helper_in_flight: false,
+        })
     }
 
     pub fn load(store: &dyn SetupStore) -> Result<Self, SetupError> {
@@ -343,8 +348,12 @@ impl SetupMachine {
 
     /// Apply a fresh capability report, replacing any prior unsupported state
     /// when the operator has remedied the cause, and resuming reboot/sign-out
-    /// requirements without re-elevating unnecessarily.
+    /// requirements without re-elevating unnecessarily. A probe during this
+    /// process's active helper run leaves the setup state unchanged.
     pub fn on_probe(&mut self, report: &CapabilityReport) -> &SetupState {
+        if self.helper_in_flight {
+            return &self.record.state;
+        }
         let (state, reboot_required, sign_out_required) = next_state(&self.record, report);
         self.record.state = state;
         self.record.reboot_required = reboot_required;
@@ -370,6 +379,7 @@ impl SetupMachine {
         match self.record.state {
             SetupState::NeedsElevation => {
                 self.record.state = SetupState::Enabling;
+                self.helper_in_flight = true;
                 Ok(())
             }
             ref other => Err(SetupError::InvalidTransition {
@@ -394,6 +404,7 @@ impl SetupMachine {
                 "helper reported failure exit status",
             );
         }
+        self.helper_in_flight = false;
         if status.reboot_required {
             self.record.state = SetupState::AwaitingReboot;
             self.record.reboot_required = true;
@@ -416,6 +427,7 @@ impl SetupMachine {
         code: SetupErrorCode,
         message: impl Into<String>,
     ) -> Result<&SetupState, SetupError> {
+        self.helper_in_flight = false;
         self.record.state = SetupState::Error {
             code,
             message: message.into(),

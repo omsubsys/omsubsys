@@ -153,13 +153,12 @@ fn load_stored(identity: &ViewerIdentity) -> LoadedEndpoint {
         {
             return None;
         }
-        let token = stored.token.clone();
-        if !is_valid_token(&token) {
+        if !is_valid_token(&stored.token) {
             return None;
         }
         Some(LoadedEndpoint::Valid {
             record: stored.record.clone(),
-            token: SecretString::new(token),
+            token: SecretString::new(std::mem::take(&mut stored.token)),
         })
     })();
     stored.token.zeroize();

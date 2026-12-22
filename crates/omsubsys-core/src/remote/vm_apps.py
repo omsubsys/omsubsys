@@ -47,7 +47,8 @@ def chrome_args(app_id, data_dirs):
     if not (web_app or default_browser):
         return None
     browser = subprocess.run(
-        ["omarchy-cmd-default-browser"], capture_output=True, text=True, check=False
+        ["omarchy-cmd-default-browser"], capture_output=True, text=True,
+        check=False, timeout=DESKTOP_COMMAND_TIMEOUT,
     )
     if browser.stdout.strip() != "google-chrome.desktop":
         return None
@@ -181,7 +182,12 @@ def main():
     system_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
     data_dirs = [data_home, *map(Path, system_dirs.split(":"))]
     if CHROME.is_file():
-        chrome = chrome_args(args[-1], data_dirs)
+        try:
+            chrome = chrome_args(args[-1], data_dirs)
+        except (OSError, subprocess.SubprocessError):
+            # A missing or unresponsive browser probe leaves the normal
+            # desktop entry in charge of launching the default browser.
+            chrome = None
         if chrome is not None:
             try:
                 args[-1] = chrome_entry(action, args[-1], chrome, data_home)

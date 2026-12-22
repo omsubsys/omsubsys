@@ -135,7 +135,7 @@ impl UacLaunch {
 /// Handle to an elevated one-shot helper process.
 pub struct ElevatedProcess {
     #[cfg(windows)]
-    handle: ProcessHandle,
+    handle: std::os::windows::io::OwnedHandle,
     #[cfg(not(windows))]
     _private: (),
 }
@@ -152,10 +152,11 @@ impl ElevatedProcess {
     pub fn wait_exit_code(self) -> Result<i32, UacLaunchError> {
         #[cfg(windows)]
         {
+            use std::os::windows::io::AsRawHandle;
             use windows_sys::Win32::Foundation::{GetLastError, WAIT_FAILED, WAIT_TIMEOUT};
             use windows_sys::Win32::System::Threading::{GetExitCodeProcess, WaitForSingleObject};
             // SAFETY: `self.handle` is a live process handle owned by self.
-            let wait = unsafe { WaitForSingleObject(self.handle.raw(), 15 * 60 * 1000) };
+            let wait = unsafe { WaitForSingleObject(self.handle.as_raw_handle(), 15 * 60 * 1000) };
             if wait == WAIT_TIMEOUT {
                 return Err(UacLaunchError::Wait(
                     "Hyper-V setup is still running after 15 minutes".into(),
@@ -170,7 +171,7 @@ impl ElevatedProcess {
             }
             let mut code = 0u32;
             // SAFETY: `self.handle` is valid and `code` is a valid out pointer.
-            let ok = unsafe { GetExitCodeProcess(self.handle.raw(), &mut code) };
+            let ok = unsafe { GetExitCodeProcess(self.handle.as_raw_handle(), &mut code) };
             if ok == 0 {
                 // SAFETY: GetLastError has no preconditions.
                 let error = unsafe { GetLastError() };
@@ -188,32 +189,13 @@ impl ElevatedProcess {
 }
 
 #[cfg(windows)]
-struct ProcessHandle(windows_sys::Win32::Foundation::HANDLE);
-
-#[cfg(windows)]
-impl ProcessHandle {
-    fn raw(&self) -> windows_sys::Win32::Foundation::HANDLE {
-        self.0
-    }
-}
-
-#[cfg(windows)]
-impl Drop for ProcessHandle {
-    fn drop(&mut self) {
-        // SAFETY: `self.0` is a live handle owned exclusively by this wrapper.
-        unsafe {
-            windows_sys::Win32::Foundation::CloseHandle(self.0);
-        }
-    }
-}
-
-#[cfg(windows)]
 fn wide_nul(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 #[cfg(windows)]
 fn launch_windows(launch: &UacLaunch) -> Result<ElevatedProcess, UacLaunchError> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{ERROR_CANCELLED, GetLastError};
     use windows_sys::Win32::UI::Shell::{
         SEE_MASK_NOASYNC, SEE_MASK_NOCLOSEPROCESS, SHELLEXECUTEINFOW, ShellExecuteExW,
@@ -261,6 +243,7 @@ fn launch_windows(launch: &UacLaunch) -> Result<ElevatedProcess, UacLaunchError>
         ));
     }
     Ok(ElevatedProcess {
-        handle: ProcessHandle(info.hProcess),
+        // SAFETY: SEE_MASK_NOCLOSEPROCESS transfers a live handle to the caller.
+        handle: unsafe { OwnedHandle::from_raw_handle(info.hProcess) },
     })
 }

@@ -1,8 +1,8 @@
 //! Maps physical client pixels to frame coordinates using the viewer's aspect-fit geometry.
 
-pub use omsubsys_viewer::geometry::{PixelPoint, PixelSize, ViewMetrics};
+pub use omsubsys_core::geometry::{PixelPoint, PixelSize, ViewMetrics};
 
-use omsubsys_viewer::geometry::map_dest_to_source;
+use omsubsys_core::geometry::map_dest_to_source;
 
 /// Host pointer buttons mapped to X11 core buttons.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -111,7 +111,7 @@ impl PointerMapper {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use omsubsys_viewer::geometry::{Dpi, LogicalSize};
+    use omsubsys_core::geometry::{Dpi, LogicalSize};
 
     fn mapper(frame: (u32, u32), client: (u32, u32)) -> PointerMapper {
         PointerMapper::new(

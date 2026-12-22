@@ -14,7 +14,7 @@ viewer and stream backend.
 | --- | --- |
 | `src/keys.rs` | Windows `vk::*` constants, X11 `keysyms::*`, navigation/function/keypad/modifier mapping (`keysym_for_vkey`, `modifier_keysym`), printable character normalisation (`char_to_stroke`), `ModifierState`/`GuestModifiers`, dead-key compose table. |
 | `src/layout.rs` | `KeyboardLayout` seam (`RawTranslation`, `clear_dead_key`), deterministic `LayoutFixture` tables for US, UK, German (QWERTZ) and French (AZERTY) matched by both virtual key and scancode, and `FixtureInputEngine`. |
-| `src/pointer.rs` | `PointerMapper` built on `omsubsys_viewer::geometry::{ViewMetrics, aspect_fit, map_dest_to_source}`, `PointerButton`, wheel constants, aspect-fit/letterbox/clamp mapping. |
+| `src/pointer.rs` | `PointerMapper` built on `omsubsys_core::geometry::{ViewMetrics, aspect_fit, map_dest_to_source}`, `PointerButton`, wheel constants, aspect-fit/letterbox/clamp mapping. |
 | `src/queue.rs` | Bounded ordered `InputQueue`: removes tail motion coalescing, one pending motion slot, atomic key/button/wheel batches, priority synthetic releases, overflow latch. |
 | `src/state.rs` | `InputState`/`HeldKey`/`KeyEvent` tracker for focus, visibility, detach/fault/IME flags, explicit guest modifiers, held keys/buttons, fixture/layout pending dead state and ordered synthetic release batches. Re-exports `KeyEvent`. |
 | `src/engine.rs` | `InputEngine<L>`: key down/up, rollover Shift stack, modifier diffing, dead-key clearing, IME suppression, committed text, pointer motion/buttons/wheel, focus/visibility/detach/protocol-error transitions, queue drain/reset. |

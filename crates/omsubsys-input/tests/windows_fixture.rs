@@ -3,11 +3,11 @@
 
 #![cfg(windows)]
 
+use omsubsys_core::geometry::Dpi;
 use omsubsys_input::{
     InputEngine, KeyEvent, KeyOutput, KeyboardLayout, LayoutFixture, ModifierState, PixelSize,
     PointerButton, ViewMetrics, Win32Layout, map_windows_key_event, vk, windows_modifier_state,
 };
-use omsubsys_viewer::geometry::Dpi;
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::TcpStream;

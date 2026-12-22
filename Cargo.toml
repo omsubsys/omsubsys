@@ -2,6 +2,9 @@
 resolver = "3"
 members = [".", "crates/omsubsys-core", "crates/omsubsys-hyperv-setup", "crates/omsubsys-input", "crates/omsubsys-vm-contract", "crates/omsubsys-vm-image", "crates/omsubsys-windows", "crates/omsubsys-windows-ssh", "crates/omsubsys-viewer"]
 
+[workspace.dependencies]
+x11-bridge-protocol = { git = "https://github.com/omsubsys/x11-bridge.git", rev = "68b738944eedebe4882bff5d2009108c08752b59" }
+
 [workspace.package]
 rust-version = "1.89"
 
@@ -15,7 +18,7 @@ license = "MIT"
 
 [dependencies]
 omsubsys-core = { path = "crates/omsubsys-core" }
-x11-bridge-protocol = { git = "https://github.com/omsubsys/x11-bridge.git", rev = "68b738944eedebe4882bff5d2009108c08752b59" }
+x11-bridge-protocol.workspace = true
 
 [[bin]]
 name = "omsubsys"

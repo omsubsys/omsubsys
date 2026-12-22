@@ -73,8 +73,8 @@ mod windows {
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE,
-        HLOCAL, LocalFree,
+        CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA,
+        ERROR_SUCCESS, HANDLE, HLOCAL, LocalFree,
     };
     use windows_sys::Win32::NetworkManagement::NetManagement::{
         LOCALGROUP_MEMBERS_INFO_0, NetApiBufferFree, NetLocalGroupGetMembers,
@@ -201,30 +201,42 @@ mod windows {
                 status,
             ));
         }
-        if length == 0 {
-            return Ok(Some((value_type, Vec::new())));
+        for _ in 0..3 {
+            if length > 1024 * 1024 {
+                return Err(ProbeError::windows(value, "registry value exceeds 1 MiB"));
+            }
+            let mut data = vec![0; length as usize];
+            let mut actual = length;
+            // SAFETY: data has length writable bytes and actual is a live output.
+            let status = unsafe {
+                RegQueryValueExW(
+                    key.0,
+                    value_name.as_ptr(),
+                    ptr::null_mut(),
+                    &mut value_type,
+                    data.as_mut_ptr(),
+                    &mut actual,
+                )
+            };
+            match status {
+                ERROR_SUCCESS => {
+                    data.truncate(actual as usize);
+                    return Ok(Some((value_type, data)));
+                }
+                ERROR_FILE_NOT_FOUND => return Ok(None),
+                ERROR_MORE_DATA => length = actual,
+                other => {
+                    return Err(win32_error(
+                        &format!("RegQueryValueExW({value}) data"),
+                        other,
+                    ));
+                }
+            }
         }
-        let mut data = vec![0u8; length as usize];
-        let mut actual = length;
-        // SAFETY: `data` has `length` writable bytes and `actual` is valid.
-        let status = unsafe {
-            RegQueryValueExW(
-                key.0,
-                value_name.as_ptr(),
-                ptr::null_mut(),
-                &mut value_type,
-                data.as_mut_ptr(),
-                &mut actual,
-            )
-        };
-        if status != ERROR_SUCCESS {
-            return Err(win32_error(
-                &format!("RegQueryValueExW({value}) data"),
-                status,
-            ));
-        }
-        data.truncate(actual as usize);
-        Ok(Some((value_type, data)))
+        Err(ProbeError::windows(
+            value,
+            "registry value changed while reading",
+        ))
     }
 
     fn reg_string(subkey: &str, value: &str) -> Result<Option<String>, ProbeError> {
@@ -270,11 +282,27 @@ mod windows {
         Ok(reg_open(subkey)?.is_some())
     }
 
-    fn reg_value_exists(subkey: &str, value: &str) -> Result<bool, ProbeError> {
-        let Some(key) = reg_open(subkey)? else {
+    fn pending_file_renames() -> Result<bool, ProbeError> {
+        let Some(key) = reg_open(SESSION_MANAGER_KEY)? else {
             return Ok(false);
         };
-        Ok(reg_query_raw(&key, value)?.is_some_and(|(_, data)| !data.is_empty()))
+        let value = "PendingFileRenameOperations";
+        let Some((kind, data)) = reg_query_raw(&key, value)? else {
+            return Ok(false);
+        };
+        if kind != windows_sys::Win32::System::Registry::REG_MULTI_SZ
+            || !data.len().is_multiple_of(2)
+        {
+            return Err(ProbeError::windows(
+                value,
+                "expected a registry multi-string",
+            ));
+        }
+        Ok(data
+            .as_chunks::<2>()
+            .0
+            .first()
+            .is_some_and(|unit| *unit != [0, 0]))
     }
 
     fn detect_architecture() -> HostArchitecture {
@@ -341,7 +369,7 @@ mod windows {
         Ok(reg_key_exists(PENDING_REBOOT_CBS_KEY)?
             || reg_key_exists(PENDING_REBOOT_CBS_IP_KEY)?
             || reg_key_exists(PENDING_REBOOT_WU_KEY)?
-            || reg_value_exists(SESSION_MANAGER_KEY, "PendingFileRenameOperations")?)
+            || pending_file_renames()?)
     }
 
     fn detect_policy() -> Result<PolicyStatus, ProbeError> {
@@ -624,6 +652,12 @@ mod windows {
                 NetApiBufferFree(buffer.cast());
             }
         }
+        if !found && entries_read < total_entries {
+            return Err(ProbeError::windows(
+                "NetLocalGroupGetMembers",
+                "incomplete local group membership list",
+            ));
+        }
         Ok(found)
     }
 
@@ -881,7 +915,12 @@ mod windows {
         let build_text = reg_string(CURRENT_VERSION_KEY, "CurrentBuildNumber")?
             .or(reg_string(CURRENT_VERSION_KEY, "CurrentBuild")?)
             .unwrap_or_default();
-        let build = build_text.trim().parse::<u32>().unwrap_or(0);
+        let build = build_text.trim().parse::<u32>().map_err(|_| {
+            ProbeError::windows(
+                "CurrentBuildNumber",
+                "missing or invalid Windows build number",
+            )
+        })?;
         let ubr = reg_dword(CURRENT_VERSION_KEY, "UBR")?.unwrap_or(0);
         let architecture = detect_architecture();
         // SAFETY: IsProcessorFeaturePresent has no preconditions.

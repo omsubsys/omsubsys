@@ -144,6 +144,9 @@ fn legacy_host_from_identity(machine_identity: &str) -> Result<Host, String> {
     if let Some(destination) = machine_identity.strip_prefix("ssh:") {
         return Host::parse(destination);
     }
+    if machine_identity.starts_with("vm://") {
+        return Host::parse(machine_identity);
+    }
     if machine_identity.starts_with("vm:") {
         return Err(format!(
             "Saved VM “{machine_identity}” was not found. Add the machine in omsubsys and try again."

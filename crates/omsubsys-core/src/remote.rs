@@ -291,14 +291,13 @@ pub fn icons(platform: &dyn Platform, host: &Host, apps: &[App]) -> Result<Task<
         .map(|app| app.id.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    let script = include_str!("remote/icons.py").replace('\'', "'\\''");
     let endpoint = HostModel::new(platform).resolve_host(host);
     let mut command = platform
         .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
         .map_err(|error| error.to_string())?;
-    command.arg(format!(
-        "command -v python3 >/dev/null || exit 0; exec python3 -c '{script}'"
-    ));
+    let mut script = String::from("command -v python3 >/dev/null || exit 0; exec python3 -c");
+    push_shell_arg(&mut script, include_str!("remote/icons.py"));
+    command.arg(script);
     Task::spawn_on(platform, command, move |stdout, mut stdin| {
         // The helper can exit without reading when Python is unavailable.
         if let Err(error) = stdin.write_all(ids.as_bytes())
@@ -339,7 +338,13 @@ fn read_icons(mut reader: impl BufRead) -> io::Result<Icons> {
         }
         remaining -= size + length;
         let mut data = vec![0; length];
-        reader.read_exact(&mut data)?;
+        reader.read_exact(&mut data).map_err(|error| {
+            if error.kind() == io::ErrorKind::UnexpectedEof {
+                invalid()
+            } else {
+                error
+            }
+        })?;
         if data.starts_with(b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR")
             && [16, 20].into_iter().all(|i| {
                 (1..=128).contains(&u32::from_be_bytes(data[i..i + 4].try_into().unwrap()))

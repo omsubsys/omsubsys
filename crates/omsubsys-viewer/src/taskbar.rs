@@ -64,10 +64,11 @@ impl ViewerIdentity {
 
     /// Sanitized display name, falling back to the desktop app id.
     pub fn display_name(&self) -> String {
-        match &self.app_name {
-            Some(name) if !sanitize_display_name(name).is_empty() => sanitize_display_name(name),
-            _ => sanitize_display_name(&self.app_id),
-        }
+        self.app_name
+            .as_deref()
+            .map(sanitize_display_name)
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| sanitize_display_name(&self.app_id))
     }
 
     /// Whether a launch/reopen request addressed to this identity matches.
@@ -96,7 +97,7 @@ pub fn validate_identity_fields(machine_identity: &str, app_id: &str) -> Result<
     Ok(())
 }
 
-fn validate_display_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_display_name(name: &str) -> Result<(), String> {
     if name.is_empty() || name.len() > MAX_IDENTITY_BYTES {
         return Err("app name must be 1-512 bytes".into());
     }
@@ -177,19 +178,22 @@ pub fn derive_aumid(machine_identity: &str, app_id: &str) -> String {
 pub fn sanitize_display_name(raw: &str) -> String {
     let mut cleaned = String::new();
     let mut pending_space = false;
+    let mut length = 0;
     for character in raw.chars() {
         if character.is_control() || character.is_whitespace() {
             pending_space = !cleaned.is_empty();
             continue;
         }
+        let added = 1 + usize::from(pending_space);
+        if length + added > MAX_DISPLAY_NAME_CHARS {
+            break;
+        }
         if pending_space {
             cleaned.push(' ');
             pending_space = false;
         }
-        if cleaned.chars().count() >= MAX_DISPLAY_NAME_CHARS {
-            break;
-        }
         cleaned.push(character);
+        length += added;
     }
     cleaned
 }
@@ -277,11 +281,12 @@ pub struct TaskbarApplication {
 impl TaskbarApplication {
     pub fn from_identity(identity: &ViewerIdentity, executable: &str) -> Self {
         let display_name = identity.display_name();
+        let app_key = identity.key();
         Self {
             aumid: identity.aumid(),
             relaunch_command: relaunch_command(executable, identity),
-            app_key: identity.key(),
-            icon_seed: format!("{}:{}", identity.machine_identity, identity.app_id),
+            icon_seed: app_key.clone(),
+            app_key,
             display_name,
         }
     }

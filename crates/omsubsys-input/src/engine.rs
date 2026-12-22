@@ -326,7 +326,8 @@ impl<L: KeyboardLayout> InputEngine<L> {
     }
 
     /// Handles a Windows key press (including host auto-repeat messages).
-    /// Duplicate key-downs for a held physical key are ignored.
+    /// Duplicate key-downs for a held physical key are ignored. Call
+    /// `set_modifiers` with the current host snapshot for modifiers and locks.
     pub fn key_down(&mut self, event: KeyEvent) -> InputResult {
         self.ready()?;
         if self.state.ime_composing {

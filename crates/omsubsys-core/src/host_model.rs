@@ -308,7 +308,18 @@ impl<'a> HostModel<'a> {
                 };
                 Ok(EndpointSpec::Static(static_endpoint(identity, destination)))
             }
-            MachineConnection::Vm { user, port, .. } => {
+            MachineConnection::Vm {
+                user,
+                port,
+                workspace,
+                unattended,
+                ..
+            } => {
+                if *unattended && user.trim().is_empty() {
+                    return Err(HostModelError::InvalidMachine(
+                        "Finish provisioning the VM before connecting.".into(),
+                    ));
+                }
                 let user = match crate::machine::vm_host(user, *port)
                     .map_err(HostModelError::InvalidMachine)?
                 {
@@ -316,7 +327,7 @@ impl<'a> HostModel<'a> {
                     Host::Ssh(_) => unreachable!("vm_host only returns local VM hosts"),
                 };
                 let directory = self.platform.vm_ssh_directory();
-                let host_key_alias = machine_host_key_alias(&identity.id);
+                let host_key_alias = machine_host_key_alias(workspace.as_deref(), *port)?;
                 let known_hosts_file = directory
                     .join("machines")
                     .join(&host_key_alias)
@@ -510,7 +521,9 @@ impl SeedHostKeyPin {
         platform: &dyn Platform,
         store: &mut HostKeyStore,
     ) -> Result<(), HostModelError> {
-        store.pin_expected(&self.machine, self.fingerprint.clone())?;
+        if let Some(pinned) = store.pinned(&self.machine.id) {
+            verify_pin(&self.machine.id, pinned, &self.fingerprint)?;
+        }
         platform
             .write_atomic(
                 &self.known_hosts_file,
@@ -521,28 +534,38 @@ impl SeedHostKeyPin {
                     "{}: {error}",
                     self.known_hosts_file.display()
                 ))
-            })
+            })?;
+        store.pin_expected(&self.machine, self.fingerprint.clone())
     }
 }
 
-fn machine_host_key_alias(machine_id: &str) -> String {
-    let mut alias = String::from("omsubsys-");
-    for character in machine_id.chars() {
-        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.') {
-            alias.push(character);
-        } else {
-            alias.push('-');
-        }
+fn machine_host_key_alias(workspace: Option<&str>, port: u16) -> Result<String, HostModelError> {
+    let Some(workspace) = workspace else {
+        return Ok(format!("omsubsys-vm-local-{port}"));
+    };
+    if !crate::machine::valid_vm_workspace(workspace) {
+        return Err(HostModelError::InvalidMachine(
+            "Invalid VM workspace ID.".into(),
+        ));
     }
-    alias
+    let mut alias = String::from("omsubsys-vm-");
+    // Keep aliases of generated lowercase IDs stable, and distinguish
+    // uppercase hex in older profiles even on case-insensitive file systems.
+    for character in workspace.chars() {
+        if character.is_ascii_uppercase() {
+            alias.push('_');
+        }
+        alias.push(character.to_ascii_lowercase());
+    }
+    Ok(alias)
 }
 
 /// Proof that an endpoint's observed host key matched the pinned fingerprint
 /// for its machine identity.
 ///
-/// Fields are private and only [`HostKeyStore::verify`] constructs this value,
-/// so [`ConnectionTracker::mark_connected`] cannot be called without a
-/// successful pin verification.
+/// Fields are private to this module. Callers obtain a proof by verifying
+/// the key against the stored pin, and a tracker accepts only proof from
+/// its active connection attempt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct VerifiedHostKey {
     machine_id: String,
@@ -562,6 +585,8 @@ impl VerifiedHostKey {
 
 /// Stores expected host-key fingerprints by stable machine identity.
 /// Managed VM pins come from the first-boot seed via [`HostModel::seed_host_key_pin`].
+/// Reprovisioning with a new host key requires a new VM workspace and machine
+/// identity. A seed cannot silently replace an existing pin.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct HostKeyStore {
     pins: BTreeMap<String, HostKeyFingerprint>,
@@ -1223,6 +1248,15 @@ mod tests {
                 .verify(&identity, &fingerprint(SEED_FINGERPRINT))
                 .is_ok()
         );
+
+        let mut failed_pin = pin.clone();
+        failed_pin.known_hosts_file = pin.known_hosts_file.join("blocked");
+        let mut empty_store = HostKeyStore::new();
+        assert!(matches!(
+            failed_pin.install(&platform, &mut empty_store),
+            Err(HostModelError::HostKeyStorage(_))
+        ));
+        assert!(empty_store.pinned(&identity.id).is_none());
 
         // A different seed host key for the same machine cannot replace the
         // installed pin or known_hosts file.

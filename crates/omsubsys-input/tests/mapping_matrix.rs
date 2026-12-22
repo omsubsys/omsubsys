@@ -1,11 +1,11 @@
 //! Input engine tests with US, UK, German and French keyboard fixtures.
 
+use omsubsys_core::geometry::Dpi;
 use omsubsys_input::keys::dead_spacing;
 use omsubsys_input::{
     FixtureInputEngine, InputEngine, KeyEvent, KeyboardLayout, LayoutFixture, ModifierState,
     PixelPoint, PixelSize, PointerButton, RawTranslation, UnsupportedInput, ViewMetrics, vk,
 };
-use omsubsys_viewer::geometry::Dpi;
 use std::cell::Cell;
 use std::rc::Rc;
 use x11_bridge_protocol::messages::Input;

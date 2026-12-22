@@ -78,6 +78,9 @@ jobs:
       - name: Test root library and protocol
         run: cargo test --locked --lib -p omsubsys --target ${{ matrix.target }}
 
+      - name: Compile-check root integration targets on Windows
+        run: cargo check --locked -p omsubsys --tests --target ${{ matrix.target }}
+
       - name: Check workspace crates
         if: steps.portable.outputs.present == 'true'
         run: cargo check --workspace --exclude omsubsys --all-targets --locked --target ${{ matrix.target }}

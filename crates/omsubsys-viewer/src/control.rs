@@ -459,6 +459,8 @@ pub fn client_handshake<S: Read + Write>(
                     "viewer pid must be nonzero".into(),
                 ));
             }
+            validate_identity_fields(&machine_identity, &app_id)
+                .map_err(HandshakeError::InvalidResponse)?;
             if let Some(expected) = expected
                 && !expected.matches(&machine_identity, &app_id)
             {
@@ -797,12 +799,7 @@ impl EndpointRecord {
         }
         validate_identity_fields(&self.machine_identity, &self.app_id)?;
         if let Some(name) = &self.app_name {
-            let identity = ViewerIdentity {
-                machine_identity: self.machine_identity.clone(),
-                app_id: self.app_id.clone(),
-                app_name: Some(name.clone()),
-            };
-            identity.validate()?;
+            crate::taskbar::validate_display_name(name)?;
         }
         Ok(())
     }

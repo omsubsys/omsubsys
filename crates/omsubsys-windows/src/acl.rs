@@ -18,10 +18,9 @@ use windows_sys::Win32::Foundation::{
     ERROR_ALREADY_EXISTS, ERROR_INSUFFICIENT_BUFFER, ERROR_SUCCESS, HANDLE, HLOCAL,
     INVALID_HANDLE_VALUE, LocalFree,
 };
-use windows_sys::Win32::Security::Authorization::GetNamedSecurityInfoW;
 use windows_sys::Win32::Security::Authorization::{
-    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
-    SE_FILE_OBJECT, SetNamedSecurityInfoW,
+    ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo,
+    SDDL_REVISION_1, SE_FILE_OBJECT, SetSecurityInfo,
 };
 use windows_sys::Win32::Security::{
     ACCESS_ALLOWED_ACE, GetLengthSid, GetSecurityDescriptorControl, IsValidSid, SE_DACL_PROTECTED,
@@ -33,8 +32,11 @@ use windows_sys::Win32::Security::{
     TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_GENERIC_WRITE, GetFileAttributesW, INVALID_FILE_ATTRIBUTES,
+    BY_HANDLE_FILE_INFORMATION, CREATE_NEW, CreateDirectoryW, CreateFileW,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_GENERIC_WRITE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    GetFileInformationByHandle, OPEN_EXISTING, READ_CONTROL, WRITE_DAC, WRITE_OWNER,
 };
 use windows_sys::Win32::System::Pipes::ImpersonateNamedPipeClient;
 use windows_sys::Win32::System::Threading::{
@@ -73,7 +75,7 @@ impl SecurityDescriptor {
         }
     }
 
-    pub(crate) fn apply_dacl_to_path(&self, path: &Path) -> io::Result<()> {
+    fn apply_dacl(&self, handle: &OwnedHandle) -> io::Result<()> {
         let mut present = 0;
         let mut dacl: *mut ACL = ptr::null_mut();
         let mut defaulted = 0;
@@ -89,7 +91,7 @@ impl SecurityDescriptor {
         let mut owner: PSID = ptr::null_mut();
         let mut owner_defaulted = 0;
         // SAFETY: `self.0` is valid and the out pointers are valid. The owner
-        // pointer stays alive inside `self` for the SetNamedSecurityInfoW call.
+        // pointer stays alive inside `self` for the SetSecurityInfo call.
         let ok = unsafe { GetSecurityDescriptorOwner(self.0, &mut owner, &mut owner_defaulted) };
         if ok == 0 {
             return Err(last_error());
@@ -97,16 +99,14 @@ impl SecurityDescriptor {
         if owner.is_null() {
             return Err(io::Error::other("security descriptor has no owner"));
         }
-        let wide = wide_with_nul(path.as_os_str())?;
         // MSDN requires OWNER_SECURITY_INFORMATION alongside DACL flags when
         // replacing the owner; PROTECTED_DACL_SECURITY_INFORMATION blocks
         // inherited ACEs. Passing the explicit owner makes "owner-only" hold
         // for pre-existing objects too, or fails closed if we lack permission.
-        // SAFETY: `wide` is NUL-terminated and both `owner` and `dacl` remain
-        // alive in `self` for the duration of the call.
+        // SAFETY: The handle is live and owner and dacl remain alive in self.
         let status = unsafe {
-            SetNamedSecurityInfoW(
-                wide.as_ptr(),
+            SetSecurityInfo(
+                handle.raw(),
                 SE_FILE_OBJECT,
                 OWNER_SECURITY_INFORMATION
                     | DACL_SECURITY_INFORMATION
@@ -284,18 +284,63 @@ pub(crate) fn impersonated_client_sid(pipe: HANDLE) -> io::Result<String> {
     }
 }
 
-fn existing_attributes(path: &Path) -> io::Result<Option<u32>> {
+fn open_existing(path: &Path, access: u32, share: u32) -> io::Result<(OwnedHandle, u32)> {
     let wide = wide_with_nul(path.as_os_str())?;
-    // SAFETY: `wide` is a NUL-terminated path.
-    let attributes = unsafe { GetFileAttributesW(wide.as_ptr()) };
-    if attributes == INVALID_FILE_ATTRIBUTES {
-        let error = last_error();
-        if error.kind() == io::ErrorKind::NotFound {
-            return Ok(None);
-        }
-        return Err(error);
+    // SAFETY: The NUL-terminated path is live and no optional pointers are used.
+    let raw = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access | FILE_READ_ATTRIBUTES,
+            share,
+            ptr::null_mut(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+            ptr::null_mut(),
+        )
+    };
+    if raw == INVALID_HANDLE_VALUE || raw.is_null() {
+        return Err(last_error());
     }
-    Ok(Some(attributes))
+    let handle = OwnedHandle::new(raw);
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: The object handle and the output structure remain valid during the call.
+    if unsafe { GetFileInformationByHandle(handle.raw(), &mut info) } == 0 {
+        return Err(last_error());
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to use a reparse point",
+        ));
+    }
+    Ok((handle, info.dwFileAttributes))
+}
+
+pub(crate) fn open_private_file_parent(path: &Path) -> io::Result<OwnedHandle> {
+    let (handle, attributes) = open_existing(path, 0, FILE_SHARE_READ | FILE_SHARE_WRITE)?;
+    if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "private file parent is not a directory",
+        ));
+    }
+    Ok(handle)
+}
+
+pub(crate) fn validate_private_file_target(path: &Path) -> io::Result<()> {
+    match open_existing(
+        path,
+        0,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    ) {
+        Ok((_, attributes)) if attributes & FILE_ATTRIBUTE_DIRECTORY == 0 => Ok(()),
+        Ok(_) => Err(io::Error::new(
+            io::ErrorKind::IsADirectory,
+            "private file target is a directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Create `path` as a directory with an owner-only protected DACL, or tighten
@@ -315,22 +360,18 @@ pub(crate) fn create_private_directory(path: &Path) -> io::Result<()> {
     if error.raw_os_error() != Some(ERROR_ALREADY_EXISTS as i32) {
         return Err(error);
     }
-    let Some(existing) = existing_attributes(path)? else {
-        return Err(error);
-    };
+    let (handle, existing) = open_existing(
+        path,
+        WRITE_DAC | WRITE_OWNER,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )?;
     if existing & FILE_ATTRIBUTE_DIRECTORY == 0 {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             "path exists and is not a directory",
         ));
     }
-    if existing & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "refusing to use a reparse point as a private directory",
-        ));
-    }
-    descriptor.apply_dacl_to_path(path)
+    descriptor.apply_dacl(&handle)
 }
 
 /// Create a brand-new file with an owner-only protected DACL.
@@ -359,23 +400,22 @@ pub(crate) fn create_private_file(path: &Path) -> io::Result<OwnedHandle> {
 }
 
 /// Reject reparse points and apply an owner-only protected DACL to an object.
-pub(crate) fn apply_owner_only_dacl(path: &Path) -> io::Result<()> {
-    let Some(attributes) = existing_attributes(path)? else {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "path does not exist",
-        ));
-    };
-    if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+pub(crate) fn apply_owner_only_dacl(path: &Path, file_only: bool) -> io::Result<()> {
+    let (handle, attributes) = open_existing(
+        path,
+        WRITE_DAC | WRITE_OWNER,
+        FILE_SHARE_READ | FILE_SHARE_WRITE,
+    )?;
+    let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if file_only && directory {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "refusing to protect a reparse point",
+            "SSH private key must be a regular file",
         ));
     }
-    let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
     let user_sid = current_user_sid()?;
     let descriptor = SecurityDescriptor::from_sddl(&owner_only_sddl(&user_sid, directory))?;
-    descriptor.apply_dacl_to_path(path)
+    descriptor.apply_dacl(&handle)
 }
 
 /// Owner, protected flag, and explicit ACEs of a path's security descriptor.
@@ -386,14 +426,18 @@ pub(crate) struct DaclSummary {
 }
 
 pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
-    let wide = wide_with_nul(path.as_os_str())?;
+    let (handle, _) = open_existing(
+        path,
+        READ_CONTROL,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )?;
     let mut descriptor: PSECURITY_DESCRIPTOR = ptr::null_mut();
     let mut dacl: *mut ACL = ptr::null_mut();
     let mut owner: PSID = ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated and all out pointers are valid.
+    // SAFETY: The object handle and all out pointers are live for the call.
     let status = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
+        GetSecurityInfo(
+            handle.raw(),
             SE_FILE_OBJECT,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             &mut owner,
@@ -410,7 +454,7 @@ pub(crate) fn inspect_dacl(path: &Path) -> io::Result<DaclSummary> {
     impl Drop for FreeDescriptor {
         fn drop(&mut self) {
             if !self.0.is_null() {
-                // SAFETY: Descriptor was allocated by GetNamedSecurityInfoW.
+                // SAFETY: Descriptor was allocated by GetSecurityInfo.
                 unsafe {
                     LocalFree(self.0 as HLOCAL);
                 }

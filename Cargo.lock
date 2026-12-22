@@ -569,7 +569,7 @@ dependencies = [
 name = "omsubsys-input"
 version = "0.1.0"
 dependencies = [
- "omsubsys-viewer",
+ "omsubsys-core",
  "windows-sys",
  "x11-bridge-protocol",
 ]

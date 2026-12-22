@@ -92,12 +92,10 @@ impl FixtureKey {
     }
 
     fn caps_applies(&self) -> bool {
-        [self.base, self.shift, self.altgr, self.shift_altgr]
-            .iter()
-            .any(|output| {
-                matches!(output, KeyOutput::Text(text)
+        [self.base, self.shift].iter().any(|output| {
+            matches!(output, KeyOutput::Text(text)
                     if text.chars().next().is_some_and(char::is_alphabetic))
-            })
+        })
     }
 }
 
@@ -313,7 +311,8 @@ impl KeyboardLayout for LayoutFixture {
         else {
             return RawTranslation::None;
         };
-        let shift = modifiers.shift ^ (modifiers.caps_lock && key.caps_applies());
+        let shift =
+            modifiers.shift ^ (!modifiers.alt_gr && modifiers.caps_lock && key.caps_applies());
         let output = match (modifiers.alt_gr, shift) {
             (false, false) => key.base,
             (false, true) => key.shift,

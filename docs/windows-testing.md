@@ -25,6 +25,7 @@ permission and performs:
    `omsubsys` package and every crate in `crates/`.
 2. `cargo check`, `cargo clippy ... -D warnings` and `cargo test` for the
    portable root `omsubsys` library, which re-exports `x11-bridge-protocol`.
+   The root integration targets are also compile-checked on both Windows targets.
 3. Once the Cargo workspace contains crates besides the macOS root package,
    `cargo check --workspace --exclude omsubsys --all-targets`,
    `cargo clippy --workspace --exclude omsubsys --all-targets -- -D warnings`,
@@ -66,7 +67,9 @@ These checks need an interactive desktop session or a hypervisor and therefore
 never run on hosted runners. They are manual (`workflow_dispatch`) and target a
 self-hosted runner labelled `[self-hosted, windows, x64]`: a Windows 11 Pro
 machine with Hyper-V enabled, Rust and the Windows SDK/linker installed.
-Start the runner elevated in a logged-in desktop session.
+Start the runner elevated in a logged-in desktop session. Maintainers should
+dispatch this workflow only for reviewed code. The optional checkout override
+accepts full repository branch and tag refs (`refs/heads/…` or `refs/tags/…`).
 
 Checks that belong here:
 

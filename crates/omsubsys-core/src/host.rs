@@ -15,6 +15,7 @@ pub enum Host {
 }
 
 impl Host {
+    /// Parse a connectable target. A VM destination must name the guest user.
     pub fn parse(raw: &str) -> Result<Self, String> {
         let target = raw.trim();
         if let Some(address) = target.strip_prefix("vm://") {

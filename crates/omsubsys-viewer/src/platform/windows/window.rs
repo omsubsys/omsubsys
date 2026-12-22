@@ -320,36 +320,40 @@ fn arm_resize_timer(hwnd: HWND, state: &mut WindowState, duration: Duration) {
     state.timer_armed = armed;
 }
 
-fn send_viewport(state: &WindowState, size: PixelSize) {
-    let stream = state
-        .host
-        .borrow()
-        .model
-        .window(state.id)
-        .map(|window| window.stream());
-    let Some(stream) = stream else {
+fn send_viewport(
+    host: &Rc<RefCell<HostInner>>,
+    window: WindowId,
+    size: PixelSize,
+    live_resize: bool,
+) {
+    let mut inner = host.borrow_mut();
+    let Some(stream) = inner.model.window(window).map(|entry| entry.stream()) else {
         return;
     };
-    let mut inner = state.host.borrow_mut();
     if let Some(backend) = inner.backends.get_mut(&stream) {
         backend.command(StreamCommand::SyncViewport {
             stream,
-            window: state.id,
+            window,
             size,
-            live_resize: false,
+            live_resize,
         });
     }
 }
 
-fn apply_resize_action(hwnd: HWND, state: &mut WindowState, action: ResizeAction) {
+fn apply_resize_action(
+    hwnd: HWND,
+    state: &mut WindowState,
+    action: ResizeAction,
+) -> Option<PixelSize> {
     match action {
         ResizeAction::Idle => cancel_resize_timer(hwnd, state),
         ResizeAction::Wait(remaining) => arm_resize_timer(hwnd, state, remaining),
         ResizeAction::Send(size) => {
             cancel_resize_timer(hwnd, state);
-            send_viewport(state, size);
+            return Some(size);
         }
     }
+    None
 }
 
 // SAFETY: `ptr` is installed in GWLP_USERDATA during WM_NCCREATE and cleared
@@ -409,6 +413,7 @@ unsafe extern "system" fn window_proc(
             // SAFETY: Updating the window's renderer, resize policy and timer
             // does not re-enter this window procedure; SetWindowPos for
             // off-screen clamping happens after the mutable borrow ends.
+            let mut viewport_update = None;
             let restored_from_state = unsafe {
                 if let Some(ptr) = state_from_hwnd(hwnd) {
                     let state = &mut *ptr;
@@ -424,7 +429,9 @@ unsafe extern "system" fn window_proc(
                     } else {
                         state.resize_policy.resized(size, Instant::now())
                     };
-                    apply_resize_action(hwnd, state, action);
+                    if let Some(size) = apply_resize_action(hwnd, state, action) {
+                        viewport_update = Some((state.host.clone(), state.id, size));
+                    }
                     if minimized {
                         state.was_minimized = true;
                         state.was_maximized = false;
@@ -445,6 +452,9 @@ unsafe extern "system" fn window_proc(
                     false
                 }
             };
+            if let Some((host, id, size)) = viewport_update {
+                send_viewport(&host, id, size, false);
+            }
             // Only restore/leaving maximize clamps off-screen windows.
             // Normal resize/move keeping the window where the user put it is
             // left to WM_EXITSIZEMOVE and WM_DISPLAYCHANGE.
@@ -455,23 +465,33 @@ unsafe extern "system" fn window_proc(
         }
         WM_ENTERSIZEMOVE => {
             // SAFETY: Per-window state pointer is live until WM_NCDESTROY.
-            unsafe {
-                if let Some(ptr) = state_from_hwnd(hwnd) {
+            let update = unsafe {
+                state_from_hwnd(hwnd).map(|ptr| {
                     let state = &mut *ptr;
                     state.resize_policy.begin_live_resize();
                     cancel_resize_timer(hwnd, state);
-                }
+                    (state.host.clone(), state.id, state.viewport)
+                })
+            };
+            if let Some((host, id, size)) = update {
+                send_viewport(&host, id, size, true);
             }
             LRESULT(0)
         }
         WM_EXITSIZEMOVE => {
             // SAFETY: Same UI-thread WindowState ownership as WM_SIZE.
-            unsafe {
-                if let Some(ptr) = state_from_hwnd(hwnd) {
+            let update = unsafe {
+                state_from_hwnd(hwnd).and_then(|ptr| {
                     let state = &mut *ptr;
                     let action = state.resize_policy.end_live_resize(Instant::now());
-                    apply_resize_action(hwnd, state, action);
-                }
+                    let settled = apply_resize_action(hwnd, state, action);
+                    let size = settled
+                        .or_else(|| (action == ResizeAction::Idle).then_some(state.viewport))?;
+                    Some((state.host.clone(), state.id, size))
+                })
+            };
+            if let Some((host, id, size)) = update {
+                send_viewport(&host, id, size, false);
             }
             placement::ensure_window_on_screen(hwnd);
             LRESULT(0)
@@ -480,12 +500,16 @@ unsafe extern "system" fn window_proc(
             if wparam.0 == RESIZE_TIMER_ID {
                 // SAFETY: Same UI-thread WindowState ownership as WM_SIZE;
                 // the policy timer is one-shot and re-armed/replaced here.
-                unsafe {
-                    if let Some(ptr) = state_from_hwnd(hwnd) {
+                let update = unsafe {
+                    state_from_hwnd(hwnd).and_then(|ptr| {
                         let state = &mut *ptr;
                         let action = state.resize_policy.timer(Instant::now());
-                        apply_resize_action(hwnd, state, action);
-                    }
+                        apply_resize_action(hwnd, state, action)
+                            .map(|size| (state.host.clone(), state.id, size))
+                    })
+                };
+                if let Some((host, id, size)) = update {
+                    send_viewport(&host, id, size, false);
                 }
                 return LRESULT(0);
             }

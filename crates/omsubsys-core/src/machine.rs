@@ -49,12 +49,12 @@ pub struct VmSpecs {
 impl VmSpecs {
     pub fn environment(&self) -> impl Iterator<Item = (&'static str, String)> {
         [
-            ("OMARCHY_QEMU_GPU_CPUS", self.cpus),
+            ("OMARCHY_QEMU_GPU_CPUS", self.cpus.map(u64::from)),
             (
                 "OMARCHY_QEMU_GPU_MEMORY_MIB",
-                self.memory_gib.map(|gib| gib * 1024),
+                self.memory_gib.map(|gib| u64::from(gib) * 1024),
             ),
-            ("OMARCHY_QEMU_GPU_DISK_GIB", self.disk_gib),
+            ("OMARCHY_QEMU_GPU_DISK_GIB", self.disk_gib.map(u64::from)),
         ]
         .into_iter()
         .filter_map(|(key, value)| Some((key, value?.to_string())))
@@ -140,7 +140,7 @@ impl Machine {
     }
 
     fn kind_enum(&self) -> MachineKind {
-        match self.connection {
+        match &self.connection {
             MachineConnection::Remote { .. } => MachineKind::Remote,
             MachineConnection::Vm { .. } => MachineKind::Vm,
         }
@@ -213,11 +213,15 @@ impl Machine {
         else {
             return Ok(None);
         };
-        if workspace.len() != 32 || !workspace.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        if !valid_vm_workspace(workspace) {
             return Err("Invalid VM workspace ID.".into());
         }
         Ok(Some(root.join(workspace)))
     }
+}
+
+pub(crate) fn valid_vm_workspace(workspace: &str) -> bool {
+    workspace.len() == 32 && workspace.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 fn initialize_workspace(platform: &dyn Platform, path: &Path, port: u16) -> io::Result<()> {
@@ -300,6 +304,8 @@ pub fn create_vm(
     if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
         return Err("Enter a VM name of 1 to 80 characters.".into());
     }
+    // Check availability for the new profile. The runtime ultimately binds
+    // the port when it starts, so this check does not reserve the port.
     let port = (2222..=65535)
         .find(|port| {
             !port_in_use(*port)

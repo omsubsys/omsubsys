@@ -85,7 +85,10 @@ fn acquire_windows(name: &str, timeout: Duration) -> io::Result<NamedMutex> {
         return Err(last_error());
     }
     let owned = OwnedHandle::new(handle);
-    let timeout_ms = timeout.as_millis().min(u128::from(u32::MAX - 1)) as u32;
+    let timeout_ms = timeout
+        .as_nanos()
+        .div_ceil(1_000_000)
+        .min(u128::from(u32::MAX - 1)) as u32;
     // SAFETY: `owned` is a live mutex handle. WAIT_OBJECT_0/WAIT_ABANDONED mean
     // this thread now owns the mutex; WAIT_TIMEOUT/timeout leaves it unowned.
     let wait = unsafe { WaitForSingleObject(owned.raw(), timeout_ms) };

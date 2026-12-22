@@ -19,7 +19,7 @@
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
@@ -521,6 +521,7 @@ impl BaseImageCache {
         let max_attempts = options.retry.max_attempts();
         let mut best_len = partial_len;
         let mut failures = 0u32;
+        let mut restarted_range = false;
 
         loop {
             check_cancel(cancel)?;
@@ -544,12 +545,17 @@ impl BaseImageCache {
                     current_len,
                     reset_budget,
                 }) => {
-                    if reset_budget || current_len > best_len {
+                    if current_len > best_len {
                         best_len = current_len;
+                        failures = 0;
+                    } else if reset_budget && !restarted_range {
+                        // Allow one stale Range restart. Repeated restarts
+                        // without new progress consume the normal budget.
                         failures = 0;
                     } else {
                         failures += 1;
                     }
+                    restarted_range |= reset_budget;
                     if failures >= max_attempts {
                         return Err(ImageError::RetryExhausted {
                             attempts: max_attempts,
@@ -789,26 +795,7 @@ impl BaseImageCache {
                 continue;
             }
             let path = entry.path();
-            let metadata = match fs::symlink_metadata(&path) {
-                Ok(metadata) => metadata,
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(error) => {
-                    return Err(ImageError::Io(format!(
-                        "reading staging metadata {}: {error}",
-                        path.display()
-                    )));
-                }
-            };
-            if !metadata.is_file() || metadata.file_type().is_symlink() {
-                report.kept += 1;
-                continue;
-            }
-            let Ok(modified) = metadata.modified() else {
-                report.kept += 1;
-                continue;
-            };
-            let age = now.duration_since(modified).unwrap_or_default();
-            if age < max_age {
+            if stale_partial(&path, now, max_age)?.is_none() {
                 report.kept += 1;
                 continue;
             }
@@ -826,6 +813,12 @@ impl BaseImageCache {
                 })?;
             match lock_file.try_lock() {
                 Ok(()) => {
+                    // An installer could have updated the partial before
+                    // releasing this lock. Decide from the current metadata.
+                    let Some(metadata) = stale_partial(&path, now, max_age)? else {
+                        report.kept += 1;
+                        continue;
+                    };
                     match fs::remove_file(&path) {
                         Ok(()) => {
                             report.bytes_reclaimed =
@@ -1180,6 +1173,28 @@ fn file_len_opt(path: &Path) -> Result<u64, ImageError> {
             path.display()
         ))),
     }
+}
+
+fn stale_partial(
+    path: &Path,
+    now: SystemTime,
+    max_age: Duration,
+) -> Result<Option<fs::Metadata>, ImageError> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(ImageError::Io(format!(
+                "reading staging metadata {}: {error}",
+                path.display()
+            )));
+        }
+    };
+    let old = metadata
+        .modified()
+        .ok()
+        .is_some_and(|modified| now.duration_since(modified).is_ok_and(|age| age >= max_age));
+    Ok((metadata.is_file() && old).then_some(metadata))
 }
 
 fn remove_file_if_exists(path: &Path) -> Result<(), ImageError> {

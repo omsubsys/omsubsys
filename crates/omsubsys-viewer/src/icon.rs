@@ -317,6 +317,9 @@ pub fn fallback_raster(seed: &str, size: u32) -> RgbaImage {
     let corner = (size as f32 * 0.18).max(1.0);
     let radius = (size as f32 / 2.0 - corner).max(0.0);
     let center = (size as f32 - 1.0) / 2.0;
+    let band = (hash >> 24) % 3;
+    let inner = size / 4;
+    let darken = i16::from(base[0]) + i16::from(base[1]) + i16::from(base[2]) > 620;
     for y in 0..size {
         for x in 0..size {
             let fx = x as f32;
@@ -329,8 +332,6 @@ pub fn fallback_raster(seed: &str, size: u32) -> RgbaImage {
                 continue;
             }
             let mut color = base;
-            let band = (hash >> 24) % 3;
-            let inner = size / 4;
             let in_glyph = x >= inner
                 && x < size - inner
                 && y >= inner
@@ -343,8 +344,7 @@ pub fn fallback_raster(seed: &str, size: u32) -> RgbaImage {
             if in_glyph {
                 color = accent;
             }
-            let base_luma = i16::from(base[0]) + i16::from(base[1]) + i16::from(base[2]);
-            if base_luma > 620 {
+            if darken {
                 color = [color[0] / 2, color[1] / 2, color[2] / 2];
             }
             pixels[offset] = color[0];

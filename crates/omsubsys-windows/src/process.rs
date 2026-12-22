@@ -677,7 +677,9 @@ impl Drop for SupervisedProcess {
 /// The command's environment is left as configured by the caller: callers
 /// must build an explicit sanitized environment with [`Environment::sanitized`]
 /// rather than inheriting the parent environment. This replaces any creation
-/// flags on the supplied command. The child starts suspended,
+/// flags on the supplied command. A restrictive parent job may reject
+/// nested assignment, in which case the suspended child is terminated.
+/// The child starts suspended,
 /// is assigned to the Job Object before executing, and is then resumed.
 pub fn spawn_supervised_command(
     command: &mut std::process::Command,

@@ -129,7 +129,7 @@ pub fn local_app_data_dir() -> io::Result<PathBuf> {
 pub fn protect_owner_only(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        crate::acl::apply_owner_only_dacl(path)
+        crate::acl::apply_owner_only_dacl(path, false)
     }
     #[cfg(not(windows))]
     {
@@ -145,14 +145,7 @@ pub fn protect_owner_only(path: &Path) -> io::Result<()> {
 pub fn protect_ssh_private_key(path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
-        let metadata = std::fs::symlink_metadata(path)?;
-        if !metadata.is_file() || metadata.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "SSH private key must be a regular file",
-            ));
-        }
-        crate::acl::apply_owner_only_dacl(path)
+        crate::acl::apply_owner_only_dacl(path, true)
     }
     #[cfg(not(windows))]
     {
@@ -257,6 +250,11 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
+        // Do not follow a reparse point at the parent or destination. Keep
+        // the immediate parent open without delete sharing during replacement.
+        let _parent = crate::acl::open_private_file_parent(parent)?;
+        crate::acl::validate_private_file_target(path)?;
+        let target_wide = wide_with_nul(path.as_os_str())?;
         let token = crate::random_token()?;
         let scratch = parent.join(format!(".omsubsys-{}.tmp", token.expose_secret()));
         let scratch_wide = wide_with_nul(scratch.as_os_str())?;
@@ -277,7 +275,6 @@ pub fn write_private_file(path: &Path, contents: &[u8]) -> io::Result<()> {
             return Err(error);
         }
 
-        let target_wide = wide_with_nul(path.as_os_str())?;
         // SAFETY: Both paths are NUL-terminated UTF-16 strings. The scratch
         // file lives in the same directory as the target.
         let ok = unsafe {
@@ -494,7 +491,7 @@ mod tests {
                 let path = std::env::temp_dir()
                     .join(format!("omsubsys-windows-test-{}", token.expose_secret()));
                 fs::create_dir(&path).unwrap();
-                crate::acl::apply_owner_only_dacl(&path).unwrap();
+                crate::acl::apply_owner_only_dacl(&path, true).unwrap();
                 Self(path)
             }
         }

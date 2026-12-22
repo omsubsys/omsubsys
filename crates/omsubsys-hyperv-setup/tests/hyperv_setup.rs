@@ -549,6 +549,11 @@ fn setup_enabling_awaiting_reboot_resume_ready() {
 
     machine.begin_setup().unwrap();
     assert_eq!(machine.state(), &SetupState::Enabling);
+    assert_eq!(
+        machine.on_probe(&report_for(&needs_elevation_snapshot())),
+        &SetupState::Enabling
+    );
+    assert!(machine.begin_setup().is_err());
     // Helpers can also be driven via decoded exit codes.
     let status = decode_exit_code(EXIT_REBOOT_REQUIRED).unwrap();
     assert_eq!(

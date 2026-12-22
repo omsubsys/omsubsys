@@ -22,7 +22,7 @@ serde_json = "1"
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 
 [dev-dependencies]
-x11-bridge-protocol = { git = "https://github.com/omsubsys/x11-bridge.git", rev = "68b738944eedebe4882bff5d2009108c08752b59" }
+x11-bridge-protocol.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
 omsubsys-windows = { path = "../omsubsys-windows", features = ["test-support"] }
