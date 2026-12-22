@@ -823,6 +823,8 @@ mod tests {
             job: None,
             launch_platform: None,
             launch_target: None,
+            clipboard: ClipboardState::new(),
+            focused_window: None,
             next_stream_id: 0,
             finished: false,
         }))
