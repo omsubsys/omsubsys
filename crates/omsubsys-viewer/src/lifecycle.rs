@@ -317,11 +317,13 @@ impl ViewerModel {
                 actions
             }
             StreamEvent::Clipboard { stream, text } => {
-                if self.closed_streams.contains(&stream) {
+                // Clipboard events never create or resurrect a stream: only
+                // an expected/attached stream can deliver guest text.
+                if self.closed_streams.contains(&stream)
+                    || (!self.pending_streams.contains(&stream) && !self.streams.contains(&stream))
+                {
                     return Vec::new();
                 }
-                self.pending_streams.remove(&stream);
-                self.streams.insert(stream);
                 vec![ViewerAction::ReceiveClipboard { text }]
             }
         }
@@ -1018,6 +1020,20 @@ mod tests {
     fn clipboard_events_emit_actions_only_for_open_streams() {
         let mut model = ViewerModel::new();
         model.expect_stream(StreamId::new(1));
+
+        // Unknown streams are ignored and never become active/pending.
+        assert_eq!(
+            model.handle(StreamEvent::Clipboard {
+                stream: StreamId::new(99),
+                text: "unknown".into(),
+            }),
+            Vec::new()
+        );
+        assert_eq!(model.active_stream_count(), 0);
+        assert_eq!(model.pending_stream_count(), 1);
+
+        // Expected (pending) and attached streams may deliver clipboard text,
+        // but clipboard events do not attach a pending stream themselves.
         let actions = model.handle(StreamEvent::Clipboard {
             stream: StreamId::new(1),
             text: "hello".into(),
@@ -1026,6 +1042,21 @@ mod tests {
             actions,
             vec![ViewerAction::ReceiveClipboard {
                 text: "hello".into()
+            }]
+        );
+        assert_eq!(model.active_stream_count(), 0);
+        assert_eq!(model.pending_stream_count(), 1);
+
+        model.handle(StreamEvent::StreamAttached {
+            stream: StreamId::new(1),
+        });
+        assert_eq!(
+            model.handle(StreamEvent::Clipboard {
+                stream: StreamId::new(1),
+                text: "attached".into(),
+            }),
+            vec![ViewerAction::ReceiveClipboard {
+                text: "attached".into()
             }]
         );
         assert_eq!(model.active_stream_count(), 1);
@@ -1040,6 +1071,8 @@ mod tests {
             }),
             Vec::new()
         );
+        assert_eq!(model.active_stream_count(), 0);
+        assert_eq!(model.pending_stream_count(), 0);
     }
 
     #[test]

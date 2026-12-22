@@ -638,10 +638,12 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
                     (taskbar, title)
                 };
                 let (taskbar, title) = taskbar;
-                match window::create_host_window(host.clone(), id, &title, mapped, taskbar.as_ref())
-                {
+                match window::create_host_window(host.clone(), id, &title, taskbar.as_ref()) {
                     Ok(hwnd) => {
                         host.borrow_mut().windows.insert(id, hwnd);
+                        if mapped {
+                            window::show(hwnd, true);
+                        }
                     }
                     Err(_) => {
                         // Creation failed: forget the window in the model so

@@ -20,9 +20,11 @@ use windows::Win32::System::Ole::CF_UNICODETEXT;
 
 const CLIPBOARD_RETRIES: u32 = 6;
 const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(5);
-/// Upper bound on UTF-16 code units read from the clipboard. The bridge
-/// rejects clipboard text larger than 1 MiB of UTF-8; reading at most this
+/// Upper bound on UTF-16 code units scanned from the clipboard. The bridge
+/// rejects clipboard text larger than 1 MiB of UTF-8; scanning at most this
 /// much keeps a pathological clipboard from allocating unbounded memory.
+/// Terminated text within the bound is returned; an unterminated block larger
+/// than the bound is rejected instead of silently truncated.
 const MAX_READ_UNITS: usize = 1024 * 1024;
 
 struct OpenClipboardGuard;
@@ -70,19 +72,28 @@ pub fn read_text(hwnd: Option<HWND>) -> Option<String> {
     // SAFETY: GlobalLock returned a valid pointer for the HGLOBAL; GlobalSize
     // reports its byte size.
     let size = unsafe { GlobalSize(hglobal) };
-    let units = (size / std::mem::size_of::<u16>()).min(MAX_READ_UNITS);
-    // SAFETY: The locked block holds `size` bytes; reading at most `units`
-    // UTF-16 code units stays inside the allocation. The lock is released
-    // below before the clipboard is closed by the guard.
-    let slice = unsafe { std::slice::from_raw_parts(locked.cast::<u16>(), units) };
-    let end = slice
-        .iter()
-        .position(|&unit| unit == 0)
-        .unwrap_or(slice.len());
-    let text = String::from_utf16_lossy(&slice[..end]);
+    let result = if size == 0 || !size.is_multiple_of(std::mem::size_of::<u16>()) {
+        // Invalid/empty HGLOBAL: do not report a bogus empty clipboard text.
+        None
+    } else {
+        let total_units = size / std::mem::size_of::<u16>();
+        let scan_units = total_units.min(MAX_READ_UNITS);
+        // SAFETY: The locked block holds `size` bytes; reading `scan_units`
+        // UTF-16 code units stays inside the allocation. The lock is released
+        // below before the clipboard is closed by the guard.
+        let slice = unsafe { std::slice::from_raw_parts(locked.cast::<u16>(), scan_units) };
+        match slice.iter().position(|&unit| unit == 0) {
+            Some(end) => Some(String::from_utf16_lossy(&slice[..end])),
+            // No NUL terminator within the readable window: accept the whole
+            // block only when it was not clipped by MAX_READ_UNITS; otherwise
+            // return None instead of silently offering truncated text.
+            None if total_units <= MAX_READ_UNITS => Some(String::from_utf16_lossy(slice)),
+            None => None,
+        }
+    };
     // SAFETY: Balances GlobalLock; an error only means the lock count reached 0.
     let _ = unsafe { GlobalUnlock(hglobal) };
-    Some(text)
+    result
 }
 
 /// Writes Unicode clipboard text, returning the clipboard sequence number
@@ -124,8 +135,13 @@ pub fn write_text(hwnd: Option<HWND>, text: &str) -> Option<u32> {
     // failure ownership remains with us and the block is freed below.
     match unsafe { SetClipboardData(u32::from(CF_UNICODETEXT.0), Some(HANDLE(hglobal.0))) } {
         Ok(_) => {
+            // Read the sequence while this owner still holds the clipboard
+            // open, so another process cannot change the clipboard between
+            // CloseClipboard and the sequence query and be mistaken for our
+            // own echo.
+            let sequence = sequence_number();
             drop(guard);
-            Some(sequence_number())
+            Some(sequence)
         }
         Err(_) => {
             // SAFETY: SetClipboardData failed and retained ownership with us.

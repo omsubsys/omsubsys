@@ -35,7 +35,7 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
 | `src/platform/windows/clipboard.rs` | Win32 `CF_UNICODETEXT` clipboard read/write with clipboard-busy retries and `HGLOBAL` ownership/leak safety, `WM_CLIPBOARDUPDATE` listener registration and focus-gain/loss/changed wiring into `ClipboardState`. |
 | `src/platform/windows/placement.rs` | Win32 monitor/work-area adapters: `MonitorFromWindow`/`MonitorFromPoint`/`MonitorFromRect`, `GetMonitorInfoW`/`SystemParametersInfoW`, `GetDpiForMonitor`, `AdjustWindowRectExForDpi`, active-monitor initial rectangle, `WM_DPICHANGED` clamping and `SetWindowPos` off-screen recovery. |
 | `src/platform/windows/renderer.rs` | `ID2D1Factory` + `ID2D1HwndRenderTarget` pinned to 96 DPI (1 DIP = 1 physical client pixel), premultiplied BGRA frame upload, letterboxed `DrawBitmap`, resize and device-loss recovery. |
-| `src/platform/windows/dpi.rs` | Per-monitor DPI awareness v2 via `SetProcessDpiAwarenessContext` (fallback `SetProcessDPIAware`), `GetDpiForWindow` and per-axis `WM_DPICHANGED` DPI parsing helpers. |
+| `src/platform/windows/dpi.rs` | Per-monitor DPI awareness v2 via `SetProcessDpiAwarenessContext` (fallback `SetProcessDPIAware`) and `GetDpiForWindow` helper. |
 | `src/platform/windows/job.rs` | `JobGuard` with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`, `JobHandle` for backends to assign children, and graceful termination/close. |
 | `src/platform/windows/taskbar.rs` | Process `SetCurrentProcessExplicitAppUserModelID`, per-window `PKEY_AppUserModel_ID`/relaunch properties, `WM_SETICON` big/small icon application, and restore/foreground activation. |
 | `src/platform/windows/icon.rs` | PNG/BMP/ICO to `HICON` conversion through WIC or icon resources, GDI raster fallback `HICON`, and `OwnedIcon` cleanup. |
@@ -80,9 +80,10 @@ Windows host (`#[cfg(windows)]`, `windows` crate pinned to `=0.62.0`):
    `WM_SIZE` resizes the Direct2D target immediately for live visual
    resizing; `WM_PAINT` clears black and draws the latest frame into the
    integer aspect-fit destination rectangle.
-5. `WM_DPICHANGED` stores the new per-axis DPI and clamps the system-suggested
-   window rectangle into the target monitor work area before `SetWindowPos`;
-   the resulting `WM_SIZE` resizes the renderer in physical pixels. The
+5. `WM_DPICHANGED` clamps the system-suggested window rectangle into the
+   target monitor work area before `SetWindowPos`; the resulting `WM_SIZE`
+   resizes the renderer in physical pixels (the renderer needs no stored DPI
+   because it stays pinned at 96 DPI). The
    renderer stays pinned at 96 DPI and geometry is computed in physical client
    pixels (`ViewMetrics` + `aspect_fit`), so rendering and pointer mapping use
    the same coordinates at 100%, 150% and 200% scaling without double
@@ -189,17 +190,27 @@ kill-on-close Job Object with console suppression. Portable tests inject a fake
   clipboard already contains it. `WM_CLIPBOARDUPDATE` notifications generated
   by our own write are ignored, external local copies invalidate pending
   remote text and are offered while focused, and an unfocused local copy is
-  offered on the next focus gain, so stale remote text can never overwrite a
-  newer local copy. The note about newer local copies relies on core
-  `ClipboardSync::local_changed` clearing remote text received earlier.
+  offered on the next focus gain. Remote text received before a local copy is
+  cleared through core `ClipboardSync::local_changed`, so it cannot overwrite
+  that newer local copy; a remote event arriving after the local copy is
+  treated as newer by arrival order because the protocol carries no
+  cross-stream timestamps. If a local clipboard read fails (for example the
+  clipboard is busy for the whole retry window), the focus state does not mark
+  that sequence as seen, so a later focus gain or clipboard update retries the
+  offer instead of silently losing it.
 - **Win32 Unicode clipboard:** `platform/windows/clipboard.rs` opens the
   clipboard with bounded retries while another process holds it, reads
   `CF_UNICODETEXT` through `GetClipboardData`/`GlobalLock`/`GlobalSize` with
-  balanced unlock and `CloseClipboard` guard, and writes with
+  balanced unlock and `CloseClipboard` guard. Zero/odd-sized blocks and
+  unterminated blocks larger than the read cap return `None` instead of
+  offering bogus or silently truncated text. Writes use
   `GlobalAlloc(GMEM_MOVEABLE)` + `EmptyClipboard` + `SetClipboardData`,
   freeing the `HGLOBAL` on every failure path and handing ownership to the
-  system only on success. A failed write re-queues the remote text in the
-  focus state so a later focus cycle retries it.
+  system only on success. The clipboard sequence number is read while this
+  process still holds the clipboard open, so another process cannot change the
+  clipboard between `CloseClipboard` and the sequence query and be mistaken
+  for our own echo. A failed write re-queues the remote text in the focus
+  state so a later focus cycle retries it.
 - **DPI and placement:** `enable_per_monitor_v2` runs before COM/windows;
   initial outer size uses `AdjustWindowRectExForDpi` at the active monitor's
   `GetDpiForMonitor` DPI (falling back to system DPI), centered on the active
@@ -209,17 +220,24 @@ kill-on-close Job Object with console suppression. Portable tests inject a fake
   smaller monitors, choose the largest-overlap or nearest monitor when a
   window is off-screen/disconnected, and clamp `WM_DPICHANGED` suggestions.
   `WM_DISPLAYCHANGE`, restore/minimize recovery and `WM_EXITSIZEMOVE` apply
-  the same clamping without moving windows during live drags. Direct2D stays
-  pinned at 96 DPI with physical-pixel client coordinates; `WM_DPICHANGED`
-  updates the stored DPI and applies the clamped suggested rectangle, and
-  the frame/pointer geometry uses the physical client size so there is no
-  double scaling.
+  the same clamping without moving windows during live drags. A window that
+  spans monitors is assigned to the work area with the largest overlap, so
+  clamping on release/display change can shift (and, only if larger than that
+  work area, shrink) the whole window onto one monitor; ordinary in-bounds
+  moves are unchanged. New host windows are inserted into the live-window map
+  before `ShowWindow(SW_SHOW)` so the activating focus event is not
+  misclassified as leaving the viewer. Direct2D stays pinned at 96 DPI with
+  physical-pixel client coordinates; `WM_DPICHANGED` applies the clamped
+  suggested rectangle and the resulting `WM_SIZE` updates the physical
+  viewport, and frame/pointer geometry uses the physical client size so there
+  is no double scaling.
 - **Resize/viewport policy:** `ResizePolicy` coalesces normal `WM_SIZE`
   changes and emits the final viewport once its size has been unchanged for
   `RESIZE_SETTLE` (100 ms, matching core `Delivery::sync_viewport`). A host
-  `WM_TIMER` (`RESIZE_TIMER_ID`, one-shot re-armed with the remaining
-  interval) flushes the settled size as `StreamCommand::SyncViewport` only if
-  it changed; no polling or busy loop is involved. `WM_ENTERSIZEMOVE` marks
+  `SetTimer` id (`RESIZE_TIMER_ID`) is managed as an effective one-shot: the
+  `WM_TIMER` handler kills it when the settled size flushes or the pending
+  resize is cancelled, and re-arms it with the remaining interval when it
+  fires early; no polling or busy loop is involved. `WM_ENTERSIZEMOVE` marks
   live resizing and cancels the timer while local Direct2D rendering still
   resizes immediately; `WM_EXITSIZEMOVE` either sends immediately when the
   last size change is already older than 100 ms or arms the remaining settle
@@ -231,7 +249,11 @@ kill-on-close Job Object with console suppression. Portable tests inject a fake
   schedules a fresh settle. The backend/core `WindowStream::sync_controls`
   still applies its own `RESIZE_SETTLE`, deduplication and payload checks
   before the guest `Resize` message, so the guest gets one settled size per
-  change.
+  change. Because the host debounces for 100 ms and core applies `RESIZE_SETTLE`
+  again from when the backend receives the updated viewport (polled every
+  8 ms), the guest resize lands roughly 200 ms after the last `WM_SIZE`
+  (host 100 ms + backend/core ~100 ms); this is deliberate defense-in-depth
+  and can be tightened later if needed.
 
 ### Backend seam contract
 
@@ -423,7 +445,8 @@ Covered by host tests:
   commands and wake callback.
 - Clipboard focus state (`src/clipboard.rs`): offer-on-change, echo and
   unchanged suppression, remote apply on focus loss, newer local copy beating
-  stale remote while focused and unfocused, write-failure requeue/retry.
+  stale remote while focused and unfocused, write-failure requeue/retry and
+  busy local-read retry without marking the sequence seen.
 - Placement and resize policy (`src/placement.rs`, `src/resize.rs`):
   multi-monitor/negative-coordinate/smaller-monitor/disconnected-monitor
   clamping, DPI-suggested clamping, 100/150/200% initial sizes, stable

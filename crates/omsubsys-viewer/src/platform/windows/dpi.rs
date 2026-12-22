@@ -31,15 +31,6 @@ pub fn dpi_from_value(value: u32) -> Dpi {
     }
 }
 
-/// Converts the two per-axis DPI values packed into `WM_DPICHANGED`.
-pub fn dpi_from_xy(x: u32, y: u32) -> Dpi {
-    if x == 0 || y == 0 {
-        Dpi::STANDARD
-    } else {
-        Dpi::new(x, y)
-    }
-}
-
 /// Returns the DPI of the monitor currently hosting `hwnd`.
 pub fn window_dpi(hwnd: HWND) -> Dpi {
     // SAFETY: `hwnd` is a live window handle on the calling UI thread.

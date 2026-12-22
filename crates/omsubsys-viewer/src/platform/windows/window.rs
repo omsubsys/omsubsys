@@ -1,12 +1,11 @@
 //! Win32 top-level window class, window procedure and per-window state.
 
 use super::clipboard as win_clipboard;
-use super::dpi;
 use super::placement;
 use super::renderer::{RenderError, Renderer};
 use super::{HostInner, execute_actions};
 use crate::frame::Frame;
-use crate::geometry::{Dpi, PixelSize};
+use crate::geometry::PixelSize;
 use crate::lifecycle::WindowId;
 use crate::resize::{ResizeAction, ResizePolicy};
 use crate::stream::StreamCommand;
@@ -44,7 +43,6 @@ pub(crate) struct WindowState {
     pub(crate) id: WindowId,
     pub(crate) host: Rc<RefCell<HostInner>>,
     hwnd: HWND,
-    dpi: Dpi,
     viewport: PixelSize,
     renderer: Option<Renderer>,
     frame: Option<Arc<Frame>>,
@@ -62,7 +60,6 @@ impl WindowState {
             id,
             host,
             hwnd: HWND::default(),
-            dpi: Dpi::STANDARD,
             viewport: PixelSize::default(),
             renderer: None,
             frame: None,
@@ -197,7 +194,6 @@ pub(crate) fn create_host_window(
     host: Rc<RefCell<HostInner>>,
     id: WindowId,
     title: &str,
-    visible: bool,
     taskbar: Option<&super::taskbar::TaskbarHost>,
 ) -> Result<HWND, String> {
     let freed = Rc::new(Cell::new(false));
@@ -248,12 +244,9 @@ pub(crate) fn create_host_window(
             if let Some(taskbar) = taskbar {
                 taskbar.apply_to_window(hwnd);
             }
-            if visible {
-                // SAFETY: `hwnd` was just created and is valid.
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_SHOW);
-                }
-            }
+            // The caller inserts `hwnd` into the host's live-window map before
+            // showing it, so an activating focus event is not misclassified
+            // as leaving the viewer and applying remote clipboard text early.
             Ok(hwnd)
         }
         Err(error) => {
@@ -403,7 +396,6 @@ unsafe extern "system" fn window_proc(
             unsafe {
                 if let Some(ptr) = state_from_hwnd(hwnd) {
                     let state = &mut *ptr;
-                    state.dpi = dpi::window_dpi(hwnd);
                     state.viewport = state.client_size();
                 }
             }
@@ -501,25 +493,14 @@ unsafe extern "system" fn window_proc(
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
         }
         WM_DPICHANGED => {
-            let x_dpi = (wparam.0 & 0xffff) as u32;
-            let y_dpi = ((wparam.0 >> 16) & 0xffff) as u32;
-            let new_dpi = dpi::dpi_from_xy(x_dpi, y_dpi);
-            // Copy the system suggestion before releasing the borrow or calling
-            // SetWindowPos, which may synchronously deliver WM_SIZE.
-            let suggested = if lparam.0 != 0 {
+            // The host keeps Direct2D pinned to 96 DPI and sizes geometry from
+            // physical client pixels, so only the clamped suggested rectangle
+            // is needed here; the resulting WM_SIZE updates the viewport.
+            if lparam.0 != 0 {
                 // SAFETY: lparam points to a RECT owned by the system for this
-                // message.
-                Some(unsafe { *(lparam.0 as *const RECT) })
-            } else {
-                None
-            };
-            // SAFETY: Per-window state pointer is live until WM_NCDESTROY.
-            unsafe {
-                if let Some(ptr) = state_from_hwnd(hwnd) {
-                    (*ptr).dpi = new_dpi;
-                }
-            }
-            if let Some(suggested) = suggested {
+                // message; copy it before releasing the borrow or calling
+                // SetWindowPos, which may synchronously deliver WM_SIZE.
+                let suggested = unsafe { *(lparam.0 as *const RECT) };
                 placement::apply_dpi_suggested_rect(hwnd, suggested);
             }
             LRESULT(0)

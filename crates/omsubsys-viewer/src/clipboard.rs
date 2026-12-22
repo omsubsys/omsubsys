@@ -35,17 +35,33 @@ impl ClipboardState {
     ///
     /// Returns local text to offer to the guest only when the local clipboard
     /// changed since it was last seen (offered or written from the guest).
+    /// If the local clipboard cannot be read (for example it is busy), the
+    /// sequence is not marked as seen so a later focus gain or clipboard
+    /// update retries the offer; stale remote text is still discarded.
     pub fn focus_gained(
         &mut self,
         sequence: u32,
         local: impl FnOnce() -> Option<String>,
     ) -> Option<String> {
         self.focused = true;
-        self.sequence = Some(sequence);
-        if self.sync.focus(sequence as isize) {
-            local()
-        } else {
-            None
+        if !self.sync.changed_since(sequence as isize) {
+            self.sequence = Some(sequence);
+            return None;
+        }
+        match local() {
+            Some(text) => {
+                self.sequence = Some(sequence);
+                if self.sync.focus(sequence as isize) {
+                    Some(text)
+                } else {
+                    None
+                }
+            }
+            None => {
+                // Leave the sequence unseen and re-read on a later event.
+                self.sync.local_changed();
+                None
+            }
         }
     }
 
@@ -78,13 +94,27 @@ impl ClipboardState {
         if self.sequence == Some(sequence) {
             return None;
         }
-        self.sequence = Some(sequence);
         // A local copy is newer than any remote text received before it.
         self.sync.local_changed();
-        if self.focused && self.sync.focus(sequence as isize) {
-            local()
-        } else {
-            None
+        if !self.focused {
+            // Remember the update so duplicate notifications are ignored, but
+            // leave core `seen` behind so the next focus gain reads and offers
+            // this sequence.
+            self.sequence = Some(sequence);
+            return None;
+        }
+        match local() {
+            Some(text) => {
+                self.sequence = Some(sequence);
+                if self.sync.focus(sequence as isize) {
+                    Some(text)
+                } else {
+                    None
+                }
+            }
+            // Busy/non-text read: leave both sequences unseen so a later
+            // focus gain retries instead of silently losing the local copy.
+            None => None,
         }
     }
 
@@ -262,6 +292,52 @@ mod tests {
         let _ = state.focus_gained(clipboard.sequence, || clipboard.read());
         assert!(write_remote(&mut clipboard, &mut state));
         assert_eq!(clipboard.read().as_deref(), Some("remote"));
+    }
+
+    #[test]
+    fn busy_local_read_is_retried_and_does_not_mark_sequence_seen() {
+        let mut clipboard = FakeClipboard::default();
+        clipboard.copy("old local");
+        let mut state = ClipboardState::new();
+        assert_eq!(
+            state.focus_gained(clipboard.sequence, || clipboard.read()),
+            Some("old local".into())
+        );
+        state.focus_lost(|| clipboard.read());
+
+        clipboard.copy("new local");
+        state.receive_remote("stale remote".into());
+        // Clipboard busy/unreadable on focus gain: no offer yet, and the
+        // stale remote copy is discarded.
+        assert_eq!(state.focus_gained(clipboard.sequence, || None), None);
+        state.focus_lost(|| clipboard.read());
+        assert_eq!(clipboard.read().as_deref(), Some("new local"));
+
+        // The same sequence is still unseen, so a later focus gain offers it.
+        assert_eq!(
+            state.focus_gained(clipboard.sequence, || clipboard.read()),
+            Some("new local".into())
+        );
+        assert_eq!(
+            state.focus_gained(clipboard.sequence, || clipboard.read()),
+            None
+        );
+    }
+
+    #[test]
+    fn busy_read_while_focused_retries_on_next_focus_gain() {
+        let mut clipboard = FakeClipboard::default();
+        clipboard.copy("first");
+        let mut state = ClipboardState::new();
+        let _ = state.focus_gained(clipboard.sequence, || clipboard.read());
+
+        clipboard.copy("second");
+        assert_eq!(state.clipboard_changed(clipboard.sequence, || None), None);
+        state.focus_lost(|| clipboard.read());
+        assert_eq!(
+            state.focus_gained(clipboard.sequence, || clipboard.read()),
+            Some("second".into())
+        );
     }
 
     #[test]

@@ -18,6 +18,14 @@ impl ClipboardSync {
         changed
     }
 
+    /// Whether [`focus`](Self::focus) would observe a local change at
+    /// `change_count` without marking it as seen yet. Hosts that read the
+    /// clipboard through a fallible API use this to retry a busy clipboard
+    /// later instead of losing the offer.
+    pub fn changed_since(&self, change_count: isize) -> bool {
+        self.seen != Some(change_count)
+    }
+
     /// On resigning key. Text to write, unless the pasteboard already holds it.
     pub fn take_remote(&mut self, current: Option<&str>) -> Option<String> {
         self.remote
@@ -69,5 +77,14 @@ mod tests {
         sync.receive("stale".into());
         sync.local_changed();
         assert_eq!(sync.take_remote(Some("mac")), None);
+
+        // A reader that cannot read the clipboard yet can check for a change
+        // without marking it seen, then retry the same focus transition.
+        let mut sync = ClipboardSync::default();
+        assert!(sync.changed_since(1));
+        assert!(sync.focus(1));
+        assert!(!sync.changed_since(1));
+        assert!(sync.changed_since(2));
+        assert!(!sync.changed_since(1));
     }
 }
