@@ -441,16 +441,14 @@ impl<'a> HostModel<'a> {
             }
             Host::LocalVm { target, user, port } => {
                 let directory = self.platform.vm_ssh_directory();
-                let identity = MachineIdentity::new(
-                    format!("vm:local:{port}"),
-                    target.clone(),
-                    MachineKind::Vm,
-                );
+                let (name, user) = normalized_local_vm(target, user, *port);
+                let identity =
+                    MachineIdentity::new(format!("vm:local:{port}"), name, MachineKind::Vm);
                 ResolvedEndpoint {
                     machine: identity,
                     dynamic: false,
                     host: "127.0.0.1".into(),
-                    user: Some(user.clone()),
+                    user,
                     port: *port,
                     destination: "127.0.0.1".into(),
                     identity_file: Some(directory.join("client")),
@@ -460,6 +458,40 @@ impl<'a> HostModel<'a> {
             }
         }
     }
+}
+
+/// Normalize legacy `LocalVm` fields so a placeholder or empty account can
+/// never leak into the SSH invocation or endpoint identity. The real host is
+/// always local port-forwarding (`127.0.0.1`); when the account is missing or
+/// is the parser's `"local"` placeholder, recover it from a valid `vm://`
+/// target if possible, otherwise omit it rather than passing `-l local`.
+fn normalized_local_vm(target: &str, user: &str, port: u16) -> (String, Option<String>) {
+    let target = target.trim();
+    let user = user.trim();
+    let placeholder = user.is_empty() || user == "local";
+    if !placeholder {
+        let name = if target.is_empty() {
+            format!("vm://{user}:{port}")
+        } else {
+            target.to_owned()
+        };
+        return (name, Some(user.to_owned()));
+    }
+    if let Ok(Host::LocalVm {
+        target: parsed_target,
+        user: parsed_user,
+        port: parsed_port,
+    }) = Host::parse(target)
+        && parsed_port == port
+    {
+        return (parsed_target, Some(parsed_user));
+    }
+    let name = if target.is_empty() {
+        format!("vm://:{port}")
+    } else {
+        target.to_owned()
+    };
+    (name, None)
 }
 
 fn static_endpoint(identity: MachineIdentity, destination: String) -> ResolvedEndpoint {
@@ -524,19 +556,67 @@ impl SeedHostKeyPin {
         if let Some(pinned) = store.pinned(&self.machine.id) {
             verify_pin(&self.machine.id, pinned, &self.fingerprint)?;
         }
-        platform
-            .write_atomic(
-                &self.known_hosts_file,
-                self.known_hosts_contents().as_bytes(),
-            )
-            .map_err(|error| {
-                HostModelError::HostKeyStorage(format!(
+        let expected = self.known_hosts_contents();
+        let existing = match std::fs::read_to_string(&self.known_hosts_file) {
+            Ok(contents) => Some(contents),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+            Err(error) => {
+                return Err(HostModelError::HostKeyStorage(format!(
                     "{}: {error}",
                     self.known_hosts_file.display()
-                ))
-            })?;
+                )));
+            }
+        };
+        if let Some(existing) = &existing
+            && !existing.trim().is_empty()
+            && existing.trim() != expected.trim()
+        {
+            if let Some(actual) = known_hosts_fingerprint(existing)
+                && actual != self.fingerprint
+            {
+                return Err(HostModelError::HostKeyMismatch {
+                    machine_id: self.machine.id.clone(),
+                    expected: self.fingerprint.clone(),
+                    actual,
+                });
+            }
+            return Err(HostModelError::HostKeyStorage(format!(
+                "{}: existing known_hosts entry does not match the expected host key pin",
+                self.known_hosts_file.display()
+            )));
+        }
+        if existing.as_deref().map(str::trim) != Some(expected.trim()) {
+            platform
+                .write_atomic(&self.known_hosts_file, expected.as_bytes())
+                .map_err(|error| {
+                    HostModelError::HostKeyStorage(format!(
+                        "{}: {error}",
+                        self.known_hosts_file.display()
+                    ))
+                })?;
+        }
         store.pin_expected(&self.machine, self.fingerprint.clone())
     }
+}
+
+fn known_hosts_fingerprint(contents: &str) -> Option<HostKeyFingerprint> {
+    for line in contents.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut fields = line.split_whitespace();
+        let _pattern = fields.next()?;
+        let algorithm = fields.next()?;
+        let key = fields.next()?;
+        let parsed = omsubsys_vm_contract::parse_ssh_ed25519_public_key(
+            "known_hosts",
+            &format!("{algorithm} {key}"),
+        )
+        .ok()?;
+        return HostKeyFingerprint::new(parsed.fingerprint_sha256).ok();
+    }
+    None
 }
 
 fn machine_host_key_alias(workspace: Option<&str>, port: u16) -> Result<String, HostModelError> {
@@ -1206,6 +1286,81 @@ mod tests {
         assert_eq!(reconnected.machine, initial.machine);
         assert_eq!(reconnected.host_key_identity(), initial.host_key_identity());
         assert_eq!(reconnected.known_hosts_file, initial.known_hosts_file);
+    }
+
+    #[test]
+    fn legacy_local_vm_placeholders_normalise_to_a_valid_endpoint() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let endpoint = model.resolve_host(&Host::LocalVm {
+            target: "vm://guest:2222".into(),
+            user: "local".into(),
+            port: 2222,
+        });
+        assert_eq!(endpoint.host, "127.0.0.1");
+        assert_eq!(endpoint.destination, "127.0.0.1");
+        assert_eq!(endpoint.user.as_deref(), Some("guest"));
+        assert_eq!(endpoint.machine.name, "vm://guest:2222");
+
+        let endpoint = model.resolve_host(&Host::LocalVm {
+            target: String::new(),
+            user: "local".into(),
+            port: 2222,
+        });
+        assert_eq!(endpoint.host, "127.0.0.1");
+        assert_eq!(endpoint.destination, "127.0.0.1");
+        assert_eq!(endpoint.user, None);
+    }
+
+    #[test]
+    fn install_rejects_a_stale_known_hosts_pin_on_disk() {
+        let platform = TestPlatform::new();
+        let model = HostModel::new(&platform);
+        let machine = vm_machine("scott", 2222);
+        let identity = machine.identity();
+        let seed = fixture_seed();
+        let pin = model.seed_host_key_pin(&machine, &seed).unwrap();
+
+        let mut other_seed = fixture_seed();
+        let other_key = omsubsys_vm_contract::SigningKey::from_bytes(&[0x55; 32]);
+        other_seed.guest_host_key.public_key =
+            omsubsys_vm_contract::encode_ssh_ed25519_public_key(&other_key.verifying_key(), None)
+                .unwrap();
+        let stale = model.seed_host_key_pin(&machine, &other_seed).unwrap();
+        platform
+            .write_atomic(
+                &pin.known_hosts_file,
+                stale.known_hosts_contents().as_bytes(),
+            )
+            .unwrap();
+
+        let mut store = HostKeyStore::new();
+        let error = pin.install(&platform, &mut store).unwrap_err();
+        assert!(matches!(
+            error,
+            HostModelError::HostKeyMismatch { ref machine_id, ref expected, ref actual }
+                if machine_id == &identity.id
+                    && expected == pin.fingerprint()
+                    && actual == stale.fingerprint()
+        ));
+        assert_eq!(
+            fs::read_to_string(&pin.known_hosts_file).unwrap(),
+            stale.known_hosts_contents()
+        );
+        assert!(store.pinned(&identity.id).is_none());
+
+        // Installing the matching pin over a compatible pre-existing file is
+        // idempotent and still records the expected pin.
+        platform
+            .write_atomic(&pin.known_hosts_file, pin.known_hosts_contents().as_bytes())
+            .unwrap();
+        let mut store = HostKeyStore::new();
+        pin.install(&platform, &mut store).unwrap();
+        assert_eq!(store.pinned(&identity.id), Some(pin.fingerprint()));
+        assert_eq!(
+            fs::read_to_string(&pin.known_hosts_file).unwrap(),
+            pin.known_hosts_contents()
+        );
     }
 
     #[test]

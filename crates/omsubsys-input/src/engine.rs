@@ -633,12 +633,19 @@ impl<L: KeyboardLayout> InputEngine<L> {
             if !self.queue.push_batch(&events) {
                 return self.trigger_overflow();
             }
+            // Record the held button only after the press batch is queued so
+            // overflow releases never emit a release for an unsent press.
             self.state.held_buttons.push(number);
             Ok(())
         } else {
             let Some(index) = self.state.held_buttons.iter().position(|b| *b == number) else {
                 return Ok(());
             };
+            // Release the engine's held state before attempting to queue the
+            // release batch, matching `key_up`. If `push_batch` fails and
+            // `trigger_overflow` synthesizes releases from remaining state,
+            // this button is not released twice; `ReleaseAll` covers it.
+            self.state.held_buttons.remove(index);
             if let Some(point) = mapper.map_clamped(client_x, client_y) {
                 self.queue_frame_motion(point);
             }
@@ -649,7 +656,6 @@ impl<L: KeyboardLayout> InputEngine<L> {
             if !self.queue.push_batch(&events) {
                 return self.trigger_overflow();
             }
-            self.state.held_buttons.remove(index);
             Ok(())
         }
     }
@@ -685,14 +691,17 @@ impl<L: KeyboardLayout> InputEngine<L> {
         };
         let total = self.wheel_y_accum + i32::from(delta_y);
         let signed_notches = total / WHEEL_DELTA;
-        let notches = signed_notches
-            .unsigned_abs()
-            .min(MAX_WHEEL_NOTCHES_PER_EVENT);
-        self.wheel_y_accum = total % WHEEL_DELTA;
+        let max_notches = MAX_WHEEL_NOTCHES_PER_EVENT as i32;
+        let clamped_notches = signed_notches.clamp(-max_notches, max_notches);
+        let notches = clamped_notches.unsigned_abs();
+        // Keep both the sub-notch remainder and any whole notches beyond the
+        // per-event cap so a later wheel event emits them instead of dropping
+        // guest scroll input.
+        self.wheel_y_accum = total - clamped_notches * WHEEL_DELTA;
         if notches == 0 {
             return Ok(());
         }
-        let button = if signed_notches > 0 { 4 } else { 5 };
+        let button = if clamped_notches > 0 { 4 } else { 5 };
         let mut events = Vec::with_capacity(notches as usize * 2);
         for _ in 0..notches {
             events.push(Input::Button {
@@ -782,5 +791,96 @@ impl<L: KeyboardLayout> InputEngine<L> {
         for event in events {
             self.queue.push_priority(event);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::layout::LayoutFixture;
+
+    #[test]
+    fn pointer_release_overflow_does_not_duplicate_button_release() {
+        let mut engine = InputEngine::new(LayoutFixture::us(), 3);
+        engine.set_view(
+            PixelSize::new(320, 200),
+            ViewMetrics::new(
+                PixelSize::new(320, 200),
+                omsubsys_core::geometry::Dpi::STANDARD,
+            ),
+        );
+        engine.focus_gained();
+        engine
+            .pointer_button(10, 10, PointerButton::Left, true)
+            .unwrap();
+        engine
+            .pointer_button(10, 10, PointerButton::Right, true)
+            .unwrap();
+        assert_eq!(engine.queue_len(), 3);
+        assert_eq!(engine.state().held_buttons(), &[1, 3]);
+
+        assert_eq!(
+            engine.pointer_button(10, 10, PointerButton::Left, false),
+            Err(UnsupportedInput::QueueOverflow)
+        );
+        assert!(!engine.state().has_held_input());
+        let events = engine.drain();
+        let button_one_releases = events
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Input::Button {
+                        button: 1,
+                        pressed: false
+                    }
+                )
+            })
+            .count();
+        assert_eq!(button_one_releases, 0, "release must not be duplicated");
+        assert_eq!(events.last(), Some(&Input::ReleaseAll));
+    }
+
+    #[test]
+    fn wheel_excess_notches_are_preserved_for_later_events() {
+        let mut engine = InputEngine::new(LayoutFixture::us(), 128);
+        engine.set_view(
+            PixelSize::new(320, 200),
+            ViewMetrics::new(
+                PixelSize::new(320, 200),
+                omsubsys_core::geometry::Dpi::STANDARD,
+            ),
+        );
+        engine.focus_gained();
+        engine.pointer_wheel(10, 10, 0, 15 * 120).unwrap();
+        let first = engine.drain();
+        let pressed = first
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Input::Button {
+                        button: 4,
+                        pressed: true
+                    }
+                )
+            })
+            .count();
+        assert_eq!(pressed, MAX_WHEEL_NOTCHES_PER_EVENT as usize);
+        engine.pointer_wheel(10, 10, 0, 120).unwrap();
+        let second = engine.drain();
+        let pressed = second
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    Input::Button {
+                        button: 4,
+                        pressed: true
+                    }
+                )
+            })
+            .count();
+        assert_eq!(pressed, 6, "excess notches plus the new notch");
     }
 }

@@ -255,7 +255,7 @@ pub fn stderr_tail(text: &str, limit: usize) -> String {
         return text.trim().to_owned();
     }
     let mut start = text.len() - limit;
-    while start < text.len() && !text.is_char_boundary(start) {
+    while !text.is_char_boundary(start) {
         start += 1;
     }
     text[start..].trim().to_owned()
@@ -270,6 +270,10 @@ pub fn classify_failure(
 ) -> SshError {
     let tail = stderr_tail(message, STDERR_TAIL_LIMIT);
     let lower = message.to_ascii_lowercase();
+    // Ordering matters: OpenSSH prints "Host key verification failed." for
+    // both unknown and changed keys, preceded by a changed-key warning in the
+    // changed-key case. The changed-key check must therefore run before the
+    // unknown-key check so a changed key can never be misclassified as unknown.
     if lower.contains("remote host identification has changed")
         || lower.contains("host key has changed")
         || lower
@@ -400,6 +404,9 @@ mod tests {
         assert!(tail.is_char_boundary(0));
         assert_eq!(tail, "éééé");
         assert_eq!(stderr_tail(" short \n", 100), "short");
+        assert_eq!(stderr_tail("anything", 0), "");
+        assert_eq!(stderr_tail("éé", 1), "");
+        assert_eq!(stderr_tail("éé", 2), "é");
     }
 
     #[test]

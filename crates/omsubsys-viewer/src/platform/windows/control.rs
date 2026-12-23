@@ -4,10 +4,10 @@
 //! owner-only AppData. The server checks the peer SID before the token handshake.
 
 use crate::control::{
-    AttachAttempt, ControlBackend, ControlError, EndpointRecord, ErrorCode, ExistingDecision,
-    HandshakeError, HelloInfo, Message, Notification, PROTOCOL_VERSION, ProtocolError,
-    ReopenResult, Reply, Request, constant_time_eq, decide_existing, endpoint_relative_path,
-    read_envelope, server_handshake, write_envelope,
+    AttachAttempt, ControlBackend, ControlError, EndpointRecord, ErrorCode, ErrorReport,
+    ExistingDecision, HandshakeError, HelloInfo, Message, Notification, PROTOCOL_VERSION,
+    ProtocolError, ReopenResult, Reply, Request, constant_time_eq, decide_existing,
+    endpoint_relative_path, read_envelope, server_handshake, write_envelope,
 };
 use crate::taskbar::ViewerIdentity;
 use omsubsys_windows::{
@@ -15,6 +15,7 @@ use omsubsys_windows::{
     protect_secret, random_token, unprotect_secret,
 };
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::io;
 use std::sync::Condvar;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -40,6 +41,9 @@ const LOCK_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_CONCURRENT_HANDLERS: usize = 32;
 /// Maximum size of an encrypted endpoint payload read from AppData.
 const MAX_ENDPOINT_FILE_BYTES: usize = 64 * 1024;
+/// Maximum attempts to rebind the next pipe listener before the accept loop
+/// gives up, stops serving and removes its endpoint metadata.
+const MAX_BIND_RETRIES: u32 = 20;
 
 /// Result of a successful launch request sent to an existing viewer.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -622,6 +626,7 @@ fn bind_next_with_retry(
     shared: &Arc<ServerShared>,
     mut backoff: Duration,
 ) -> Option<PipeServer> {
+    let mut attempts = 0u32;
     loop {
         if shared.stop.load(Ordering::SeqCst) {
             return None;
@@ -629,6 +634,26 @@ fn bind_next_with_retry(
         match endpoint.bind_next() {
             Ok(listener) => return Some(listener),
             Err(_) => {
+                attempts = attempts.saturating_add(1);
+                if attempts >= MAX_BIND_RETRIES {
+                    // Do not leave the endpoint published when no listener is
+                    // bound: stop the accept loop, notify subscribers and
+                    // remove only our own endpoint metadata under the lock.
+                    shared.stop.store(true, Ordering::SeqCst);
+                    shared.broadcast(Notification::ErrorReported {
+                        report: ErrorReport::sanitized(
+                            "control",
+                            "control listener could not be rebound; viewer endpoint closed",
+                        ),
+                    });
+                    if let Ok(_lock) = acquire_app_lock(&shared.identity) {
+                        cleanup_if_owned_locked(&shared.identity, shared.pid, &shared.token);
+                    }
+                    return None;
+                }
+                if shared.stop.load(Ordering::SeqCst) {
+                    return None;
+                }
                 thread::sleep(backoff);
                 backoff = (backoff * 2).min(Duration::from_millis(250));
             }
@@ -723,7 +748,7 @@ impl ControlServer {
         let record = EndpointRecord::new(endpoint.name().to_owned(), pid, &identity)
             .map_err(ControlError::Protocol)?;
         if let Err(error) = store_endpoint_locked(&identity, &record, &token) {
-            let _ = remove_endpoint_file(&identity);
+            cleanup_if_owned_locked(&identity, pid, &token);
             return Err(error);
         }
         let shared = Arc::new(ServerShared {
@@ -994,6 +1019,44 @@ impl ControlConnection {
     }
 }
 
+/// Error returned by [`ControlSubscription::next_notification`].
+///
+/// Distinguishes a clean viewer disconnect (EOF) from control protocol or I/O
+/// errors so callers can treat normal viewer exit as a documented path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum NotificationError {
+    /// The viewer closed the subscription connection normally.
+    Closed,
+    /// The notification could not be read or parsed.
+    Control(ControlError),
+}
+
+impl fmt::Display for NotificationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Closed => formatter.write_str("viewer closed the control connection"),
+            Self::Control(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl std::error::Error for NotificationError {}
+
+impl From<ControlError> for NotificationError {
+    fn from(error: ControlError) -> Self {
+        Self::Control(error)
+    }
+}
+
+impl From<ProtocolError> for NotificationError {
+    fn from(error: ProtocolError) -> Self {
+        match error {
+            ProtocolError::Eof => Self::Closed,
+            other => Self::Control(other.into()),
+        }
+    }
+}
+
 /// Subscribed notification stream (close-detach and viewer exit).
 pub struct ControlSubscription {
     connection: PipeConnection,
@@ -1006,13 +1069,15 @@ impl ControlSubscription {
     }
 
     /// Blocks until the next notification arrives or the viewer closes the
-    /// connection.
-    pub fn next_notification(&mut self) -> Result<Notification, ControlError> {
-        let envelope = read_envelope(&mut self.connection)?;
+    /// connection. A clean close is reported as [`NotificationError::Closed`].
+    pub fn next_notification(&mut self) -> Result<Notification, NotificationError> {
+        let envelope = match read_envelope(&mut self.connection) {
+            Ok(envelope) => envelope,
+            Err(ProtocolError::Eof) => return Err(NotificationError::Closed),
+            Err(error) => return Err(error.into()),
+        };
         if envelope.version != PROTOCOL_VERSION {
-            return Err(ControlError::Protocol(
-                "unsupported protocol version".into(),
-            ));
+            return Err(ControlError::Protocol("unsupported protocol version".into()).into());
         }
         match envelope.message {
             Message::CloseDetached { window } => Ok(Notification::CloseDetached { window }),
@@ -1020,10 +1085,10 @@ impl ControlSubscription {
                 report: crate::control::ErrorReport { stage, message },
             }),
             Message::ViewerExited { exit_code } => Ok(Notification::ViewerExited { exit_code }),
-            Message::Error { code, message } => Err(ControlError::ServerError { code, message }),
-            _ => Err(ControlError::Protocol(
-                "unexpected subscription notification".into(),
-            )),
+            Message::Error { code, message } => {
+                Err(ControlError::ServerError { code, message }.into())
+            }
+            _ => Err(ControlError::Protocol("unexpected subscription notification".into()).into()),
         }
     }
 }
@@ -1035,4 +1100,25 @@ pub fn send_request(
     request: Request,
 ) -> Result<Reply, ControlError> {
     reply_from_connection(connection, request)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn notification_error_distinguishes_clean_close_from_protocol_errors() {
+        let closed: NotificationError = ProtocolError::Eof.into();
+        assert_eq!(closed, NotificationError::Closed);
+        assert_eq!(closed.to_string(), "viewer closed the control connection");
+
+        let malformed: NotificationError = ProtocolError::Malformed("bad frame".into()).into();
+        assert!(matches!(
+            malformed,
+            NotificationError::Control(ControlError::Protocol(_))
+        ));
+
+        let timeout: NotificationError = ControlError::Timeout.into();
+        assert_eq!(timeout.to_string(), "control request timed out");
+    }
 }

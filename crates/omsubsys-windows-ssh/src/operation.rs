@@ -69,10 +69,15 @@ impl<T: Send + 'static> SshOperation<T> {
             }));
         }
         let Some(task) = self.task.as_ref() else {
+            // `task` is only cleared together with `cancelled` or `finished`,
+            // both handled above. Reaching here means the state machine was
+            // corrupted; report a distinct internal error rather than
+            // masquerading it as a user cancellation.
             self.finished = true;
-            return Some(Err(SshError::Cancelled {
-                host: self.host.clone(),
-            }));
+            return Some(Err(SshError::io(
+                "internal error: SSH operation lost its task without cancellation",
+                std::io::Error::other("operation task missing while active"),
+            )));
         };
         match task.poll_result() {
             Some(Ok(value)) => {
@@ -295,6 +300,26 @@ mod tests {
         assert!(cancelled.is_cancelled());
         assert!(cancelled.is_finished());
         assert!(cancelled.poll().is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn missing_task_without_cancellation_is_an_internal_error_not_cancelled() {
+        let mut operation = SshOperation::<()> {
+            task: None,
+            started: Instant::now(),
+            timeout: Duration::from_secs(5),
+            connect_timeout: Duration::from_secs(1),
+            host: "fixture".into(),
+            operation: "probe",
+            cancelled: false,
+            finished: false,
+        };
+        let error = operation.poll().unwrap().unwrap_err();
+        assert_eq!(error.kind(), crate::SshErrorKind::Io);
+        assert!(error.to_string().contains("internal error"));
+        assert!(operation.is_finished());
+        assert!(operation.poll().is_none());
     }
 
     #[cfg(unix)]

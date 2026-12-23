@@ -132,12 +132,6 @@ impl fmt::Debug for HttpTransport {
     }
 }
 
-impl Default for HttpTransport {
-    fn default() -> Self {
-        Self::new().expect("initializing the operating system TLS connector")
-    }
-}
-
 impl HttpTransport {
     /// Build the production HTTPS-only transport.
     ///

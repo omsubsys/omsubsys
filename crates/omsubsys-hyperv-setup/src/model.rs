@@ -291,6 +291,9 @@ pub enum CapabilityStatus {
     RebootRequired,
     SignOutRequired,
     Unsupported,
+    /// Required feature state could not be determined, so setup cannot be
+    /// validated or safely offered.
+    Unknown,
 }
 
 /// Stable machine-readable issue codes for every incomplete/unsupported state.

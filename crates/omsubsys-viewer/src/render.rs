@@ -42,8 +42,8 @@ pub fn render_reference_rows(
     for _ in 0..pixel_count {
         pixels.extend_from_slice(&[background[0], background[1], background[2], 255]);
     }
-    if let Some(fit) = aspect_fit(frame.size(), viewport) {
-        let frame_size = frame.size();
+    let frame_size = frame.size();
+    if let Some(fit) = aspect_fit(frame_size, viewport) {
         for dy in fit.dest.y..fit.dest.bottom() {
             for dx in fit.dest.x..fit.dest.right() {
                 let Some(src) = map_dest_to_source(frame_size, fit.dest, dx, dy) else {

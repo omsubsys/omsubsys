@@ -93,6 +93,9 @@ pub fn validate_identity_fields(machine_identity: &str, app_id: &str) -> Result<
         {
             return Err(format!("{label} contains control characters"));
         }
+        if value == "." || value == ".." || value.contains(['/', '\\']) {
+            return Err(format!("{label} contains path separators or dot segments"));
+        }
     }
     Ok(())
 }
@@ -215,8 +218,13 @@ pub fn window_title(window_title: &str, app_display_name: &str) -> String {
 }
 
 /// Quotes one command-line argument following Windows backslash/quote rules.
+///
+/// This is Win32 `CommandLineToArgvW`/`CreateProcessW` quoting, not shell
+/// escaping. Arguments that look like options are quoted so they stay visually
+/// attached to their value position.
 fn quote_argument(argument: &str) -> String {
     if !argument.is_empty()
+        && !argument.starts_with('-')
         && !argument
             .chars()
             .any(|character| matches!(character, ' ' | '\t' | '"'))
@@ -253,6 +261,15 @@ fn quote_argument(argument: &str) -> String {
 
 /// Relaunch command stored in the window property store so Windows shell
 /// features can reopen the app. Contains only non-secret identity values.
+///
+/// The returned string is a Win32 command line intended for
+/// `CreateProcessW`/`ShellExecute` relaunch parsing (or the viewer CLI's
+/// parser, which consumes the token after each flag as its value even when it
+/// begins with `--`). It is **not** shell-escaped: callers must never pass it
+/// through `cmd.exe /c`, PowerShell, or another shell. Guest-controlled values
+/// are quoted with Win32 backslash/quote rules; option-like values are quoted
+/// as well so they remain unambiguously values of `--machine-id`, `--app-id`
+/// and `--app-name`.
 pub fn relaunch_command(executable: &str, identity: &ViewerIdentity) -> String {
     let mut parts = vec![
         quote_argument(executable),
@@ -374,6 +391,8 @@ mod tests {
         assert!(ViewerIdentity::new("", "app", None).is_err());
         assert!(ViewerIdentity::new("studio", "", None).is_err());
         assert!(ViewerIdentity::new("studio", "bad\napp", None).is_err());
+        assert!(ViewerIdentity::new("../", "app", None).is_err());
+        assert!(ViewerIdentity::new("studio", "..\\app", None).is_err());
         assert!(ViewerIdentity::new("studio", "app", Some("bad\u{0}name".into())).is_err());
         assert!(ViewerIdentity::new("x".repeat(MAX_IDENTITY_BYTES + 1), "app", None).is_err());
         assert!(ViewerIdentity::new("studio", "app", Some(String::new())).is_err());
@@ -419,6 +438,12 @@ mod tests {
         assert!(!command.contains("token"));
         let command = relaunch_command("viewer.exe", &identity("studio", "app with space"));
         assert!(command.contains(r#"--app-id "app with space""#));
+        // Option-like display names stay quoted and remain the value token
+        // immediately after --app-name.
+        let option_like =
+            ViewerIdentity::new("studio", "paint.desktop", Some("--app-id".into())).unwrap();
+        let command = relaunch_command("viewer.exe", &option_like);
+        assert!(command.ends_with(r#"--app-name "--app-id""#));
 
         let app = TaskbarApplication::from_identity(&id, "C:\\omsubsys\\viewer.exe");
         assert_eq!(app.aumid, id.aumid());

@@ -1,10 +1,12 @@
 [package]
 name = "omsubsys-hyperv-setup"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
 description = "Hyper-V host capability checks and elevated one-time setup helper for omsubsys local VMs"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lib]
 name = "omsubsys_hyperv_setup"
@@ -16,11 +18,11 @@ path = "src/bin/omsubsys-hyperv-helper.rs"
 
 [dependencies]
 omsubsys-windows = { path = "../omsubsys-windows" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = [
+windows-sys = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_NetworkManagement_NetManagement",
     "Win32_Security",
@@ -35,7 +37,7 @@ windows-sys = { version = "=0.61.2", features = [
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
-windows = { version = "=0.62.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_Ole",

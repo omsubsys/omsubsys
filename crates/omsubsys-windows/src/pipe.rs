@@ -4,7 +4,10 @@
 //! a current-user-only protected DACL, and `PIPE_REJECT_REMOTE_CLIENTS`.
 //! [PipeEndpoint] describes one shared pipe name and peer-SID expectation so a
 //! server loop can bind the first instance, accept one client, and only then
-//! bind the next instance (one pending listening instance at a time). The
+//! bind the next instance. The single-pending-listener contract is enforced by
+//! that call sequence: Windows requires the same `nMaxInstances` value on every
+//! instance of a pipe and counts all open instances (connected plus listening),
+//! so it cannot express a pending-only limit. The
 //! unguessable name prevents guessing/squatting, but
 //! authorization relies on the DACL plus peer identity validation: after a
 //! client connects, the server calls `ImpersonateNamedPipeClient`, reads the
@@ -34,6 +37,7 @@ impl PipeServer {
         validate_pipe_prefix(prefix)?;
         let token = crate::random_token()?;
         let name = format_pipe_name(prefix, token.expose_secret());
+        debug_assert!(validate_pipe_name(&name).is_ok());
         Self::create(name)
     }
 
@@ -87,6 +91,7 @@ impl PipeServer {
         validate_pipe_prefix(prefix)?;
         let token = crate::random_token()?;
         let name = format_pipe_name(prefix, token.expose_secret());
+        debug_assert!(validate_pipe_name(&name).is_ok());
         create_pipe_config(name, Some(expected_sid), 1, true)
     }
 }
@@ -99,6 +104,11 @@ impl PipeServer {
 /// keeps one documented pending listener at a time and avoids relying on
 /// unspecified pairing between pre-created instances. Each instance enforces
 /// the current-user DACL and peer-SID check.
+///
+/// Both `bind_first` and `bind_next` use the same `nMaxInstances` value (255)
+/// because Windows requires it to match across instances and counts active
+/// connected instances too. The one-pending-listener invariant is therefore a
+/// sequencing contract of this API, not a kernel-enforced pending limit.
 #[derive(Clone)]
 pub struct PipeEndpoint {
     name: String,
@@ -112,6 +122,7 @@ impl PipeEndpoint {
         validate_pipe_prefix(prefix)?;
         let token = crate::random_token()?;
         let name = format_pipe_name(prefix, token.expose_secret());
+        debug_assert!(validate_pipe_name(&name).is_ok());
         #[cfg(windows)]
         {
             let expected_sid = crate::acl::current_user_sid()?;
@@ -148,6 +159,11 @@ impl PipeEndpoint {
     }
 
     /// Binds the next listening instance with the same name and peer check.
+    ///
+    /// Call only after the previous listener has been accepted (the accept loop
+    /// binds one pending listener at a time). `nMaxInstances` stays at 255 for
+    /// consistency with the first instance and to leave room for active
+    /// connections; see the type-level contract.
     pub fn bind_next(&self) -> io::Result<PipeServer> {
         validate_pipe_name(&self.name)?;
         #[cfg(windows)]
@@ -257,34 +273,46 @@ impl PipeClient {
     }
 }
 
+const PIPE_NAME_PREFIX: &str = r"\\.\pipe\";
+const PIPE_NAME_MAX_LEN: usize = 200;
+const PIPE_TOKEN_HEX_LEN: usize = crate::random::TOKEN_BYTES * 2;
+/// Derived from the full-name limit: prefix + `-` + 64-char token must fit.
+const PIPE_PREFIX_MAX_LEN: usize =
+    PIPE_NAME_MAX_LEN - PIPE_NAME_PREFIX.len() - 1 - PIPE_TOKEN_HEX_LEN;
+const _: () = assert!(
+    PIPE_NAME_PREFIX.len() + PIPE_PREFIX_MAX_LEN + 1 + PIPE_TOKEN_HEX_LEN <= PIPE_NAME_MAX_LEN
+);
+
 fn validate_pipe_prefix(prefix: &str) -> io::Result<()> {
     let valid = !prefix.is_empty()
-        && prefix.len() <= 48
+        && prefix.len() <= PIPE_PREFIX_MAX_LEN
         && prefix
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
     if !valid {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
-            "pipe prefix must be 1-48 ASCII letters, digits, '-', '_' or '.'",
+            format!(
+                "pipe prefix must be 1-{PIPE_PREFIX_MAX_LEN} ASCII letters, digits, '-', '_' or '.'"
+            ),
         ));
     }
     Ok(())
 }
 
 fn format_pipe_name(prefix: &str, token: &str) -> String {
-    format!(r"\\.\pipe\{prefix}-{token}")
+    format!("{PIPE_NAME_PREFIX}{prefix}-{token}")
 }
 
 fn validate_pipe_name(name: &str) -> io::Result<()> {
-    let Some(suffix) = name.strip_prefix(r"\\.\pipe\") else {
+    let Some(suffix) = name.strip_prefix(PIPE_NAME_PREFIX) else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "pipe name must start with \\\\.\\pipe\\",
         ));
     };
     let valid = !suffix.is_empty()
-        && name.len() <= 200
+        && name.len() <= PIPE_NAME_MAX_LEN
         && suffix
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'));
@@ -297,6 +325,12 @@ fn validate_pipe_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
+/// Maximum named-pipe instances per pipe object.
+///
+/// Windows requires the same value for every instance of a pipe and counts
+/// active connections as well as listening instances. Keeping it at 255 lets
+/// `bind_next` succeed while previous connections remain open; the
+/// one-pending-listener limit is maintained by `PipeEndpoint` sequencing.
 #[cfg(windows)]
 const PIPE_UNLIMITED_INSTANCES: u32 = 255;
 
@@ -445,7 +479,19 @@ mod tests {
         for good in ["omsubsys", "omsubsys-test_1.v2"] {
             assert!(validate_pipe_prefix(good).is_ok(), "{good}");
         }
-        for bad in ["", "a b", "a/b", "a\\b", "a:b", &"a".repeat(49)] {
+        let max_prefix = "a".repeat(PIPE_PREFIX_MAX_LEN);
+        assert!(validate_pipe_prefix(&max_prefix).is_ok());
+        let max_name = format_pipe_name(&max_prefix, &"0".repeat(PIPE_TOKEN_HEX_LEN));
+        assert!(validate_pipe_name(&max_name).is_ok());
+        assert_eq!(max_name.len(), PIPE_NAME_MAX_LEN);
+        for bad in [
+            "",
+            "a b",
+            "a/b",
+            "a\\b",
+            "a:b",
+            &"a".repeat(PIPE_PREFIX_MAX_LEN + 1),
+        ] {
             assert!(validate_pipe_prefix(bad).is_err(), "{bad}");
         }
         assert!(validate_pipe_name(r"\\.\pipe\omsubsys-abc").is_ok());

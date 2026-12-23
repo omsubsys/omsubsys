@@ -1,10 +1,12 @@
 [package]
 name = "omsubsys-viewer"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
 description = "Native Windows viewer host for omsubsys remote application windows"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [lib]
 name = "omsubsys_viewer"
@@ -17,11 +19,12 @@ path = "src/main.rs"
 [dependencies]
 omsubsys-core = { path = "../omsubsys-core" }
 omsubsys-windows = { path = "../omsubsys-windows" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+serde.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 
 [dev-dependencies]
+# Used by the portable direct-backend tests (tests/direct_backend.rs).
 x11-bridge-protocol.workspace = true
 
 [target.'cfg(windows)'.dev-dependencies]
@@ -29,7 +32,7 @@ omsubsys-windows = { path = "../omsubsys-windows", features = ["test-support"] }
 
 [target.'cfg(windows)'.dependencies]
 omsubsys-windows-ssh = { path = "../omsubsys-windows-ssh" }
-windows = { version = "=0.62.0", features = [
+windows = { workspace = true, features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Direct2D",

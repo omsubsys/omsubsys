@@ -122,6 +122,12 @@ impl Platform for MacPlatform {
     }
 }
 
+fn user_known_hosts_option(path: &Path) -> String {
+    // Pass the bare path: OpenSSH parses `-o Keyword=value` as one value and
+    // quoting with `{:?}` would inject literal quotes/backslash escapes.
+    format!("UserKnownHostsFile={}", path.to_string_lossy())
+}
+
 impl MacPlatform {
     fn ssh(&self, endpoint: &ResolvedEndpoint, probe: bool, tty: bool) -> Command {
         #[cfg(test)]
@@ -148,10 +154,7 @@ impl MacPlatform {
                     cmd.arg("-i").arg(identity);
                 }
                 if let Some(known_hosts) = &endpoint.known_hosts_file {
-                    cmd.arg("-o").arg(format!(
-                        "UserKnownHostsFile={:?}",
-                        known_hosts.to_string_lossy()
-                    ));
+                    cmd.arg("-o").arg(user_known_hosts_option(known_hosts));
                 }
                 if let Some(alias) = &endpoint.host_key_alias {
                     cmd.arg("-o").arg(format!("HostKeyAlias={alias}"));
@@ -280,6 +283,11 @@ mod tests {
                 .any(|arg| arg.starts_with("UserKnownHostsFile="))
         );
         assert!(!args.iter().any(|arg| arg.starts_with("HostKeyAlias=")));
+        assert!(
+            !args.windows(2).any(|pair| pair == ["-F", "/dev/null"]),
+            "static hosts must keep ~/.ssh/config: {args:?}"
+        );
+        assert!(!args.contains(&"/dev/null"));
     }
 
     #[test]
@@ -358,9 +366,13 @@ mod tests {
         );
         assert!(args.contains(&"-oStrictHostKeyChecking=yes"));
         let known_hosts = format!(
-            "UserKnownHostsFile={:?}",
+            "UserKnownHostsFile={}",
             vm_ssh_directory().join("known_hosts").to_string_lossy()
         );
         assert!(args.windows(2).any(|pair| pair == ["-o", &known_hosts]));
+        assert_eq!(
+            user_known_hosts_option(Path::new("/tmp/a b/known_hosts")),
+            "UserKnownHostsFile=/tmp/a b/known_hosts"
+        );
     }
 }

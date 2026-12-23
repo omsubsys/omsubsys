@@ -25,7 +25,7 @@ pub use appdata::{
 pub use lock::NamedMutex;
 pub use pipe::{PipeClient, PipeConnection, PipeEndpoint, PipeServer};
 pub use process::{ChildProcess, Environment, ProcessSpec, encode_environment_block, spawn};
-pub use random::{generate_secret, random_bytes, random_token};
+pub use random::{encode_hex, generate_secret, random_bytes, random_token};
 pub use secret::{
     Secret, SecretString, protect_secret, read_protected_secret, unprotect_secret,
     write_protected_secret,

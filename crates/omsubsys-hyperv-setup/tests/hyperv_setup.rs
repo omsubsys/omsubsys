@@ -9,8 +9,8 @@ use omsubsys_hyperv_setup::helper::run_native_helper;
 use omsubsys_hyperv_setup::helper::{
     EXIT_ENABLE_FAILED, EXIT_GRANT_FAILED, EXIT_NOT_ELEVATED, EXIT_OK, EXIT_POLICY_BLOCKED,
     EXIT_PROBE_FAILED, EXIT_REBOOT_AND_SIGN_OUT_REQUIRED, EXIT_REBOOT_REQUIRED,
-    EXIT_SIGN_OUT_REQUIRED, EXIT_UNSUPPORTED_HOST, EXIT_USAGE, HelperCommand, HelperError,
-    HelperExitStatus, HelperOperations, HelperResult, HelperStatus, decode_exit_code,
+    EXIT_SIGN_OUT_REQUIRED, EXIT_UNKNOWN_FAILURE, EXIT_UNSUPPORTED_HOST, EXIT_USAGE, HelperCommand,
+    HelperError, HelperExitStatus, HelperOperations, HelperResult, HelperStatus, decode_exit_code,
     execute_helper, parse_helper_args,
 };
 use omsubsys_hyperv_setup::model::{
@@ -273,7 +273,7 @@ fn low_memory_and_low_disk_report_resource_blockers() {
 }
 
 #[test]
-fn missing_or_unknown_hyperv_features_require_setup() {
+fn missing_features_require_setup_and_unknown_state_requires_probe() {
     let mut snapshot = ready_snapshot();
     snapshot.hyperv_features[0].state = FeatureState::Disabled;
     let report = report_for(&snapshot);
@@ -292,13 +292,36 @@ fn missing_or_unknown_hyperv_features_require_setup() {
         .hyperv_features
         .retain(|feature| feature.name != REQUIRED_HYPERV_FEATURES[1]);
     let report = report_for(&snapshot);
-    assert_eq!(report.status, CapabilityStatus::SetupRequired);
+    assert_eq!(report.status, CapabilityStatus::Unknown);
     assert_blocked_without_vm_operation(&report, IssueCode::HyperVFeatureStateUnknown);
 
     let mut snapshot = ready_snapshot();
     snapshot.hyperv_features[2].state = FeatureState::Unknown;
     let report = report_for(&snapshot);
+    assert_eq!(report.status, CapabilityStatus::Unknown);
     assert_blocked_without_vm_operation(&report, IssueCode::HyperVFeatureStateUnknown);
+    let mut state = SetupMachine::new();
+    match state.on_probe(&report) {
+        SetupState::Error { code, .. } => assert_eq!(*code, SetupErrorCode::ProbeFailed),
+        other => panic!("expected ProbeFailed error state, got {other:?}"),
+    }
+}
+
+#[test]
+fn disabled_feature_wins_over_pending_feature_reboot() {
+    let mut snapshot = ready_snapshot();
+    snapshot.hyperv_features[0].state = FeatureState::EnablePendingReboot;
+    snapshot.hyperv_features[1].state = FeatureState::EnablePendingReboot;
+    snapshot.hyperv_features[2].state = FeatureState::Disabled;
+    let report = report_for(&snapshot);
+    assert_eq!(report.status, CapabilityStatus::SetupRequired);
+    assert_blocked_without_vm_operation(&report, IssueCode::HyperVFeaturesMissing);
+    assert!(
+        report
+            .issues
+            .iter()
+            .any(|issue| issue.code == IssueCode::HyperVFeatureEnablePendingReboot)
+    );
 }
 
 #[test]
@@ -452,6 +475,7 @@ fn report_with_status(status: CapabilityStatus) -> CapabilityReport {
             };
         }
         CapabilityStatus::Unsupported => snapshot.edition = WindowsEdition::Home,
+        CapabilityStatus::Unknown => snapshot.hyperv_features[0].state = FeatureState::Unknown,
     }
     report_for(&snapshot)
 }
@@ -625,6 +649,32 @@ fn setup_enabling_awaiting_sign_out_resume_ready() {
         &SetupState::Ready
     );
     assert!(!resumed.record().sign_out_required);
+}
+
+#[test]
+fn awaiting_sign_out_service_only_issue_requires_elevation() {
+    let mut machine = SetupMachine::new();
+    machine.on_probe(&report_with_status(CapabilityStatus::SetupRequired));
+    machine.begin_setup().unwrap();
+    let sign_out = decode_exit_code(EXIT_SIGN_OUT_REQUIRED).unwrap();
+    assert_eq!(
+        machine.on_helper_exit(&sign_out).unwrap(),
+        &SetupState::AwaitingSignOut
+    );
+    assert!(machine.record().sign_out_required);
+
+    let mut snapshot = ready_snapshot();
+    snapshot.services[0].state = ServiceState::Stopped;
+    let report = report_for(&snapshot);
+    assert_eq!(report.status, CapabilityStatus::SetupRequired);
+    assert!(
+        report
+            .issues
+            .iter()
+            .all(|issue| issue.code == IssueCode::RequiredServiceNotRunning)
+    );
+    assert_eq!(machine.on_probe(&report), &SetupState::NeedsElevation);
+    assert!(!machine.record().sign_out_required);
 }
 
 #[test]
@@ -1143,10 +1193,11 @@ fn helper_preflight_blocks_restart_pending_and_unknown_features() {
     let mut snapshot = ready_snapshot();
     snapshot.pending_reboot = true;
     let ops = FakeOps::elevated_for(report_for(&snapshot));
-    assert!(matches!(
-        execute_helper(["--setup"], &ops),
-        Err(HelperError::UnsupportedHost(_))
-    ));
+    let error = execute_helper(["--setup"], &ops).unwrap_err();
+    match error {
+        HelperError::UnsupportedHost(message) => assert!(message.contains("pending restart")),
+        other => panic!("expected unsupported-host restart-pending error, got {other:?}"),
+    }
     assert_eq!(*ops.calls.borrow(), vec!["probe"]);
 
     snapshot.pending_reboot = false;
@@ -1156,6 +1207,26 @@ fn helper_preflight_blocks_restart_pending_and_unknown_features() {
         execute_helper(["--setup"], &ops),
         Err(HelperError::ProbeFailed(_))
     ));
+    assert_eq!(*ops.calls.borrow(), vec!["probe"]);
+}
+
+#[test]
+fn helper_preflight_checks_policy_before_status_acceptance() {
+    let mut snapshot = ready_snapshot();
+    snapshot.hyperv_features[0].state = FeatureState::Disabled;
+    let mut report = report_for(&snapshot);
+    assert_eq!(report.status, CapabilityStatus::SetupRequired);
+    report
+        .issues
+        .push(omsubsys_hyperv_setup::model::CapabilityIssue {
+            code: IssueCode::VmCreationDeniedByPolicy,
+            explanation: "policy denies local VMs".to_owned(),
+            next_action: "ask an administrator".to_owned(),
+        });
+    let ops = FakeOps::elevated_for(report);
+    let error = execute_helper(["--setup"], &ops).unwrap_err();
+    assert!(matches!(error, HelperError::PolicyBlocked(_)));
+    assert_eq!(error.exit_code(), EXIT_POLICY_BLOCKED);
     assert_eq!(*ops.calls.borrow(), vec!["probe"]);
 }
 
@@ -1236,6 +1307,9 @@ fn helper_exit_code_decoding_covers_success_and_failure_codes() {
         decode_exit_code(9_999).unwrap_err(),
         HelperError::UnknownExitCode(9_999)
     ));
+    let unknown = decode_exit_code(EXIT_UNKNOWN_FAILURE).unwrap_err();
+    assert_eq!(unknown, HelperError::UnknownExitCode(EXIT_UNKNOWN_FAILURE));
+    assert_eq!(unknown.exit_code(), EXIT_UNKNOWN_FAILURE);
 }
 
 // UAC launch construction

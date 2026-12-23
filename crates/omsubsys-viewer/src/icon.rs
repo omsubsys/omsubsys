@@ -272,20 +272,30 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
-    pub fn pixel(&self, x: u32, y: u32) -> [u8; 4] {
-        let offset = ((y * self.width + x) * 4) as usize;
-        [
-            self.pixels[offset],
-            self.pixels[offset + 1],
-            self.pixels[offset + 2],
-            self.pixels[offset + 3],
-        ]
+    /// Returns the RGBA pixel at `(x, y)`, or `None` when out of bounds or when
+    /// the pixel buffer is inconsistent with the declared dimensions.
+    pub fn pixel(&self, x: u32, y: u32) -> Option<[u8; 4]> {
+        if x >= self.width || y >= self.height {
+            return None;
+        }
+        let offset = usize::try_from(y)
+            .ok()?
+            .checked_mul(usize::try_from(self.width).ok()?)?
+            .checked_add(usize::try_from(x).ok()?)?
+            .checked_mul(4)?;
+        let pixel = self.pixels.get(offset..offset.checked_add(4)?)?;
+        Some([pixel[0], pixel[1], pixel[2], pixel[3]])
     }
 
     pub fn is_valid(&self) -> bool {
         self.width > 0
             && self.height > 0
-            && self.pixels.len() == (self.width as usize * self.height as usize * 4)
+            && usize::try_from(self.width).ok().and_then(|width| {
+                usize::try_from(self.height)
+                    .ok()
+                    .and_then(|height| width.checked_mul(height))
+                    .and_then(|count| count.checked_mul(4))
+            }) == Some(self.pixels.len())
     }
 }
 
@@ -313,7 +323,8 @@ pub fn fallback_raster(seed: &str, size: u32) -> RgbaImage {
         base[1].wrapping_add(96),
         base[2].wrapping_add(96),
     ];
-    let mut pixels = vec![0u8; (size * size * 4) as usize];
+    let side = usize::try_from(size).expect("clamped icon dimension fits in usize");
+    let mut pixels = vec![0u8; side * side * 4];
     let corner = (size as f32 * 0.18).max(1.0);
     let radius = (size as f32 / 2.0 - corner).max(0.0);
     let center = (size as f32 - 1.0) / 2.0;
@@ -327,7 +338,9 @@ pub fn fallback_raster(seed: &str, size: u32) -> RgbaImage {
             let dx = (fx - center).abs() - radius;
             let dy = (fy - center).abs() - radius;
             let distance = dx.max(0.0).hypot(dy.max(0.0)) + dx.min(0.0).max(dy.min(0.0));
-            let offset = ((y * size + x) * 4) as usize;
+            let offset = (usize::try_from(y).expect("icon y fits in usize") * side
+                + usize::try_from(x).expect("icon x fits in usize"))
+                * 4;
             if distance > corner {
                 continue;
             }
@@ -414,6 +427,42 @@ impl CachedIcon {
     }
 }
 
+/// Outcome of storing a remote icon catalogue.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct CatalogueStoreReport {
+    /// Icons validated and written to the cache.
+    pub stored: usize,
+    /// Icons rejected as invalid or failed to write.
+    pub failed: usize,
+    /// First failure with its app id, for diagnostics and logging.
+    pub first_error: Option<String>,
+}
+
+impl CatalogueStoreReport {
+    pub fn is_complete(&self) -> bool {
+        self.failed == 0
+    }
+}
+
+fn store_catalogue_entries(
+    icons: &Icons,
+    mut store: impl FnMut(&str, &[u8]) -> Result<IconFormat, String>,
+) -> CatalogueStoreReport {
+    let mut report = CatalogueStoreReport::default();
+    for (app_id, bytes) in icons {
+        match store(app_id, bytes.as_ref()) {
+            Ok(_) => report.stored += 1,
+            Err(error) => {
+                report.failed += 1;
+                if report.first_error.is_none() {
+                    report.first_error = Some(format!("{app_id}: {error}"));
+                }
+            }
+        }
+    }
+    report
+}
+
 /// Owner-only icon cache below `%LOCALAPPDATA%\omsubsys\icons`.
 pub struct IconCache {
     app_data: AppData,
@@ -426,19 +475,26 @@ impl IconCache {
         })
     }
 
-    pub fn relative_path(machine_identity: &str, app_id: &str) -> String {
-        format!(
+    /// Validated relative cache path for machine+app.
+    ///
+    /// Both identity fields are validated before hashing, so callers cannot
+    /// use invalid identity values to address unexpected cache entries. The
+    /// filename components are still deterministic hex hashes.
+    pub fn relative_path(machine_identity: &str, app_id: &str) -> Result<String, String> {
+        crate::taskbar::validate_identity_fields(machine_identity, app_id)?;
+        Ok(format!(
             "icons/{}/{}.bin",
             crate::taskbar::machine_key(machine_identity),
             crate::taskbar::app_key(machine_identity, app_id)
-        )
+        ))
     }
 
     /// Absolute cache path for tests/diagnostics.
-    pub fn path(&self, machine_identity: &str, app_id: &str) -> PathBuf {
-        self.app_data
+    pub fn path(&self, machine_identity: &str, app_id: &str) -> Result<PathBuf, String> {
+        Ok(self
+            .app_data
             .root()
-            .join(Self::relative_path(machine_identity, app_id))
+            .join(Self::relative_path(machine_identity, app_id)?))
     }
 
     /// Validates and atomically stores an icon for machine+app.
@@ -449,32 +505,27 @@ impl IconCache {
         bytes: &[u8],
     ) -> Result<IconFormat, String> {
         crate::taskbar::validate_identity_fields(machine_identity, app_id)?;
+        let relative = Self::relative_path(machine_identity, app_id)?;
         let cached = CachedIcon::new(bytes).map_err(|error| error.to_string())?;
         self.app_data
-            .write_file(
-                Self::relative_path(machine_identity, app_id),
-                &cached.encode(),
-            )
+            .write_file(relative, &cached.encode())
             .map_err(|error| format!("failed to write icon cache: {error}"))?;
         Ok(cached.format)
     }
 
     /// Stores every valid icon from a `remote::Icons` map (desktop id -> PNG).
-    /// Invalid entries are skipped so the raster fallback applies; returns the
-    /// number of icons stored.
-    pub fn store_catalogue(&self, machine_identity: &str, icons: &Icons) -> usize {
-        let mut stored = 0;
-        for (app_id, bytes) in icons {
-            if self.store(machine_identity, app_id, bytes).is_ok() {
-                stored += 1;
-            }
-        }
-        stored
+    /// Invalid entries are skipped so the raster fallback applies. Returns a
+    /// report with stored/failed counts and the first failure reason so cache
+    /// write failures are not silently indistinguishable from invalid icons.
+    pub fn store_catalogue(&self, machine_identity: &str, icons: &Icons) -> CatalogueStoreReport {
+        store_catalogue_entries(icons, |app_id, bytes| {
+            self.store(machine_identity, app_id, bytes)
+        })
     }
 
     /// Loads a cached icon, removing corrupt entries instead of returning them.
     pub fn load(&self, machine_identity: &str, app_id: &str) -> Option<Vec<u8>> {
-        let relative = Self::relative_path(machine_identity, app_id);
+        let relative = Self::relative_path(machine_identity, app_id).ok()?;
         let encoded = match self.app_data.read_file(&relative) {
             Ok(encoded) => encoded,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
@@ -492,7 +543,9 @@ impl IconCache {
     /// Removes one cached icon (for refresh/invalidation). Returns whether a
     /// file existed.
     pub fn invalidate(&self, machine_identity: &str, app_id: &str) -> io::Result<bool> {
-        let path = self.path(machine_identity, app_id);
+        let path = self
+            .path(machine_identity, app_id)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
         match std::fs::remove_file(path) {
             Ok(()) => Ok(true),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
@@ -592,8 +645,11 @@ mod tests {
         assert_eq!(first.width, 64);
         assert_eq!(first.height, 64);
         assert_eq!(first.pixels.len(), 64 * 64 * 4);
-        assert_eq!(first.pixel(0, 0), [0, 0, 0, 0]);
-        assert_eq!(first.pixel(32, 32)[3], 255);
+        assert_eq!(first.pixel(0, 0), Some([0, 0, 0, 0]));
+        assert_eq!(first.pixel(32, 32).map(|pixel| pixel[3]), Some(255));
+        assert_eq!(first.pixel(64, 0), None);
+        assert_eq!(first.pixel(0, 64), None);
+        assert_eq!(first.pixel(u32::MAX, u32::MAX), None);
         assert_ne!(first, fallback_raster("studio:paint.desktop", 64));
 
         let clamped = fallback_raster("x", 1000);
@@ -601,6 +657,51 @@ mod tests {
         let tiny = fallback_raster("x", 1);
         assert_eq!(tiny.pixels.len(), 4);
         assert!(tiny.is_valid());
-        assert_eq!(tiny.pixel(0, 0)[3], tiny.pixels[3]);
+        assert_eq!(tiny.pixel(0, 0).map(|pixel| pixel[3]), Some(tiny.pixels[3]));
+
+        // A manually constructed image with truncated pixels cannot panic.
+        let malformed = RgbaImage {
+            width: 4,
+            height: 4,
+            pixels: vec![0; 4],
+        };
+        assert!(!malformed.is_valid());
+        assert_eq!(malformed.pixel(1, 0), None);
+    }
+
+    #[test]
+    fn relative_paths_validate_identity_inputs_and_hash_components() {
+        let relative = IconCache::relative_path("studio", "firefox.desktop").expect("valid");
+        assert!(relative.starts_with("icons/"));
+        assert!(relative.ends_with(".bin"));
+        assert!(!relative.contains(".."));
+        assert!(!relative.contains("firefox"));
+        assert!(IconCache::relative_path("../", "firefox.desktop").is_err());
+        assert!(IconCache::relative_path("studio", "bad\napp").is_err());
+        assert!(IconCache::relative_path("", "firefox.desktop").is_err());
+    }
+
+    #[test]
+    fn store_catalogue_reports_failures_with_first_error() {
+        let mut icons = Icons::new();
+        icons.insert("good".into(), std::sync::Arc::from(&tiny_png(16, 16)[..]));
+        icons.insert("bad".into(), std::sync::Arc::from(&b"not an icon"[..]));
+        let report = store_catalogue_entries(&icons, |app_id, bytes| {
+            if app_id == "bad" {
+                return Err("invalid payload".into());
+            }
+            CachedIcon::new(bytes)
+                .map(|cached| cached.format)
+                .map_err(|error| error.to_string())
+        });
+        assert_eq!(report.stored, 1);
+        assert_eq!(report.failed, 1);
+        assert!(!report.is_complete());
+        assert!(
+            report
+                .first_error
+                .as_deref()
+                .is_some_and(|error| error.contains("bad") && error.contains("invalid payload"))
+        );
     }
 }

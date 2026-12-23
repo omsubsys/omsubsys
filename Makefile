@@ -15,6 +15,8 @@ test-fast:
 	python3 -m unittest discover -s tests -p 'test_*.py'
 test-ui:
 	./scripts/agent-ui test
+# Keep in sync with .github/workflows/windows.yml, which runs the same
+# workspace-wide fmt and all-targets clippy checks against the Windows targets.
 check:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings

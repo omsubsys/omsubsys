@@ -163,6 +163,7 @@ impl Storage {
                 #[cfg(unix)]
                 {
                     use std::{io::Write, os::unix::fs::OpenOptionsExt};
+                    ensure_regular_write_target(path)?;
                     fs::OpenOptions::new()
                         .write(true)
                         .create(true)
@@ -227,6 +228,21 @@ fn relative_under_root(root: &Path, path: &Path) -> io::Result<PathBuf> {
             io::ErrorKind::InvalidInput,
             "path contains non-normal components",
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+fn ensure_regular_write_target(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{} exists and is not a regular file", path.display()),
+            ))
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -304,7 +320,11 @@ impl WindowsSshPlatform {
     }
 
     /// Open the adapter with explicit options.
+    ///
+    /// Custom `IdentityAgent` values are validated here, before either the
+    /// config-file or `-o` command-line path can consume them.
     pub fn with_options(options: WindowsSshOptions) -> Result<Self, SshError> {
+        validate_agent_setting(&options.identity_agent)?;
         #[cfg(windows)]
         {
             let ssh_program = match options.ssh_program.clone() {
@@ -602,13 +622,16 @@ impl WindowsSshPlatform {
 
     /// Deterministic command returned by the infallible `Platform` methods when
     /// per-machine configuration preparation fails. The sentinel path is never
-    /// created, so spawning fails instead of launching a bare `ssh.exe`.
-    fn failure_command(&self) -> Command {
-        let mut command = Command::new(
-            self.root
-                .join("ssh-config-preparation-failed")
-                .join("missing-ssh.exe"),
-        );
+    /// created, so spawning fails instead of launching a bare `ssh.exe`. A
+    /// sanitized summary of the preparation error is included as a path
+    /// component so the spawn error names the actual cause.
+    fn failure_command(&self, error: &SshError) -> Command {
+        let mut directory = self.root.join("ssh-config-preparation-failed");
+        let reason = sanitize_path_component(&error.to_string());
+        if !reason.is_empty() {
+            directory.push(reason);
+        }
+        let mut command = Command::new(directory.join("missing-ssh.exe"));
         apply_sanitized_environment(&mut command);
         command.arg("--omsubsys-ssh-config-preparation-failed");
         command
@@ -623,7 +646,7 @@ impl WindowsSshPlatform {
     ) -> Result<Command, SshError> {
         let prepared = self.prepare(endpoint)?;
         let known_hosts = known_hosts_list(&prepared.known_hosts_files)?;
-        Ok(self.build_command(endpoint, &prepared, mode, &known_hosts))
+        self.build_command(endpoint, &prepared, mode, &known_hosts)
     }
 
     fn build_command(
@@ -632,7 +655,8 @@ impl WindowsSshPlatform {
         prepared: &PreparedMachine,
         mode: SshMode,
         known_hosts: &str,
-    ) -> Command {
+    ) -> Result<Command, SshError> {
+        validate_agent_setting(&self.identity_agent)?;
         let is_vm = prepared.kind == MachineKind::Vm;
         let mut command = Command::new(&self.ssh_program);
         apply_sanitized_environment(&mut command);
@@ -713,7 +737,7 @@ impl WindowsSshPlatform {
         if probe {
             command.arg("true");
         }
-        command
+        Ok(command)
     }
 
     /// Prepare and spawn a probe (`ssh ... true`) without blocking the caller.
@@ -864,6 +888,10 @@ fn validate_endpoint(endpoint: &ResolvedEndpoint) -> Result<(), SshError> {
             endpoint.destination
         ));
     }
+    if endpoint.port == 0 {
+        return invalid("SSH port must not be zero".into());
+    }
+    host_pattern(&endpoint.host, endpoint.port)?;
     if endpoint.machine.id.is_empty()
         || endpoint
             .machine
@@ -872,9 +900,6 @@ fn validate_endpoint(endpoint: &ResolvedEndpoint) -> Result<(), SshError> {
             .any(|character| character.is_control() || character == '\0')
     {
         return invalid("machine identity id is empty or invalid".into());
-    }
-    if endpoint.port == 0 {
-        return invalid("SSH port must not be zero".into());
     }
     if let Some(user) = &endpoint.user
         && (user.is_empty()
@@ -909,11 +934,19 @@ fn validate_agent_value(value: &str) -> Result<(), SshError> {
             .any(|character| character.is_control() || character == '\0')
     {
         Err(SshError::InvalidEndpoint(
-            "invalid IdentityAgent value".into(),
+            "invalid IdentityAgent value: must be non-empty and contain no NUL or control characters"
+                .into(),
         ))
     } else {
         Ok(())
     }
+}
+
+fn validate_agent_setting(agent: &AgentSetting) -> Result<(), SshError> {
+    if let AgentSetting::Custom(value) = agent {
+        validate_agent_value(value)?;
+    }
+    Ok(())
 }
 
 fn machine_key(machine: &MachineIdentity) -> String {
@@ -977,6 +1010,23 @@ fn known_hosts_list(paths: &[PathBuf]) -> Result<String, SshError> {
     Ok(quoted.join(" "))
 }
 
+fn sanitize_path_component(message: &str) -> String {
+    let mut slug = String::new();
+    for character in message.chars().take(120) {
+        if character.is_ascii_alphanumeric() || matches!(character, '-' | '_') {
+            slug.push(character);
+        } else if !slug.is_empty() && !slug.ends_with('-') {
+            slug.push('-');
+        }
+    }
+    slug.trim_matches('-').to_owned()
+}
+
+/// Apply a fresh sanitized environment snapshot to `command`.
+///
+/// The environment is snapshotted from the current process on each call, so
+/// long-lived platforms pick up environment changes between command builds.
+/// Both the normal and preparation-failure commands go through this helper.
 fn apply_sanitized_environment(command: &mut Command) {
     command.env_clear();
     for (key, value) in omsubsys_windows::Environment::sanitized().iter() {
@@ -992,7 +1042,7 @@ struct WindowsProcess {
 #[cfg(windows)]
 impl omsubsys_core::platform::ProcessHandle for WindowsProcess {
     fn try_wait(&self) -> io::Result<Option<Option<i32>>> {
-        self.inner.try_wait().map(|exited| exited.map(Some))
+        self.inner.try_wait()
     }
 
     fn terminate(&self) -> io::Result<()> {
@@ -1009,7 +1059,7 @@ impl Platform for WindowsSshPlatform {
         #[cfg(windows)]
         {
             let bytes = omsubsys_windows::random_bytes(16)?;
-            Ok(hex(&bytes))
+            Ok(omsubsys_windows::random::encode_hex(&bytes))
         }
         #[cfg(not(windows))]
         {
@@ -1043,9 +1093,10 @@ impl Platform for WindowsSshPlatform {
         match self.endpoint_command(endpoint, mode) {
             Ok(command) => command,
             // Infallible trait callers get a deterministic no-exec failure
-            // command instead of falling back to a bare ssh.exe. Core callers
-            // that can propagate errors use `try_ssh_endpoint_command`.
-            Err(_) => self.failure_command(),
+            // command instead of falling back to a bare ssh.exe; its sentinel
+            // path includes a sanitized summary of the preparation error. Core
+            // callers that can propagate errors use `try_ssh_endpoint_command`.
+            Err(error) => self.failure_command(&error),
         }
     }
 
@@ -1130,17 +1181,6 @@ impl Platform for WindowsSshPlatform {
             omsubsys_core::platform::spawn_std(command)
         }
     }
-}
-
-#[cfg(windows)]
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(DIGITS[(byte >> 4) as usize] as char);
-        output.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    output
 }
 
 #[cfg(test)]
@@ -1656,6 +1696,20 @@ mod tests {
         let file = platform.root().join("nested").join("state.json");
         platform.write_atomic(&file, b"{}").unwrap();
         assert_eq!(fs::read(&file).unwrap(), b"{}");
+        #[cfg(unix)]
+        {
+            let victim = platform.root().join("victim");
+            fs::write(&victim, b"safe").unwrap();
+            let link = platform.root().join("nested").join("link.json");
+            std::os::unix::fs::symlink(&victim, &link).unwrap();
+            assert!(platform.write_atomic(&link, b"overwritten").is_err());
+            assert_eq!(fs::read(&victim).unwrap(), b"safe");
+            assert!(
+                platform
+                    .write_atomic(&platform.root().join("nested"), b"x")
+                    .is_err()
+            );
+        }
         let dir = platform.root().join("private-dir");
         platform.create_private_dir(&dir).unwrap();
         assert!(dir.is_dir());
@@ -1694,6 +1748,55 @@ mod tests {
         endpoint.port = 22;
         endpoint.host_key_alias = Some("bad alias".into());
         assert!(platform.prepare(&endpoint).is_err());
+        endpoint.host_key_alias = None;
+        endpoint.host = "bad,host".into();
+        assert!(platform.prepare(&endpoint).is_err());
+        endpoint.host = "[fd00::1]".into();
+        assert!(platform.prepare(&endpoint).is_err());
+        endpoint.host = "fd00::1".into();
+        assert!(platform.prepare(&endpoint).is_ok());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn custom_identity_agent_rejects_control_characters_on_every_path() {
+        let root = temp_root("agent");
+        let mut options = WindowsSshOptions {
+            ssh_program: Some(root.join("ssh.exe")),
+            include_user_ssh_config: false,
+            include_user_known_hosts: false,
+            identity_agent: AgentSetting::Custom("pipe\nIdentityFile /tmp/evil".into()),
+            ..WindowsSshOptions::default()
+        };
+        assert_eq!(
+            WindowsSshPlatform::with_options(options.clone())
+                .unwrap_err()
+                .kind(),
+            SshErrorKind::InvalidEndpoint
+        );
+        let platform = fixture_platform(&root);
+        let host = Host::parse("studio").unwrap();
+        let endpoint = HostModel::new(&platform).resolve_host(&host);
+        options.identity_agent = AgentSetting::Custom("safe-pipe".into());
+        let platform =
+            WindowsSshPlatform::for_test(root.join("appdata2"), root.join("ssh.exe"), options);
+        let _ = platform
+            .endpoint_command(&endpoint, SshMode::Interactive)
+            .unwrap();
+        let bad_platform = WindowsSshPlatform::for_test(
+            root.join("appdata3"),
+            root.join("ssh.exe"),
+            WindowsSshOptions {
+                include_user_ssh_config: false,
+                include_user_known_hosts: false,
+                identity_agent: AgentSetting::Custom("pipe\nIdentityFile /tmp/evil".into()),
+                ..WindowsSshOptions::default()
+            },
+        );
+        let error = bad_platform
+            .endpoint_command(&endpoint, SshMode::Interactive)
+            .unwrap_err();
+        assert_eq!(error.kind(), SshErrorKind::InvalidEndpoint);
         fs::remove_dir_all(root).unwrap();
     }
 
@@ -1825,11 +1928,11 @@ mod tests {
         );
         let mut command = platform.ssh_endpoint_command(&endpoint, SshMode::Interactive);
         assert_ne!(command.get_program(), platform.ssh_program());
+        let program = command.get_program().to_string_lossy().into_owned();
+        assert!(program.contains("ssh-config-preparation-failed"));
         assert!(
-            command
-                .get_program()
-                .to_string_lossy()
-                .contains("ssh-config-preparation-failed")
+            program.contains("creating"),
+            "sentinel path should surface preparation error context: {program}"
         );
         assert!(
             command.spawn().is_err(),

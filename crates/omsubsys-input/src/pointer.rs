@@ -100,6 +100,9 @@ impl PointerMapper {
     pub fn map_clamped(&self, client_x: i32, client_y: i32) -> Option<PixelPoint> {
         let fit = self.metrics.aspect_fit(self.frame)?;
         let dest = fit.dest;
+        if dest.width == 0 || dest.height == 0 {
+            return None;
+        }
         let max_x = i64::from(dest.right().checked_sub(1)?);
         let max_y = i64::from(dest.bottom().checked_sub(1)?);
         let x = i64::from(client_x).clamp(i64::from(dest.x), max_x);

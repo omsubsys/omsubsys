@@ -14,9 +14,10 @@
 //! * invalid dimensions (zero-sized, minimized, over 16384 pixels, or a frame
 //!   payload larger than the protocol's 32 MiB limit) are rejected and never
 //!   scheduled;
-//! * minimizing/zero-sized windows cancel pending resizes without forgetting
-//!   the last settled size, so restoring to the same size sends nothing and
-//!   restoring to a new size schedules a fresh settle.
+//! * minimizing/zero-sized windows cancel pending resizes and clear any stale
+//!   live-resize suppression without forgetting the last settled size, so
+//!   restoring to the same size sends nothing and restoring to a new size
+//!   schedules a fresh settle.
 
 use crate::geometry::PixelSize;
 use std::time::{Duration, Instant};
@@ -65,10 +66,9 @@ impl ResizeAction {
 pub struct ResizePolicy {
     /// Last valid viewport emitted to the backend (settled guest size).
     sent: Option<PixelSize>,
-    /// Latest valid viewport waiting to settle.
-    pending: Option<PixelSize>,
-    /// When the pending size was first observed/changed.
-    pending_since: Option<Instant>,
+    /// Latest valid viewport waiting to settle, paired with the time it was
+    /// first observed. A pending size always has a settle start time.
+    pending: Option<(PixelSize, Instant)>,
     /// True while `WM_ENTERSIZEMOVE` is active (live drag/resize).
     live_resize: bool,
 }
@@ -83,7 +83,7 @@ impl ResizePolicy {
     }
 
     pub fn pending(&self) -> Option<PixelSize> {
-        self.pending
+        self.pending.map(|(size, _)| size)
     }
 
     pub fn is_live_resize(&self) -> bool {
@@ -91,6 +91,10 @@ impl ResizePolicy {
     }
 
     /// Handles `WM_ENTERSIZEMOVE`: suppress emissions while the user drags.
+    ///
+    /// Callers must pair this with [`end_live_resize`](Self::end_live_resize)
+    /// or an invalidating transition; [`invalidated`](Self::invalidated)
+    /// clears stale live-resize suppression defensively.
     pub fn begin_live_resize(&mut self) -> ResizeAction {
         self.live_resize = true;
         ResizeAction::Idle
@@ -103,11 +107,13 @@ impl ResizePolicy {
     }
 
     /// Handles a minimized or zero-sized window becoming invalid. The pending
-    /// size is cancelled but the last settled size is remembered so restoring
-    /// to it is a no-op.
+    /// size is cancelled and any stale live-resize suppression is cleared so
+    /// a missing `WM_EXITSIZEMOVE`/`WM_CANCELMODE` cannot suppress emissions
+    /// forever. The last settled size is remembered so restoring to it is a
+    /// no-op.
     pub fn invalidated(&mut self) -> ResizeAction {
         self.pending = None;
-        self.pending_since = None;
+        self.live_resize = false;
         ResizeAction::Idle
     }
 
@@ -119,12 +125,10 @@ impl ResizePolicy {
         if self.sent == Some(size) {
             // Back at the already-settled size: cancel any pending change.
             self.pending = None;
-            self.pending_since = None;
             return ResizeAction::Idle;
         }
-        if self.pending != Some(size) || self.pending_since.is_none() {
-            self.pending = Some(size);
-            self.pending_since = Some(now);
+        if self.pending.map(|(pending, _)| pending) != Some(size) {
+            self.pending = Some((size, now));
         }
         if self.live_resize {
             // Suppress during the drag; the exit handler or timer settles.
@@ -142,12 +146,8 @@ impl ResizePolicy {
         if self.live_resize {
             return ResizeAction::Idle;
         }
-        let Some(size) = self.pending else {
+        let Some((size, since)) = self.pending else {
             return ResizeAction::Idle;
-        };
-        let Some(since) = self.pending_since else {
-            self.pending_since = Some(now);
-            return ResizeAction::Wait(RESIZE_SETTLE);
         };
         let elapsed = now.saturating_duration_since(since);
         if elapsed < RESIZE_SETTLE {
@@ -155,7 +155,6 @@ impl ResizePolicy {
         }
         self.sent = Some(size);
         self.pending = None;
-        self.pending_since = None;
         ResizeAction::Send(size)
     }
 }
@@ -361,6 +360,30 @@ mod tests {
             ResizeAction::Idle
         );
         assert_eq!(policy.sent(), Some(size(800, 600)));
+    }
+
+    #[test]
+    fn invalidated_clears_stale_live_resize_suppression() {
+        let start = Instant::now();
+        let mut policy = ResizePolicy::new();
+        policy.begin_live_resize();
+        assert!(policy.is_live_resize());
+        assert_eq!(policy.resized(size(900, 600), start), ResizeAction::Idle);
+        // A minimize/invalid transition without a matching WM_EXITSIZEMOVE
+        // must not leave the policy stuck in live-resize mode.
+        assert_eq!(policy.invalidated(), ResizeAction::Idle);
+        assert!(!policy.is_live_resize());
+        assert_eq!(policy.pending(), None);
+
+        let restored = start + Duration::from_millis(200);
+        assert_eq!(
+            policy.resized(size(1000, 700), restored),
+            ResizeAction::Wait(RESIZE_SETTLE)
+        );
+        assert_eq!(
+            policy.timer(restored + RESIZE_SETTLE),
+            ResizeAction::Send(size(1000, 700))
+        );
     }
 
     #[test]

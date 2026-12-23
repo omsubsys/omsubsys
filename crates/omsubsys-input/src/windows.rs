@@ -221,11 +221,19 @@ pub fn map_windows_key_event(
     pressed: bool,
 ) -> InputResult {
     let event = KeyEvent::new(vkey, scancode, extended);
-    engine.set_modifiers(windows_modifier_state())?;
+    let modifier_result = engine.set_modifiers(windows_modifier_state());
     if pressed {
-        engine.key_down(event)
-    } else {
-        engine.key_up(event)
+        modifier_result?;
+        return engine.key_down(event);
+    }
+    // Always attempt the release even when the modifier snapshot update failed
+    // (for example due to queue overflow), so a held key cannot stick merely
+    // because the modifier batch was rejected. The modifier error still takes
+    // precedence in the return value.
+    let release_result = engine.key_up(event);
+    match (modifier_result, release_result) {
+        (Err(error), _) => Err(error),
+        (Ok(()), result) => result,
     }
 }
 

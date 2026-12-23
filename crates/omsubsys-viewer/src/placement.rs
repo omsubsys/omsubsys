@@ -79,12 +79,17 @@ pub fn clamp_to_work_area(rect: WindowRect, work: WindowRect) -> WindowRect {
     let height = rect.height().min(work.height());
     let mut left = rect.left;
     if left < work.left {
+        // Left edge wins whenever the window starts before the work area;
+        // when `width == work.width()` (the shrink-to-fit case) this anchors
+        // the window at `work.left`, and the else-if cannot also trigger.
         left = work.left;
     } else if left.saturating_add(width) > work.right {
         left = work.right - width;
     }
     let mut top = rect.top;
     if top < work.top {
+        // Symmetric with `left`: the top edge wins when the window starts
+        // above the work area, including the shrink-to-fit case.
         top = work.top;
     } else if top.saturating_add(height) > work.bottom {
         top = work.bottom - height;
@@ -110,27 +115,23 @@ pub fn center_on_work_area(width: i64, height: i64, work: WindowRect) -> WindowR
 /// completely off-screen (for example its monitor was disconnected) the
 /// nearest work area by edge distance wins.
 pub fn nearest_work_area(rect: WindowRect, work_areas: &[WindowRect]) -> Option<WindowRect> {
-    let candidates: Vec<WindowRect> = work_areas
-        .iter()
-        .copied()
-        .filter(|work| !work.is_empty())
-        .collect();
-    if candidates.is_empty() {
-        return None;
-    }
-
+    let mut has_candidate = false;
     let mut best_overlap: Option<(u128, WindowRect)> = None;
-    for work in &candidates {
-        let area = rect.intersection_area(*work);
+    for work in work_areas.iter().copied().filter(|work| !work.is_empty()) {
+        has_candidate = true;
+        let area = rect.intersection_area(work);
         if area > 0 && best_overlap.is_none_or(|(best, _)| area > best) {
-            best_overlap = Some((area, *work));
+            best_overlap = Some((area, work));
         }
     }
     if let Some((_, work)) = best_overlap {
         return Some(work);
     }
+    if !has_candidate {
+        return None;
+    }
 
-    let distance_sq = |work: &WindowRect| -> i128 {
+    let distance_sq = |work: WindowRect| -> i128 {
         let dx = if rect.right < work.left {
             i128::from(work.left - rect.right)
         } else if work.right < rect.left {
@@ -148,8 +149,8 @@ pub fn nearest_work_area(rect: WindowRect, work_areas: &[WindowRect]) -> Option<
         dx * dx + dy * dy
     };
     let mut best: Option<(i128, WindowRect)> = None;
-    for work in candidates {
-        let distance = distance_sq(&work);
+    for work in work_areas.iter().copied().filter(|work| !work.is_empty()) {
+        let distance = distance_sq(work);
         if best.is_none_or(|(best, _)| distance < best) {
             best = Some((distance, work));
         }

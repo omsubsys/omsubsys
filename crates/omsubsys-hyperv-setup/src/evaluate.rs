@@ -154,7 +154,7 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
             Some(FeatureState::Unknown) | None => unknown.push(name),
         }
     }
-    let features_missing = !disabled.is_empty() || !unknown.is_empty();
+    let features_missing = !disabled.is_empty();
     if !disabled.is_empty() {
         issues.push(issue(
             IssueCode::HyperVFeaturesMissing,
@@ -184,6 +184,16 @@ pub fn evaluate_host(snapshot: &HostSnapshot) -> CapabilityReport {
             ),
             "Restart Windows to finish enabling Hyper-V, then reopen omsubsys.",
         ));
+    }
+    // Unknown feature state cannot validate setup; do not let it turn into a
+    // UAC/setup prompt (the helper preflight rejects it too).
+    if !unknown.is_empty() {
+        return report(CapabilityStatus::Unknown, issues, snapshot);
+    }
+    // A pending feature restart is only the blocker when every required
+    // feature is pending/installed; a genuinely disabled feature still needs
+    // setup, so let needs_setup win below.
+    if !features_missing && !pending_reboot.is_empty() {
         return report(CapabilityStatus::RebootRequired, issues, snapshot);
     }
     let mut needs_setup = features_missing;

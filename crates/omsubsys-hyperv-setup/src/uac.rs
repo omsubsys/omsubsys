@@ -133,6 +133,11 @@ impl UacLaunch {
 }
 
 /// Handle to an elevated one-shot helper process.
+///
+/// Dropping the handle does not terminate the elevated helper. A
+/// [`ElevatedProcess::wait_exit_code`] timeout leaves both the process and this
+/// handle live; callers that need to keep observing it can poll
+/// [`ElevatedProcess::wait_exit_code`] again.
 pub struct ElevatedProcess {
     #[cfg(windows)]
     handle: std::os::windows::io::OwnedHandle,
@@ -148,8 +153,10 @@ impl fmt::Debug for ElevatedProcess {
 
 impl ElevatedProcess {
     /// Wait up to 15 minutes for the helper to exit. Run this on a worker
-    /// thread. Timing out closes the handle while Windows setup may continue.
-    pub fn wait_exit_code(self) -> Result<i32, UacLaunchError> {
+    /// thread. On `UacLaunchError::Wait` (including timeout) the helper may
+    /// still be running; the handle remains valid so the caller can poll this
+    /// method again instead of launching another UAC prompt.
+    pub fn wait_exit_code(&self) -> Result<i32, UacLaunchError> {
         #[cfg(windows)]
         {
             use std::os::windows::io::AsRawHandle;
@@ -179,7 +186,7 @@ impl ElevatedProcess {
                     std::io::Error::from_raw_os_error(error as i32).to_string(),
                 ));
             }
-            Ok(i32::from_ne_bytes(code.to_ne_bytes()))
+            Ok(code as i32)
         }
         #[cfg(not(windows))]
         {

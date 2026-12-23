@@ -12,45 +12,53 @@ use crate::error::SshError;
 
 /// Format the OpenSSH `known_hosts` host pattern for a host and port.
 ///
-/// Port 22 uses the bare host (bracketed IPv6 literals are unwrapped); other
-/// ports use `[host]:port`.
+/// Port 22 uses the bare host; other ports use `[host]:port`. Inputs must be a
+/// bare hostname or IPv4/IPv6 literal: bracketed forms are rejected, matching
+/// `omsubsys_vm_contract::known_hosts_host_pattern`, so both validators accept
+/// the same host spellings.
 pub fn host_pattern(host: &str, port: u16) -> Result<String, SshError> {
-    let trimmed = host.trim();
-    if trimmed.is_empty()
-        || trimmed.len() > 255
-        || trimmed.chars().any(|character| {
-            character.is_whitespace()
-                || character.is_control()
-                || matches!(
-                    character,
-                    '\0' | '@' | ',' | '*' | '?' | '!' | '|' | '#' | '%'
-                )
-        })
-    {
-        return Err(SshError::InvalidEndpoint(format!(
-            "invalid host for known_hosts: {host:?}"
-        )));
-    }
-    let bare = match (trimmed.strip_prefix('['), trimmed.strip_suffix(']')) {
-        (Some(stripped), Some(_)) => stripped.strip_suffix(']').ok_or_else(|| {
-            SshError::InvalidEndpoint(format!("invalid host for known_hosts: {host:?}"))
-        })?,
-        (None, None) if !trimmed.contains(['[', ']']) => trimmed,
-        _ => {
-            return Err(SshError::InvalidEndpoint(format!(
-                "invalid host for known_hosts: {host:?}"
-            )));
-        }
+    let reject = |reason: &str| {
+        Err(SshError::InvalidEndpoint(format!(
+            "invalid host for known_hosts: {host:?}: {reason}"
+        )))
     };
-    if bare.is_empty() || bare.contains(['[', ']']) {
-        return Err(SshError::InvalidEndpoint(format!(
-            "invalid host for known_hosts: {host:?}"
-        )));
+    if port == 0 {
+        return reject("port must be between 1 and 65535");
+    }
+    if host.is_empty() {
+        return reject("host must not be empty");
+    }
+    if host.len() > 255 {
+        return reject("host is too long");
+    }
+    if host.contains(['[', ']']) {
+        return reject("bracketed inputs are not accepted; pass the bare host or IPv6 address");
+    }
+    if host
+        .chars()
+        .any(|character| character.is_control() || character.is_whitespace())
+    {
+        return reject("host must not contain whitespace or control characters");
+    }
+    if host.contains('%') {
+        return reject("IPv6 zone identifiers are not supported");
+    }
+    if host
+        .chars()
+        .any(|character| matches!(character, '@' | ',' | '*' | '?' | '!' | '|' | '#'))
+    {
+        return reject("host must be concrete without wildcards, lists, markers or user info");
+    }
+    if !host
+        .bytes()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':'))
+    {
+        return reject("host contains invalid characters");
     }
     if port == 22 {
-        Ok(bare.to_owned())
+        Ok(host.to_owned())
     } else {
-        Ok(format!("[{bare}]:{port}"))
+        Ok(format!("[{host}]:{port}"))
     }
 }
 
@@ -124,14 +132,15 @@ fn parse_pinned_pattern(raw: &str, line_number: usize) -> Result<Option<&str>, S
         return Ok(None);
     }
     let fields = line.split_whitespace().collect::<Vec<_>>();
-    if fields[0].starts_with('@') {
+    if fields.iter().any(|field| field.starts_with('@')) {
         return Err(SshError::InvalidEndpoint(format!(
             "known_hosts line {line_number} uses a trust marker/option, which is not allowed for pinned hosts"
         )));
     }
-    if fields.len() < 3 {
+    if fields.len() != 3 {
         return Err(SshError::InvalidEndpoint(format!(
-            "known_hosts line {line_number} must contain host pattern, key type and key"
+            "known_hosts line {line_number} must contain exactly host pattern, key type and key (found {} fields)",
+            fields.len()
         )));
     }
     let (pattern, key_type, key) = (fields[0], fields[1], fields[2]);
@@ -145,45 +154,10 @@ fn parse_pinned_pattern(raw: &str, line_number: usize) -> Result<Option<&str>, S
     Ok(Some(pattern))
 }
 
-/// Validate contents written to a pinned known_hosts file.
-///
-/// Comments and blank lines are accepted; every entry must use an exact
-/// non-wildcard host pattern (no `*`, `?`, `!`, `,`, hashed `|1|` hosts or
-/// `@cert-authority`/`@revoked` markers), an accepted key algorithm, and a
-/// base64 key token. NULs and control characters other than newlines/tabs/CR
-/// are rejected.
-pub fn validate_known_hosts_contents(contents: &str) -> Result<usize, SshError> {
-    if contents.contains('\0')
-        || contents
-            .chars()
-            .any(|character| character.is_control() && !matches!(character, '\n' | '\r' | '\t'))
-    {
-        return Err(SshError::InvalidEndpoint(
-            "known_hosts contents contain NUL or control characters".into(),
-        ));
-    }
-    let mut entries = 0usize;
-    for (index, raw) in contents.lines().enumerate() {
-        if parse_pinned_pattern(raw, index + 1)?.is_some() {
-            entries += 1;
-        }
-    }
-    if entries == 0 {
-        return Err(SshError::InvalidEndpoint(
-            "known_hosts contents have no host key entries".into(),
-        ));
-    }
-    Ok(entries)
-}
-
-/// Validate pinned known_hosts contents and require every entry to match the
-/// exact expected host/alias pattern (for example `[127.0.0.1]:2222` or
-/// `[omsubsys-vm-<workspace>]:2222`).
-pub fn validate_known_hosts_for_pattern(
+fn validate_known_hosts_entries(
     contents: &str,
-    expected_pattern: &str,
+    expected_pattern: Option<&str>,
 ) -> Result<usize, SshError> {
-    validate_pinned_pattern(expected_pattern)?;
     if contents.contains('\0')
         || contents
             .chars()
@@ -198,9 +172,11 @@ pub fn validate_known_hosts_for_pattern(
         let Some(pattern) = parse_pinned_pattern(raw, index + 1)? else {
             continue;
         };
-        if pattern != expected_pattern {
+        if let Some(expected) = expected_pattern
+            && pattern != expected
+        {
             return Err(SshError::InvalidEndpoint(format!(
-                "known_hosts line {} pattern {:?} does not match expected host/alias pattern {expected_pattern:?}",
+                "known_hosts line {} pattern {:?} does not match expected host/alias pattern {expected:?}",
                 index + 1,
                 pattern
             )));
@@ -215,6 +191,28 @@ pub fn validate_known_hosts_for_pattern(
     Ok(entries)
 }
 
+/// Validate contents written to a pinned known_hosts file.
+///
+/// Comments and blank lines are accepted; every entry must use an exact
+/// non-wildcard host pattern (no `*`, `?`, `!`, `,`, hashed `|1|` hosts or
+/// `@cert-authority`/`@revoked` markers), an accepted key algorithm, and a
+/// base64 key token. NULs and control characters other than newlines/tabs/CR
+/// are rejected.
+pub fn validate_known_hosts_contents(contents: &str) -> Result<usize, SshError> {
+    validate_known_hosts_entries(contents, None)
+}
+
+/// Validate pinned known_hosts contents and require every entry to match the
+/// exact expected host/alias pattern (for example `[127.0.0.1]:2222` or
+/// `[omsubsys-vm-<workspace>]:2222`).
+pub fn validate_known_hosts_for_pattern(
+    contents: &str,
+    expected_pattern: &str,
+) -> Result<usize, SshError> {
+    validate_pinned_pattern(expected_pattern)?;
+    validate_known_hosts_entries(contents, Some(expected_pattern))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,8 +225,14 @@ mod tests {
             "[example.com]:2222"
         );
         assert_eq!(host_pattern("127.0.0.1", 2222).unwrap(), "[127.0.0.1]:2222");
-        assert_eq!(host_pattern("[fd00::1]", 22).unwrap(), "fd00::1");
+        assert_eq!(host_pattern("fd00::1", 22).unwrap(), "fd00::1");
         assert_eq!(host_pattern("fd00::1", 2222).unwrap(), "[fd00::1]:2222");
+        let bracketed = host_pattern("[fd00::1]", 22).unwrap_err();
+        assert!(bracketed.to_string().contains("bracketed"), "{bracketed}");
+        let zone = host_pattern("fe80::1%eth0", 22).unwrap_err();
+        assert!(zone.to_string().contains("zone identifier"), "{zone}");
+        let zero_port = host_pattern("example.com", 0).unwrap_err();
+        assert!(zero_port.to_string().contains("port"), "{zero_port}");
         for bad in [
             "",
             "two words",
@@ -242,6 +246,8 @@ mod tests {
             "line\nbreak",
             "[bad",
             "bad]",
+            "[127.0.0.1]",
+            "host/path",
         ] {
             assert!(host_pattern(bad, 22).is_err(), "{bad:?}");
         }
@@ -288,6 +294,10 @@ mod tests {
             "@cert-authority *.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
             "@revoked host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
             "cert-authority *.example.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== extra\n",
+            "host @revoked AAAAC3NzaC1lZDI1NTE5AAAAIA==\n",
+            "host ssh-ed25519 @marker\n",
+            "host ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA== @cert-authority\n",
         ] {
             assert!(
                 validate_known_hosts_contents(bad).is_err(),

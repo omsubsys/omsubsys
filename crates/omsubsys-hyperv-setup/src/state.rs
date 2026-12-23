@@ -558,5 +558,21 @@ fn next_state(previous: &SetupRecord, report: &CapabilityReport) -> (SetupState,
             false,
             false,
         ),
+        CapabilityStatus::Unknown => {
+            let message = report
+                .issues
+                .iter()
+                .find(|issue| issue.code == IssueCode::HyperVFeatureStateUnknown)
+                .map(|issue| issue.explanation.clone())
+                .unwrap_or_else(|| "host feature state could not be determined".to_owned());
+            (
+                SetupState::Error {
+                    code: SetupErrorCode::ProbeFailed,
+                    message,
+                },
+                false,
+                false,
+            )
+        }
     }
 }

@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::io;
 use std::os::windows::ffi::OsStrExt;
 use std::ptr;
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE};
+use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::WriteFile;
 
 /// Closes a Windows handle on drop.
@@ -17,9 +17,10 @@ unsafe impl Send for OwnedHandle {}
 unsafe impl Sync for OwnedHandle {}
 
 impl OwnedHandle {
-    /// Take ownership of a non-null handle.
+    /// Take ownership of a live handle that is neither null nor
+    /// `INVALID_HANDLE_VALUE`.
     pub(crate) fn new(handle: HANDLE) -> Self {
-        debug_assert!(!handle.is_null());
+        debug_assert!(!handle.is_null() && handle != INVALID_HANDLE_VALUE);
         Self(handle)
     }
 
@@ -37,7 +38,7 @@ impl OwnedHandle {
 
 impl Drop for OwnedHandle {
     fn drop(&mut self) {
-        if !self.0.is_null() {
+        if !self.0.is_null() && self.0 != INVALID_HANDLE_VALUE {
             // SAFETY: `self.0` is a live handle owned by this wrapper.
             unsafe {
                 CloseHandle(self.0);

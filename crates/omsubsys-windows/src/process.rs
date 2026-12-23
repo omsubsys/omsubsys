@@ -144,6 +144,12 @@ fn os_eq_ignore_ascii_case(left: &OsStr, right: &OsStr) -> bool {
     }
 }
 
+/// Encode an `OsStr` as UTF-16.
+///
+/// On Windows this uses the lossless `OsStrExt::encode_wide`. The non-Windows
+/// fallback is only intended for cross-platform tests and uses
+/// `to_string_lossy`, which replaces unpaired surrogates with U+FFFD (never
+/// NUL, so the post-conversion NUL-injection checks remain effective).
 fn os_str_wide(value: &OsStr) -> Vec<u16> {
     #[cfg(windows)]
     {
@@ -452,7 +458,7 @@ fn spawn_windows(spec: &ProcessSpec) -> io::Result<ChildProcess> {
     use windows_sys::Win32::System::JobObjects::AssignProcessToJobObject;
     use windows_sys::Win32::System::Threading::{
         CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
-        PROCESS_INFORMATION, ResumeThread, STARTUPINFOW, TerminateProcess,
+        PROCESS_INFORMATION, ResumeThread, STARTUPINFOW,
     };
 
     let mut command_line = spec.command_line()?;
@@ -502,21 +508,14 @@ fn spawn_windows(spec: &ProcessSpec) -> io::Result<ChildProcess> {
     let ok = unsafe { AssignProcessToJobObject(job.raw(), process.raw()) };
     if ok == 0 {
         let error = last_error();
-        // SAFETY: `process` is suspended and owned by us; do not leak it.
-        unsafe {
-            TerminateProcess(process.raw(), 1);
-        }
+        terminate_process_handle_bounded(&process);
         return Err(error);
     }
     // SAFETY: `thread` is the primary thread of the suspended child.
     let previous = unsafe { ResumeThread(thread.raw()) };
     if previous == u32::MAX {
         let error = last_error();
-        // SAFETY: `process` is owned by us and must not survive as an
-        // unassigned suspended process.
-        unsafe {
-            TerminateProcess(process.raw(), 1);
-        }
+        terminate_process_handle_bounded(&process);
         return Err(error);
     }
     drop(thread);
@@ -615,9 +614,12 @@ impl SupervisedProcess {
         self.pid
     }
 
-    /// Non-blocking status check. Returns `Ok(None)` while running and
-    /// `Ok(Some(exit_code))` after exit.
-    pub fn try_wait(&self) -> io::Result<Option<i32>> {
+    /// Non-blocking status check.
+    ///
+    /// Returns `Ok(None)` while running, `Ok(Some(Some(code)))` after exiting
+    /// with a numeric code, and `Ok(Some(None))` when the process ended
+    /// without a numeric exit code (for example terminated externally).
+    pub fn try_wait(&self) -> io::Result<Option<Option<i32>>> {
         #[cfg(windows)]
         {
             let mut child = self
@@ -625,7 +627,7 @@ impl SupervisedProcess {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
             let status = child.try_wait()?;
-            Ok(status.map(|status| status.code().unwrap_or(-1)))
+            Ok(status.map(|status| status.code()))
         }
         #[cfg(not(windows))]
         {
@@ -727,6 +729,17 @@ fn create_kill_on_close_job() -> io::Result<crate::sys::OwnedHandle> {
         return Err(crate::sys::last_error());
     }
     Ok(job)
+}
+
+#[cfg(windows)]
+fn terminate_process_handle_bounded(process: &crate::sys::OwnedHandle) {
+    use windows_sys::Win32::System::Threading::{TerminateProcess, WaitForSingleObject};
+    const TERMINATE_WAIT_MS: u32 = 5_000;
+    // SAFETY: `process` is a live process handle owned by the caller.
+    let _ = unsafe { TerminateProcess(process.raw(), 1) };
+    // Give the kernel a bounded window to finish termination before the
+    // caller's handles are closed/dropped.
+    let _ = unsafe { WaitForSingleObject(process.raw(), TERMINATE_WAIT_MS) };
 }
 
 #[cfg(windows)]
@@ -841,14 +854,17 @@ fn spawn_supervised_windows(command: &mut std::process::Command) -> io::Result<S
 ///
 /// The standard library does not expose the primary thread handle returned by
 /// `CreateProcessW`, so the suspended process's thread is found by process id
-/// through a Toolhelp snapshot. The process cannot create more threads while
-/// suspended, making this lookup deterministic.
+/// through a Toolhelp snapshot. A freshly created suspended process cannot
+/// create more threads, so exactly one thread must match; if more than one
+/// matches the state is treated as an invariant violation and the child is
+/// terminated by the caller. The caller also keeps the child process handle
+/// open for the duration of this lookup, which keeps the process object (and
+/// therefore its PID) alive so PID reuse cannot redirect this to an unrelated
+/// process.
 #[cfg(windows)]
 fn resume_suspended_process(pid: u32) -> io::Result<()> {
     use crate::sys::OwnedHandle;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, GetLastError, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
         CreateToolhelp32Snapshot, TH32CS_SNAPTHREAD, THREADENTRY32, Thread32First, Thread32Next,
     };
@@ -870,45 +886,18 @@ fn resume_suspended_process(pid: u32) -> io::Result<()> {
     if unsafe { Thread32First(snapshot.raw(), &mut entry) } == 0 {
         return Err(crate::sys::last_error());
     }
-    let mut resumed = 0usize;
+    let mut thread_id: Option<u32> = None;
     loop {
         if entry.th32OwnerProcessID == pid {
-            // SAFETY: `entry.th32ThreadID` came from the snapshot and we request
-            // only suspend/resume access.
-            let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, entry.th32ThreadID) };
-            if thread.is_null() {
-                return Err(crate::sys::last_error());
+            if thread_id.is_some() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "suspended child process {pid} unexpectedly has multiple threads; refusing to resume"
+                    ),
+                ));
             }
-            let mut previous = unsafe { ResumeThread(thread) };
-            if previous == u32::MAX {
-                let error = crate::sys::last_error();
-                // SAFETY: `thread` is a live handle from OpenThread.
-                unsafe {
-                    CloseHandle(thread);
-                }
-                return Err(error);
-            }
-            // A freshly created suspended process has a suspend count of 1.
-            // Drain unexpected extra suspend counts on the primary thread.
-            let mut guard = 0;
-            while previous > 1 && guard < 16 {
-                // SAFETY: `thread` is still valid.
-                previous = unsafe { ResumeThread(thread) };
-                guard += 1;
-                if previous == u32::MAX {
-                    let error = crate::sys::last_error();
-                    // SAFETY: `thread` is a live handle from OpenThread.
-                    unsafe {
-                        CloseHandle(thread);
-                    }
-                    return Err(error);
-                }
-            }
-            // SAFETY: `thread` is a live handle from OpenThread.
-            unsafe {
-                CloseHandle(thread);
-            }
-            resumed += 1;
+            thread_id = Some(entry.th32ThreadID);
         }
         // SAFETY: `snapshot` and `entry` remain valid.
         let next = unsafe { Thread32Next(snapshot.raw(), &mut entry) };
@@ -921,13 +910,59 @@ fn resume_suspended_process(pid: u32) -> io::Result<()> {
             break;
         }
     }
-    if resumed == 0 {
-        return Err(io::Error::new(
+    let thread_id = thread_id.ok_or_else(|| {
+        io::Error::new(
             io::ErrorKind::NotFound,
             format!("suspended child process {pid} has no resumable thread"),
+        )
+    })?;
+    // SAFETY: `thread_id` came from the snapshot and we request only
+    // suspend/resume access.
+    let thread = unsafe { OpenThread(THREAD_SUSPEND_RESUME, 0, thread_id) };
+    if thread.is_null() {
+        return Err(crate::sys::last_error());
+    }
+    let thread = OwnedHandle::new(thread);
+    // SAFETY: `thread` is a live thread handle owned by us.
+    let mut previous = unsafe { ResumeThread(thread.raw()) };
+    if previous == u32::MAX {
+        return Err(crate::sys::last_error());
+    }
+    check_initial_suspend_count(pid, thread_id, previous)?;
+    // A freshly created suspended process has a suspend count of 1. Drain
+    // unexpected extra suspend counts on the primary thread.
+    let mut guard = 0;
+    while previous > 1 && guard < 16 {
+        // SAFETY: `thread` is still valid.
+        previous = unsafe { ResumeThread(thread.raw()) };
+        guard += 1;
+        if previous == u32::MAX {
+            return Err(crate::sys::last_error());
+        }
+    }
+    if previous > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "suspended child process {pid} thread {thread_id} suspend count remained {previous}"
+            ),
         ));
     }
     Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn check_initial_suspend_count(pid: u32, thread_id: u32, previous: u32) -> io::Result<()> {
+    if previous == 0 {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "suspended child process {pid} thread {thread_id} was already running (suspend count 0)"
+            ),
+        ))
+    } else {
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -936,6 +971,15 @@ mod tests {
 
     fn os(value: &str) -> OsString {
         OsString::from(value)
+    }
+
+    #[test]
+    fn initial_suspend_count_rejects_already_running_thread() {
+        assert!(check_initial_suspend_count(42, 7, 1).is_ok());
+        assert!(check_initial_suspend_count(42, 7, 2).is_ok());
+        let error = check_initial_suspend_count(42, 7, 0).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("already running"));
     }
 
     #[test]

@@ -17,9 +17,18 @@ use omsubsys_core::ClipboardSync;
 pub struct ClipboardState {
     sync: ClipboardSync,
     focused: bool,
-    /// Last local clipboard sequence number this state observed, focused,
-    /// written or was notified about.
+    /// Host-side tracker of the last local clipboard sequence number this
+    /// state observed, wrote, or was notified about. This is separate from
+    /// `sync`'s internal `seen` sequence: while unfocused,
+    /// `clipboard_changed` records the sequence here to ignore duplicate
+    /// notifications and echoes while deliberately leaving `sync.seen` behind
+    /// so the next focus gain offers the local copy.
     sequence: Option<u32>,
+    /// Mirrors whether `sync` currently holds guest text waiting to be
+    /// written to the local clipboard. Kept in lockstep with every
+    /// `receive`/`take_remote`/`local_changed` transition so `write_failed`
+    /// never overwrites a newer guest copy.
+    remote_pending: bool,
 }
 
 impl ClipboardState {
@@ -29,6 +38,28 @@ impl ClipboardState {
 
     pub fn is_focused(&self) -> bool {
         self.focused
+    }
+
+    /// Records a local sequence as observed only in the host tracker, leaving
+    /// the core `seen` sequence behind for a later focus offer.
+    fn note_observed_sequence(&mut self, sequence: u32) {
+        self.sequence = Some(sequence);
+    }
+
+    /// Marks `sequence` as seen in both trackers and returns whether the core
+    /// sync considered it a new local change.
+    fn accept_local_sequence(&mut self, sequence: u32) -> bool {
+        self.sequence = Some(sequence);
+        self.sync.focus(sequence as isize)
+    }
+
+    fn clear_pending_remote(&mut self) {
+        self.remote_pending = false;
+    }
+
+    fn record_written_sequence(&mut self, sequence: u32) {
+        self.sequence = Some(sequence);
+        self.sync.written(sequence as isize);
     }
 
     /// Handles the viewer gaining keyboard focus.
@@ -45,25 +76,22 @@ impl ClipboardState {
     ) -> Option<String> {
         self.focused = true;
         if !self.sync.changed_since(sequence as isize) {
-            self.sequence = Some(sequence);
+            self.note_observed_sequence(sequence);
             return None;
         }
-        match local() {
-            Some(text) => {
-                self.sequence = Some(sequence);
-                if self.sync.focus(sequence as isize) {
-                    Some(text)
-                } else {
-                    None
-                }
-            }
-            None => {
-                // The newer local clipboard supersedes pending guest text
-                // even when Windows temporarily prevents reading its value.
-                // Leave the sequence unseen so the next event can retry.
-                self.sync.local_changed();
+        if let Some(text) = local() {
+            if self.accept_local_sequence(sequence) {
+                Some(text)
+            } else {
                 None
             }
+        } else {
+            // The newer local clipboard supersedes pending guest text even
+            // when Windows temporarily prevents reading its value. Leave the
+            // sequence unseen so the next event can retry.
+            self.sync.local_changed();
+            self.clear_pending_remote();
+            None
         }
     }
 
@@ -74,12 +102,16 @@ impl ClipboardState {
     pub fn focus_lost(&mut self, current: impl FnOnce() -> Option<String>) -> Option<String> {
         self.focused = false;
         let current = current();
+        // `take_remote` always clears the pending guest text, whether it
+        // returns it or drops it as already matching the local clipboard.
+        self.clear_pending_remote();
         self.sync.take_remote(current.as_deref())
     }
 
     /// Records text copied by a remote guest client.
     pub fn receive_remote(&mut self, text: String) {
         self.sync.receive(text);
+        self.remote_pending = true;
     }
 
     /// Handles a local clipboard update notification with a new sequence
@@ -98,39 +130,36 @@ impl ClipboardState {
         }
         // A local copy is newer than any remote text received before it.
         self.sync.local_changed();
+        self.clear_pending_remote();
         if !self.focused {
             // Remember the update so duplicate notifications are ignored, but
             // leave core `seen` behind so the next focus gain reads and offers
             // this sequence.
-            self.sequence = Some(sequence);
+            self.note_observed_sequence(sequence);
             return None;
         }
-        match local() {
-            Some(text) => {
-                self.sequence = Some(sequence);
-                if self.sync.focus(sequence as isize) {
-                    Some(text)
-                } else {
-                    None
-                }
-            }
-            // Busy/non-text read: leave both sequences unseen so a later
-            // focus gain retries instead of silently losing the local copy.
-            None => None,
-        }
+        // Busy/non-text reads return None before touching the sequences, so a
+        // later focus gain retries instead of silently losing the local copy.
+        local().filter(|_| self.accept_local_sequence(sequence))
     }
 
     /// Records the local clipboard sequence number after writing remote text.
     pub fn wrote_local(&mut self, sequence: u32) {
-        self.sequence = Some(sequence);
-        self.sync.written(sequence as isize);
+        self.record_written_sequence(sequence);
     }
 
     /// Puts remote text back after a local clipboard write failed (for example
     /// while another process holds the clipboard open) so a later focus loss
     /// can retry it.
+    ///
+    /// If a newer guest copy is already pending (or a local change superseded
+    /// it), the failed text is stale and is not re-queued over newer state.
     pub fn write_failed(&mut self, text: String) {
+        if self.remote_pending {
+            return;
+        }
         self.sync.receive(text);
+        self.remote_pending = true;
     }
 }
 
@@ -294,6 +323,29 @@ mod tests {
         let _ = state.focus_gained(clipboard.sequence, || clipboard.read());
         assert!(write_remote(&mut clipboard, &mut state));
         assert_eq!(clipboard.read().as_deref(), Some("remote"));
+    }
+
+    #[test]
+    fn failed_old_write_does_not_overwrite_newer_remote_copy() {
+        let mut clipboard = FakeClipboard::default();
+        clipboard.copy("local");
+        let mut state = ClipboardState::new();
+        let _ = state.focus_gained(clipboard.sequence, || clipboard.read());
+
+        state.receive_remote("older remote".into());
+        let older = state
+            .focus_lost(|| clipboard.read())
+            .expect("older remote pending");
+        assert_eq!(older, "older remote");
+
+        // A newer guest copy arrives before the failed local write is
+        // requeued. Restoring the older text must not clobber it.
+        state.receive_remote("newer remote".into());
+        state.write_failed(older);
+        assert_eq!(
+            state.focus_lost(|| clipboard.read()),
+            Some("newer remote".into())
+        );
     }
 
     #[test]

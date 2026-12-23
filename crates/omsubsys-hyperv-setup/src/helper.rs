@@ -24,7 +24,7 @@ pub const EXIT_ENABLE_FAILED: i32 = 20;
 pub const EXIT_GRANT_FAILED: i32 = 21;
 pub const EXIT_POLICY_BLOCKED: i32 = 22;
 pub const EXIT_PROBE_FAILED: i32 = 23;
-const EXIT_UNKNOWN_FAILURE: i32 = 24;
+pub const EXIT_UNKNOWN_FAILURE: i32 = 24;
 
 /// The complete fixed helper command surface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -290,6 +290,16 @@ pub fn decode_exit_code(code: i32) -> Result<HelperExitStatus, HelperError> {
 /// privileged mutation is attempted.
 fn preflight(ops: &impl HelperOperations) -> Result<(), HelperError> {
     let report = ops.probe_report()?;
+    // Check policy before accepting any status so a state that also carries a
+    // policy blocker never reaches a privileged mutation.
+    if let Some(issue) = report.issues.iter().find(|issue| {
+        matches!(
+            issue.code,
+            IssueCode::VmCreationDeniedByPolicy | IssueCode::AppLockerBlocksHyperV
+        )
+    }) {
+        return Err(HelperError::PolicyBlocked(issue.explanation.clone()));
+    }
     if let Some(issue) = report
         .issues
         .iter()
@@ -297,29 +307,26 @@ fn preflight(ops: &impl HelperOperations) -> Result<(), HelperError> {
     {
         return Err(HelperError::ProbeFailed(issue.explanation.clone()));
     }
-    if matches!(
-        report.status,
+    match report.status {
         CapabilityStatus::SetupRequired
-            | CapabilityStatus::SignOutRequired
-            | CapabilityStatus::Ready
-    ) {
-        return Ok(());
+        | CapabilityStatus::SignOutRequired
+        | CapabilityStatus::Ready => Ok(()),
+        CapabilityStatus::RebootRequired => Err(HelperError::UnsupportedHost(
+            "Windows has a pending restart; restart Windows before retrying Hyper-V setup."
+                .to_owned(),
+        )),
+        CapabilityStatus::Unknown => Err(HelperError::ProbeFailed(
+            "could not determine the state of required Hyper-V features".to_owned(),
+        )),
+        CapabilityStatus::Unsupported => {
+            let message = report
+                .issues
+                .first()
+                .map(|issue| issue.explanation.clone())
+                .unwrap_or_else(|| "host cannot run local Hyper-V VMs".to_owned());
+            Err(HelperError::UnsupportedHost(message))
+        }
     }
-    let policy_issue = report.issues.iter().find(|issue| {
-        matches!(
-            issue.code,
-            IssueCode::VmCreationDeniedByPolicy | IssueCode::AppLockerBlocksHyperV
-        )
-    });
-    if let Some(issue) = policy_issue {
-        return Err(HelperError::PolicyBlocked(issue.explanation.clone()));
-    }
-    let message = report
-        .issues
-        .first()
-        .map(|issue| issue.explanation.clone())
-        .unwrap_or_else(|| "host cannot run local Hyper-V VMs".to_owned());
-    Err(HelperError::UnsupportedHost(message))
 }
 
 /// Execute the fixed helper command surface with the supplied operations.

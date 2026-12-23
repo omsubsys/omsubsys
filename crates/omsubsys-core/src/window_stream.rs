@@ -187,18 +187,31 @@ impl WindowStream {
             let reader_done = Arc::new(AtomicBool::new(false));
             let writer_stop = Arc::clone(&reader_done);
             thread::spawn(move || {
-                while !writer_stop.load(Ordering::Relaxed) {
+                let stopped = || writer_stop.load(Ordering::Acquire);
+                while !stopped() {
                     let control = match controls.recv_timeout(Duration::from_millis(25)) {
                         Ok(control) => control,
                         Err(RecvTimeoutError::Timeout) => continue,
                         Err(RecvTimeoutError::Disconnected) => return,
                     };
-                    if writer_stop.load(Ordering::Relaxed) {
+                    // Drop any control queued while the reader was finishing
+                    // instead of writing it to a half-closed connection.
+                    if stopped() {
                         return;
                     }
                     let result = match control {
                         Control::Input(batch) => {
-                            batch.into_iter().try_for_each(|event| writer.input(event))
+                            let mut outcome = Ok(());
+                            for event in batch {
+                                if stopped() {
+                                    return;
+                                }
+                                if let Err(error) = writer.input(event) {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                            outcome
                         }
                         Control::Resize(w, h) if writer.info().capabilities & CAP_RESIZE != 0 => {
                             writer.resize(w, h)
@@ -230,7 +243,7 @@ impl WindowStream {
             })();
             // Close stdin on a terminal event so SSH can finish even while
             // the viewer still owns the stream and its controls sender.
-            reader_done.store(true, Ordering::Relaxed);
+            reader_done.store(true, Ordering::Release);
             outcome
         };
         let task = match platform {

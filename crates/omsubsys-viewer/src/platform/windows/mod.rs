@@ -118,6 +118,9 @@ impl HostInner {
     pub(crate) fn remove_host_window(&mut self, id: WindowId, hwnd: HWND) -> bool {
         if self.windows.get(&id) == Some(&hwnd) {
             self.windows.remove(&id);
+            if self.focused_window == Some(id) {
+                self.focused_window = None;
+            }
             true
         } else {
             false
@@ -605,10 +608,7 @@ fn handle_control_event(host: &HostRef, request: Request) -> Result<Reply, Contr
         }
         Request::ReportError(report) => {
             report.validate().map_err(ControlError::Protocol)?;
-            let mut inner = host.borrow_mut();
-            inner
-                .control_state
-                .apply(LifecycleEvent::ErrorReported(report));
+            host.borrow_mut().record_error(report);
             Ok(Reply::ErrorReported)
         }
     }
@@ -702,7 +702,14 @@ pub(crate) fn execute_actions(host: &HostRef, actions: Vec<ViewerAction>) {
                 }
             }
             ViewerAction::DestroyWindow { window: id } => {
-                let hwnd = host.borrow_mut().windows.remove(&id);
+                let hwnd = {
+                    let mut inner = host.borrow_mut();
+                    let hwnd = inner.windows.remove(&id);
+                    if inner.focused_window == Some(id) {
+                        inner.focused_window = None;
+                    }
+                    hwnd
+                };
                 if let Some(hwnd) = hwnd {
                     // SAFETY: `hwnd` is one of our live windows; WM_DESTROY
                     // sees the id absent from the map and does not re-enter
@@ -770,6 +777,7 @@ pub(crate) fn teardown(host: &HostRef) {
     let (hwnds, mut backends, job, control) = {
         let mut inner = host.borrow_mut();
         inner.finished = true;
+        inner.focused_window = None;
         let hwnds: Vec<HWND> = inner.windows.drain().map(|(_, hwnd)| hwnd).collect();
         let backends: Vec<Box<dyn StreamBackend>> =
             inner.backends.drain().map(|(_, backend)| backend).collect();
@@ -904,5 +912,36 @@ mod tests {
         assert_eq!(inner.model.window_count(), 0);
         assert!(inner.finished);
         assert_eq!(inner.control_state.error_count(), 1);
+    }
+
+    #[test]
+    fn control_report_error_uses_error_reporting_path() {
+        let host = test_host(ViewerModel::new(), None);
+        let reply = handle_control_event(
+            &host,
+            Request::ReportError(ErrorReport::sanitized("launch", "paint failed")),
+        )
+        .expect("report error accepted");
+        assert_eq!(reply, Reply::ErrorReported);
+        assert_eq!(host.borrow().control_state.error_count(), 1);
+    }
+
+    #[test]
+    fn removing_or_destroying_focused_window_clears_focused_window() {
+        let id = WindowId::new(10);
+        let hwnd = HWND(std::ptr::null_mut());
+        let host = test_host(ViewerModel::new(), None);
+        {
+            let mut inner = host.borrow_mut();
+            inner.windows.insert(id, hwnd);
+            inner.focused_window = Some(id);
+            assert!(inner.remove_host_window(id, hwnd));
+            assert_eq!(inner.focused_window, None);
+            inner.windows.insert(id, hwnd);
+            inner.focused_window = Some(id);
+        }
+        execute_actions(&host, vec![ViewerAction::DestroyWindow { window: id }]);
+        assert_eq!(host.borrow().focused_window, None);
+        assert!(!host.borrow().windows.contains_key(&id));
     }
 }

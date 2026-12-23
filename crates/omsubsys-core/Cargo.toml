@@ -1,13 +1,15 @@
 [package]
 name = "omsubsys-core"
-version = "0.1.0"
-edition = "2024"
+version.workspace = true
+edition.workspace = true
 rust-version.workspace = true
 description = "Platform-neutral client core for omsubsys remote applications"
-license = "MIT"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
 omsubsys-vm-contract = { path = "../omsubsys-vm-contract" }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 x11-bridge-protocol.workspace = true

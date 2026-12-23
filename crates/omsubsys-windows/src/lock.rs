@@ -70,7 +70,9 @@ fn validate_mutex_name(name: &str) -> io::Result<()> {
 fn acquire_windows(name: &str, timeout: Duration) -> io::Result<NamedMutex> {
     use crate::acl::{SecurityDescriptor, current_user_sid, pipe_sddl};
     use crate::sys::{OwnedHandle, last_error, wide_with_nul};
-    use windows_sys::Win32::Foundation::{WAIT_ABANDONED, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::Foundation::{
+        WAIT_ABANDONED, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    };
     use windows_sys::Win32::System::Threading::{CreateMutexW, WaitForSingleObject};
 
     let owner_sid = current_user_sid()?;
@@ -99,8 +101,12 @@ fn acquire_windows(name: &str, timeout: Duration) -> io::Result<NamedMutex> {
             io::ErrorKind::TimedOut,
             "timed out waiting for named mutex",
         ))
-    } else {
+    } else if wait == WAIT_FAILED {
         Err(last_error())
+    } else {
+        Err(io::Error::other(format!(
+            "unexpected WaitForSingleObject result for named mutex: 0x{wait:08x}"
+        )))
     }
 }
 

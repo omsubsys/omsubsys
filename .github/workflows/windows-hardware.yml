@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: Maintainer-reviewed repository branch or tag ref (defaults to the dispatched commit)
+        description: Maintainer-reviewed repository branch or tag ref (refs/heads/<name> or refs/tags/<name>; defaults to the dispatched commit)
         required: false
         default: ''
 
@@ -28,9 +28,29 @@ jobs:
         shell: pwsh
         env:
           HARDWARE_TEST_REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
         run: |
-          if ($env:HARDWARE_TEST_REF -and $env:HARDWARE_TEST_REF -cnotmatch '^refs/(heads|tags)/.+$') {
-            throw "Use a reviewed repository ref starting with refs/heads/ or refs/tags/."
+          $ref = $env:HARDWARE_TEST_REF
+          if ($ref) {
+            if ($ref -cmatch '^refs/pull/') {
+              throw "Pull request refs are not allowed; use a reviewed refs/heads/ or refs/tags/ ref."
+            }
+            if ($ref -cnotmatch '^refs/(heads|tags)/[A-Za-z0-9._/-]+$' -or
+                $ref -match '(^|/)\.\.(/|$)' -or
+                $ref.EndsWith('/') -or
+                $ref.EndsWith('.lock')) {
+              throw "Use a reviewed repository ref matching refs/heads/<name> or refs/tags/<name>."
+            }
+            $shortRef = $ref.Substring('refs/'.Length)
+            try {
+              Invoke-RestMethod -Method Get `
+                -Uri "$env:API_URL/repos/$env:REPOSITORY/git/ref/$shortRef" `
+                -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" } | Out-Null
+            } catch {
+              throw "Repository ref '$ref' was not found or is not accessible: $($_.Exception.Message)"
+            }
           }
           $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
           $principal = [Security.Principal.WindowsPrincipal]::new($identity)
@@ -39,24 +59,18 @@ jobs:
             throw "Start the self-hosted runner elevated in a logged-in desktop session."
           }
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           ref: ${{ inputs.ref }}
           clean: true
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: clippy,rustfmt
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: .
-          key: windows-hardware-x64
-          cache-on-failure: false
-
       - name: Check formatting
+        shell: pwsh
         run: cargo fmt --all -- --check
 
       - name: Find portable workspace crates
@@ -66,15 +80,26 @@ jobs:
           $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           $metadata = $json | ConvertFrom-Json
-          $portable = @($metadata.packages | Where-Object { $_.name -ne 'omsubsys' })
+          # Keep macOS-only packages explicit instead of treating every other package as portable.
+          $macosOnly = @('omsubsys')
+          $portable = @($metadata.packages | Where-Object { $_.name -notin $macosOnly })
           if ($portable.Count -gt 0) {
-            "present=true" >> $env:GITHUB_OUTPUT
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=true" -Encoding utf8
             Write-Host ("Portable packages: " + (($portable | ForEach-Object { $_.name }) -join ', '))
           } else {
-            "present=false" >> $env:GITHUB_OUTPUT
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=false" -Encoding utf8
             Write-Host "No non-root workspace crates present yet; skipping hardware tests."
           }
 
-      - name: Run interactive desktop and Hyper-V tests
+      # Hardware runs intentionally skip rust-cache: this self-hosted runner can
+      # check out different maintainer-selected refs, and build artifacts must not
+      # bleed between refs.
+      - name: Run remaining workspace crate tests
         if: steps.portable.outputs.present == 'true'
-        run: cargo test --workspace --exclude omsubsys --locked -- --include-ignored --test-threads=1
+        shell: pwsh
+        run: cargo test --locked --workspace --exclude omsubsys --exclude omsubsys-hyperv-setup --exclude omsubsys-viewer -- --test-threads=1
+
+      - name: Run interactive desktop and Hyper-V tests (including ignored)
+        if: steps.portable.outputs.present == 'true'
+        shell: pwsh
+        run: cargo test --locked -p omsubsys-hyperv-setup -p omsubsys-viewer -- --include-ignored --test-threads=1

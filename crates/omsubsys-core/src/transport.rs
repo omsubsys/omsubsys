@@ -124,12 +124,29 @@ impl<T: Send + 'static> Task<T> {
             let result = work(stdout, stdin);
             // Give SSH time to report a remote exit code after the protocol
             // reader sees EOF, then terminate if the child is still running.
-            let grace = Instant::now() + Duration::from_millis(100);
+            // A failed protocol gets a short grace; a completed protocol gets
+            // a longer one so a descendant holding stdout open cannot keep the
+            // transport thread and Task alive forever.
+            let wait_limit = if result.is_err() {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_millis(1000)
+            };
+            let grace = Instant::now() + wait_limit;
+            let mut terminated_at = None;
             let status = loop {
                 match process.try_wait() {
                     Ok(None) => {
-                        if result.is_err() && Instant::now() >= grace {
-                            let _ = process.terminate();
+                        let now = Instant::now();
+                        match terminated_at {
+                            None if now >= grace => {
+                                let _ = process.terminate();
+                                terminated_at = Some(now);
+                            }
+                            Some(at) if now >= at + Duration::from_millis(500) => {
+                                break Ok(None);
+                            }
+                            _ => {}
                         }
                     }
                     other => break other,
@@ -282,6 +299,26 @@ impl Reachability {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn successful_protocol_waits_are_bounded_when_the_child_lingers() {
+        let mut command = Command::new("sh");
+        command.args(["-c", "exec sleep 5"]);
+        let task = Task::<()>::spawn(command, |_output, _input| Ok(())).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let result = loop {
+            if let Some(result) = task.poll_result() {
+                break result;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "transport waited forever for a child that would not exit"
+            );
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(result.is_err());
+    }
 
     #[cfg(unix)]
     #[test]

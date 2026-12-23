@@ -23,8 +23,8 @@ const CLIPBOARD_RETRY_DELAY: Duration = Duration::from_millis(5);
 /// Upper bound on UTF-16 code units scanned from the clipboard. The bridge
 /// rejects clipboard text larger than 1 MiB of UTF-8; scanning at most this
 /// much keeps a pathological clipboard from allocating unbounded memory.
-/// Terminated text within the bound is returned; an unterminated block larger
-/// than the bound is rejected instead of silently truncated.
+/// Terminated text within the bound is returned; an unterminated block is
+/// rejected.
 const MAX_READ_UNITS: usize = 1024 * 1024;
 
 struct OpenClipboardGuard;
@@ -56,8 +56,9 @@ pub fn sequence_number() -> u32 {
     unsafe { GetClipboardSequenceNumber() }
 }
 
-/// Reads Unicode clipboard text. Returns `None` when the clipboard is busy,
-/// has no text format, or cannot be locked.
+/// Reads Unicode clipboard text. Returns `Some("")` for an empty clipboard,
+/// and `None` when the clipboard is busy, has no text format, cannot be
+/// locked, or holds an invalid/unterminated block.
 pub fn read_text(hwnd: Option<HWND>) -> Option<String> {
     let _guard = open_with_retry(hwnd)?;
     // SAFETY: The clipboard is open on this thread; CF_UNICODETEXT retrieves
@@ -72,8 +73,11 @@ pub fn read_text(hwnd: Option<HWND>) -> Option<String> {
     // SAFETY: GlobalLock returned a valid pointer for the HGLOBAL; GlobalSize
     // reports its byte size.
     let size = unsafe { GlobalSize(hglobal) };
-    let result = if size == 0 || !size.is_multiple_of(std::mem::size_of::<u16>()) {
-        // Invalid/empty HGLOBAL: do not report a bogus empty clipboard text.
+    let result = if size == 0 {
+        // A legitimately empty clipboard string: distinguish it from a busy
+        // or unavailable clipboard so the focus state can mark the sequence.
+        Some(String::new())
+    } else if !size.is_multiple_of(std::mem::size_of::<u16>()) {
         None
     } else {
         let total_units = size / std::mem::size_of::<u16>();
@@ -82,14 +86,13 @@ pub fn read_text(hwnd: Option<HWND>) -> Option<String> {
         // UTF-16 code units stays inside the allocation. The lock is released
         // below before the clipboard is closed by the guard.
         let slice = unsafe { std::slice::from_raw_parts(locked.cast::<u16>(), scan_units) };
-        match slice.iter().position(|&unit| unit == 0) {
-            Some(end) => Some(String::from_utf16_lossy(&slice[..end])),
-            // No NUL terminator within the readable window: accept the whole
-            // block only when it was not clipped by MAX_READ_UNITS; otherwise
-            // return None instead of silently offering truncated text.
-            None if total_units <= MAX_READ_UNITS => Some(String::from_utf16_lossy(slice)),
-            None => None,
-        }
+        // No NUL terminator: do not trust GlobalSize as the string length
+        // (allocator rounding / non-terminated data could leak trailing
+        // bytes), so reject the block instead.
+        slice
+            .iter()
+            .position(|&unit| unit == 0)
+            .map(|end| String::from_utf16_lossy(&slice[..end]))
     };
     // SAFETY: Balances GlobalLock; an error only means the lock count reached 0.
     let _ = unsafe { GlobalUnlock(hglobal) };
@@ -200,24 +203,7 @@ pub(crate) fn focus_gained(
     }
 }
 
-/// Handles `WM_KILLFOCUS`: apply pending remote clipboard text unless the
-/// local clipboard already matches it, or focus moved to another viewer
-/// window. Writes retry on clipboard-busy and re-queue on failure.
-pub(crate) fn focus_lost(
-    host: &std::rc::Rc<std::cell::RefCell<crate::platform::windows::HostInner>>,
-    hwnd: HWND,
-    new_focus: Option<HWND>,
-) {
-    let mut inner = host.borrow_mut();
-    // Moving between two viewer windows is not leaving the app's clipboard
-    // focus; the shared host clipboard state stays focused.
-    if let Some(new_focus) = new_focus
-        && let Some((&window, _)) = inner.windows.iter().find(|(_, hwnd)| **hwnd == new_focus)
-    {
-        inner.focused_window = Some(window);
-        return;
-    }
-    inner.focused_window = None;
+fn flush_pending_remote(inner: &mut crate::platform::windows::HostInner, hwnd: HWND) {
     let pending = {
         let current = read_text(Some(hwnd));
         inner.clipboard.focus_lost(|| current)
@@ -228,6 +214,33 @@ pub(crate) fn focus_lost(
             None => inner.clipboard.write_failed(text),
         }
     }
+}
+
+/// Handles `WM_KILLFOCUS`: apply pending remote clipboard text unless the
+/// local clipboard already matches it, or focus moved to another viewer
+/// window. Writes retry on clipboard-busy and re-queue on failure.
+pub(crate) fn focus_lost(
+    host: &std::rc::Rc<std::cell::RefCell<crate::platform::windows::HostInner>>,
+    hwnd: HWND,
+    new_focus: Option<HWND>,
+) {
+    let mut inner = host.borrow_mut();
+    // Moving between two viewer windows is not leaving the app's clipboard
+    // focus; the shared host clipboard state stays focused, but pending guest
+    // clipboard text is still flushed against that shared state.
+    if let Some(new_focus) = new_focus
+        && let Some((&window, _)) = inner.windows.iter().find(|(_, hwnd)| **hwnd == new_focus)
+    {
+        inner.focused_window = Some(window);
+        flush_pending_remote(&mut inner, hwnd);
+        // Restore the focused flag without offering local text; the newly
+        // focused window's WM_SETFOCUS performs the normal offer/retry.
+        let sequence = sequence_number();
+        let _ = inner.clipboard.focus_gained(sequence, || None);
+        return;
+    }
+    inner.focused_window = None;
+    flush_pending_remote(&mut inner, hwnd);
 }
 
 /// Handles `WM_CLIPBOARDUPDATE`: detect external local copies, discard stale

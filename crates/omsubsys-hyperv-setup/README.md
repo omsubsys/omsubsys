@@ -27,7 +27,7 @@ boundary in one place:
 | `probe` | `probe_host() -> Result<HostSnapshot, ProbeError>`, implemented with real Windows APIs behind `#[cfg(windows)]`. Off Windows it returns `ProbeError::UnsupportedPlatform`. |
 | `helper` | Fixed CLI parser, `HelperCommand`, `HelperOperations` trait, `execute_helper`/`run_helper_cli`, structured exit codes and `HelperExitStatus` decoding. |
 | `uac` | `build_uac_launch(path, HelperCommand)` pure construction/validation and `UacLaunch::launch()` using `ShellExecuteExW("runas")` on Windows. |
-| `windows_ops` | `#[cfg(windows)]` elevated operations: runtime-loaded DISM API feature enable (`LoadLibraryW("dismapi.dll")` + `GetProcAddress`), fixed service start, and adding the interactive session user to the localized built-in Hyper-V Administrators group by SID. |
+| `windows_ops` | `#[cfg(windows)]` elevated operations: runtime-loaded DISM API feature enable (`LoadLibraryExW(System32\dismapi.dll, LOAD_LIBRARY_SEARCH_SYSTEM32)` + `GetProcAddress`), fixed service start, and adding the interactive session user to the localized built-in Hyper-V Administrators group by SID. |
 
 The binary `omsubsys-hyperv-helper` is a thin wrapper around
 `run_native_helper(std::env::args_os().skip(1))`.
@@ -52,8 +52,10 @@ The Windows probe reads only non-localized values; it never parses localized
 
 `evaluate_host` returns a `CapabilityReport` with:
 
-* `status`: `Ready`, `SetupRequired`, `RebootRequired`, `SignOutRequired` or
-  `Unsupported`;
+* `status`: `Ready`, `SetupRequired`, `RebootRequired`, `SignOutRequired`,
+  `Unsupported` or `Unknown` (required feature state could not be determined,
+  so setup is not offered and the helper preflight fails closed with
+  `ProbeFailed`);
 * `issues`: one `CapabilityIssue { code, explanation, next_action }` per
   concrete blocker (`WindowsEditionHome`, `WindowsEditionUnsupported`,
   `UnsupportedArchitecture`, `UnsupportedWindowsBuild`,
@@ -96,9 +98,13 @@ resumes after restart/sign-out:
   reboot/feature-install state, then transitions to `NeedsElevation` (remaining
   work) or `Ready`;
 * an `AwaitingSignOut` record stays `AwaitingSignOut` even if the probe still
-  shows `UserLacksVmManagementRights` while the token has not refreshed,
-  avoiding a duplicate UAC prompt, and moves to `Ready` once the refreshed token
-  is visible;
+  shows a rights issue (`UserLacksVmManagementRights`/`SignOutPending`, optionally
+  with `RequiredServiceNotRunning`) while the token has not refreshed, avoiding a
+  duplicate UAC prompt; a service-only issue moves to `NeedsElevation` so the
+  helper can start services, and the record moves to `Ready` once the refreshed
+  token is visible;
+* an `Unknown` feature report maps to `Error { code: ProbeFailed }` instead of
+  `NeedsElevation`, so no UAC prompt is offered for an unverifiable host;
 * `begin_setup` is allowed only from `NeedsElevation`, so `Ready`, `Unsupported`
   and in-flight states never launch a duplicate elevation prompt;
 * malformed JSON, wrong schema versions and unknown fields fail closed with
@@ -141,6 +147,7 @@ in the helper. User-facing usage: `omsubsys-hyperv-helper (--status |
 | `21` | Granting user membership failed. |
 | `22` | Blocked by policy. |
 | `23` | Host probe failed. |
+| `24` | Unknown/unrecognized helper failure exit code (`EXIT_UNKNOWN_FAILURE`, public for round-trip mapping). |
 
 `HelperResult` is printed as JSON on stdout; `HelperError` is printed as JSON on
 stderr. The launcher decodes exit codes with `decode_exit_code` and feeds the
@@ -168,24 +175,30 @@ distinct `SetupErrorCode`s. Failure mapping (also in
 
 ### `--enable-hyperv` details
 
-* Loads `dismapi.dll` at runtime with `LoadLibraryW` and resolves the seven
-  fixed exports (`DismInitialize`, `DismShutdown`, `DismOpenSession`,
-  `DismCloseSession`, `DismGetFeatureInfo`, `DismEnableFeature`, `DismDelete`)
-  via `GetProcAddress`. There is **no** `#[link(name = "dismapi")]` directive and
-  no `dismapi.lib` / Windows SDK import-library requirement; the helper links
-  without SDK DISM libraries on standard Windows build images and GitHub-hosted
-  runners.
+* Resolves the full `%SystemRoot%\System32\dismapi.dll` path with
+  `GetSystemDirectoryW`, loads it with
+  `LoadLibraryExW(path, null, LOAD_LIBRARY_SEARCH_SYSTEM32)` (never CWD/PATH),
+  and resolves the seven fixed exports (`DismInitialize`, `DismShutdown`,
+  `DismOpenSession`, `DismCloseSession`, `DismGetFeatureInfo`,
+  `DismEnableFeature`, `DismDelete`) via `GetProcAddress`. There is **no**
+  `#[link(name = "dismapi")]` directive and no `dismapi.lib` / Windows SDK
+  import-library requirement; the helper links without SDK DISM libraries on
+  standard Windows build images and GitHub-hosted runners.
 * The resolved function table is cached in a process-lifetime `OnceLock`; the
   `HMODULE` is deliberately kept loaded for process exit so function pointers
   stay valid for all calls. If symbol resolution partially fails during load,
   the module is freed before returning an error.
 * Missing DLL or missing export fails closed as
-  `HelperError::EnableFailed` with a structured message; `LoadLibraryW`
-  `ERROR_ACCESS_DENIED` maps to `HelperError::PolicyBlocked`. No panic or
-  silent fallback occurs.
+  `HelperError::EnableFailed` with a structured message;
+  `LoadLibraryExW` `ERROR_ACCESS_DENIED` maps to `HelperError::PolicyBlocked`.
+  No panic or silent fallback occurs.
 * Opens a DISM online-image session for `DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}`.
 * Checks the three required features through `DismGetFeatureInfo`; if all are
   installed the operation is an idempotent no-op apart from starting services.
+  If features are already install-pending (or require a restart), it returns
+  `already_enabled = true, reboot_required = true` without re-enabling.
+  Preflight rejects `RebootRequired` with a restart-pending unsupported-host
+  message and checks policy issues before accepting any status.
 * Enables `Microsoft-Hyper-V` with `EnableAll = TRUE`; accepts `S_OK` and
   `HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED)` (`0x80070BC2`); any other
   HRESULT fails with clearance code 20.
@@ -197,11 +210,18 @@ distinct `SetupErrorCode`s. Failure mapping (also in
 ### `--grant-user` details
 
 * The target account is the currently logged-in interactive session user of the
-  session running the helper; it is never taken from a command-line argument.
+  session running the helper (the console session reported by WTS, not
+  alternate administrator credentials typed into an over-the-shoulder UAC
+  prompt); it is never taken from a command-line argument.
 * Group names are looked up from the well-known SID, so non-English Windows
   installations work without hardcoding localized names.
 * Adding the user always returns `sign_out_required = true`; the launcher state
   machine and fresh probe then resolve to `AwaitingSignOut` or `Ready`.
+* `ERROR_NO_SUCH_USER`/`NERR_UserNotFound` from `NetLocalGroupAddMembers` maps to
+  a `GrantFailed` message explaining that Microsoft account/Azure AD session
+  names may not be valid local SAM names and how to add the account manually;
+  missing-group errors stay distinct. `LocalFree` failures for the transient SID
+  are intentionally ignored.
 
 ## UAC launch and medium-integrity boundary
 
@@ -215,7 +235,10 @@ flag; there is no API to append arbitrary arguments. On Windows
 `SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC`, the validated local exe path and
 the one fixed parameter. `ERROR_CANCELLED` maps to `UacLaunchError::Cancelled`;
 the returned `ElevatedProcess` waits on the helper handle and returns its exit
-code.
+code. `wait_exit_code(&self)` may be called again: a 15-minute timeout leaves
+the helper running and keeps the handle live so callers can poll it instead of
+launching a second UAC prompt; dropping the handle does not terminate the
+helper.
 
 Security properties:
 
@@ -250,7 +273,7 @@ cargo clippy -p omsubsys-hyperv-setup --all-targets --locked --target aarch64-pc
 
 ## Verification status and Windows hardware validation still needed
 
-Host tests (macOS, 40 integration tests) cover the pure model/evaluator for
+Host tests (macOS integration tests) cover the pure model/evaluator for
 Windows 11 Home, Pro ready, Enterprise ready, virtualization disabled, policy
 denial (VM creation and AppLocker), low memory/disk, missing/unknown features,
 pending reboot, pending feature reboot, stopped/missing services, missing user
@@ -288,9 +311,9 @@ start, group membership or reboot/sign-out transitions have been executed on the
 macOS authoring host.** They require Windows 11 Pro/Enterprise hardware (the
 self-hosted `windows-hardware` workflow) and still need validation for:
 
-* runtime `LoadLibraryW("dismapi.dll")` + `GetProcAddress` resolution on real
-  Windows x64/ARM64 runners, including graceful missing-DLL/missing-export
-  error paths;
+* runtime `LoadLibraryExW(System32\dismapi.dll, LOAD_LIBRARY_SEARCH_SYSTEM32)` +
+  `GetProcAddress` resolution on real Windows x64/ARM64 runners, including
+  graceful missing-DLL/missing-export error paths;
 * WMI `Win32_OptionalFeature` queries as a standard (non-elevated) user,
   including non-English Windows and both x64 and ARM64, and missing-row ->
   `Unknown` behavior;

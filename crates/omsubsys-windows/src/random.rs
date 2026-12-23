@@ -62,7 +62,8 @@ pub fn random_token() -> io::Result<SecretString> {
     Ok(SecretString::new(encode_hex(secret.expose_secret())))
 }
 
-fn encode_hex(bytes: &[u8]) -> String {
+/// Encode bytes as lowercase hexadecimal (two characters per byte).
+pub fn encode_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(bytes.len() * 2);
     for &byte in bytes {

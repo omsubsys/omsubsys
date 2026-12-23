@@ -55,11 +55,13 @@ unless the Linux SSH/X11 fixture environment variables are present.
 
 ### Caching
 
-Both workflows use `Swatinem/rust-cache@v2`, which caches only Cargo's
-registry/git/bin caches and Rust target output (keyed by target triple). Never
-cache generated credentials or tokens, VM images or seed material, or signed
-artifacts. Workflows use `permissions: { contents: read }` and do not
-upload artifacts or use repository secrets on pull requests.
+The hosted workflow uses `Swatinem/rust-cache`, which caches only Cargo's
+registry/git/bin caches and Rust target output (keyed by target triple). The
+self-hosted hardware workflow intentionally does not use a Rust cache so build
+artifacts cannot bleed between maintainer-selected refs. Never cache generated
+credentials or tokens, VM images or seed material, or signed artifacts.
+Workflows use `permissions: { contents: read }` and do not upload artifacts or
+use repository secrets on pull requests.
 
 ## Self-hosted hardware checks (`.github/workflows/windows-hardware.yml`)
 
@@ -83,9 +85,10 @@ Checks that belong here:
 
 Convention: hardware-only and interactive tests must be marked `#[ignore]` (or
 gated behind a feature/environment check) so hosted `cargo test` skips them.
-The hardware workflow runs `cargo test --workspace --exclude omsubsys --locked
--- --include-ignored --test-threads=1` on the self-hosted machine. If a test can run hosted, keep
-it in the normal test suite instead.
+The hardware workflow runs the remaining workspace crate tests normally, then
+runs `omsubsys-hyperv-setup` and `omsubsys-viewer` with `--include-ignored
+--test-threads=1` on the self-hosted machine. If a test can run hosted, keep it
+in the normal test suite instead.
 
 ## Where release evidence is recorded
 

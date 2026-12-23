@@ -10,10 +10,11 @@ use std::io;
 use std::ptr;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_MEMBER_IN_ALIAS, ERROR_SERVICE_ALREADY_RUNNING, GetLastError,
+    ERROR_MEMBER_IN_ALIAS, ERROR_NO_SUCH_ALIAS, ERROR_NO_SUCH_USER, ERROR_SERVICE_ALREADY_RUNNING,
+    GetLastError, LocalFree,
 };
 use windows_sys::Win32::NetworkManagement::NetManagement::{
-    LOCALGROUP_MEMBERS_INFO_3, NetLocalGroupAddMembers,
+    LOCALGROUP_MEMBERS_INFO_3, NERR_GroupNotFound, NERR_UserNotFound, NetLocalGroupAddMembers,
 };
 use windows_sys::Win32::Security::Authorization::ConvertStringSidToSidW;
 use windows_sys::Win32::Security::PSID;
@@ -56,12 +57,16 @@ fn hresult_text(hr: i32) -> String {
 
 mod dism_ffi {
     use std::ffi::c_void;
+    use std::ptr;
     use std::sync::OnceLock;
 
     use windows_sys::Win32::Foundation::{
         ERROR_ACCESS_DENIED, FARPROC, FreeLibrary, HANDLE, HMODULE,
     };
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows_sys::Win32::System::LibraryLoader::{
+        GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+    };
+    use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 
     use crate::helper::HelperError;
 
@@ -148,15 +153,51 @@ mod dism_ffi {
         Ok(unsafe { std::mem::transmute_copy::<unsafe extern "system" fn() -> isize, T>(&symbol) })
     }
 
+    pub(super) fn system32_dismapi_path() -> Result<Vec<u16>, HelperError> {
+        let mut capacity = 260usize;
+        loop {
+            let mut buffer = vec![0u16; capacity];
+            // SAFETY: `buffer` is writable for `capacity` UTF-16 units.
+            let len = unsafe { GetSystemDirectoryW(buffer.as_mut_ptr(), capacity as u32) };
+            if len == 0 {
+                return Err(HelperError::EnableFailed(format!(
+                    "GetSystemDirectoryW failed: {}",
+                    super::last_os_error()
+                )));
+            }
+            let len = len as usize;
+            if len < capacity {
+                buffer.truncate(len);
+                buffer.extend("\\dismapi.dll".encode_utf16());
+                buffer.push(0);
+                return Ok(buffer);
+            }
+            capacity = len.saturating_add(1);
+            if capacity > 32_768 {
+                return Err(HelperError::EnableFailed(
+                    "GetSystemDirectoryW returned an oversized path".to_owned(),
+                ));
+            }
+        }
+    }
+
     fn load_api() -> Result<DismApi, HelperError> {
-        let library_name = super::wide_nul("dismapi.dll");
-        // SAFETY: `library_name` is NUL-terminated; LoadLibraryW searches the
-        // standard Windows DLL search path for the OS-provided DISM API DLL.
-        let module = unsafe { LoadLibraryW(library_name.as_ptr()) };
+        let library_name = system32_dismapi_path()?;
+        // Restrict the DLL search to System32 with an explicit full path; never
+        // load dismapi.dll from CWD or PATH in this elevated helper.
+        // SAFETY: `library_name` is a NUL-terminated full System32 path;
+        // LOAD_LIBRARY_SEARCH_SYSTEM32 prevents CWD/PATH resolution.
+        let module = unsafe {
+            LoadLibraryExW(
+                library_name.as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         if module.is_null() {
             let error = super::last_os_error();
             let message = format!(
-                "could not load dismapi.dll (Windows DISM servicing API unavailable or blocked): {error}"
+                "could not load dismapi.dll from System32 (Windows DISM servicing API unavailable or blocked): {error}"
             );
             if error.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) {
                 return Err(HelperError::PolicyBlocked(message));
@@ -300,18 +341,36 @@ fn all_required_features_installed(session: &DismSession) -> bool {
 
 fn enable_hyperv_native() -> Result<EnableOutcome, HelperError> {
     let session = open_dism_session()?;
+    let mut all_installed = true;
+    let mut needs_enable = false;
+    let mut pending_reboot = false;
     for name in REQUIRED_HYPERV_FEATURES {
-        let (state, _) = dism_feature(&session, name).map_err(|hr| {
+        let (state, restart_required) = dism_feature(&session, name).map_err(|hr| {
             HelperError::EnableFailed(format!("DismGetFeatureInfo({name}): {}", hresult_text(hr)))
         })?;
-        if state == DISM_STATE_INSTALL_PENDING {
-            return Ok(EnableOutcome {
-                already_enabled: false,
-                reboot_required: true,
-            });
+        match state {
+            DISM_STATE_INSTALLED => {
+                if restart_required != 0 {
+                    pending_reboot = true;
+                }
+            }
+            DISM_STATE_INSTALL_PENDING => {
+                all_installed = false;
+                pending_reboot = true;
+            }
+            _ => {
+                all_installed = false;
+                needs_enable = true;
+            }
         }
     }
-    if all_required_features_installed(&session) {
+    if !needs_enable && pending_reboot {
+        return Ok(EnableOutcome {
+            already_enabled: true,
+            reboot_required: true,
+        });
+    }
+    if all_installed {
         start_required_services()?;
         return Ok(EnableOutcome {
             already_enabled: true,
@@ -460,6 +519,11 @@ fn query_wts_string(
     Ok(text)
 }
 
+/// Resolve the account of the interactive session hosting the helper process.
+///
+/// Precondition: the helper is launched from the user's interactive session.
+/// WTS reports that session's logged-in console user, not alternate
+/// administrator credentials typed into an over-the-shoulder UAC prompt.
 fn interactive_session_user() -> Result<String, HelperError> {
     let mut session_id = 0u32;
     // SAFETY: GetCurrentProcessId has no preconditions and `session_id` is a
@@ -506,11 +570,40 @@ fn localized_group_name(sid_text: &str) -> Result<Vec<u16>, HelperError> {
     }
     // SAFETY: raw_sid is live until LocalFree below.
     let result = unsafe { crate::probe::group_name_from_sid(raw_sid) };
-    // SAFETY: raw_sid was allocated by ConvertStringSidToSidW.
+    // SAFETY: raw_sid was allocated by ConvertStringSidToSidW. LocalFree only
+    // returns a non-null handle on failure, and this transient SID has no
+    // recovery path, so the return value is intentionally ignored.
     unsafe {
-        windows_sys::Win32::Foundation::LocalFree(raw_sid.cast());
+        let _ = LocalFree(raw_sid.cast());
     }
     result.map_err(|error| HelperError::GrantFailed(error.to_string()))
+}
+
+fn grant_status_outcome(status: u32, user: &str) -> Result<GrantOutcome, HelperError> {
+    match status {
+        0 => Ok(GrantOutcome {
+            already_member: false,
+            sign_out_required: true,
+        }),
+        ERROR_MEMBER_IN_ALIAS => Ok(GrantOutcome {
+            already_member: true,
+            sign_out_required: true,
+        }),
+        code if code == ERROR_NO_SUCH_ALIAS || code == NERR_GroupNotFound => {
+            Err(HelperError::GrantFailed(
+                "Hyper-V Administrators group is unavailable. Enable Hyper-V and finish any pending restart before granting access.".to_owned(),
+            ))
+        }
+        code if code == ERROR_NO_SUCH_USER || code == NERR_UserNotFound => {
+            Err(HelperError::GrantFailed(format!(
+                "Windows could not resolve the interactive session account `{user}` as a local account when adding it to Hyper-V Administrators. Microsoft account and Azure AD session names may not be valid local SAM names; add the account to Hyper-V Administrators manually or sign in with a local/domain account, then sign out and back in."
+            )))
+        }
+        code => Err(HelperError::GrantFailed(format!(
+            "NetLocalGroupAddMembers failed: {}",
+            io::Error::from_raw_os_error(code as i32)
+        ))),
+    }
 }
 
 fn grant_user_native() -> Result<GrantOutcome, HelperError> {
@@ -531,23 +624,7 @@ fn grant_user_native() -> Result<GrantOutcome, HelperError> {
             1,
         )
     };
-    match status {
-        0 => Ok(GrantOutcome {
-            already_member: false,
-            sign_out_required: true,
-        }),
-        code if code == ERROR_MEMBER_IN_ALIAS => Ok(GrantOutcome {
-            already_member: true,
-            sign_out_required: true,
-        }),
-        1376 | 2220 | 2221 => Err(HelperError::GrantFailed(
-            "Hyper-V Administrators group is unavailable. Enable Hyper-V and finish any pending restart before granting access.".to_owned(),
-        )),
-        code => Err(HelperError::GrantFailed(format!(
-            "NetLocalGroupAddMembers failed: {}",
-            io::Error::from_raw_os_error(code as i32)
-        ))),
-    }
+    grant_status_outcome(status, &user)
 }
 
 fn probe_error(error: ProbeError) -> HelperError {
@@ -600,6 +677,47 @@ mod tests {
     #[test]
     fn dism_reboot_hresult_matches_win32_3010() {
         assert_eq!(HRESULT_REBOOT_REQUIRED, 0x8007_0BC2_u32 as i32);
+    }
+
+    #[test]
+    fn grant_status_mapping_distinguishes_group_and_account_failures() {
+        assert_eq!(
+            grant_status_outcome(0, "DOMAIN\\user").unwrap(),
+            GrantOutcome {
+                already_member: false,
+                sign_out_required: true
+            }
+        );
+        assert_eq!(
+            grant_status_outcome(ERROR_MEMBER_IN_ALIAS, "DOMAIN\\user").unwrap(),
+            GrantOutcome {
+                already_member: true,
+                sign_out_required: true
+            }
+        );
+        for code in [ERROR_NO_SUCH_ALIAS, NERR_GroupNotFound] {
+            let error = grant_status_outcome(code, "DOMAIN\\user").unwrap_err();
+            assert!(matches!(error, HelperError::GrantFailed(_)));
+            assert!(error.to_string().contains("group is unavailable"));
+        }
+        for code in [ERROR_NO_SUCH_USER, NERR_UserNotFound] {
+            let error =
+                grant_status_outcome(code, "MicrosoftAccount\\user@example.com").unwrap_err();
+            assert!(matches!(error, HelperError::GrantFailed(_)));
+            let message = error.to_string();
+            assert!(message.contains("MicrosoftAccount\\user@example.com"));
+            assert!(message.contains("Microsoft account"));
+        }
+    }
+
+    #[test]
+    fn system32_dismapi_path_is_absolute() {
+        let path = dism_ffi::system32_dismapi_path().expect("System32 directory resolves");
+        let text = String::from_utf16_lossy(&path[..path.len() - 1]);
+        assert!(
+            text.to_ascii_lowercase()
+                .ends_with("\\system32\\dismapi.dll")
+        );
     }
 
     #[test]
