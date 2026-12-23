@@ -1,6 +1,6 @@
 //! AppKit lifecycle for one remote app and all of its captured windows.
 use crate::{
-    config::Host,
+    config::{self, Host, HostExt},
     dock_apps::{Entry, icon_image},
     remote::{self, App, Task, Watch, guest_server},
     viewer::Viewer,
@@ -190,7 +190,7 @@ impl GuestViewer {
                     Ok(control) => Some(control),
                     Err(error) => return self.retry(error),
                 };
-                match attachment.stream(host) {
+                match attachment.stream(config::platform(), host) {
                     Ok(stream) => views.push(Viewer::new(mtm, stream)),
                     Err(error) => {
                         self.control = None;

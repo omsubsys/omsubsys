@@ -1,0 +1,300 @@
+# First-boot seed and host key pinning contract
+
+This contract defines the one-use seed media consumed by the Omarchy guest
+and the host-side pinning of the guest SSH host key before the first SSH
+connection. It is implemented in `crates/omsubsys-vm-contract`
+(`seed`, `ssh`, `known_hosts`, `signal` modules) and is consumed by the
+Windows provisioning/seeding path (OMS-24) and the Hyper-V backend (OMS-23).
+
+Related documents:
+
+* [VM image manifest and disk contract](vm-image-manifest.md)
+* [Credential handling and security review](../security-review-vm-contract.md)
+* [Crate README](../../crates/omsubsys-vm-contract/README.md)
+
+## Seed media layout
+
+The seed media root contains exactly two contract files:
+
+```text
+<seed media root>/
+  seed.json                    # FirstBootSeed manifest (schema_version 1)
+  ssh_host_ed25519_key         # unencrypted OpenSSH openssh-key-v1 Ed25519
+                               # private key generated on Windows, mode 0600
+```
+
+Constants in the crate:
+
+| Constant | Value |
+| --- | --- |
+| `SEED_MANIFEST_FILE` | `seed.json` |
+| `SEED_HOST_PRIVATE_KEY_FILE` | `ssh_host_ed25519_key` |
+| `GUEST_HOST_KEY_PATH` | `/etc/ssh/ssh_host_ed25519_key` |
+| `COMPLETION_SIGNAL_PATH` | `/var/lib/omsubsys/first-boot/complete.json` |
+| `ERROR_SIGNAL_PATH` | `/var/lib/omsubsys/first-boot/error.json` |
+
+The seed media is **one-use**: the guest consumes it during first boot and
+deletes the seed files; the host destroys or removes the seed media after a
+completion or error signal and rejects reuse of the same seed/provisioning
+id. See the [security review](../security-review-vm-contract.md#seed-media-one-use-and-cleanup).
+
+## `seed.json` contents
+
+All fields are required and unknown fields are rejected
+(`#[serde(deny_unknown_fields)]`).
+
+| Field | Type | Validation rules |
+| --- | --- | --- |
+| `schema_version` | integer | Must be `1` (`SEED_SCHEMA_VERSION`). |
+| `provisioning_id` | string | Canonical lowercase UUID v4 (`8-4-4-4-12`, version nibble `4`, RFC 4122 variant `[89ab]`). Unique per seed/VM provisioning run; signals must echo it. |
+| `guest.username` | string | 1–31 lowercase ASCII characters from `[a-z0-9_-]`, starting `[a-z_]`, not `root`. |
+| `guest.hostname` | string | 1–63 lowercase ASCII letters/digits/hyphens, not starting or ending with `-`. |
+| `guest.authorized_ssh_public_key` | string | One OpenSSH `ssh-ed25519 <base64> [comment]` line, no leading/trailing whitespace or control characters, valid 51-byte wire payload, canonical base64, optional comment ≤256 printable bytes. Only Ed25519 keys are accepted. The guest writes the canonical `ssh-ed25519 <base64>` form into the account's `authorized_keys`. |
+| `sudo.scheme` | string | Must be `sha512-crypt`. |
+| `sudo.password_hash` | string | glibc SHA-512 crypt hash: starts `$6$`, optional `rounds=N` with `1000 <= N <= 999999999`, salt 1–16 chars from `[./0-9A-Za-z]`, digest exactly 86 chars from `[./0-9A-Za-z]`, at most 256 bytes, no control characters. Plaintext password fields are rejected. |
+| `sshd.enabled` | boolean | Must be `true`. |
+| `sshd.password_authentication` | boolean | Must be `false`; SSH login is key-only. |
+| `sshd.permit_root_login` | boolean | Must be `false`. |
+| `guest_host_key.algorithm` | string | Must be `ssh-ed25519`. |
+| `guest_host_key.public_key` | string | Public half of the Windows-generated guest host key, same strict OpenSSH Ed25519 line rules as the client key. Host pins this before connecting. |
+| `guest_host_key.private_key_file` | string | Must be exactly `ssh_host_ed25519_key` (fixed seed media file name; path traversal/other names are rejected). |
+
+`FirstBootSeed::parse(bytes)` parses JSON and applies all rules;
+`FirstBootSeed::validate()` validates a constructed value.
+
+### Guest account and sshd enablement
+
+The guest creates the owner account and applies the initial credential hash
+with `chpasswd --encrypted`, keeping `root` locked (`!`). sshd is enabled and
+configured with public-key authentication only:
+
+```text
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+PubkeyAuthentication yes
+```
+
+The seed contract rejects `sshd.enabled=false`, password authentication and
+root login, so an insecure seed cannot validate even if the caller forgets a
+check.
+
+### Initial sudo credential handling
+
+The seed never contains a plaintext password. The Windows host either
+generates a high-entropy random guest/sudo credential or accepts a
+user-supplied one, stores the plaintext only in DPAPI-protected storage for
+the current Windows user (see the [security review](../security-review-vm-contract.md#credential-handling)),
+computes a SHA-512 crypt hash, and places only `$6$...` in
+`sudo.password_hash`. The guest applies the hash to the owner account and
+locks root. The host must not pass credentials on process command lines or
+write them to logs.
+
+### Generated guest SSH host key
+
+The Windows host generates the guest's Ed25519 host keypair before the seed is
+written:
+
+1. Windows generates an Ed25519 host keypair (e.g. OpenSSH `ssh-keygen -t
+   ed25519 -N ''` or an equivalent Rust/CNG implementation) with a unique
+   per-VM/seed key. The public line is produced with
+   `encode_ssh_ed25519_public_key(&verifying_key, Some("omsubsys-guest-host"))`.
+2. Windows writes the public key into `guest_host_key.public_key` in
+   `seed.json` and writes the matching unencrypted OpenSSH `openssh-key-v1`
+   Ed25519 private key as `<seed root>/ssh_host_ed25519_key` with mode `0600`.
+   The private key file is never placed in `seed.json`, logs or command-line
+   arguments.
+3. The guest validates the seed, moves/installs the private key to
+   `/etc/ssh/ssh_host_ed25519_key` (owner `root`, mode `0600`), removes the
+   seed copy, and starts/enables sshd.
+4. Before any SSH connection, Windows derives the `known_hosts` pin from the
+   generated host public key/seed using `HostKeyPin::from_seed(&seed,
+   "127.0.0.1", port)` and writes `known_hosts_file()` to a dedicated
+   per-VM `known_hosts` file. The pin exists before the first connection, so
+   OpenSSH never shows a first-connection trust prompt.
+
+The private key is only ever in the DPAPI-protected host staging area, the
+seed media root (mode 0600), and the guest's `/etc/ssh/ssh_host_ed25519_key`.
+The host keeps the public key/fingerprint for verification; it does not need
+the private key after writing the seed.
+
+## Host-side `known_hosts` pinning
+
+`HostKeyPin::from_seed(&seed, host, port)` parses the seed's
+`guest_host_key.public_key` strictly, builds the OpenSSH host pattern, and
+exposes:
+
+* `host_pattern` — `host` for port 22, `[host]:port` otherwise (for example
+  `[127.0.0.1]:2222` or `[::1]:2222`); wildcards, host lists, brackets in
+  input and non-concrete hosts are rejected.
+* `public_key_base64` — canonical base64 OpenSSH wire blob.
+* `fingerprint_sha256` — `SHA256:<43 unpadded base64 chars>` matching
+  `ssh-keygen -lf`.
+
+`known_hosts_line()` returns one line without a comment:
+
+```text
+[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfLefsrQSDysexl5BmNbgiyjoE/6wHkpACDm4XhgIDO
+```
+
+`known_hosts_file()` returns that line followed by `\n`. For port 22 the
+pattern is `127.0.0.1` (or bare `::1` for IPv6). `known_hosts_line_for_seed`
+is a convenience wrapper around `HostKeyPin::from_seed`.
+
+The example above comes from the fixture seed. Its fingerprint
+`SHA256:58W2hV7EVrRFr45qq6uJ3RtwLFI092Rek+4H+ojHPN8` matches the completion
+signal fixture. `openssh_accepts_pinned_known_hosts_entry_with_matching_fingerprint`
+in `crates/omsubsys-vm-contract/tests/contract.rs` writes the pin to a
+temporary `known_hosts` file and runs:
+
+* `ssh-keygen -lf known_hosts` — proves OpenSSH accepts the file syntax and
+  reports the same Ed25519 fingerprint;
+* `ssh-keygen -F '[127.0.0.1]:2222' -f known_hosts` — proves the exact
+  `[host]:port` pattern matches and returns the pinned public key.
+
+### Connecting without a first-connection prompt
+
+The host connects only after the pin file is written, with strict options
+that forbid any trust prompt or silent key change:
+
+```text
+ssh -F /dev/null -p <port> \
+  -o StrictHostKeyChecking=yes \
+  -o UserKnownHostsFile=<per-vm known_hosts path> \
+  -o GlobalKnownHostsFile=/dev/null \
+  -o HostKeyAlgorithms=ssh-ed25519 \
+  -o UpdateHostKeys=no \
+  -o IdentityAgent=none \
+  -o IdentitiesOnly=yes \
+  -o BatchMode=yes \
+  -o ConnectTimeout=8 \
+  -i <client private key> <user>@<host> <command>
+```
+
+On Windows use `NUL` for `/dev/null` or a dedicated OpenSSH config file.
+`StrictHostKeyChecking=yes` plus `BatchMode=yes` means a missing or mismatched
+pin fails closed; OpenSSH never prompts to trust an unknown host key. During
+first boot the private host key is transported only from the host's
+DPAPI-protected staging area through the local one-use seed media into the
+guest; after import and seed cleanup, the guest's private host key never
+leaves the guest. A man-in-the-middle on the endpoint therefore cannot present
+a different key without failing verification. `UpdateHostKeys=no` prevents the
+server from adding/replacing pinned keys.
+
+The host should also compare the pin's `fingerprint_sha256` against the
+completion signal's `ssh_host_key_fingerprint_sha256` and against its own
+DPAPI-protected record of the generated public key before trusting the seed
+read (see the security review for the seed-authenticity residual risk).
+
+## Sample seed fixture
+
+`crates/omsubsys-vm-contract/fixtures/seed/seed.json`:
+
+```json
+{
+  "schema_version": 1,
+  "provisioning_id": "3f0c8a52-9b7e-4c21-8d64-1a2b3c4d5e6f",
+  "guest": {
+    "username": "scott",
+    "hostname": "omarchy",
+    "authorized_ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTw omsubsys-fixture-client"
+  },
+  "sudo": {
+    "scheme": "sha512-crypt",
+    "password_hash": "$6$rounds=656000$fixtureSalt12345$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+  },
+  "sshd": {
+    "enabled": true,
+    "password_authentication": false,
+    "permit_root_login": false
+  },
+  "guest_host_key": {
+    "algorithm": "ssh-ed25519",
+    "public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfLefsrQSDysexl5BmNbgiyjoE/6wHkpACDm4XhgIDO omsubsys-fixture-guest-host",
+    "private_key_file": "ssh_host_ed25519_key"
+  }
+}
+```
+
+Fixture keys and the placeholder hash are test-only, public values; see
+[fixtures/README.md](../../crates/omsubsys-vm-contract/fixtures/README.md).
+Invalid fixtures cover password-authentication enabled, sshd disabled,
+private-key path traversal, an invalid provisioning id (version 1) and a
+plaintext sudo credential (`seed/invalid-*.json`).
+
+## Completion and error signals
+
+The guest writes exactly one signal file atomically (write temporary file in
+the same directory, `fsync`, rename) after provisioning finishes or fails.
+Both files carry the seed's `provisioning_id`; the host must parse with
+`parse_seed_signal_for(json, &seed.provisioning_id)` so a stale or reused
+seed's signal cannot satisfy a new provisioning run.
+
+### Completion signal — `/var/lib/omsubsys/first-boot/complete.json`
+
+```json
+{
+  "schema_version": 1,
+  "provisioning_id": "3f0c8a52-9b7e-4c21-8d64-1a2b3c4d5e6f",
+  "status": "complete",
+  "ssh_host_key_fingerprint_sha256": "SHA256:58W2hV7EVrRFr45qq6uJ3RtwLFI092Rek+4H+ojHPN8",
+  "completed_at": "2026-12-20T12:34:56Z"
+}
+```
+
+* `status` must be `complete`.
+* `ssh_host_key_fingerprint_sha256` must be `SHA256:<43 chars>` and equal
+  the fingerprint of the seed's pinned guest host key; use
+  `CompletionSignal::validate_against_seed(&seed)`.
+* `completed_at` is UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ` (valid UTC ranges).
+* Unknown fields are rejected.
+
+### Error signal — `/var/lib/omsubsys/first-boot/error.json`
+
+```json
+{
+  "schema_version": 1,
+  "provisioning_id": "3f0c8a52-9b7e-4c21-8d64-1a2b3c4d5e6f",
+  "status": "error",
+  "stage": "import-host-key",
+  "code": "host-key-import-failed",
+  "message": "sshd host key file could not be installed",
+  "failed_at": "2026-12-20T12:34:56Z"
+}
+```
+
+* `status` must be `error`.
+* `stage` and `code` are 1–64 lowercase kebab-case characters
+  (`[a-z0-9][a-z0-9-]*`). Recommended stages include `validate-seed`,
+  `create-account`, `authorized-key`, `sudo-credential`, `import-host-key`,
+  `configure-sshd`, `enable-sshd`.
+* `message` is 1–1024 bytes, non-empty and free of control characters
+  (single-line log-safe diagnostic).
+* `failed_at` is UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`.
+* Unknown fields are rejected.
+
+The crate validates the seed's provisioning id is well formed and that the
+signal's id equals the expected id; a wrong-id fixture
+(`fixtures/signal/error-wrong-provisioning-id.json`) is rejected by
+`parse_seed_signal_for`. Completion signals additionally fail if their
+fingerprint does not match the seed's host key.
+
+## Guest first-boot sequence (normative outline)
+
+1. Read `seed.json` from the seed media, parse with schema version 1 and
+   validate all rules. Refuse to proceed if the disk is already provisioned
+   or a prior completion/error marker exists for another provisioning id.
+2. Import `ssh_host_ed25519_key` to `/etc/ssh/ssh_host_ed25519_key` (root
+   owned, mode 0600), remove the seed copy, and verify the public key matches
+   `guest_host_key.public_key`.
+3. Create the guest owner account from `guest.username` / `guest.hostname`,
+   install the canonical authorized key for that account, apply
+   `sudo.password_hash` via encrypted `chpasswd`, and keep `root` locked.
+4. Enable sshd with the secure settings above; ensure the Hyprland headless
+   session and Hyper-V integration services remain enabled per the image
+   manifest requirements.
+5. Delete the seed files from the seed media before/while writing
+   `complete.json`; on any failure write `error.json` with the stage/code and
+   still remove usable seed secret material.
+6. On completion or error, the host destroys the seed media, deletes staging
+   private key material, and records the provisioning id as consumed.

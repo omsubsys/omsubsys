@@ -1,12 +1,43 @@
-[package]
-name = "omsubsys"
+[workspace]
+resolver = "3"
+members = [".", "crates/omsubsys-core", "crates/omsubsys-hyperv-setup", "crates/omsubsys-input", "crates/omsubsys-vm-contract", "crates/omsubsys-vm-image", "crates/omsubsys-windows", "crates/omsubsys-windows-ssh", "crates/omsubsys-viewer"]
+
+[workspace.dependencies]
+# Workspace crates are not published (workspace.package.publish = false), so the
+# pinned git dependency does not need a registry version. Exact third-party pins
+# are declared once here to keep supply-chain versions consistent across crates.
+x11-bridge-protocol = { git = "https://github.com/omsubsys/x11-bridge.git", rev = "68b738944eedebe4882bff5d2009108c08752b59" }
+base64 = "=0.22.1"
+ed25519-dalek = { version = "=2.2.0", default-features = false, features = ["std", "zeroize"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "=0.10.9"
+ureq = { version = "=2.12.1", default-features = false, features = ["native-tls"] }
+windows = "=0.62.0"
+windows-sys = "=0.61.2"
+zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
+
+[workspace.package]
 version = "0.1.0"
 edition = "2024"
-description = "Native macOS launcher for seamless remote X11 applications over SSH"
+rust-version = "1.89"
 license = "MIT"
+repository = "https://github.com/omsubsys/omsubsys"
+publish = false
+
+[package]
+name = "omsubsys"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Native macOS launcher for seamless remote X11 applications over SSH"
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
 
 [dependencies]
-x11-bridge-protocol = { git = "https://github.com/omsubsys/x11-bridge.git", rev = "68b738944eedebe4882bff5d2009108c08752b59" }
+omsubsys-core = { path = "crates/omsubsys-core" }
+x11-bridge-protocol.workspace = true
 
 [[bin]]
 name = "omsubsys"
@@ -15,8 +46,8 @@ path = "src/main.rs"
 [target.'cfg(target_os = "macos")'.dependencies]
 gliff-proto = { git = "https://github.com/omacom/gliff.git", rev = "9d93732ae3fd4319e071feeecf38ab2cfc19edfc" }
 minicbor = { version = "2", features = ["alloc"] }
-serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde.workspace = true
+serde_json.workspace = true
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSObject", "NSPathUtilities", "NSProcessInfo", "NSString", "NSGeometry", "NSTimer", "NSIndexSet", "NSRunLoop", "NSDate", "NSURL", "NSArray", "NSNotification", "NSDistributedNotificationCenter", "NSData"] }
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSAccessibilityProtocols", "NSAlert", "NSResponder", "NSWindow", "NSScreen", "NSView", "NSControl", "NSTextField", "NSSecureTextField", "NSButton", "NSRunningApplication", "NSBox", "NSAppearance", "NSParagraphStyle", "NSScroller", "NSTableCellView", "NSTableRowView", "NSMenu", "NSStatusBar", "NSStatusItem", "NSStatusBarButton", "NSMenuItem", "NSScrollView", "NSTextView", "NSText", "NSFont", "NSFontDescriptor", "NSGraphics", "objc2-core-foundation", "NSColor", "NSEvent", "NSGraphicsContext", "NSBitmapImageRep", "NSImageRep", "NSImage", "NSImageView", "NSCell", "NSTableView", "NSTableColumn", "NSTableHeaderView", "NSUserInterfaceItemIdentification", "NSProgressIndicator", "NSSlider", "NSPasteboard"] }

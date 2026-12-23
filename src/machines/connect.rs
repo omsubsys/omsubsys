@@ -4,7 +4,7 @@ use super::{
     vm::{VmState, vm_specs},
 };
 use crate::{
-    config::Host,
+    config::{Host, HostExt},
     machine_store::{self, MachineConnection},
     remote::{self, App, Catalogue, Task},
     vm_run::{self, VmRun},

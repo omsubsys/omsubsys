@@ -1,19 +1,20 @@
-use super::Task;
-use omsubsys::{
-    client::{self, Event},
-    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, Input, MAX_CLIPBOARD},
-    protocol::MAX_PAYLOAD,
-};
+use crate::{platform::Platform, transport::Task};
 use std::{
     cell::{Cell, RefCell},
     io::{self, BufReader},
     process::Command,
     sync::{
         Arc, Mutex,
-        mpsc::{self, SyncSender, TrySendError},
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, RecvTimeoutError, SyncSender, TrySendError},
     },
     thread,
     time::{Duration, Instant},
+};
+use x11_bridge_protocol::{
+    client::{self, Event},
+    messages::{CAP_CAPTURE, CAP_CLIPBOARD, CAP_INPUT, CAP_RESIZE, Input, MAX_CLIPBOARD},
+    protocol::MAX_PAYLOAD,
 };
 
 const RESIZE_SETTLE: Duration = Duration::from_millis(100);
@@ -161,22 +162,56 @@ pub struct WindowStream {
 }
 
 impl WindowStream {
-    pub(super) fn start(command: Command) -> Result<Self, String> {
+    pub fn start(command: Command) -> Result<Self, String> {
+        Self::start_with(None, command)
+    }
+
+    /// Start a window stream through the platform process adapter so its child
+    /// lifecycle (for example a Windows Job Object) is owned by the platform.
+    pub fn start_on(platform: &dyn Platform, command: Command) -> Result<Self, String> {
+        Self::start_with(Some(platform), command)
+    }
+
+    fn start_with(platform: Option<&dyn Platform>, command: Command) -> Result<Self, String> {
         let updates = Arc::new(Mutex::new(Update::default()));
         let state = updates.clone();
         let (sender, controls) = mpsc::sync_channel::<Control>(64);
-        let task = Task::spawn(command, move |stdout, stdin| {
+        let work = move |stdout: Box<dyn std::io::Read + Send>,
+                         stdin: Box<dyn std::io::Write + Send>| {
             let (mut reader, mut writer) = client::connect_optional(
                 BufReader::new(stdout),
                 stdin,
                 CAP_CAPTURE | CAP_INPUT,
                 CAP_RESIZE | CAP_CLIPBOARD,
             )?;
+            let reader_done = Arc::new(AtomicBool::new(false));
+            let writer_stop = Arc::clone(&reader_done);
             thread::spawn(move || {
-                while let Ok(control) = controls.recv() {
+                let stopped = || writer_stop.load(Ordering::Acquire);
+                while !stopped() {
+                    let control = match controls.recv_timeout(Duration::from_millis(25)) {
+                        Ok(control) => control,
+                        Err(RecvTimeoutError::Timeout) => continue,
+                        Err(RecvTimeoutError::Disconnected) => return,
+                    };
+                    // Drop any control queued while the reader was finishing
+                    // instead of writing it to a half-closed connection.
+                    if stopped() {
+                        return;
+                    }
                     let result = match control {
                         Control::Input(batch) => {
-                            batch.into_iter().try_for_each(|event| writer.input(event))
+                            let mut outcome = Ok(());
+                            for event in batch {
+                                if stopped() {
+                                    return;
+                                }
+                                if let Err(error) = writer.input(event) {
+                                    outcome = Err(error);
+                                    break;
+                                }
+                            }
+                            outcome
                         }
                         Control::Resize(w, h) if writer.info().capabilities & CAP_RESIZE != 0 => {
                             writer.resize(w, h)
@@ -196,15 +231,25 @@ impl WindowStream {
                     }
                 }
             });
-            while let Some(event) = reader.next_event()? {
-                if !state.lock().unwrap().record(event) {
-                    return Ok(());
+            let outcome = (|| {
+                while let Some(event) = reader.next_event()? {
+                    if !state.lock().unwrap().record(event) {
+                        return Ok(());
+                    }
                 }
-            }
-            Err(io::Error::other(
-                "Window connection closed. Check SSH access to the host.",
-            ))
-        })?;
+                Err(io::Error::other(
+                    "Window connection closed. Check SSH access to the host.",
+                ))
+            })();
+            // Close stdin on a terminal event so SSH can finish even while
+            // the viewer still owns the stream and its controls sender.
+            reader_done.store(true, Ordering::Release);
+            outcome
+        };
+        let task = match platform {
+            Some(platform) => Task::spawn_on(platform, command, work)?,
+            None => Task::spawn(command, work)?,
+        };
         Ok(Self {
             connection: RefCell::new(Some(Connection {
                 task,
@@ -226,11 +271,12 @@ impl WindowStream {
         if self.closing.get() {
             return Ok(None);
         }
-        let mut connection = self.connection.borrow_mut();
-        let Some(connection) = connection.as_mut() else {
+        let mut active = self.connection.borrow_mut();
+        let Some(connection) = active.as_mut() else {
             return Ok(None);
         };
         if let Some(done) = connection.task.poll() {
+            active.take();
             return done.map(|()| None);
         }
         if connection.delivery.overloaded {
@@ -255,8 +301,8 @@ impl WindowStream {
         self.with_delivery(|delivery| delivery.send_input(inputs));
     }
 
-    /// Offer Mac text for X11 clients to paste. A full queue drops it; the
-    /// next focus change offers the pasteboard again.
+    /// Offer local text for X11 clients to paste. A full queue drops it; the
+    /// next focus change offers the clipboard again.
     pub fn send_clipboard(&self, text: String) {
         // Oversized text would fail validation and end control delivery.
         if text.len() > MAX_CLIPBOARD {
@@ -277,7 +323,7 @@ impl WindowStream {
     }
 
     pub fn detach(&self) {
-        // AppKit can retain the view after the viewer has closed.
+        // A UI layer can retain the view after the viewer has closed.
         drop(self.connection.borrow_mut().take());
     }
 
@@ -392,7 +438,18 @@ mod tests {
     #[test]
     fn focus_release_clears_motion_and_saturation_ends_the_stream() {
         let (sender, controls) = mpsc::sync_channel(1);
-        let task = Task::spawn(Command::new("/bin/cat"), |mut stdout, _stdin| {
+        fn idle_command() -> Command {
+            if cfg!(windows) {
+                let mut command = Command::new("cmd");
+                command.args(["/C", "ping -n 30 127.0.0.1 >NUL"]);
+                command
+            } else {
+                let mut command = Command::new("/bin/sh");
+                command.args(["-c", "cat"]);
+                command
+            }
+        }
+        let task = Task::spawn(idle_command(), |mut stdout, _stdin| {
             io::copy(&mut stdout, &mut io::sink()).map(|_| ())
         })
         .unwrap();

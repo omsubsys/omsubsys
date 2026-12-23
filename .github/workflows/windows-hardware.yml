@@ -1,0 +1,105 @@
+name: Windows hardware
+
+# Requires Windows 11 Pro with Hyper-V, a logged-in desktop, Rust and the Windows SDK.
+# See docs/windows-testing.md for which tests run here.
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: Maintainer-reviewed repository branch or tag ref (refs/heads/<name> or refs/tags/<name>; defaults to the dispatched commit)
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-hardware-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  hardware-x64:
+    name: Windows 11 x64 hardware
+    runs-on: [self-hosted, windows, x64]
+    timeout-minutes: 180
+    steps:
+      - name: Verify the hardware runner session and ref
+        shell: pwsh
+        env:
+          HARDWARE_TEST_REF: ${{ inputs.ref }}
+          GH_TOKEN: ${{ github.token }}
+          REPOSITORY: ${{ github.repository }}
+          API_URL: ${{ github.api_url }}
+        run: |
+          $ref = $env:HARDWARE_TEST_REF
+          if ($ref) {
+            if ($ref -cmatch '^refs/pull/') {
+              throw "Pull request refs are not allowed; use a reviewed refs/heads/ or refs/tags/ ref."
+            }
+            if ($ref -cnotmatch '^refs/(heads|tags)/[A-Za-z0-9._/-]+$' -or
+                $ref -match '(^|/)\.\.(/|$)' -or
+                $ref.EndsWith('/') -or
+                $ref.EndsWith('.lock')) {
+              throw "Use a reviewed repository ref matching refs/heads/<name> or refs/tags/<name>."
+            }
+            $shortRef = $ref.Substring('refs/'.Length)
+            try {
+              Invoke-RestMethod -Method Get `
+                -Uri "$env:API_URL/repos/$env:REPOSITORY/git/ref/$shortRef" `
+                -Headers @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = "application/vnd.github+json" } | Out-Null
+            } catch {
+              throw "Repository ref '$ref' was not found or is not accessible: $($_.Exception.Message)"
+            }
+          }
+          $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+          $principal = [Security.Principal.WindowsPrincipal]::new($identity)
+          if (-not [Environment]::UserInteractive -or
+              -not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
+            throw "Start the self-hosted runner elevated in a logged-in desktop session."
+          }
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          ref: ${{ inputs.ref }}
+          clean: true
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy,rustfmt
+
+      - name: Check formatting
+        shell: pwsh
+        run: cargo fmt --all -- --check
+
+      - name: Find portable workspace crates
+        id: portable
+        shell: pwsh
+        run: |
+          $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = $json | ConvertFrom-Json
+          # Keep macOS-only packages explicit instead of treating every other package as portable.
+          $macosOnly = @('omsubsys')
+          $portable = @($metadata.packages | Where-Object { $_.name -notin $macosOnly })
+          if ($portable.Count -gt 0) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=true" -Encoding utf8
+            Write-Host ("Portable packages: " + (($portable | ForEach-Object { $_.name }) -join ', '))
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=false" -Encoding utf8
+            Write-Host "No non-root workspace crates present yet; skipping hardware tests."
+          }
+
+      # Hardware runs intentionally skip rust-cache: this self-hosted runner can
+      # check out different maintainer-selected refs, and build artifacts must not
+      # bleed between refs.
+      - name: Run remaining workspace crate tests
+        if: steps.portable.outputs.present == 'true'
+        shell: pwsh
+        run: cargo test --locked --workspace --exclude omsubsys --exclude omsubsys-hyperv-setup --exclude omsubsys-viewer -- --test-threads=1
+
+      - name: Run interactive desktop and Hyper-V tests (including ignored)
+        if: steps.portable.outputs.present == 'true'
+        shell: pwsh
+        run: cargo test --locked -p omsubsys-hyperv-setup -p omsubsys-viewer -- --include-ignored --test-threads=1

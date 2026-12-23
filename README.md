@@ -41,7 +41,7 @@ In **Manage Machines**, **Remove** stops the selected VM and deletes its disk fi
 
 ## Build from source
 
-You need Rust (stable, via [rustup](https://rustup.rs)) and the Xcode command line tools.
+You need Rust 1.89 or later (via [rustup](https://rustup.rs)) and the Xcode command line tools.
 
 ```sh
 git clone https://github.com/omsubsys/omsubsys.git
@@ -95,7 +95,8 @@ existing SSH login. The viewer still uses x11-bridge for frames and input.
 ordinary close button detaches the viewer. Preview mode opens the first window
 identified by the server for a launch. After an interrupted stream, the viewer
 tries the existing handle. After a server restart it asks the bridge to find
-or reopen the app and resolves its new handle.
+or reopen the app and resolves its new handle. If the bridge cannot identify
+the existing window, it can open a new one.
 
 Remove the marker and reopen omsubsys and its remote viewers to return to the
 direct bridge path. Installed versioned server binaries can stay on the guest.

@@ -1,6 +1,8 @@
+#[cfg(target_os = "macos")]
 mod config;
 #[cfg(target_os = "macos")]
 mod dock_apps;
+#[cfg(target_os = "macos")]
 mod instance;
 #[cfg(target_os = "macos")]
 mod launcher;
@@ -8,6 +10,7 @@ mod launcher;
 mod machine_store;
 #[cfg(target_os = "macos")]
 mod machines;
+#[cfg(target_os = "macos")]
 mod remote;
 #[cfg(target_os = "macos")]
 mod ui;
@@ -59,6 +62,7 @@ fn main() {
 
 #[cfg(target_os = "macos")]
 fn check_target(action: &str) -> Result<(), String> {
+    use config::HostExt;
     let host = match std::env::args().skip(2).collect::<Vec<_>>().as_slice() {
         [target] => config::Host::parse(target)?,
         [] if action == "--check-target" => config::Host::load()?,

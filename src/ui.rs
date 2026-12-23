@@ -1,6 +1,6 @@
 // AppKit launchpad, menu bar and launch lifecycle.
 use crate::{
-    config::Host,
+    config::{Host, HostExt},
     dock_apps,
     launcher::{Launcher, rect},
     machines::{Machines, NewMachine},

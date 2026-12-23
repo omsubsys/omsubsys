@@ -1,5 +1,8 @@
 //! Gliff lock-screen input over omsubsys's authenticated SSH connection.
-use crate::{config::Host, remote::Task};
+use crate::{
+    config::{Host, HostExt},
+    remote::Task,
+};
 use gliff_proto::{
     frame::{HEADER_LEN, MAX_FRAME_BODY, MAX_PAYLOAD},
     msg::{ChromaMode, ClientCaps, ClientMsg, Codec, PROTOCOL_VERSION, ServerMsg},

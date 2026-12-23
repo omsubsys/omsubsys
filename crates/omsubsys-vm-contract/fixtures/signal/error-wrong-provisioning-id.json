@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "provisioning_id": "8a3f0c52-9b7e-4c21-8d64-1a2b3c4d5e6f",
+  "status": "error",
+  "stage": "import-host-key",
+  "code": "host-key-import-failed",
+  "message": "sshd host key file could not be installed",
+  "failed_at": "2026-12-20T12:34:56Z"
+}

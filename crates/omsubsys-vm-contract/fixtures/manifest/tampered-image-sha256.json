@@ -1,0 +1,58 @@
+{
+  "manifest": {
+    "schema_version": 1,
+    "image_version": "2026.12.0",
+    "release_notes": "Omarchy factory image for omsubsys local VMs.\n\n- Generation-2 UEFI Hyper-V guest with integration services.\n- Headless Hyprland session with Xwayland and software rendering.\n- First-boot seed support for unattended owner provisioning.",
+    "architectures": {
+      "x86_64": {
+        "download_url": "https://images.omsubsys.example/omarchy-2026.12.0-x86_64.vhdx",
+        "size_bytes": 4294967296,
+        "sha256": "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        "compatibility": {
+          "hyperv_generation": 2,
+          "firmware": "uefi",
+          "min_windows_build": 22631,
+          "windows_editions": [
+            "professional",
+            "enterprise",
+            "education"
+          ],
+          "integration_services": true,
+          "session": {
+            "mode": "headless",
+            "compositor": "hyprland",
+            "xwayland": true,
+            "software_rendering": true
+          }
+        }
+      },
+      "aarch64": {
+        "download_url": "https://images.omsubsys.example/omarchy-2026.12.0-aarch64.vhdx",
+        "size_bytes": 3758096384,
+        "sha256": "0c4f990b437f06986909eb7ce8829feeec334ca22f328bf16b7c91d95d03e9c2",
+        "compatibility": {
+          "hyperv_generation": 2,
+          "firmware": "uefi",
+          "min_windows_build": 22631,
+          "windows_editions": [
+            "professional",
+            "enterprise",
+            "education"
+          ],
+          "integration_services": true,
+          "session": {
+            "mode": "headless",
+            "compositor": "hyprland",
+            "xwayland": true,
+            "software_rendering": true
+          }
+        }
+      }
+    }
+  },
+  "signature": {
+    "algorithm": "ed25519",
+    "key_id": "fixture-test-only-manifest-key",
+    "signature_hex": "3bcbeb8ed764ff4551a76147b0423ea634f2c9a8bbd47e20becfeb2f3fd78d6cf5a06068acb5877e73fa45677374f0602972d611e204c4a70c476561d859f305"
+  }
+}

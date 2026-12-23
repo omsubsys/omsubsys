@@ -9,6 +9,7 @@ use objc2_foundation::{
     MainThreadMarker, NSNotification, NSObjectProtocol, NSPoint, NSRect, NSSize, NSString,
 };
 use omsubsys::{messages::Input, protocol::map_pointer};
+use omsubsys_core::{clipboard::ClipboardSync, keys::keysym};
 use std::cell::{Cell, RefCell};
 
 const DEFAULT_VIEWER_WIDTH: f64 = 960.;
@@ -21,31 +22,6 @@ struct ViewState {
     clipboard: RefCell<ClipboardSync>,
 }
 
-/// Plain-text pasteboard sync on key-window changes, kept free of AppKit.
-#[derive(Default)]
-struct ClipboardSync {
-    /// Newest X11 copy not yet written to the Mac pasteboard.
-    remote: Option<String>,
-    /// Pasteboard change count last offered to or written from the remote.
-    seen: Option<isize>,
-}
-impl ClipboardSync {
-    /// On becoming key. True when the Mac pasteboard changed since last seen;
-    /// that copy is newer than any X11 copy received before focus.
-    fn focus(&mut self, change_count: isize) -> bool {
-        let changed = self.seen.replace(change_count) != Some(change_count);
-        if changed {
-            self.remote = None;
-        }
-        changed
-    }
-    /// On resigning key. Text to write, unless the pasteboard already holds it.
-    fn take_remote(&mut self, current: Option<&str>) -> Option<String> {
-        self.remote
-            .take()
-            .filter(|text| current != Some(text.as_str()))
-    }
-}
 define_class!(
     // SAFETY: All image and window operations run on the AppKit thread.
     #[unsafe(super = NSImageView)]
@@ -132,7 +108,7 @@ impl RemoteView {
         if let Some(text) = sync.take_remote(current.as_deref()) {
             pasteboard.clearContents();
             pasteboard.setString_forType(&NSString::from_str(&text), kind);
-            sync.seen = Some(pasteboard.changeCount());
+            sync.written(pasteboard.changeCount());
         }
     }
     fn release_inputs(&self) {
@@ -208,32 +184,6 @@ impl RemoteView {
         }
     }
 }
-fn keysym(s: &str) -> Option<u32> {
-    let mut chars = s.chars();
-    let c = chars.next()? as u32;
-    if chars.next().is_some() {
-        return None;
-    }
-    Some(match c {
-        8 | 127 => 0xff08,
-        9 => 0xff09,
-        3 | 13 => 0xff0d,
-        27 => 0xff1b,
-        0xf700 => 0xff52,
-        0xf701 => 0xff54,
-        0xf702 => 0xff51,
-        0xf703 => 0xff53,
-        0xf704..=0xf70f => 0xffbe + (c - 0xf704),
-        0xf728 => 0xffff,
-        0xf729 => 0xff50,
-        0xf72b => 0xff57,
-        0xf72c => 0xff55,
-        0xf72d => 0xff56,
-        32..=126 | 160..=255 => c,
-        _ => return None,
-    })
-}
-
 fn bitmap(w: u32, h: u32, rgba: &[u8]) -> Result<Retained<NSImage>, String> {
     if w == 0
         || h == 0
@@ -328,7 +278,7 @@ impl Viewer {
             return Ok(false);
         };
         if let Some(text) = update.clipboard {
-            self.view.ivars().clipboard.borrow_mut().remote = Some(text);
+            self.view.ivars().clipboard.borrow_mut().receive(text);
         }
         if let Some(title) = update.title {
             self.window.setTitle(&NSString::from_str(&title))
@@ -355,34 +305,5 @@ impl Drop for Viewer {
         self.window.setDelegate(None);
         self.window.orderOut(None);
         self.view.ivars().stream.detach();
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn pasteboard_sync_skips_echoes_and_stale_remote_copies() {
-        let mut sync = ClipboardSync::default();
-        assert!(sync.focus(1));
-        assert!(!sync.focus(1));
-
-        sync.remote = Some("linux".into());
-        assert_eq!(sync.take_remote(Some("mac")), Some("linux".into()));
-        assert_eq!(sync.take_remote(Some("mac")), None);
-        sync.remote = Some("same".into());
-        assert_eq!(sync.take_remote(Some("same")), None);
-
-        // A Mac copy made while unfocused beats an older X11 copy.
-        sync.remote = Some("stale".into());
-        assert!(sync.focus(2));
-        assert_eq!(sync.take_remote(Some("mac")), None);
-    }
-
-    #[test]
-    fn maps_characters_and_navigation_to_x_keysyms() {
-        assert_eq!(keysym("a"), Some(97));
-        assert_eq!(keysym("\u{f702}"), Some(0xff51));
-        assert_eq!(keysym("ab"), None);
     }
 }

@@ -1,0 +1,111 @@
+name: Windows
+
+# See docs/windows-testing.md for tests that require hardware or a desktop session.
+# Keep credentials, VM images, seed files and signed artifacts out of the cache.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-${{ github.event_name == 'pull_request' && format('pr-{0}', github.event.pull_request.number) || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    name: Plan Windows matrix
+    runs-on: ubuntu-24.04
+    outputs:
+      include: ${{ steps.matrix.outputs.include }}
+    steps:
+      - id: matrix
+        name: Build runner matrix
+        shell: bash
+        env:
+          REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
+        run: |
+          x64='{"name":"x64","runner":"windows-2025","target":"x86_64-pc-windows-msvc"}'
+          arm64='{"name":"arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}'
+          if [ "$REPOSITORY_VISIBILITY" = "public" ]; then
+            echo "include=[$x64,$arm64]" >> "$GITHUB_OUTPUT"
+          else
+            # windows-11-arm is a GitHub-hosted public-repository runner only.
+            echo "include=[$x64]" >> "$GITHUB_OUTPUT"
+          fi
+
+  windows:
+    name: Windows ${{ matrix.name }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          components: clippy,rustfmt
+          targets: ${{ matrix.target }}
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: .
+          key: ${{ matrix.target }}
+          cache-on-failure: false
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Find portable workspace crates
+        id: portable
+        shell: pwsh
+        run: |
+          $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $metadata = $json | ConvertFrom-Json
+          # Keep macOS-only packages explicit instead of treating every other package as portable.
+          $macosOnly = @('omsubsys')
+          $portable = @($metadata.packages | Where-Object { $_.name -notin $macosOnly })
+          if ($portable.Count -gt 0) {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=true" -Encoding utf8
+            Write-Host ("Portable packages: " + (($portable | ForEach-Object { $_.name }) -join ', '))
+          } else {
+            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=false" -Encoding utf8
+            Write-Host "No non-root workspace crates present yet; checking the portable root library and x11-bridge-protocol only."
+          }
+
+      - name: Check root library and protocol on Windows target
+        run: cargo check --locked --lib -p omsubsys --target ${{ matrix.target }}
+
+      - name: Lint root package and targets
+        run: cargo clippy --locked --all-targets -p omsubsys --target ${{ matrix.target }} -- -D warnings
+
+      - name: Test root library and protocol
+        run: cargo test --locked --lib -p omsubsys --target ${{ matrix.target }}
+
+      - name: Check workspace crates
+        if: steps.portable.outputs.present == 'true'
+        run: cargo check --workspace --exclude omsubsys --all-targets --locked --target ${{ matrix.target }}
+
+      - name: Lint workspace crates
+        if: steps.portable.outputs.present == 'true'
+        run: cargo clippy --workspace --exclude omsubsys --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+
+      - name: Build workspace crates
+        if: steps.portable.outputs.present == 'true'
+        run: cargo build --workspace --exclude omsubsys --locked --target ${{ matrix.target }}
+
+      - name: Test workspace crates (non-interactive)
+        if: steps.portable.outputs.present == 'true'
+        run: cargo test --workspace --exclude omsubsys --locked --target ${{ matrix.target }}

@@ -14,6 +14,7 @@ import time
 SYSTEMD_RUN = ["systemd-run", "--user", "--quiet", "--collect"]
 CHROME = Path("/opt/google/chrome/chrome")
 CHROME_LAUNCHER = "/usr/bin/google-chrome-stable"
+DESKTOP_COMMAND_TIMEOUT = 5
 
 
 def desktop_command(app_id, data_dirs):
@@ -46,7 +47,8 @@ def chrome_args(app_id, data_dirs):
     if not (web_app or default_browser):
         return None
     browser = subprocess.run(
-        ["omarchy-cmd-default-browser"], capture_output=True, text=True, check=False
+        ["omarchy-cmd-default-browser"], capture_output=True, text=True,
+        check=False, timeout=DESKTOP_COMMAND_TIMEOUT,
     )
     if browser.stdout.strip() != "google-chrome.desktop":
         return None
@@ -58,7 +60,7 @@ def chrome_args(app_id, data_dirs):
 def desktop_environment():
     output = subprocess.check_output(
         SYSTEMD_RUN + ["--pipe", "--wait", "/usr/bin/env", "-0"],
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL, timeout=DESKTOP_COMMAND_TIMEOUT,
     )
     for field in output.split(b"\0"):
         key, _, value = field.partition(b"=")
@@ -70,7 +72,7 @@ def desktop_environment():
 
 
 def chrome_window(window_class):
-    output = subprocess.check_output(["hyprctl", "-j", "clients"], stdin=subprocess.DEVNULL)
+    output = subprocess.check_output(["hyprctl", "-j", "clients"], stdin=subprocess.DEVNULL, timeout=DESKTOP_COMMAND_TIMEOUT)
     return any(
         window["xwayland"] and window["class"] == window_class for window in json.loads(output)
     )
@@ -78,7 +80,7 @@ def chrome_window(window_class):
 
 def active_monitor():
     monitors = json.loads(subprocess.check_output(
-        ["hyprctl", "-j", "monitors"], stdin=subprocess.DEVNULL
+        ["hyprctl", "-j", "monitors"], stdin=subprocess.DEVNULL, timeout=DESKTOP_COMMAND_TIMEOUT,
     ))
     monitor = next((m for m in monitors if m.get("focused")), None)
     if monitor is None:
@@ -107,7 +109,7 @@ def match_host_display(size):
         f", position = \"auto\", scale = {scale} }})"
     )
     response = subprocess.check_output(
-        ["hyprctl", "eval", rule], stdin=subprocess.DEVNULL
+        ["hyprctl", "eval", rule], stdin=subprocess.DEVNULL, timeout=DESKTOP_COMMAND_TIMEOUT,
     )
     if response.strip() != b"ok":
         raise RuntimeError("The VM rejected the host display size")
@@ -156,6 +158,7 @@ def chrome_entry(action, app_id, args, data_home):
                     stdin=subprocess.DEVNULL,
                     stdout=subprocess.DEVNULL,
                     check=True,
+                    timeout=DESKTOP_COMMAND_TIMEOUT,
                 )
                 deadline = time.monotonic() + 20
                 while time.monotonic() < deadline and not chrome_window(window_class):
@@ -172,16 +175,24 @@ def main():
         size = args.pop(0).split("=", 1)[1]
         try:
             match_host_display(size)
-        except (ValueError, RuntimeError, OSError, subprocess.CalledProcessError) as error:
+        except (ValueError, RuntimeError, OSError, subprocess.SubprocessError) as error:
             # An unsupported monitor mode must not prevent the app from opening.
             print(f"Could not match the VM display to the Mac: {error}", file=sys.stderr)
     data_home = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     system_dirs = os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share"
     data_dirs = [data_home, *map(Path, system_dirs.split(":"))]
     if CHROME.is_file():
-        chrome = chrome_args(args[-1], data_dirs)
+        try:
+            chrome = chrome_args(args[-1], data_dirs)
+        except (OSError, subprocess.SubprocessError):
+            # A missing or unresponsive browser probe leaves the normal
+            # desktop entry in charge of launching the default browser.
+            chrome = None
         if chrome is not None:
-            args[-1] = chrome_entry(action, args[-1], chrome, data_home)
+            try:
+                args[-1] = chrome_entry(action, args[-1], chrome, data_home)
+            except (OSError, subprocess.SubprocessError) as error:
+                sys.exit(f"Could not open Chrome in the VM: {error}")
     os.execv(agent, [agent, "--desktop", action, *args])
 
 

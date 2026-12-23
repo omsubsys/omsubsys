@@ -1,6 +1,9 @@
 
 set -eu
 revision=$1
+case "$revision" in
+    .|..|*[!a-zA-Z0-9._-]*) echo 'Invalid guest server revision.' >&2; exit 1 ;;
+esac
 case "$(uname -m)" in
     aarch64|x86_64) arch=$(uname -m) ;;
     *) echo 'Bundled launch agents support ARM64 and x86-64 Linux.' >&2; exit 1 ;;

@@ -1,5 +1,6 @@
 //! Opt-in AppKit/SSH integration test. The fixture script supplies isolated SSH trust.
 #![allow(dead_code, unused_imports)]
+#[cfg(unix)]
 #[path = "../../src/config.rs"]
 mod config;
 #[cfg(target_os = "macos")]
@@ -17,6 +18,7 @@ mod machine_store;
 #[cfg(target_os = "macos")]
 #[path = "../../src/machines.rs"]
 mod machines;
+#[cfg(unix)]
 #[path = "../../src/remote.rs"]
 mod remote;
 #[cfg(target_os = "macos")]
@@ -107,7 +109,10 @@ mod ui {
             *port = ssh.local_addr().unwrap().port();
             *user = "omarchy".into();
         }
-        let vm_dir = vm.vm_storage(&root.join("VMs")).unwrap().unwrap();
+        let vm_dir = vm
+            .vm_storage(crate::config::platform(), &root.join("VMs"))
+            .unwrap()
+            .unwrap();
         std::fs::create_dir(vm_dir.join("shell")).unwrap();
         let vm_disk = vm_dir.join("shell/disk.img");
         std::fs::write(&vm_disk, b"guest data").unwrap();
@@ -526,7 +531,10 @@ while :; do sleep 0.1; done
                     })
                 });
                 SESSIONS.with_borrow_mut(Vec::clear);
-                let workspace = machine.vm_storage(&data.join("VMs")).unwrap().unwrap();
+                let workspace = machine
+                    .vm_storage(crate::config::platform(), &data.join("VMs"))
+                    .unwrap()
+                    .unwrap();
                 use std::os::unix::fs::PermissionsExt;
                 let password = workspace.join("shell/guest-password");
                 assert_eq!(
@@ -984,7 +992,7 @@ while :; do sleep 0.1; done
             .unwrap();
         let first = wait(guest::attach(&host, &app, None).unwrap()).unwrap();
         let old_target = first.target.clone();
-        let stream = first.stream(&host).unwrap();
+        let stream = first.stream(crate::config::platform(), &host).unwrap();
         await_pixel(&stream, [255, 0, 0, 255]);
         stream.send_input(vec![
             Input::Key {
@@ -1017,7 +1025,7 @@ while :; do sleep 0.1; done
             wait(guest::attach(&host, &app, Some(old_target.clone())).unwrap()).unwrap();
         let current = reattached.target.clone();
         assert_ne!(old_target, current);
-        let stream = reattached.stream(&host).unwrap();
+        let stream = reattached.stream(crate::config::platform(), &host).unwrap();
         await_pixel(&stream, [0, 255, 0, 255]);
         wait(guest::close(&host, current).unwrap()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1353,7 +1361,7 @@ fn main() {
         // Never let a manually exported flag fall back to the checkout's machine list.
         let root = std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
         assert!(
-            config::Host::path() == root.join("target.local") && root.join("apps.tsv").is_file(),
+            config::host_path() == root.join("target.local") && root.join("apps.tsv").is_file(),
             "Launch the isolated profile through scripts/agent-ui"
         );
         if std::env::var_os("OMSUBSYS_TEST_VM_CONNECT").is_some() {
