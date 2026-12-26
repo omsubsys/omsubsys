@@ -6,6 +6,8 @@ namespace smoke
 shareable extern service ViewerProbe {
     @objc("defaultCenter")
     fn notifications(cls: appkit.Obj) -> appkit.Obj;
+    @c_symbol("smoke_viewer_cancel_tracking")
+    fn viewer_cancel_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel) -> ()>;
     @objc("postNotificationName:object:")
     fn post_notification(center: appkit.Obj, name: appkit.Obj, object: appkit.Obj);
     @objc("performKeyEquivalent:")
@@ -300,13 +302,13 @@ priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcor
     while find(a, TITLE).is_none() && std.sys.Clock.now() < until { a.step() }
     let .Some(again) = find(a, TITLE) else { return viewer_check(a, false, "the closed window opens again") }
     let size = appkit.Window.bounds(again.view)
-    viewer_check(a, size.width == 420.0 && size.height == 300.0, "it opens again where and as large as it was (${size.width} x ${size.height})")
+    viewer_check(a, appkit.remembers_frame(client.FRAME_NAME) && size.width == 420.0 && size.height == 300.0, "it opens again where and as large as it was (${size.width} x ${size.height})")
 }
 
 /// The Dock viewer's frames keep arriving while its run loop is in the mode of
 /// an open menu or a live resize. Nothing else takes turns then.
-priv fn dock_menu_part(a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool
-    needs { client.Client, Probe }
+priv fn dock_menu_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool
+    needs { client.Client, Probe, ViewerProbe }
 {
     let entry = client.DockEntry { host: host.clone(), app: fixture_app(), guest_server: false }
     let ticker = client.new_viewer_ticker()
@@ -319,14 +321,74 @@ priv fn dock_menu_part(a: client.Application, paths: omcore.Paths, host: omcore.
         if shown || !next.alive || std.sys.Clock.now() >= until { break next }
         continue(next)
     }
+    let held = dock_releases_in_menu(mut a, paths, host, ticker, move started)
+    let (released, state) = held
     let _ = guest(paths, host, "nohup /tmp/vtool paint >/dev/null 2>&1 </dev/null &")
-    let before = frames_of(started)
-    let tracked = ticker.track(move started, 2_000_000_000)
+    let before = frames_of(state)
+    let tracked = ticker.track(move state, 2_000_000_000)
     let during = frames_of(tracked) - before
     let _ = guest(paths, host, "pkill -f '^/tmp/vtool paint' || true")
+    let frames = viewer_check(a, before > 0 && during > 20, "the Dock viewer keeps showing frames while a menu or resize holds the run loop ($during in 2 s)")
+    let (ended, last) = dock_ends_in_menu(a, ticker, move tracked)
     ticker.close()
-    tracked.close()
-    viewer_check(a, before > 0 && during > 20, "the Dock viewer keeps showing frames while a menu or resize holds the run loop ($during in 2 s)")
+    last.close()
+    released && frames && ended
+}
+
+/// A key let go while a menu is tracking is never reported, so tracking
+/// releases what is held.
+priv fn dock_releases_in_menu(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, ticker: client.ViewerTicker, move state: client.ViewerState) -> (bool, client.ViewerState)
+    needs { client.Client, Probe, ViewerProbe }
+{
+    let window = dock_window(state)
+    if window.is_nil() { return (false, state) }
+    viewer_focus(window, true)
+    let _ = guest(paths, host, "pkill -f '^/tmp/vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+    let waited = ticker.step(move state)
+    std.sys.Clock.sleep(std.time.millis(500))
+    appkit.App.send_event(window, key_down(window, "b", HELD_KEY, 0))
+    let sent = ticker.step(move waited)
+    let down = wait_key(mut a, paths, host, "down 98")
+    let tracked = ticker.track(move sent, 500_000_000)
+    let up = down && wait_key(mut a, paths, host, "up 98")
+    (viewer_check(a, up, "a menu or resize releases the keys held in the Dock viewer"), tracked)
+}
+
+priv fn dock_window(state: client.ViewerState) -> appkit.Obj {
+    if state.app.session.len() == 0 || state.app.session[0].viewers.len() == 0 { return appkit.nil() }
+    state.app.session[0].viewers[0].window
+}
+
+/// A menu that only records being told to stop, standing for an open one.
+@c_fn("smoke_viewer_cancel_tracking")
+fn viewer_cancel_imp(this: appkit.Obj, cmd: appkit.Sel) {
+    provide { appkit.Rt, appkit.App } { appkit.post(this, "smoke.viewer.cancelled") }
+}
+
+/// The session's end, seen by the timer, ends the menu's tracking, so that the
+/// process does not stay until the menu is closed.
+priv fn dock_ends_in_menu(a: client.Application, ticker: client.ViewerTicker, move state: client.ViewerState) -> (bool, client.ViewerState)
+    needs { client.Client, Probe, ViewerProbe }
+{
+    let window = dock_window(state)
+    if window.is_nil() { return (false, state) }
+    let cls = appkit.subclass("SmokeViewerMenu", "NSMenu", [
+        appkit.Method { sel: "cancelTracking", imp: ViewerProbe.viewer_cancel_callback().raw(), types: "v@:" }
+    ])
+    let app = appkit.application()
+    let real = client.MenuTicking.main_menu(app)
+    appkit.Dialogs.set_main_menu(app, appkit.Rt.new_object(cls))
+    ViewerProbe.perform_close(window, 0)
+    let after = ticker.track(move state, 2_000_000_000)
+    let told = false
+    for event in appkit.drain() {
+        if event is .Named { name, .. } {
+            if name == "smoke.viewer.cancelled" { told = true }
+        }
+    }
+    if real is .Some(bar) { appkit.Dialogs.set_main_menu(app, bar) }
+    let ok = !after.alive && told
+    (viewer_check(a, ok, "a Dock viewer whose window closes under an open menu ends its tracking"), after)
 }
 
 priv fn frames_of(state: client.ViewerState) -> u64 {
@@ -356,7 +418,7 @@ fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Pro
             guest_keys(mut a, paths, host, window.window) &&
         guest_window(mut a, paths, host, window)
     end_sessions(mut a)
-    passed = passed && dock_menu_part(a, paths, host)
+    passed = passed && dock_menu_part(mut a, paths, host)
     let _ = guest(paths, host, "pkill -f '^/tmp/vtool' || true")
     end_sessions(mut a)
     let _ = guest(paths, host, "pkill -KILL -f '^/usr/local/bin/omsubsys-fixture$$'")

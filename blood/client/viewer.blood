@@ -5,7 +5,7 @@ namespace client
 
 const DEFAULT_WIDTH: f64 = 960.0
 const DEFAULT_HEIGHT: f64 = 720.0
-priv const FRAME_NAME: str = "omsubsys Viewer"
+pub const FRAME_NAME: str = "omsubsys Viewer"
 priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
 
 priv const SHIFT: u64 = 0x20000
@@ -150,6 +150,10 @@ fn Viewer.send(mut v: Viewer, move input: Vec<protocol.Input>) {
 pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Clock }
 {
+    // A key let go while a menu is tracking is never reported. Modifiers are
+    // left: the next event tells which are down, and until then a click must
+    // still be, say, a Shift-click.
+    if v.keys.len() > 0 && appkit.tracking() { v.release_keys() }
     if v.delivery.overloaded {
         out.push(.Report { message: OVERLOADED })
         return false
@@ -213,14 +217,19 @@ priv fn Viewer.remote_point(v: Viewer, x: f64, y: f64) -> Option<(u32, u32)> nee
     protocol.map_pointer((size.width, size.height), (v.frame_width, v.frame_height), (x, y))
 }
 
+/// Releases the held keys that are not modifiers.
+priv fn Viewer.release_keys(mut v: Viewer) {
+    while v.keys.len() > 0 {
+        let keysym = v.keys.pop() catch { std.NotFound { .. } => break }
+        v.send([.Key { keysym: keysym, pressed: false }])
+    }
+}
+
 priv fn Viewer.sync_modifiers(mut v: Viewer, now: u64) {
     // AppKit reports no key release while Command is down, so what is held
     // when it goes down is released at once.
     if now & COMMAND != 0 && v.modifiers & COMMAND == 0 {
-        while v.keys.len() > 0 {
-            let keysym = v.keys.pop() catch { std.NotFound { .. } => break }
-            v.send([.Key { keysym: keysym, pressed: false }])
-        }
+        v.release_keys()
     }
     for (flag, keysym) in [(SHIFT, 0xffe1u32), (CONTROL, 0xffe3u32), (OPTION, 0xffe9u32)] {
         if v.modifiers & flag != now & flag {
@@ -290,7 +299,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
     }
 }
 
-priv fn Viewer.release_inputs(mut v: Viewer) {
+pub fn Viewer.release_inputs(mut v: Viewer) {
     v.modifiers = 0
     v.keys.clear()
     v.send([.ReleaseAll])

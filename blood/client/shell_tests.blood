@@ -9,6 +9,16 @@ fn another_process_locks(path: str) -> bool needs { std.sys.Process, std.sys.Thr
     }
 }
 
+/// Polls until `another_process_locks` answers `want`, for a few seconds.
+fn soon_locks(path: str, want: bool) -> bool needs { std.sys.Process, std.sys.Threads, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        if another_process_locks(path) == want { return true }
+        if std.sys.Clock.now() >= deadline { return false }
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+}
+
 /// True when `lock_instance` answers that the lock is held.
 fn lock_is_held(directory: str) -> bool needs { std.sys.Fs, StatusWidgets } {
     match move try lock_instance(directory) {
@@ -43,20 +53,13 @@ test "only_one_process_owns_lock_and_exit_releases_it" {
         assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
         assert std.sys.Fs.stat(directory)?.mode & 0o777 == 0o700
 
-        // A process that dies holding the lock releases it.
-        let holder = std.sys.spawn_io(std.sys.argv_command(["/usr/bin/lockf", "-k", "-t", "0", path.clone(), "/bin/cat"]), std.sys.SpawnOptions.piped())?
-        let waited: u64 = 0
-        while another_process_locks(path) && waited < 200 { waited += 1 }
+        // A process that dies holding the lock releases it. It waits for the
+        // lock, so that a probe holding it for a moment cannot turn it away.
+        let holder = std.sys.spawn_io(std.sys.argv_command(["/usr/bin/lockf", "-k", path.clone(), "/bin/cat"]), std.sys.SpawnOptions.piped())?
+        assert soon_locks(path, false)
         assert lock_is_held(directory)
         holder.abort()
-        let freed = false
-        for _ in 0..200 {
-            if another_process_locks(path) {
-                freed = true
-                break
-            }
-        }
-        assert freed
+        assert soon_locks(path, true)
     }
 }
 

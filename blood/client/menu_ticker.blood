@@ -22,6 +22,10 @@ pub shareable extern service MenuTicking {
     fn box_number(cls: appkit.Obj, value: u64) -> appkit.Obj;
     @objc("unsignedLongLongValue")
     fn number_value(number: appkit.Obj) -> u64;
+    @objc("cancelTracking")
+    fn cancel_tracking(menu: appkit.Obj);
+    @objc("mainMenu")
+    fn main_menu(app: appkit.Obj) -> Option<appkit.Obj>;
     @objc("invalidate")
     fn invalidate(timer: appkit.Obj);
 
@@ -116,7 +120,7 @@ pub fn MenuTicker.step(t: MenuTicker, move a: Application) -> Application needs 
     t.park(move a)
     appkit.run_once(0.05)
     let back = t.unpark()
-    back.turn()
+    if !back.quit { back.turn() }
     back
 }
 
@@ -154,7 +158,14 @@ pub fn menu_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
             if std.hot.try_box_take<Option<Application>>(slot) is .Some(parked) {
                 match move parked {
                     .Some(a) => {
-                        a.turn()
+                        if !a.quit { a.turn() }
+                        // Quitting must not wait for the menu to be closed.
+                        if a.quit {
+                            MenuTicking.cancel_tracking(a.status_menu.menu)
+                            if MenuTicking.main_menu(appkit.application()) is .Some(bar) {
+                                MenuTicking.cancel_tracking(bar)
+                            }
+                        }
                         std.hot.box_put(slot, Option<Application>.Some(a))
                     }
                     .None => std.hot.box_put(slot, Option<Application>.None)
