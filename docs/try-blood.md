@@ -46,31 +46,71 @@ programs, several minutes the first time) and the Blood toolchain
 
 ## Checklist
 
-Most important first. Stop and report at the first failure that matters to you.
+Most important first. Note the step number for anything that fails. Steps marked
+**[Second monitor]**, **[Laptop lid]** or **[Flaky Wi-Fi]** need that; skip them
+if you cannot make it happen.
 
-| # | Do | Expect |
-| --- | --- | --- |
-| 1 | `scripts/try-blood --check HOST` | Architecture, XWayland and Hyprland versions, and any warnings. |
-| 2 | `scripts/try-blood HOST`, answer `y` | Versions are printed, the install ends with "The installed programs there are unchanged", and the launcher window opens. |
-| 3 | Look at the launcher | The host's applications with names and icons. |
-| 4 | Open a terminal from the launcher | A Mac window with that terminal, sharp and responsive. |
-| 5 | Type `abc ABC !@#$ {}` | Exactly those characters. |
-| 6 | Press Ctrl-C, Ctrl-L and Alt-B in the terminal | Interrupt, clear, back one word. |
-| 7 | Click, drag to select, scroll | Each lands where the pointer is and scrolls the right way. |
-| 8 | Resize the Mac window | The remote window follows. |
-| 9 | Open a second application | Both windows work at once. |
-| 10 | Close the trial window with the Mac's close button, reopen the application | It comes back as you left it. |
-| 11 | Turn Wi-Fi off for 20 seconds, then on | The window says it is reconnecting and carries on without reopening. |
-| 12 | Open Chromium or a web app | It shows; typing and links work. See the shared profile above. |
-| 13 | Quit the client, run `scripts/try-blood HOST` again | Same applications; a running one is shown, not started twice. |
-| 14 | Copy text on the Mac and paste it in a remote window, then copy there and paste on the Mac | The text arrives unchanged both ways. |
-| 15 | Lock the host, then choose "Unlock Omarchy…" from the menu bar item | The host unlocks after your password; nothing is stored or logged. |
-| 16 | `scripts/try-blood --wayland HOST` with a native Wayland window open | A list of windows and a correct picture of the one you choose. |
-| 17 | Choose "Manage Machines" from the menu bar item | The window lists the trial's host and shows it as reachable. |
-| 18 | Use the installed omsubsys app | It works as before the trial. |
-| 19 | `scripts/try-blood --undo`, answer `y` to both | It lists the host and Mac files, removes them, and the installed app still works. |
+### Start
 
-<!-- Items collected from the work packages go here, in order of importance. -->
+| # | Do | Expect | If not, write down |
+| --- | --- | --- | --- |
+| 1 | `scripts/try-blood --check HOST`, then `scripts/try-blood HOST` and answer `y` | Versions and warnings; the install ends with "The installed programs there are unchanged"; the launcher lists the host's applications with names and icons. | The warnings, the last lines in the terminal, `report.txt`. |
+| 2 | Open a terminal. In its first moment, type a letter. Then hold Shift for a whole sentence, try `!@#$ {}`, Caps Lock, Ctrl-C, Ctrl-L, Ctrl-R and Alt-B | The first key arrives. Capitals, symbols and shortcuts are right, in your own keyboard layout. | The exact keys, what appeared, your layout, XWayland version. |
+| 3 | Type on the Omarchy machine's own keyboard, then again in the Mac window | Shift, Ctrl and Caps Lock still behave; nothing stays held. | Which key stuck or was ignored. |
+| 4 | Type in a GTK application and in Firefox, with a capital and a Ctrl shortcut in each | The same as in the terminal. | Application, key, result. |
+
+### Mouse and clipboard
+
+| # | Do | Expect | If not, write down |
+| --- | --- | --- | --- |
+| 5 | Click into a covered window and an unfocused one; click near the right edge and just above the Dock, once with a notification showing on the host and once without | Each click lands where the pointer is. | Where you clicked, where it landed, whether a notification was up. |
+| 6 | Drag to select text, scroll with the trackpad both ways; if you have one, use an application that locks the pointer | Selection follows the pointer; scrolling is smooth and the right way; a locked pointer stays usable and comes back. | Application and what the pointer did. |
+| 7 | Copy on the Mac and paste in a remote window, then copy there and paste in a Mac application. Include several lines and non-ASCII text | The text arrives unchanged both ways. | Direction and what arrived; not any private text. |
+
+### Windows and picture
+
+| # | Do | Expect | If not, write down |
+| --- | --- | --- | --- |
+| 8 | Resize a window quickly, also while it plays a video or animation | The picture follows, without freezing, garbage or the window closing. | Application, size, how long it stayed wrong, `client.log`. |
+| 9 | Make it fullscreen and back; open a second window of the same application | Both work and keep their own content. | What happened to which window. |
+| 10 | Set the host's scale to 1, 1.5 and 2 in turn, opening a window at each | Sharp, correctly sized, and clicks land right. | Scale, window size, where a click landed. |
+| 11 | **[Second monitor]** Move windows between two monitors with different scales | They stay sharp and clicks stay accurate. | Both monitors' sizes and scales. |
+| 12 | Play a video, then open the menu bar menu over it and resize the window | Video keeps moving; the menu opens at once. | What stalled and for how long. |
+
+### Applications
+
+| # | Do | Expect | If not, write down |
+| --- | --- | --- | --- |
+| 13 | With Chromium already open natively on the host, open Chromium and a web app in the trial, close their windows and open them again | They show and take input; reopening works. The profile is shared, as above. | Which one failed, and whether the host's own windows changed. |
+| 14 | Open ChatGPT or another AppImage | It opens once and takes input. | Application name and `client.log`. |
+| 15 | Open an application that survives a disconnect, close the Mac window, open it again; then quit the app on the host while its window is open | The same session comes back; after the quit the Mac window closes and says so at most once. | What reappeared or stayed behind. |
+| 16 | A Dock application: check its icon and name, its menus, and Quit | Its own icon and name; Quit closes only that application. | What the Dock and menu showed. A pinned icon cannot start a trial app. |
+
+### Connection
+
+| # | Do | Expect | If not, write down |
+| --- | --- | --- | --- |
+| 17 | **[Flaky Wi-Fi]** Turn Wi-Fi off and on twice, then make five short drops | Each time the window says "Reconnecting" and carries on without opening duplicates. | Which drop failed, the window title, `client.log`. |
+| 18 | **[Flaky Wi-Fi]** Hold Shift while the network drops; while a window reconnects, type in another Mac application | Shift is not stuck afterwards; the reconnecting window does not steal your typing. | Which key stuck, or where the typing went. |
+| 19 | **[Laptop lid]** Close the lid for over 5 minutes, then open it | Windows reconnect, or say plainly that the session ended. | How long it was closed and what each window showed. |
+
+### Mac side
+
+| # | Do | Expect | If not, write down |
+| --- | --- | --- | --- |
+| 20 | Use the menu bar icon and menu; open Manage Machines and add, edit and remove a second entry using only the keyboard | Every control is reachable and labelled. An added host has no trial on it, so it is reported as not ready; nothing is installed there. | The control you could not reach, and the message shown. |
+| 21 | Quit with the menu open, start again with `scripts/try-blood HOST`, then quit from the Dock | The client quits cleanly both times; applications on the host keep running. | What stayed open; the last lines of `client.log`. |
+| 22 | Lock the host, choose "Unlock Omarchy…", give a wrong password, then the right one; lock again and press Esc in the dialog | The wrong one is reported; the right one unlocks; Esc cancels. The password is stored and logged nowhere. | The message and the host's state; never the password. |
+| 23 | `scripts/try-blood --wayland HOST` with a native Wayland window open | A list of windows and a correct picture of the one you choose. | The error line and the Hyprland version. |
+
+### Afterwards
+
+| # | Do | Expect | If not, write down |
+| --- | --- | --- | --- |
+| 24 | `scripts/try-blood --undo`, answering `y`; then use the installed omsubsys app | It lists what it removes on the host and the Mac and removes it; the installed app works as before. | What it listed, what stayed, what the installed app does now. |
+
+Local virtual machines are not part of this trial: run `scripts/trial-vm --check`
+on a built agent and follow what `scripts/trial-vm` prints.
 
 ## Reporting a problem
 
