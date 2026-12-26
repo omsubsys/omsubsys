@@ -240,6 +240,80 @@ test "a try that hangs after a cut connection leaves the reason standing" {
     }
 }
 
+/// A control command that greets, then closes its output on an app list request
+/// until `answers` exists, which the first one creates. It counts the requests.
+fn control(root: str, answers: str) -> Vec<str> {
+    let hello = "{\"ok\":{\"version\":1,\"generation\":\"fixture\",\"capabilities\":[\"list_apps\"]}}"
+    let apps = "{\"ok\":{\"apps\":[{\"id\":\"calc.desktop\",\"name\":\"Calculator\"}]}}"
+    let script = "read -r hello; echo '$hello'; read -r request; echo >> $root/asked; test -e $answers && { echo '$apps'; exec cat >/dev/null; }; : > $root/cut; exec >&-; exec cat >/dev/null"
+    ["/bin/sh", "-c", script]
+}
+
+fn asked(root: str) -> u64 needs { std.sys.Fs } {
+    let lines: Option<str> = try std.sys.Fs.read_text("$root/asked")
+    match lines {
+        .Some(text) => text.len()
+        .None => 0
+    }
+}
+
+test "an app list request whose control connection closes is made again" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let request = guest_catalogue_of(vm_paths(root), .Ssh("studio"), control(root, "$root/cut"), catalogue_clock(false, std.sys.Clock.now()))
+        let apps: str = match answer(mut request) {
+            .Some(.Ready(listed)) => listed[0].name.clone()
+            _ => ""
+        }
+        assert apps == "Calculator"
+        assert asked(root) == 2
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "an app list request that is always cut ends with the reason" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let request = guest_catalogue_of(vm_paths(root), .Ssh("studio"), control(root, "$root/never"), catalogue_clock(false, std.sys.Clock.now()))
+        let outcome: Option<Attempt> = match answer(mut request) {
+            .Some(done) => Option.Some(done.clone())
+            .None => answer(mut request)
+        }
+        let reason: str = match outcome {
+            .Some(.Failed(why)) => why.clone()
+            _ => ""
+        }
+        assert reason == "Guest server closed the control connection."
+        assert asked(root) == 4
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a machine changed between tries gets no further request" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let request = guest_catalogue_of(vm_paths(root), .Ssh("studio"), control(root, "$root/cut"), catalogue_clock(false, std.sys.Clock.now()))
+        // Until the first try is lost and the second is waiting its turn.
+        let until = std.sys.Clock.now() + 5_000_000_000
+        while request.clock.next_attempt == request.clock.started && std.sys.Clock.now() < until {
+            assert request.poll().is_none()
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        // What clearing the launcher does.
+        request.cancel()
+        let later = std.sys.Clock.now() + 2_000_000_000
+        while std.sys.Clock.now() < later {
+            assert request.poll().is_none()
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        assert asked(root) == 1
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
 test "only a cut connection is worth asking again" {
     assert lost("", 255)
     // The guest server's relay ended under the request.

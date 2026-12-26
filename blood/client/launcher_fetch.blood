@@ -301,8 +301,15 @@ pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
     needs { std.sys.Clock, std.sys.Fs }
 {
     let now = std.sys.Clock.now()
-    let request = catalogue_of(paths, host, catalogue_argv(paths, host), catalogue_clock(host is .LocalVm { .. }, now))
-    request.guest = guest_mode(paths)
+    let clock = catalogue_clock(host is .LocalVm { .. }, now)
+    if guest_mode(paths) { return guest_catalogue_of(paths, host, Vec.new<str>(), clock) }
+    catalogue_of(paths, host, catalogue_argv(paths, host), clock)
+}
+
+/// A guest server request over `argv`'s control connection, on `clock`.
+pub fn guest_catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>, clock: CatalogueClock) -> Catalogue {
+    let request = catalogue_of(paths, host, move argv, clock)
+    request.guest = true
     request
 }
 
@@ -325,7 +332,12 @@ priv fn Catalogue.begin(mut c: Catalogue, now: u64) -> bool
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs }
 {
     if c.guest {
-        let started: Option<GuestRequest> = start_guest_catalogue(c.paths, c.host)
+        // With no command of its own it asks the machine's guest server.
+        let started: Option<GuestRequest> = if c.argv.is_empty() {
+            start_guest_catalogue(c.paths, c.host)
+        } else {
+            start_guest_request(c.argv.clone(), "")
+        }
         if (move started) is .Some(request) {
             c.asking.push_linear(request)
             return true
@@ -396,8 +408,9 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
     .Some(outcome)
 }
 
-/// Kills an attempt still running, without waiting for it.
-pub fn Catalogue.cancel(c: Catalogue) {
+/// Kills an attempt still running, without waiting for it. No other follows.
+pub fn Catalogue.cancel(mut c: Catalogue) {
+    c.clock.done = true
     if c.attempt.len() > 0 { c.attempt[0].cancel() }
     if c.asking.len() > 0 { c.asking[0].cancel() }
 }
