@@ -44,6 +44,13 @@ test "the VM trial refuses a folder or setup that could touch real data" {
         assert trial_refusal(home, agent, root)?.contains("contain your home folder")
         std.sys.Fs.symlink("$home/.ssh", "$root/link")?
         assert trial_refusal(home, agent, "$root/link")?.contains("must not be / or a link")
+        // Other spellings of the same settings folders, made or not.
+        for spelt in ["$home/library/x", "$home/.SSH/x", "$home//.ssh/x", "$root/link/new", "$root/link/new/deeper"] {
+            assert trial_refusal(home, agent, spelt.clone())?.contains("inside your settings")
+        }
+        assert trial_refusal(home, agent, "$home/./.ssh/x")?.contains("must not contain ..")
+        std.sys.Fs.symlink("$root/nowhere", "$root/dangling")?
+        assert trial_refusal(home, agent, "$root/dangling/new")?.contains("leads nowhere")
         std.sys.Fs.make_dir_all("$root/used")?
         std.sys.Fs.write("$root/used/file", std.bytes.of_str("x"))?
         assert trial_refusal(home, agent, "$root/used")?.contains("did not make it")
