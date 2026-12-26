@@ -55,7 +55,7 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
             argv.push("-i")
             argv.push("${paths.vm_ssh}/client")
             argv.push("-o")
-            argv.push("UserKnownHostsFile=${paths.vm_ssh}/known_hosts")
+            argv.push("UserKnownHostsFile=${config_path("${paths.vm_ssh}/known_hosts")}")
             for a in ["-oHostKeyAlgorithms=ssh-ed25519", "-oUpdateHostKeys=no", "-oIdentitiesOnly=yes",
                 "-oIdentityAgent=none", "-oGlobalKnownHostsFile=/dev/null", "-oControlPath=none"] {
                 argv.push(a.clone())
@@ -84,6 +84,13 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
         argv.push(remote.clone())
     }
     argv
+}
+
+/// `path` as one word of a `-o` value. ssh splits these like a config line, so
+/// a space in `HOME` would otherwise name two files, and it expands `%`.
+priv fn config_path(path: str) -> str {
+    let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+    "\"$escaped\""
 }
 
 priv fn without_extension(path: str) -> str {
