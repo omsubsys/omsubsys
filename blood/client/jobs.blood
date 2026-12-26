@@ -51,6 +51,9 @@ pub fn start_job(move argv: Vec<str>, timeout_ns: u64, limit: u64) -> Option<Job
     }
 }
 
+/// A job whose thread does more than run one command.
+pub fn job_from_thread(move thread: std.sys.Thread<JobResult>) -> Job { Job { thread: thread } }
+
 pub fn Job.done(j: Job) -> bool { j.thread.is_finished() }
 
 /// Blocks until the command ends.
