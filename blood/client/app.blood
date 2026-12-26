@@ -51,6 +51,11 @@ pub fn start(regular: bool) -> Application needs { Client } {
         .Err(e) => app.launcher.set_status(e.message)
     }
     app.launcher.present()
+    if app.host.is_none() {
+        let commands = Vec.new<Command>()
+        app.machines.present(mut commands)
+        app.run_commands(move commands)
+    }
     app
 }
 
@@ -59,8 +64,22 @@ priv fn Application.configure(mut a: Application, move host: Option<omcore.Host>
     a.machines.set_current(host.clone())
     a.reachability.close_and_reset()
     a.connection = .Checking
+    a.launcher.set_install_available(false)
+    a.launcher.clear("Checking connection…")
     a.host = host
     a.update_status_menu()
+}
+
+/// Rereads the selected target, which "Refresh" may find changed.
+priv fn Application.reload(mut a: Application) needs { Client } {
+    match try omcore.load_host(a.paths.target) {
+        .Ok(host) => a.configure(.Some(host.clone()))
+        .Err(e) => {
+            a.configure(.None)
+            a.launcher.hide()
+            a.report(e.message.clone())
+        }
+    }
 }
 
 priv fn Application.update_status_menu(mut a: Application) needs { Client } {
@@ -82,6 +101,8 @@ priv fn Application.watch_connection(mut a: Application) needs { Client } {
     match now {
         .Online => a.launcher.load_apps(a.paths, host)
         .Offline => {
+            // A probe can race VM setup: keep a VM's request to show.
+            if !(host is .LocalVm { .. }) { a.show_pending = false }
             a.lock_prompt.dismiss()
             a.launcher.clear("Omarchy is offline.")
             a.launcher.hide()
@@ -106,6 +127,61 @@ priv fn Application.show_launcher(mut a: Application, mut out: Vec<Command>) nee
     }
 }
 
+/// The Dock icon was clicked, or the app opened again.
+priv fn Application.reopen(mut a: Application, mut out: Vec<Command>) needs { Client } {
+    if a.host.is_none() {
+        a.machines.present(mut out)
+    } else if a.can_show_launcher() {
+        a.launcher.present()
+        let _ = a.lock_prompt.resume()
+    }
+}
+
+/// How to add applications inside a local VM.
+priv fn Application.install_apps(mut a: Application) needs { Client } {
+    let .Some(host) = a.host.clone() else { return }
+    if !(host is .LocalVm { .. }) || a.connection != .Online { return }
+    let password_file = a.machines.guest_password_file(host)
+    let buttons = Vec.new<str>()
+    buttons.push("Open Omarchy Terminal")
+    buttons.push("Cancel")
+    if password_file.is_some() { buttons.push("Show guest password file") }
+    let choice = appkit.alert(
+        "Install apps in Omarchy",
+        "In Omarchy Terminal, run omarchy pkg add followed by the package name. If prompted, enter your guest password.\n\nThen return to omsubsys and click Refresh to find the new app. Apps with a desktop launcher appear in omsubsys.",
+        buttons.view_of(),
+    )
+    if choice == 2 {
+        if password_file is .Some(path) {
+            let shown = try std.sys.run_bytes(std.sys.argv_command(["/usr/bin/open", "-R", path.clone()]), 1024)
+            let ok = match shown {
+                .Ok(output) => output.status == (.Code { code: 0 })
+                .Err(_) => false
+            }
+            if !ok { a.report("Could not show the guest password file in Finder.") }
+        }
+    } else if choice == 0 {
+        let failure = open_terminal(a.paths, host)
+        if failure.is_empty() {
+            a.launcher.set_status("After installing, click Refresh to find the new app.")
+        } else {
+            a.report(failure)
+        }
+    }
+}
+
+priv fn Application.run_commands(mut a: Application, move commands: Vec<Command>) needs { Client } {
+    // A command may lead to another, at most once.
+    let next = Vec.new<Command>()
+    for command in commands {
+        a.run_command(command.clone(), mut next)
+    }
+    let last = Vec.new<Command>()
+    for command in next {
+        a.run_command(command.clone(), mut last)
+    }
+}
+
 priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Client } {
     let .Some(host) = a.host.clone() else { return }
     if a.connection != .Online { return }
@@ -124,6 +200,7 @@ priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Cli
     }
     if start_session(a.paths, host.clone(), move app) is .Some(session) {
         a.sessions.push_linear(session)
+        a.launcher.set_status("Opened viewer.")
     } else {
         a.report("Cannot start SSH.")
     }
@@ -151,18 +228,23 @@ priv fn Application.run_command(mut a: Application, move command: Command, mut n
             a.configure(.None)
             a.launcher.clear("No machine selected.")
         }
-        .Refresh => {
-            if a.host.clone() is .Some(host) { a.launcher.load_apps(a.paths, host) }
-        }
+        .Refresh => a.reload()
         .ShowLauncher => a.show_launcher(mut next)
         .ShowManager => a.machines.present(mut next)
         .Unlock => {
             if a.connection == .Online { a.lock_prompt.request(mut next) }
         }
         .Lock => match a.host.clone() {
-            .Some(host) => a.lock_prompt.lock(a.paths, host, mut next)
+            .Some(host) => {
+                if a.connection == .Online {
+                    a.lock_prompt.lock(a.paths, host, mut next)
+                } else {
+                    a.report("Omarchy is unavailable.")
+                }
+            }
             .None => a.report("Configure an Omarchy host first.")
         }
+        .InstallApps => a.install_apps()
         .Terminal => {
             if a.host.clone() is .Some(host) {
                 let failure = open_terminal(a.paths, host)
@@ -210,7 +292,7 @@ pub fn Application.step(mut a: Application) needs { Client } {
             a.machines.handle(event, mut commands)
             a.lock_prompt.handle(event, mut commands)
             match event {
-                .Reopen => commands.push(.ShowLauncher)
+                .Reopen => a.reopen(mut commands)
                 // Without a status menu there is no way back to the launcher.
                 .WindowClosed { window } => {
                     if !a.status_menu.installed && window == a.launcher.window && a.sessions.len() == 0 {
@@ -226,15 +308,7 @@ pub fn Application.step(mut a: Application) needs { Client } {
         let online: Option<omcore.Host> = if a.connection == .Online { a.host.clone() } else { .None }
         a.lock_prompt.tick(a.paths, online, mut commands)
         a.tick_sessions(events.view_of(), mut commands)
-        // A command may lead to another, at most once.
-        let next = Vec.new<Command>()
-        for command in commands {
-            a.run_command(command.clone(), mut next)
-        }
-        let last = Vec.new<Command>()
-        for command in next {
-            a.run_command(command.clone(), mut last)
-        }
+        a.run_commands(move commands)
         if a.lock_prompt.is_visible() {
             if a.launcher.is_visible() {
                 a.show_pending = true

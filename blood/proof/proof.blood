@@ -1,6 +1,14 @@
 namespace proof
 
 priv shareable extern service Probe {
+    @objc("menu")
+    fn item_menu(item: appkit.Obj) -> appkit.Obj;
+    @objc("performActionForItemAtIndex:")
+    fn perform_item(menu: appkit.Obj, index: i64);
+    @objc("stopModalWithCode:")
+    fn stop_modal(app: appkit.Obj, code: i64);
+    @c_symbol("blood_proof_answer")
+    fn answer_callback() -> std.ffi.CFn<fn(appkit.Obj) -> ()>;
     @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
     fn key_event(cls: appkit.Obj, kind: u64, move at: appkit.Point, mods: u64, time: f64, window: i64, context: u64, chars: appkit.Obj, plain: appkit.Obj, repeat: u8, code: u16) -> appkit.Obj;
     @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
@@ -47,6 +55,37 @@ priv shareable extern service Probe {
     fn pause(microseconds: u32) -> i32 = "usleep";
     @c_symbol("blood_proof_draw")
     fn draw_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, move appkit.Rect) -> ()>;
+}
+
+/// Answers the alert's second button from inside its modal loop.
+@c_fn("blood_proof_answer")
+pub fn answer_imp(app: appkit.Obj) {
+    provide { Probe } { Probe.stop_modal(app, 1001) }
+}
+
+fn check_dialogs(mut report: Report, delegate: appkit.Obj) needs { appkit.Ui, appkit.Graphics, Probe, std.sys.Stdio } fails { std.sys.IoError } {
+    let bar = appkit.menu_bar()
+    let entries = Vec.new<appkit.MenuItem>()
+    entries.push(appkit.MenuItem { title: "Refresh", selector: "bloodAction:", key: "r" })
+    let items = appkit.add_menu(bar, "Proof", entries.view_of(), .Some(delegate))
+    appkit.show_menu_bar(bar)
+    let _ = appkit.drain()
+    Probe.perform_item(Probe.item_menu(items[0]), 0)
+    let chosen: bool = false
+    for event in appkit.drain() {
+        if event is .Action { sender } {
+            if sender == items[0] { chosen = true }
+        }
+    }
+    check(mut report, "a menu choice arrives as an action from its item", chosen, "$chosen")?
+
+    // The main dispatch queue is served inside the modal loop too.
+    appkit.Graphics.dispatch_async_f(appkit.Graphics.main_queue().raw(), appkit.application(), Probe.answer_callback())
+    let buttons = Vec.new<str>()
+    buttons.push("Open")
+    buttons.push("Cancel")
+    let choice = appkit.alert("omsubsys Blood proof", "This closes by itself.", buttons.view_of())
+    check(mut report, "an alert reports the button pressed", choice == 1, "$choice")?
 }
 
 @c_fn("blood_proof_draw")
@@ -270,6 +309,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads, std.sys.Process } fa
         check_input(mut report, delegate)?
         check_table(mut report, delegate)?
         check_drawing(mut report, delegate)?
+        check_dialogs(mut report, delegate)?
         check_threads(mut report)?
         check_pasteboard(mut report)?
         std.sys.Stdio.write_out("${report.passed} passed, ${report.failed} failed\n")?

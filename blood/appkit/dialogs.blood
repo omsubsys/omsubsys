@@ -1,0 +1,102 @@
+/// Alerts and the menu bar, which several client modules need.
+namespace appkit
+
+pub shareable extern service Dialogs {
+    @objc("setMessageText:")
+    fn set_message(alert: Obj, text: Obj);
+    @objc("setInformativeText:")
+    fn set_informative(alert: Obj, text: Obj);
+    @objc("addButtonWithTitle:")
+    fn add_button(alert: Obj, title: Obj) -> Obj;
+    @objc("setKeyEquivalent:")
+    fn set_button_key(button: Obj, key: Obj);
+    @objc("runModal")
+    fn run_modal(alert: Obj) -> i64;
+    @objc("initWithTitle:")
+    fn init_menu(menu: Obj, title: Obj) -> Obj;
+    @objc("addItemWithTitle:action:keyEquivalent:")
+    fn add_item(menu: Obj, title: Obj, action: Sel, key: Obj) -> Obj;
+    @objc("setSubmenu:")
+    fn set_submenu(item: Obj, menu: Obj);
+    @objc("addItem:")
+    fn add_menu_item(menu: Obj, item: Obj);
+    @objc("setTarget:")
+    fn set_item_target(item: Obj, target: Obj);
+    @objc("setMainMenu:")
+    fn set_main_menu(app: Obj, menu: Obj);
+}
+
+/// A modal alert. Returns the index of the button pressed; the first is the
+/// default and a button titled "Cancel" answers Escape. It blocks the main
+/// loop until answered, so no automated test may reach it.
+pub fn alert(message: str, detail: str, buttons: [str]) -> u64 needs { Rt, App, Dialogs } {
+    pooled() {
+        let box = Rt.new_object(class("NSAlert"))
+        defer Rt.release(box)
+        let heading = string(message)
+        let body = string(detail)
+        Dialogs.set_message(box, heading)
+        Dialogs.set_informative(box, body)
+        Rt.release(heading)
+        Rt.release(body)
+        for title in buttons {
+            let name = string(title)
+            let button = Dialogs.add_button(box, name)
+            Rt.release(name)
+            if title == "Cancel" {
+                let escape = string("\u{1b}")
+                Dialogs.set_button_key(button, escape)
+                Rt.release(escape)
+            }
+        }
+        App.activate(application(), 1)
+        // NSAlertFirstButtonReturn is 1000.
+        let response = Dialogs.run_modal(box)
+        if response >= 1000 { (response - 1000).to_u64() } else { 0 }
+    }
+}
+
+/// One menu item. `selector` is an AppKit action such as "copy:" or
+/// "terminate:", sent up the responder chain; "bloodAction:" with a `target`
+/// (the delegate) arrives as `Event.Action` from the returned item.
+pub struct MenuItem {
+    pub title: str
+    pub selector: str
+    pub key: str
+}
+
+/// An empty menu bar; fill it with `add_menu` and show it with `show_menu_bar`.
+pub fn menu_bar() -> Obj needs { Rt, Dialogs } {
+    let empty = string("")
+    defer Rt.release(empty)
+    Dialogs.init_menu(Rt.alloc(class("NSMenu")), empty)
+}
+
+/// Appends a drop-down to `bar` and returns its items, in order. A `target`
+/// (the delegate, for "bloodAction:") applies to every item of this menu.
+pub fn add_menu(bar: Obj, title: str, items: [MenuItem], target: Option<Obj>) -> Vec<Obj> needs { Rt, Dialogs } {
+    let name = string(title)
+    defer Rt.release(name)
+    let menu = Dialogs.init_menu(Rt.alloc(class("NSMenu")), name)
+    let parent = Rt.new_object(class("NSMenuItem"))
+    let made = Vec.new<Obj>()
+    for item in items {
+        let label = string(item.title)
+        let key = string(item.key)
+        let added = Dialogs.add_item(menu, label, selector(item.selector), key)
+        if target is .Some(receiver) { Dialogs.set_item_target(added, receiver) }
+        made.push(added)
+        Rt.release(label)
+        Rt.release(key)
+    }
+    Dialogs.set_submenu(parent, menu)
+    Dialogs.add_menu_item(bar, parent)
+    Rt.release(menu)
+    Rt.release(parent)
+    made
+}
+
+pub fn show_menu_bar(bar: Obj) needs { Rt, App, Dialogs } {
+    Dialogs.set_main_menu(application(), bar)
+    Rt.release(bar)
+}
