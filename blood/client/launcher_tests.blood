@@ -107,3 +107,24 @@ test "a guest server reply is retried by its SSH exit code while a VM starts" {
     let listed = job_reply(JobResult { ok: true, stdout: "calc.desktop\tCalculator\n", error: "", exit: .Some(0u8) })
     assert read_attempt(true, listed) is .Ready
 }
+
+test "a command that never reads its input still times out and cancels" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        // Far more than a pipe holds.
+        let input = Vec.new<u8>()
+        for _ in 0..1_048_576u64 { input.push(10u8) }
+        let started = std.sys.Clock.now()
+        match move start_fetch(["/bin/sleep", "20"], input.clone(), 16, 300_000_000) {
+            .Some(fetch) => assert fetch.take().broken == "Timed out."
+            .None => assert false
+        }
+        match move start_fetch(["/bin/sleep", "20"], input, 16, 30_000_000_000) {
+            .Some(fetch) => {
+                fetch.cancel()
+                assert fetch.take().broken == "Cancelled."
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
