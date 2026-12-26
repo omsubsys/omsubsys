@@ -3,25 +3,43 @@
 # A trial keeps everything it writes on this Mac in one folder of its own; these
 # checks are the ones scripts/trial-vm makes, so that it can use them too.
 
+lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
+
 # `trial_folder DIR MARKER` prints DIR's real path if a script may fill it and
 # later delete it: absolute, plain, not the home folder or a settings folder,
 # and either absent, empty, or holding MARKER.
 trial_folder() {
-    local trial=$1 marker=$2 real_home
+    local trial=$1 marker=$2 real_home parent rest= inside home
     [[ $trial == /* ]] || { echo 'Give the trial folder as an absolute path.' >&2; return 1; }
     [[ $trial != *[[:space:]\"\'\\%\$]* ]] || { echo "The trial folder path must have no spaces or quotes: $trial" >&2; return 1; }
-    [[ $trial != */../* && $trial != */.. ]] || { echo 'The trial folder path must not contain ..' >&2; return 1; }
+    while [[ $trial == *//* ]]; do trial=${trial//\/\//\/}; done
     trial=${trial%/}
-    [[ -n $trial && ! -L $trial ]] || { echo 'The trial folder must not be / or a link.' >&2; return 1; }
-    if [[ -d $trial ]]; then trial=$(cd "$trial" && pwd -P); fi
-    real_home=$(cd "$HOME" && pwd -P)
     case $trial/ in
-        "$real_home/" | "$real_home/Library/"* | "$real_home/.ssh/"* | "$real_home/.config/"*)
+        */./* | */../*) echo 'The trial folder path must not contain .. or . as a folder.' >&2; return 1 ;;
+    esac
+    [[ -n $trial && ! -L $trial ]] || { echo 'The trial folder must not be / or a link.' >&2; return 1; }
+    # What does not exist yet is made under the real path of what does, so a
+    # link further up cannot lead somewhere else.
+    parent=$trial
+    while [[ ! -d $parent ]]; do
+        [[ ! -L $parent ]] || { echo "The trial folder must not be / or a link: $parent leads nowhere." >&2; return 1; }
+        rest=/${parent##*/}$rest
+        parent=${parent%/*}
+        parent=${parent:-/}
+    done
+    parent=$(cd "$parent" && pwd -P)
+    trial=${parent%/}$rest
+    real_home=$(cd "$HOME" && pwd -P)
+    # macOS ignores case in file names, so the comparison does too.
+    inside=$(lowercase "$trial/")
+    home=$(lowercase "$real_home")
+    case $inside in
+        "$home/" | "$home/library/"* | "$home/.ssh/"* | "$home/.config/"*)
             echo "The trial folder must not be your home folder or inside your settings: $trial" >&2
             return 1 ;;
     esac
-    case $real_home/ in
-        "$trial/"*) echo "The trial folder must not contain your home folder: $trial" >&2; return 1 ;;
+    case $home/ in
+        "$inside"*) echo "The trial folder must not contain your home folder: $trial" >&2; return 1 ;;
     esac
     if [[ -e $trial && ! -f $trial/$marker ]]; then
         [[ -d $trial && -z $(ls -A "$trial") ]] || { echo "$trial exists and this script did not make it." >&2; return 1; }

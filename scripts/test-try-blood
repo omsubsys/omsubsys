@@ -6,9 +6,10 @@
 # Docker's architecture (scripts/build-guest-binaries). OMSUBSYS_TEST_IMAGE
 # names this run's Docker tag.
 # OMSUBSYS_TEST_APP names a built client (scripts/build-blood) to run against the
-# trial as well; the last of those checks opens a window for a few seconds.
+# trial as well; some of those checks open a window for a few seconds.
+# OMSUBSYS_TEST_BUILD=1 also lets scripts/try-blood do its own builds.
 # The quoted commands are run by eval or by the shell on the host.
-# shellcheck disable=SC2016,SC2088,SC2329
+# shellcheck disable=SC2016,SC2034,SC2088,SC2329
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $# == 1 && -x $1/omsubsys-server ]] || { echo 'Usage: scripts/test-try-blood PROGRAMS' >&2; exit 2; }
@@ -27,7 +28,7 @@ trap 'exit 1' INT TERM
 
 docker build -q -t "$image" tests/native >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f "$work/client"
-container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image" 600)
+container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image" 2400)
 docker cp "$work/client.pub" "$container:/tmp/test-client.pub"
 docker cp tests/native/fixture.c "$container:/tmp/fixture.c"
 docker exec -i "$container" sh -eu <<'LINUX'
@@ -91,10 +92,14 @@ CONFIG
 mkdir -p "$work/mac-home" "$work/app.app/Contents/MacOS"
 : >"$work/app.app/Contents/MacOS/omsubsys-blood"
 trial=$work/trial
-try() {
-    env HOME="$work/mac-home" OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" OMSUBSYS_TRY_BINARIES="$programs" \
-        OMSUBSYS_TRY_APP="${OMSUBSYS_TEST_APP:-$work/app.app}" scripts/try-blood --dir "$trial" "$@"
-}
+run_try=(env HOME="$work/mac-home" OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" OMSUBSYS_TRY_BINARIES="$programs"
+    OMSUBSYS_TRY_APP="${OMSUBSYS_TEST_APP:-$work/app.app}" OMSUBSYS_TRY_DEFAULTS="$work/defaults"
+    OMSUBSYS_PASTEBOARD=dev.omarchy.omsubsys.try-test scripts/try-blood --dir "$trial")
+try() { "${run_try[@]}" "$@"; }
+# Records what undo would ask of `defaults`, which would reach real preferences.
+printf '#!/bin/sh\necho "$@" >>"%s"\n' "$work/defaults.log" >"$work/defaults"
+chmod +x "$work/defaults"
+at_terminal() { python3 -I scripts/test-at-terminal.py "$work/out" "$@"; }
 on_host() { docker exec -u bridge -e HOME=/home/bridge "$container" sh -c "$1"; }
 # Everything in the home but the trial and the SSH key, with contents. Opening
 # an application makes an empty ~/.cache, as it does for the installed setup.
@@ -207,11 +212,36 @@ check 'installing again after that works' eval 'try --yes --no-run try-fixture >
 host_server 30 >"$work/server.log" 2>&1 &
 sleep 2
 check 'the trial server is running before undo' server_runs
+mkdir -p "$work/mac-home/Library/Preferences"
+: >"$work/mac-home/Library/Preferences/dev.omarchy.omsubsys.try.plist"
 check 'undo lists and removes the trial' eval 'try --undo --yes try-fixture >"$work/out" 2>&1'
+check 'it removes the trial preferences' grep -qx 'delete dev.omarchy.omsubsys.try' "$work/defaults.log"
 check 'it listed what it removed' says 'libexec/omsubsys-server'
 check 'no trial program is left running' on_host '! ps -eo args | grep -q "[.]omsubsys-try"'
 check 'no trial file is left on either side' eval 'on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]]'
 check 'the installed setup is as it was' unchanged
+
+check 'answering no changes nothing' eval '! at_terminal "[y/N]" "n\n" -- "${run_try[@]}" --no-run try-fixture && says "Nothing was changed" && on_host "test ! -e ~/.omsubsys-try"'
+check 'it asks for the host, and yes installs' eval 'at_terminal "SSH host to try it on:" "try-fixture\n" "[y/N]" "y\n" -- "${run_try[@]}" --no-run && on_host "test -x ~/.omsubsys-try/bin/omsubsys-server"'
+check 'answering no to undo keeps the trial' eval '! at_terminal "[y/N]" "n\n" -- "${run_try[@]}" --undo && on_host "test -x ~/.omsubsys-try/bin/omsubsys-server" && [[ -d $trial ]]'
+check 'answering yes twice removes it' eval 'at_terminal "[y/N]" "y\n" "[y/N]" "y\n" -- "${run_try[@]}" --undo && on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]]'
+
+if [[ -n ${OMSUBSYS_TEST_APP:-} ]]; then
+    check 'Ctrl-C ends the client and says what is next' eval 'at_terminal "Its messages go to" "" "sleep:8" "\x03" -- "${run_try[@]}" --yes try-fixture && says "The client ended" && says "To remove the trial"'
+    check 'no client is left running' eval '! pgrep -f "$trial/app/"'
+    check 'and it can be undone' eval 'try --undo --yes >"$work/out" 2>&1'
+fi
+
+# Nothing handed to it: it builds the Linux programs and the client itself.
+if [[ -n ${OMSUBSYS_TEST_BUILD:-} ]]; then
+    built=(env OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" OMSUBSYS_TRY_DEFAULTS="$work/defaults"
+        scripts/try-blood --dir "$work/built")
+    check 'it builds everything itself and installs it' eval '"${built[@]}" --yes --no-run try-fixture >"$work/out" 2>&1'
+    check 'it prints the pinned versions' eval '. scripts/try-pins && says "x11 agent $x11_bridge_rev" && says "server    $server_rev" && says "wayland   $wayland_bridge_rev"'
+    check 'the built agent runs on the host' on_host 'DISPLAY=:9 ~/.omsubsys-try/bin/x11-bridge-agent --desktop list'
+    check 'the built client is in the trial folder' test -x "$work/built/app/omsubsys-blood.app/Contents/MacOS/omsubsys-blood"
+    check 'and it is undone' eval '"${built[@]}" --undo --yes >"$work/out" 2>&1 && on_host "test ! -e ~/.omsubsys-try"'
+fi
 
 on_host 'mkdir ~/.omsubsys-try && echo other >~/.omsubsys-try/file'
 check 'a folder the trial did not make is not used' eval '! try --yes --no-run try-fixture >"$work/out" 2>&1 && says "did not make it"'

@@ -43,11 +43,11 @@ verified() {
     [[ $status == identical || $status == ahead ]] || die "$repository: $commit is not on main."
     checks=$("$gh" api --paginate "repos/$repository/commits/$commit/check-runs" \
         --jq '.check_runs[] | "\(.status) \(.conclusion) \(.name)"') || die "$repository: cannot read the checks of $commit."
-    grep -q '^completed success ' <<<"$checks" || die "$repository: $commit has no successful check."
     if grep -qvE '^completed (success|skipped|neutral) ' <<<"$checks"; then
         die "$repository: not every check of $commit passed:
 $(grep -vE '^completed (success|skipped|neutral) ' <<<"$checks")"
     fi
+    grep -q '^completed success ' <<<"$checks" || die "$repository: $commit has no successful check."
     echo "$commit"
 }
 
