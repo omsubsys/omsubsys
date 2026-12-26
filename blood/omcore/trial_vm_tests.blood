@@ -1,0 +1,59 @@
+/// The refusals of `scripts/trial-vm`, run with `--check` against a scratch
+/// HOME: nothing is built or started.
+namespace omcore
+
+/// What the script printed when it refused `trial`, or "" if it accepted it.
+priv fn trial_refusal(home: str, agent: str, trial: str) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError }
+{
+    let command = std.sys.command("/bin/bash")
+    for arg in ["../scripts/trial-vm", "--check", agent.clone(), trial.clone()] { std.sys.arg(mut command, arg) }
+    // No `docker` here, so an accepted folder gets as far as looking for it.
+    command.env = .Some(["HOME=$home", "PATH=/usr/bin:/bin"])
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let output = std.sys.Process.run_status(command)?
+    output.stderr.trim().clone()
+}
+
+test "the VM trial refuses a folder or setup that could touch real data" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let made = "$base/omsubsys-test-${token()?}"
+        std.sys.Fs.create_dir_mode(made, 0o700)?
+        let root = std.sys.Fs.resolve(made)?
+        let home = "$root/home"
+        std.sys.Fs.make_dir_all("$home/.ssh")?
+        std.sys.Fs.make_dir_all("$home/Library")?
+        std.sys.Fs.write("$root/not-elf", std.bytes.of_str("#!/bin/sh\n"))?
+        // The first twenty bytes of an AArch64 ELF file.
+        let elf: Vec<u8> = [0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0xb7, 0]
+        std.sys.Fs.write("$root/agent", elf)?
+        let agent = "$root/agent"
+
+        let accepted = trial_refusal(home, agent, "$root/trial")?
+        // Past every check on files: what is left depends on this Mac.
+        assert accepted.contains("Docker") || accepted.contains("Apple silicon") || accepted.contains("macOS 15")
+        assert trial_refusal(home, agent, "trial")?.contains("absolute path")
+        assert trial_refusal(home, agent, "$root/my trial")?.contains("no spaces")
+        assert trial_refusal(home, agent, "$root/trial/../home")?.contains("must not contain ..")
+        for forbidden in [home.clone(), "$home/Library/x", "$home/.ssh"] {
+            assert trial_refusal(home, agent, forbidden)?.contains("inside your settings")
+        }
+        assert trial_refusal(home, agent, root)?.contains("contain your home folder")
+        std.sys.Fs.symlink("$home/.ssh", "$root/link")?
+        assert trial_refusal(home, agent, "$root/link")?.contains("must not be / or a link")
+        std.sys.Fs.make_dir_all("$root/used")?
+        std.sys.Fs.write("$root/used/file", std.bytes.of_str("x"))?
+        assert trial_refusal(home, agent, "$root/used")?.contains("did not make it")
+        assert trial_refusal(home, "$root/not-elf", "$root/trial")?.contains("not an ARM64 Linux program")
+
+        let profile = "$root/trial/home/Library/Application Support/omarchy-launchpad"
+        std.sys.Fs.make_dir_all(profile)?
+        std.sys.Fs.write("$root/trial/.omsubsys-vm-trial", Vec.new<u8>())?
+        std.sys.Fs.write("$profile/machines.json", std.bytes.of_str("[\n  {\n    \"name\": \"s\",\n    \"kind\": \"remote\",\n    \"destination\": \"s\"\n  }\n]"))?
+        assert trial_refusal(home, agent, "$root/trial")?.contains("has a remote machine")
+        remove_quietly(root)
+    }
+}
