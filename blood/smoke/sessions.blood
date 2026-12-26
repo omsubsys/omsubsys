@@ -252,6 +252,10 @@ priv const FOCUS: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\
 /// Gives the fixture's main window X input focus.
 priv const GIVE_FOCUS: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\"); V=c.c_void_p; L=c.c_ulong; P=c.POINTER; x.XOpenDisplay.restype=V; d=V(x.XOpenDisplay(b\":9\")); x.XDefaultRootWindow.argtypes=[V]; x.XDefaultRootWindow.restype=L; a=L(); b=L(); k=P(L)(); n=c.c_uint(); x.XQueryTree.argtypes=[V,L,P(L),P(L),P(P(L)),P(c.c_uint)]; x.XQueryTree(d,x.XDefaultRootWindow(d),c.byref(a),c.byref(b),c.byref(k),c.byref(n)); x.XFetchName.argtypes=[V,L,P(c.c_char_p)]; x.XSetInputFocus.argtypes=[V,L,c.c_int,L]; named=lambda w,s: x.XFetchName(d,w,c.byref(s)) and s.value==b\"omsubsys fixture\"; [x.XSetInputFocus(d,w,2,0) for w in k[:n.value] if named(w,c.c_char_p())]; x.XSync(d,0)'"
 
+/// Repaints the fixture's window for two seconds, so that frames are on their
+/// way when the connection dies.
+priv const REPAINT: str = "python3 -c 'import ctypes as c, time; x=c.CDLL(\"libX11.so.6\"); V=c.c_void_p; L=c.c_ulong; P=c.POINTER; x.XOpenDisplay.restype=V; d=V(x.XOpenDisplay(b\":9\")); x.XDefaultRootWindow.argtypes=[V]; x.XDefaultRootWindow.restype=L; a=L(); b=L(); k=P(L)(); n=c.c_uint(); x.XQueryTree.argtypes=[V,L,P(L),P(L),P(P(L)),P(c.c_uint)]; x.XQueryTree(d,x.XDefaultRootWindow(d),c.byref(a),c.byref(b),c.byref(k),c.byref(n)); x.XFetchName.argtypes=[V,L,P(c.c_char_p)]; x.XSetWindowBackground.argtypes=[V,L,L]; x.XClearWindow.argtypes=[V,L]; named=lambda w,s: x.XFetchName(d,w,c.byref(s)) and s.value==b\"omsubsys fixture\"; ws=[w for w in k[:n.value] if named(w,c.c_char_p())]; [(x.XSetWindowBackground(d,w,(0xff0000,0x00ff00)[i%2]), x.XClearWindow(d,w), x.XFlush(d), time.sleep(0.03)) for i in range(70) for w in ws]'"
+
 /// Focuses the streamed window as a window manager would, and waits until the
 /// guest reports it. The fixture has no window manager, its dialog takes focus
 /// whenever a key is released, and the agent drops keys for an unfocused window.
@@ -293,14 +297,15 @@ priv fn wait_drawn(mut a: client.Application, before: appkit.Obj) -> Option<appk
 }
 
 /// The connection dies while Shift is held: the guest must see it released.
-/// Repeated, because a server that loses the release does not do so every time.
+/// The window is busy at that moment; with a still one the bridge sees its input
+/// end and releases the key before anything else can go wrong.
 priv fn held_key_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
     needs { client.Client, Probe }
 {
     let name = "a key held as the connection dies is released in the guest"
     launch(mut a)
     let .Some(window) = wait_drawn(mut a, appkit.nil()) else { return check(a, false, name) }
-    for round in 0..3u64 {
+    for round in 0..8u64 {
         // Past the first snapshot of the control connection.
         pump(mut a, 3_500_000_000)
         std.sys.Stdio.eprintln("note sessions: round ${round + 1}, guest focus was on ${guest(paths, host, FOCUS)}")
@@ -308,7 +313,7 @@ priv fn held_key_part(mut a: client.Application, paths: omcore.Paths, host: omco
         shift(window, true)
         pump(mut a, 700_000_000)
         if guest(paths, host, SHIFT_STATE) != "down" { return check(a, false, "Shift reaches the guest and stays down") }
-        let cut = "rm -f /tmp/shift; (sleep 0.5; pkill -u bridge -f '^sshd: bridge'; sleep 2; DISPLAY=:9 $SHIFT_STATE > /tmp/shift) >/dev/null 2>&1 &"
+        let cut = "rm -f /tmp/shift; $REPAINT >/dev/null 2>&1 & (sleep 0.5; pkill -u bridge -f '^sshd: bridge'; sleep 2; DISPLAY=:9 $SHIFT_STATE > /tmp/shift) >/dev/null 2>&1 &"
         let _ = guest(paths, host, cut)
         // No reconnection, which might release the key itself, before the sample.
         if (try std.sys.write_text(outage, "")).is_err() { return false }
