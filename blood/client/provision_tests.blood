@@ -28,7 +28,7 @@ priv fn await_setup(mut p: Provision) -> (Provisioned, str) needs { std.sys.Cloc
         if result is .Some(done) {
             return (done.clone(), std.text.join(seen, "|"))
         }
-        std.sys.Clock.sleep(std.time.millis(10))
+        vm_pause(10)
     }
     (Provisioned { error: "still running", helper: "", workspace: "", name: "" }, "")
 }
@@ -59,11 +59,11 @@ test "closing interrupts a running setup and what its script started" {
         // The sleep is a child of the script, and holds its pipes.
         let script = "( sleep 4; touch \"$${0%/*}/survived\" ) &\nwait\n"
         let p = start_provision(setup_stubs(root, script)?, setup_request(root), Vec.new<u8>(), "")
-        std.sys.Clock.sleep(std.time.millis(500))
+        vm_pause(500)
         let began = std.sys.Clock.now()
         p.close()
         let waited = std.sys.Clock.now() - began
-        std.sys.Clock.sleep(std.time.seconds(5))
+        vm_pause(5000)
         assert waited < 2_000_000_000
         assert !std.sys.Fs.exists("$root/survived")?
         let _ = try std.sys.Fs.remove_tree(root)
@@ -76,7 +76,7 @@ test "closing interrupts the wait for a desktop" {
         let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None }
         // Port 1 on this machine: refused at once, and retried until closed.
         let w = wait_for_desktop(paths, omcore.parse_host("vm://guest:1")?)
-        std.sys.Clock.sleep(std.time.millis(300))
+        vm_pause(300)
         let early = w.result()
         let began = std.sys.Clock.now()
         w.close()
@@ -84,4 +84,9 @@ test "closing interrupts the wait for a desktop" {
         assert std.sys.Clock.now() - began < 5_000_000_000
         let _ = try std.sys.Fs.remove_tree(root)
     }
+}
+
+/// Real time: these tests wait on processes and threads.
+priv fn vm_pause(millis: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.millis(millis.to_i64()))
 }

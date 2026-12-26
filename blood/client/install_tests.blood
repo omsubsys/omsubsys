@@ -6,6 +6,35 @@ test "the guest server marker sits beside the target file" {
     assert guest_server_marker("/a/.target") == "/a/.target.guest-server"
 }
 
+priv fn installed(mut install: AgentInstall) -> str needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if install.result() is .Some(error) { return error.clone() }
+        vm_pause(10)
+    }
+    "still running"
+}
+
+test "an install reports its error and stops when closed" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let failing = start_install(["/bin/sh", "-c", "echo no-room >&2; exit 1"], "")
+        let error = installed(mut failing)
+        failing.close()
+        assert error == "no-room"
+        let slow = start_install(["/bin/sh", "-c", "sleep 8 & wait"], "")
+        vm_pause(300)
+        let early = slow.result()
+        let began = std.sys.Clock.now()
+        slow.close()
+        assert early.is_none()
+        assert std.sys.Clock.now() - began < 2_000_000_000
+        let none = start_install(Vec.new<str>(), "Nothing to install.")
+        let refused = installed(mut none)
+        none.close()
+        assert refused == "Nothing to install."
+    }
+}
+
 test "the agent archive is piped to the install script over the pinned connection" {
     provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
         let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
