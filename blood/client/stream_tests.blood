@@ -442,3 +442,142 @@ test "motion during a stalled link takes one place, and a key still follows it" 
         ])?
     }
 }
+
+test "clipboard text over the limit is not queued" {
+    let (delivery, controls) = queue()
+    let text: str = ""
+    while text.len() <= protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
+    delivery.clipboard(text)
+    assert next(controls) == .None
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+test "a frame followed by some other message is shown" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let pixels = Vec.filled<u8>(8 + 2 * 2 * 4, 0)
+        pixels[0] = 2
+        pixels[4] = 2
+        let frame = protocol.Packet { kind: .Frame, generation: 7, window: 1, payload: pixels }
+        let bytes = recorded([
+            (0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT })
+            (1, .Window { width: 2, height: 2, title: "one" })
+        ])?
+        for byte in frame.bytes()?.view_of() { bytes.push(byte) }
+        // Both arrive in one read. Its greeting is left off.
+        let after = recorded([(0, .Hello { capabilities: 0 }), (1, .Clipboard("after"))])?
+        let greeting = recorded([(0, .Hello { capabilities: 0 })])?.len()
+        for i in greeting..after.len() { bytes.push(after[i]) }
+        let dir = std.r#test.TempDir.with_prefix("viewer-after")?
+        let path = "${dir.path()}/recording"
+        let written: Option<()> = try { std.sys.Fs.write(path, bytes)? }
+        assert written.is_some()
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let args = StreamArgs { argv: sh_argv("cat '$path'; exec sleep 20"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            dir.close()?
+            assert false
+            return
+        }
+        let shown: bool = false
+        let deadline = std.sys.Clock.now() + 2_000_000_000
+        while !shown && std.sys.Clock.now() < deadline {
+            if updates.try_recv() is .Ok(update) {
+                if update.frame is .Some(picture) {
+                    shown = true
+                    appkit.Graphics.image_release(picture.image)
+                }
+            }
+            std.sys.Clock.sleep(std.time.millis(2))
+        }
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        assert shown
+    }
+}
+
+test "input behind a guest that has stopped reading fills the queue" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        // A greeting by hand, so that the worker has something to write to and
+        // a clipboard larger than the pipe ahead of everything else.
+        let hello = recorded([(0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_CLIPBOARD })])?
+        let dir = std.r#test.TempDir.with_prefix("viewer-full")?
+        let path = "${dir.path()}/hello"
+        let written: Option<()> = try { std.sys.Fs.write(path, hello)? }
+        assert written.is_some()
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let delivery = new_delivery(sink.share())
+        let args = StreamArgs { argv: sh_argv("cat '$path'; exec sleep 20"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            delivery.close()
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            dir.close()?
+            assert false
+            return
+        }
+        let text: str = ""
+        while text.len() < protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
+        delivery.clipboard(text)
+        std.sys.Clock.sleep(std.time.millis(200))
+        for _ in 0..200 {
+            delivery.input([.Key { keysym: 97, pressed: true }])
+            std.sys.Clock.sleep(std.time.millis(1))
+        }
+        let overloaded = delivery.overloaded
+        delivery.close()
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        assert overloaded
+    }
+}
+
+test "closing does not wait for an SSH that has closed its output and not exited" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let args = StreamArgs { argv: sh_argv("exec >&-; exec sleep 5"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            assert false
+            return
+        }
+        std.sys.Clock.sleep(std.time.millis(300))
+        let started = std.sys.Clock.now()
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        let took = std.sys.Clock.now() - started
+        std.sync.Channel.release(move updates)
+        assert took < 1_000_000_000
+    }
+}
+
+test "text with a NUL in it is read back whole" {
+    provide { appkit.Rt, appkit.Pasteboard } {
+        appkit.pooled() {
+            let board = appkit.unique_pasteboard()
+            assert appkit.write_text(board, "before\0after")
+            let got = appkit.read_text(board)
+            appkit.Pasteboard.release_globally(board)
+            assert got == .Some("before\0after")
+        }
+    }
+}
