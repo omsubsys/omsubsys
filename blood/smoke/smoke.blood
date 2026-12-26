@@ -17,6 +17,8 @@ priv const BLUE: u32 = 0x0000ff
 
 shareable extern service Probe {
     fn image_provider(image: appkit.Obj) -> appkit.Obj = "CGImageGetDataProvider";
+    @objc("performSelector:withObject:")
+    fn perform(target: appkit.Obj, selector: appkit.Sel, sender: appkit.Obj);
     fn copy_data(provider: appkit.Obj) -> appkit.Obj = "CGDataProviderCopyData";
     fn data_bytes(data: appkit.Obj, move range: CfRange, @ptr mut out: [u8]) = "CFDataGetBytes";
     @objc("name")
