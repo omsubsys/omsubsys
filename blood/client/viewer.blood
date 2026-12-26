@@ -32,6 +32,7 @@ pub linear struct Viewer {
     priv modifiers: u64
     /// Keys sent as pressed and not yet as released.
     priv keys: Vec<u32>
+    priv watch: TrackingWatch
     /// The app has been brought forward for this window.
     priv activated: bool
     priv clipboard: ClipboardSync
@@ -104,6 +105,7 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 quiet: quiet
                 modifiers: 0
                 keys: Vec.new<u32>()
+                watch: TrackingWatch {}
                 activated: false
                 clipboard: ClipboardSync {}
             })
@@ -130,9 +132,14 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Clock }
 {
     // A key let go while a menu is tracking is never reported. Modifiers are
-    // left: the next event tells which are down, and until then a click must
-    // still be, say, a Shift-click.
-    if v.keys.len() > 0 && appkit.tracking() { v.release_keys() }
+    // left, so that a click meanwhile is still, say, a Shift-click, and are
+    // asked for when tracking is over.
+    let tracking = appkit.tracking()
+    if tracking { v.release_keys() }
+    // Only the key window is owed what is held; any other was told of none.
+    if v.watch.ended(tracking) && appkit.Window.is_key(v.window) != 0 {
+        v.sync_modifiers(appkit.modifiers_now())
+    }
     if v.delivery.overloaded {
         out.push(.Report { message: OVERLOADED })
         return false
@@ -209,12 +216,32 @@ priv fn Viewer.sync_modifiers(mut v: Viewer, now: u64) {
     if now & COMMAND != 0 && v.modifiers & COMMAND == 0 {
         v.release_keys()
     }
+    for change in modifier_changes(v.modifiers, now) { v.send([change]) }
+    v.modifiers = now
+}
+
+/// The key events that take the guest from the modifiers `held` to `now`.
+pub fn modifier_changes(held: u64, now: u64) -> Vec<protocol.Input> {
+    let changes = Vec.new<protocol.Input>()
     for (flag, keysym) in [(SHIFT, 0xffe1u32), (CONTROL, 0xffe3u32), (OPTION, 0xffe9u32)] {
-        if v.modifiers & flag != now & flag {
-            v.send([.Key { keysym: keysym, pressed: now & flag != 0 }])
+        if held & flag != now & flag {
+            changes.push(.Key { keysym: keysym, pressed: now & flag != 0 })
         }
     }
-    v.modifiers = now
+    changes
+}
+
+/// Notices that a menu or a live resize has been tracked and is over, when
+/// what was done to the modifiers meanwhile has to be asked for.
+pub struct TrackingWatch {
+    priv seen: bool = false
+}
+
+/// True once, on the first turn after tracking.
+pub fn TrackingWatch.ended(mut w: TrackingWatch, tracking: bool) -> bool {
+    let over = w.seen && !tracking
+    w.seen = tracking
+    over
 }
 
 /// Handles an event for this window or its view; others are ignored.
