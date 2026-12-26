@@ -5,7 +5,7 @@ namespace client
 
 const DEFAULT_WIDTH: f64 = 960.0
 const DEFAULT_HEIGHT: f64 = 720.0
-priv const FRAME_NAME: str = "omsubsys Viewer"
+pub const FRAME_NAME: str = "omsubsys Viewer"
 priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
 
 priv const SHIFT: u64 = 0x20000

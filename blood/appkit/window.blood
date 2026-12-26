@@ -62,6 +62,12 @@ pub shareable extern service Window {
     fn current_run_loop(cls: Obj) -> Obj;
     @objc("currentMode")
     fn current_mode(run_loop: Obj) -> Option<Obj>;
+    @objc("standardUserDefaults")
+    fn standard_defaults(cls: Obj) -> Obj;
+    @objc("objectForKey:")
+    fn default_for(defaults: Obj, key: Obj) -> Option<Obj>;
+    @objc("removeFrameUsingName:")
+    fn remove_frame(cls: Obj, name: Obj);
     @objc("setFrameAutosaveName:")
     fn set_frame_autosave(window: Obj, name: Obj) -> u8;
     @objc("isVisible")
@@ -152,27 +158,45 @@ pub fn tracking() -> bool needs { Rt, Window } {
     }
 }
 
-/// Stops windows of this process from saving where they are, which goes to the
-/// user's real preferences whatever `HOME` is. The smoke run does this.
-pub fn forget_frames() needs { Rt } {
-    let app = class("NSApplication")
-    Rt.set_associated(app, selector("bloodForgetFrames"), app, 0)
+/// Has this process remember window places under names ending in `suffix`.
+/// They go to the user's real preferences whatever `HOME` is, so the smoke run
+/// keeps to names of its own and removes them with `forget_frame`.
+pub fn suffix_frames(suffix: str) needs { Rt } {
+    let value = string(suffix)
+    Rt.set_associated(class("NSApplication"), selector("bloodFrameSuffix"), value, 1)
+    Rt.release(value)
 }
 
-/// The name a window's place is remembered under, or "".
-pub fn frame_name(window: Obj) -> str needs { Rt } {
-    to_str(associated(window, "bloodFrameName"))
+/// `name` as `remember_frame` saves it.
+priv fn saved_name(name: str) -> str needs { Rt } {
+    let suffix = to_str(associated(class("NSApplication"), "bloodFrameSuffix"))
+    "$name$suffix"
+}
+
+/// Whether a place is remembered under `name`.
+pub fn remembers_frame(name: str) -> bool needs { Rt, Window } {
+    pooled() {
+        let key = string("NSWindow Frame ${saved_name(name)}")
+        let defaults = Window.standard_defaults(class("NSUserDefaults"))
+        let found = Window.default_for(defaults, key).is_some()
+        Rt.release(key)
+        found
+    }
+}
+
+/// Removes the place remembered under `name`.
+pub fn forget_frame(name: str) needs { Rt, Window } {
+    let saved = string(saved_name(name))
+    Window.remove_frame(class("NSWindow"), saved)
+    Rt.release(saved)
 }
 
 /// Puts `window` where the last one of this `name` was, and keeps saving its
 /// place under it. A window with no saved place stays where it is.
 pub fn remember_frame(window: Obj, name: str) needs { Rt, Window } {
-    let saved = string(name)
-    Rt.set_associated(window, selector("bloodFrameName"), saved, 1)
-    if associated(class("NSApplication"), "bloodForgetFrames").is_nil() {
-        let _ = Window.set_frame_using(window, saved)
-        let _ = Window.set_frame_autosave(window, saved)
-    }
+    let saved = string(saved_name(name))
+    let _ = Window.set_frame_using(window, saved)
+    let _ = Window.set_frame_autosave(window, saved)
     Rt.release(saved)
 }
 

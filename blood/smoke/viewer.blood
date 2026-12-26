@@ -296,9 +296,8 @@ priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcor
     let until = std.sys.Clock.now() + PATIENCE_NS
     while find(a, TITLE).is_none() && std.sys.Clock.now() < until { a.step() }
     let .Some(again) = find(a, TITLE) else { return viewer_check(a, false, "the closed window opens again") }
-    // That AppKit then puts it back is not checked: saving the place would write
-    // to the user's real preferences.
-    viewer_check(a, appkit.frame_name(again.window) == "omsubsys Viewer", "it opens again, asking for its old place")
+    let size = appkit.Window.bounds(again.view)
+    viewer_check(a, appkit.remembers_frame(client.FRAME_NAME) && size.width == 420.0 && size.height == 300.0, "it opens again where and as large as it was (${size.width} x ${size.height})")
 }
 
 /// The Dock viewer's frames keep arriving while its run loop is in the mode of
