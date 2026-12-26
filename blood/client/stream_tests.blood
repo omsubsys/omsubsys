@@ -361,3 +361,84 @@ priv fn frame_delay() -> u64
     dir.close()?
     shown
 }
+
+/// Runs a stream against a guest that runs `script` with `$head` sent first and
+/// keeps what it reads in the file returned. `drive` queues controls.
+priv fn talk(script: str, early: Vec<Control>, motions: u32) -> (bool, Vec<u8>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let dir = std.r#test.TempDir.with_prefix("viewer-talk")?
+    let head = "${dir.path()}/head"
+    let tail = "${dir.path()}/tail"
+    let got = "${dir.path()}/got"
+    let written: Option<()> = try write_recording(head, tail)
+    assert written.is_some()
+    let command = "head='$head'; got='$got'; : > \"$$got\"; $script"
+    let updates = std.sync.Channel.new<Update>(1)
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+    let sink = controls.sink()
+    let delivery = new_delivery(sink.share())
+    let args = StreamArgs { argv: sh_argv(command), updates: updates.sink(), controls: controls }
+    let .Some(thread) = spawn_stream(move args) else {
+        delivery.close()
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        return (false, Vec.new<u8>())
+    }
+    for control in early {
+        let _ = sink.try_send(control.clone())
+    }
+    for i in 0..motions {
+        delivery.motion(i, 0)
+        delivery.flush_motion()
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    if motions > 0 { delivery.input([.Key { keysym: 97, pressed: true }]) }
+    let overloaded = delivery.overloaded
+    std.sys.Clock.sleep(std.time.millis(2000))
+    delivery.close()
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move updates)
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(got)
+    dir.close()?
+    match move read {
+        .Some(bytes) => (overloaded, bytes)
+        .None => (overloaded, Vec.new<u8>())
+    }
+}
+
+/// What the viewer writes: its greeting, then `messages` for the window.
+priv fn sent(move messages: Vec<(u64, protocol.Message)>) -> Vec<u8> fails { protocol.Error } {
+    let all: Vec<(u64, protocol.Message)> = [(0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_CLIPBOARD })]
+    for item in move messages { all.push(item) }
+    recorded(move all)?
+}
+
+test "what is queued while connecting is sent after the greeting" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let early: Vec<Control> = [.Clipboard("copied on the Mac"), .Input([.ReleaseAll])]
+        let (_, got) = talk("sleep 0.5; cat \"$$head\"; cat > \"$$got\"", early, 0)?
+        assert got == sent([(1, .Clipboard("copied on the Mac")), (1, .Input(.ReleaseAll))])?
+    }
+}
+
+test "motion during a stalled link takes one place, and a key still follows it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        // More than a pipe holds, so that nothing behind it can be written yet.
+        let text: str = ""
+        while text.len() < protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
+        let early: Vec<Control> = [.Clipboard(text.clone())]
+        let (overloaded, got) = talk("cat \"$$head\"; sleep 1.2; cat > \"$$got\"", early, 200)?
+        assert !overloaded
+        assert got == sent([
+            (1, .Clipboard(text))
+            (1, .Input(.Motion { x: 199, y: 0 }))
+            (1, .Input(.Key { keysym: 97, pressed: true }))
+        ])?
+    }
+}
