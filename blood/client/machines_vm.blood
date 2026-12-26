@@ -349,7 +349,7 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
         }
         if exited {
             let VmEntry { run, .. } = entry
-            if m.removing.contains(port) {
+            if m.removal_waits(port) {
                 removals.push(port)
                 failures.push(run.failure())
             }

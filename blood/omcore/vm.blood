@@ -97,6 +97,61 @@ priv fn describe(failure: str, stderr: str) -> str {
     if detail.is_empty() { failure.clone() } else { "$failure $detail" }
 }
 
+/// TERM to the process group `$1`, then KILL for whatever of it is left three
+/// seconds later. The whole group is watched: `lockf`, which leads the runtime
+/// install, exits at once, long before the script's cleanup is done.
+priv const END_GROUP: str = "kill -TERM -\"$$1\" 2>/dev/null\nfor i in $$(/usr/bin/seq 30); do\n    kill -0 -\"$$1\" 2>/dev/null || exit 0\n    sleep 0.1\ndone\nkill -KILL -\"$$1\" 2>/dev/null\n"
+
+/// Ends a setup script and what it started, so that its cleanup traps run.
+/// Waits at most about 1.5 s, as quitting waits for this; a longer cleanup is
+/// left to finish, or to be killed, after the app has gone. Never for a VM.
+priv fn interrupt(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, END_GROUP)
+    std.sys.arg(mut command, "end-group")
+    // The child leads a process group of its own.
+    std.sys.arg(mut command, "${child.pid()}")
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let .Ok(helper) = try std.sys.spawn_io(command, options) else {
+        child.abort()
+        return
+    }
+    let ended = false
+    for _ in 0..30 {
+        // Reaped at once, or the leader would still count as part of the group.
+        let _ = try child.try_wait()
+        if (try helper.wait_within(50_000_000)).ok() is .Some(status) {
+            if status.is_some() {
+                ended = true
+                break
+            }
+        }
+    }
+    if ended {
+        child.abort()
+        let _ = try helper.close()
+    } else {
+        disown(move helper)
+        disown(move child)
+    }
+}
+
+/// Lets a child run on, without waiting for it or killing it.
+priv fn disown(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(failed) => {
+            let std.sys.IoDetachError { child: kept, .. } = failed
+            kept.abort()
+        }
+    }
+}
+
 /// Runs `argv`, writing `input` to it. Fails only if it could not run or was
 /// interrupted; the caller judges `ok`.
 priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.Atomic<bool>>, failure: str) -> Ran
@@ -116,7 +171,7 @@ priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.A
     child.close_stdin()
     loop {
         if cancelled(cancel) {
-            child.abort()
+            interrupt(move child)
             fail interrupted()
         }
         match try child.wait_within(100_000_000) {
@@ -150,7 +205,7 @@ pub fn run_until(argv: Vec<str>, timeout_ns: u64, cancel: std.sync.Shared<std.sy
     loop {
         let late = std.sys.Clock.now() >= deadline
         if cancelled(cancel) || late {
-            child.abort()
+            interrupt(move child)
             return if late { expired.clone() } else { "Interrupted." }
         }
         match try child.wait_within(100_000_000) {
@@ -924,16 +979,19 @@ priv fn create_disk(tools: VmTools, request: DiskRequest, stage: str, cached: bo
 }
 
 /// Removes the seeding container of an interrupted setup, and only that one.
+/// It runs on its own: quitting must not wait for the Docker daemon.
 priv fn stop_container(tools: VmTools, name: str) needs { std.sys.Process } {
     let command = std.sys.command("/bin/bash")
     std.sys.arg(mut command, tools.prepare_disk)
     std.sys.arg(mut command, "--stop")
     std.sys.arg(mut command, name)
-    command.stdout = .Null
-    command.stderr = .Null
-    // A stuck daemon must not hold up quitting.
-    std.sys.timeout(mut command, 20_000_000_000)
-    let _ = try std.sys.Process.run_status(command)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let .Ok(child) = try std.sys.spawn_io(command, options) else { return }
+    disown(move child)
 }
 
 priv fn configure_guest(tools: VmTools, request: DiskRequest, staged: str, client: str, mut password: Vec<u8>,
