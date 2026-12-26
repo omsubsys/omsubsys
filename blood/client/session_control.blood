@@ -156,7 +156,7 @@ fn stderr_tail(mut child: std.sys.IoChild, mut said: std.bytes.Bytes) -> str nee
 
 /// `text` without control characters other than newlines and tabs, so that
 /// nothing from the guest can act on a terminal or hide in an alert.
-priv fn printable(text: str) -> str {
+pub fn printable(text: str) -> str {
     let bytes = std.bytes.of_str(text)
     let kept = Vec.new<u8>()
     let i: u64 = 0

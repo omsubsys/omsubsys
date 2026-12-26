@@ -212,7 +212,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Th
         std.sys.Stdio.eprintln("Refusing to start: $refusal Run scripts/test-blood e2e.")
         return 2u8
     }
-    provide { client.Services, Probe } {
+    provide { client.Services, Probe, ViewerProbe } {
         appkit.pooled() {
             let application = client.start(false)
             application.in_process = true

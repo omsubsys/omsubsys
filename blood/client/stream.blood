@@ -1,34 +1,222 @@
-/// One window's SSH connection, on its own thread. Port of
-/// `crates/omsubsys-core/src/window_stream.rs`, speaking the bridge protocol
-/// through the shared `protocol` package.
+/// One window's SSH connection, on its own thread, and the delivery rules on
+/// both sides of it. Port of `crates/omsubsys-core/src/window_stream.rs`,
+/// speaking the bridge protocol through the shared `protocol` package.
+///
+/// Rust has a reader and a writer thread. A Blood child cannot be split, so one
+/// thread does both and never blocks on a write: what SSH will not take yet
+/// stays buffered while frames keep arriving.
 ///
 /// Frames bypass `protocol.Session` so that pixels are copied once, from the
 /// read buffer into the `CGImage`; headers and messages are still validated by
 /// the protocol package.
 namespace client
 
-/// From the worker to the main thread.
-pub enum Update {
-    Title(str)
-    /// `image` is a +1 `CGImage` the receiver must present or release.
-    Frame { width: u32, height: u32, image: appkit.Obj }
-    Hidden
-    Destroyed
+/// A decoded frame. `image` is a +1 `CGImage`.
+@derive(Copy)
+pub struct Picture {
+    pub width: u32
+    pub height: u32
+    pub image: appkit.Obj
+}
+
+/// What the stream reported since the main thread last looked. Only the latest
+/// of each is kept, so a main loop held up by a menu does not collect frames.
+pub struct Update {
+    pub title: Option<str> = .None
+    pub frame: Option<Picture> = .None
+    pub hidden: bool = false
     /// Plain text an X11 client copied.
-    Clipboard(str)
-    /// The connection ended; the message is for the user.
-    Failed(str)
+    pub clipboard: Option<str> = .None
+    pub destroyed: bool = false
+    /// Why the connection ended, for the user; "" while it has not failed.
+    pub failed: str = ""
+}
+
+pub fn Update.is_empty(u: Update) -> bool {
+    u.title.is_none() && u.frame.is_none() && !u.hidden && u.clipboard.is_none() && !u.destroyed && u.failed.is_empty()
+}
+
+/// Replaces the frame and returns the image it makes stale, or nil. The caller
+/// releases it.
+pub fn Update.show(mut u: Update, frame: Picture) -> appkit.Obj {
+    let stale = u.image()
+    u.hidden = false
+    u.frame = .Some(frame)
+    stale
+}
+
+/// The guest hid the window; returns the image that is no longer wanted.
+pub fn Update.hide(mut u: Update) -> appkit.Obj {
+    let stale = u.image()
+    u.hidden = true
+    u.frame = .None
+    stale
+}
+
+pub fn Update.image(u: Update) -> appkit.Obj {
+    match u.frame {
+        .Some(picture) => picture.image
+        .None => appkit.nil()
+    }
+}
+
+/// Releases a frame nobody will show. A nil handle may not cross FFI.
+pub fn discard(image: appkit.Obj) needs { appkit.Graphics } {
+    if !image.is_nil() { appkit.Graphics.image_release(image) }
 }
 
 /// From the main thread to the worker. Closing the channel ends the stream.
+@derive(Eq)
 pub enum Control {
     Input(Vec<protocol.Input>)
     Resize { width: u32, height: u32 }
     Clipboard(str)
 }
 
+/// Controls waiting for the worker. A full queue means SSH has stopped taking
+/// input.
+pub const CONTROL_QUEUE: u64 = 64
+
+priv const RESIZE_SETTLE_NS: u64 = 100_000_000
+/// The Rust viewer flushes motion on its 60 Hz timer.
+priv const MOTION_INTERVAL_NS: u64 = 16_000_000
+
+/// The main thread's side of control delivery: what to retry, what to drop and
+/// when a resize has settled. Port of `Delivery`.
+pub linear struct Delivery {
+    sender: std.sync.Sink<Control>
+    priv pending_motion: Option<(u32, u32)>
+    pub frame_size: (u32, u32)
+    priv viewport: (f64, f64)
+    priv resize_since: Option<u64>
+    pub overloaded: bool
+}
+
+pub fn new_delivery(move sender: std.sync.Sink<Control>) -> Delivery {
+    Delivery {
+        sender: sender
+        pending_motion: .None
+        frame_size: (0, 0)
+        viewport: (0.0, 0.0)
+        resize_since: .None
+        overloaded: false
+    }
+}
+
+/// Ends delivery; the worker sees its channel close.
+pub fn Delivery.close(move d: Delivery) {
+    let Delivery { sender, .. } = d
+    std.sync.Sink.close(sender)
+    std.sync.Sink.release(move sender)
+}
+
+/// Only the latest position matters; `flush_motion` sends it.
+pub fn Delivery.motion(mut d: Delivery, x: u32, y: u32) {
+    d.pending_motion = .Some((x, y))
+}
+
+/// Sends an ordered batch, after any motion it depends on.
+pub fn Delivery.input(mut d: Delivery, move inputs: Vec<protocol.Input>) {
+    let batch = Vec.new<protocol.Input>()
+    if std.mem.replace(mut d.pending_motion, .None) is .Some(at) {
+        let placed = inputs.len() > 0 && (inputs[0] is .Motion { .. } || inputs[0] is .ReleaseAll)
+        if !placed { batch.push(.Motion { x: at.0, y: at.1 }) }
+    }
+    for event in inputs { batch.push(event) }
+    if d.sender.try_send(.Input(batch)) is .Err(.Full { .. }) {
+        // A dropped ordered batch can leave input held until detach.
+        d.overloaded = true
+    }
+}
+
+pub fn Delivery.flush_motion(mut d: Delivery) {
+    let .Some(at) = std.mem.replace(mut d.pending_motion, .None) else { return }
+    if d.sender.try_send(.Input([.Motion { x: at.0, y: at.1 }])) is .Err(.Full { .. }) {
+        d.pending_motion = .Some(at)
+    }
+}
+
+/// Offers local text for X11 clients to paste. A full queue drops it; the next
+/// focus change offers the clipboard again.
+pub fn Delivery.clipboard(mut d: Delivery, move text: str) {
+    // Oversized text would fail validation and end control delivery.
+    if text.len() > protocol.MAX_CLIPBOARD { return }
+    let _ = d.sender.try_send(.Clipboard(text))
+}
+
+/// Forgets motion aimed at a window that has since been hidden or resized.
+pub fn Delivery.apply(mut d: Delivery, update: Update) {
+    if update.hidden { d.pending_motion = .None }
+    if update.frame is .Some(picture) {
+        if d.frame_size.0 != picture.width || d.frame_size.1 != picture.height {
+            d.pending_motion = .None
+            d.frame_size = (picture.width, picture.height)
+        }
+    }
+}
+
+/// Asks the guest to take the viewport's size once it has stopped changing.
+pub fn Delivery.sync_viewport(mut d: Delivery, size: (f64, f64), live_resize: bool, now: u64) {
+    if d.frame_size.0 == 0 { return }
+    if d.viewport.0 != size.0 || d.viewport.1 != size.1 {
+        d.viewport = size
+        d.resize_since = .Some(now)
+    }
+    let .Some(since) = d.resize_since else { return }
+    if live_resize || now - since < RESIZE_SETTLE_NS { return }
+    let width = (size.0 + 0.5).floor().to_u32()
+    let height = (size.1 + 0.5).floor().to_u32()
+    d.resize_since = .None
+    if width == 0 || height == 0 || width > 16384 || height > 16384 ||
+        width.to_u64() * height.to_u64() * 4 + 8 > protocol.MAX_PAYLOAD.to_u64() ||
+        (width == d.frame_size.0 && height == d.frame_size.1) {
+        return
+    }
+    if d.sender.try_send(.Resize { width: width, height: height }) is .Err(.Full { .. }) {
+        d.resize_since = .Some(now)
+    }
+}
+
+/// The worker's side of motion coalescing. The main loop turns once per event,
+/// so it alone would send every motion AppKit reports.
+@derive(Copy)
+pub struct Pacer {
+    priv held: Option<(u32, u32)> = .None
+    priv sent_at: u64 = 0
+}
+
+/// Queues what `control` makes ready to write.
+pub fn Pacer.admit(mut p: Pacer, move control: Control, mut ready: Vec<Control>) {
+    match move control {
+        .Input(batch) => {
+            if batch.len() == 1 && batch[0] is .Motion { x, y } {
+                p.held = .Some((x, y))
+                return
+            }
+            if std.mem.replace(mut p.held, .None) is .Some(at) {
+                let placed = batch.len() > 0 && (batch[0] is .Motion { .. } || batch[0] is .ReleaseAll)
+                if !placed { ready.push(.Input([.Motion { x: at.0, y: at.1 }])) }
+            }
+            ready.push(.Input(batch.clone()))
+        }
+        other => ready.push(other)
+    }
+}
+
+/// Queues the held position once the interval has passed.
+pub fn Pacer.due(mut p: Pacer, now: u64, mut ready: Vec<Control>) {
+    if p.held.is_none() || now - p.sent_at < MOTION_INTERVAL_NS { return }
+    if std.mem.replace(mut p.held, .None) is .Some(at) {
+        ready.push(.Input([.Motion { x: at.0, y: at.1 }]))
+        p.sent_at = now
+    }
+}
+
+pub fn Pacer.clear(mut p: Pacer) { p.held = .None }
+
 pub struct StreamArgs {
     pub argv: Vec<str>
+    /// Capacity 1: an update that cannot be handed over absorbs the next ones.
     pub updates: std.sync.Sink<Update>
     pub controls: std.sync.Channel<Control>
 }
@@ -43,32 +231,96 @@ priv struct Wire {
     pub ended: bool = false
 }
 
-priv const READ_SLICE_NS: u64 = 5_000_000
+/// Bytes for SSH's standard input that it has not taken yet.
+priv struct Outbox {
+    pub bytes: std.bytes.Bytes
+    pub sent: u64 = 0
+    /// SSH closed its end; its output says why.
+    pub broken: bool = false
+}
 
-pub fn run_stream(move args: StreamArgs) -> u8 needs { std.sys.Process, appkit.Rt, appkit.App, appkit.Graphics } {
+priv fn Outbox.backlog(o: Outbox) -> u64 { o.bytes.len() - o.sent }
+
+priv fn Outbox.push(mut o: Outbox, move message: protocol.Message, generation: u64, window: u64)
+    fails { protocol.Error }
+{
+    let packet = message.packet(generation, window)?
+    let bytes = packet.bytes()?
+    o.bytes.push_bytes(bytes.view_of())
+}
+
+/// Writes what SSH will take now, without waiting.
+priv fn Outbox.flush(mut o: Outbox, mut child: std.sys.IoChild) fails { std.sys.IoError } {
+    while !o.broken && o.sent < o.bytes.len() {
+        match try child.write_some(o.bytes.view_of()[o.sent..]) {
+            .Ok(n) => o.sent += n
+            .Err(e) => {
+                if e.kind is .WouldBlock { return }
+                if e.kind is .BrokenPipe { o.broken = true }
+                else { fail e }
+            }
+        }
+    }
+    o.bytes.clear()
+    o.sent = 0
+}
+
+/// How long to wait for output: the latency a queued control can gain.
+priv const READ_SLICE_NS: u64 = 5_000_000
+/// Shorter while input is waiting for SSH to take it.
+priv const BUSY_SLICE_NS: u64 = 1_000_000
+/// How long a closing stream may take to deliver its last release.
+priv const FAREWELL_NS: u64 = 200_000_000
+/// How much of SSH's standard error is kept for the error message.
+pub const STREAM_STDERR_TAIL: u64 = 8192
+
+pub fn run_stream(move args: StreamArgs) -> u8 needs { std.sys.Process, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics } {
     let StreamArgs { argv, updates, controls } = args
-    let failure = try { stream_child(move argv, updates, controls)? } catch {
+    let pending = Update {}
+    let failure = try { stream_child(move argv, updates, controls, mut pending)? } catch {
         std.sys.IoError { kind, path } => "Cannot reach the host: ${std.sys.IoError { kind: kind, path: path }}"
         protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
             "The bridge agent sent an invalid stream. Update the Linux agent."
     }
-    if !failure.is_empty() {
-        let _ = updates.send(.Failed(failure))
-        appkit.wake()
+    pending.failed = failure
+    // The last word has to arrive, unless the viewer has stopped listening.
+    while !publish(updates, mut pending) && !controls.is_closed() {
+        std.sys.Clock.sleep(std.time.nanos(1_000_000))
     }
+    discard(pending.image())
     std.sync.Sink.release(move updates)
     std.sync.Channel.close(controls)
     std.sync.Channel.release(move controls)
     0
 }
 
+/// Hands `pending` to the main thread. False when the last one is still
+/// waiting there, and `pending` is unchanged.
+priv fn publish(updates: std.sync.Sink<Update>, mut pending: Update) -> bool needs { appkit.Rt, appkit.App } {
+    if pending.is_empty() { return true }
+    match updates.try_send(std.mem.replace(mut pending, Update {})) {
+        .Ok(_) => {
+            appkit.wake()
+            true
+        }
+        .Err(error) => {
+            pending = match move error {
+                .Full { item } => item
+                .Closed { item } => item
+            }
+            false
+        }
+    }
+}
+
 /// Returns "" for a clean end, else why the connection failed.
-priv fn stream_child(move argv: Vec<str>, updates: std.sync.Sink<Update>, controls: std.sync.Channel<Control>) -> str
-    needs { std.sys.Process, appkit.Rt, appkit.App, appkit.Graphics }
+priv fn stream_child(move argv: Vec<str>, updates: std.sync.Sink<Update>, controls: std.sync.Channel<Control>, mut pending: Update) -> str
+    needs { std.sys.Process, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
     fails { std.sys.IoError, protocol.Error }
 {
     let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
-    let ended = try { exchange(mut child, updates, controls)? } catch {
+    let errors = std.bytes.Bytes.new()
+    let ended = try { exchange(mut child, updates, controls, mut pending, mut errors)? } catch {
         std.sys.IoError { kind, path } => {
             child.abort()
             fail std.sys.IoError { kind: kind, path: path }
@@ -84,77 +336,168 @@ priv fn stream_child(move argv: Vec<str>, updates: std.sync.Sink<Update>, contro
     }
     // The connection dropped: SSH's last words explain why.
     let output = child.close()?
-    let detail = omcore.last_line(output.stderr)
+    keep_tail(mut errors, std.bytes.of_str(output.stderr).view_of())
+    let detail = omcore.last_line(printable(std.sys.decode_utf8_lossy(errors.view_of().to_vec())))
     if detail.is_empty() { "Window connection closed. Check SSH access to the host." } else { detail }
 }
 
-/// True when the stream ended on purpose, false when the child's output did.
-priv fn exchange(mut child: std.sys.IoChild, updates: std.sync.Sink<Update>, controls: std.sync.Channel<Control>) -> bool
-    needs { appkit.Rt, appkit.App, appkit.Graphics }
-    fails { std.sys.IoError, protocol.Error }
+/// Appends `chunk`, keeping only the last `STREAM_STDERR_TAIL` bytes.
+pub fn keep_tail(mut tail: std.bytes.Bytes, chunk: [u8]) {
+    tail.push_bytes(chunk)
+    if tail.len() > STREAM_STDERR_TAIL { tail.consume(tail.len() - STREAM_STDERR_TAIL) }
+}
+
+/// Takes what SSH has written to standard error. Left unread it would fill the
+/// pipe and stop SSH.
+priv fn drain_stderr(mut child: std.sys.IoChild, mut chunk: std.bytes.Bytes, mut tail: std.bytes.Bytes)
+    fails { std.sys.IoError }
 {
-    let wire = Wire {}
-    let input = std.bytes.Bytes.new()
-    loop {
-        loop {
-            let next = controls.try_recv()
-            match move next {
-                .Ok(control) => send_control(mut child, wire, control.clone())?
-                .Err(.Closed) => return true
-                .Err(.Empty) => break
-            }
-        }
-        let got = try child.read_stdout_within(mut input, READ_SLICE_NS)
-        match got {
+    // Bounded, so that a flood cannot keep frames waiting.
+    for _ in 0..16 {
+        chunk.clear()
+        match try child.read_stderr_within(mut chunk, 0) {
             .Ok(n) => {
-                if n == 0 { return false }
+                if n == 0 { return }
+                keep_tail(mut tail, chunk.view_of())
             }
             .Err(e) => {
-                if e.kind is .TimedOut { continue }
+                if e.kind is .TimedOut { return }
                 fail e
             }
         }
-        if receive(mut child, mut wire, mut input, updates)? { appkit.wake() }
+    }
+}
+
+priv fn is_motion(control: Control) -> bool {
+    control is .Input(batch) && batch.len() == 1 && batch[0] is .Motion { .. }
+}
+
+/// Takes what the viewer queued into `waiting`, where a later pointer position
+/// replaces one not yet written, so that motion never stands in the way of a
+/// key, button or release. It stops at `CONTROL_QUEUE` other controls, so a
+/// stalled link still fills the bounded queue.
+priv fn collect(controls: std.sync.Channel<Control>, mut waiting: Vec<Control>) {
+    let others: u64 = 0
+    for control in waiting {
+        if !is_motion(control) { others += 1 }
+    }
+    while others < CONTROL_QUEUE {
+        let next = controls.try_recv()
+        let .Ok(control) = next else { break }
+        if !is_motion(control) {
+            others += 1
+        } else if waiting.len() > 0 && is_motion(waiting[waiting.len() - 1]) {
+            let _ = waiting.pop() catch { std.NotFound { .. } => break }
+        }
+        waiting.push(control.clone())
+    }
+}
+
+/// Moves waiting controls to the outbox. Nothing is encoded before the guest's
+/// greeting, so what was queued while connecting is sent after it, as Rust does.
+priv fn drain_controls(mut child: std.sys.IoChild, wire: Wire, mut pacer: Pacer, mut outbox: Outbox, mut waiting: Vec<Control>, controls: std.sync.Channel<Control>, now: u64)
+    fails { std.sys.IoError, protocol.Error }
+{
+    collect(controls, mut waiting)
+    if !wire.greeted { return }
+    let ready = Vec.new<Control>()
+    while outbox.backlog() == 0 && waiting.len() > 0 {
+        let control = waiting.remove(0) catch { std.NotFound { .. } => break }
+        pacer.admit(control.clone(), mut ready)
+        for queued in ready { encode(mut outbox, wire, queued.clone())? }
+        ready.clear()
+        outbox.flush(mut child)?
+    }
+    pacer.due(now, mut ready)
+    for control in ready { encode(mut outbox, wire, control.clone())? }
+    outbox.flush(mut child)?
+}
+
+/// The viewer is closing: deliver what it queued, the release of held input
+/// last, without waiting long for a stalled link.
+priv fn farewell(mut child: std.sys.IoChild, wire: Wire, mut outbox: Outbox, waiting: Vec<Control>, controls: std.sync.Channel<Control>)
+    needs { std.sys.Clock }
+    fails { std.sys.IoError, protocol.Error }
+{
+    for control in waiting { encode(mut outbox, wire, control.clone())? }
+    loop {
+        let next = controls.try_recv()
+        match move next {
+            .Ok(control) => encode(mut outbox, wire, control.clone())?
+            .Err(_) => break
+        }
+    }
+    let deadline = std.sys.Clock.now() + FAREWELL_NS
+    loop {
+        outbox.flush(mut child)?
+        if outbox.backlog() == 0 || outbox.broken || std.sys.Clock.now() >= deadline { return }
+        std.sys.Clock.sleep(std.time.nanos(BUSY_SLICE_NS))
+    }
+}
+
+/// True when the stream ended on purpose, false when the child's output did.
+priv fn exchange(mut child: std.sys.IoChild, updates: std.sync.Sink<Update>, controls: std.sync.Channel<Control>, mut pending: Update, mut errors: std.bytes.Bytes) -> bool
+    needs { std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let wire = Wire {}
+    let pacer = Pacer {}
+    let input = std.bytes.Bytes.new()
+    let outbox = Outbox { bytes: std.bytes.Bytes.new() }
+    let chunk = std.bytes.Bytes.new()
+    let waiting = Vec.new<Control>()
+    loop {
+        if controls.is_closed() {
+            farewell(mut child, wire, mut outbox, waiting, controls)?
+            return true
+        }
+        drain_controls(mut child, wire, mut pacer, mut outbox, mut waiting, controls, std.sys.Clock.now())?
+        drain_stderr(mut child, mut chunk, mut errors)?
+        let slice = if outbox.backlog() > 0 { BUSY_SLICE_NS } else { READ_SLICE_NS }
+        let got = try child.read_stdout_within(mut input, slice)
+        match got {
+            .Ok(n) => {
+                if n == 0 { return false }
+                receive(mut wire, mut pacer, mut outbox, mut input, mut pending)?
+                outbox.flush(mut child)?
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { fail e }
+            }
+        }
+        let _ = publish(updates, mut pending)
         if wire.ended { return true }
     }
 }
 
-priv fn send(mut child: std.sys.IoChild, move message: protocol.Message, generation: u64, window: u64)
-    fails { std.sys.IoError, protocol.Error }
-{
-    let packet = message.packet(generation, window)?
-    let bytes = packet.bytes()?
-    child.write_all(bytes.view_of())?
-}
-
-priv fn send_control(mut child: std.sys.IoChild, wire: Wire, move control: Control) fails { std.sys.IoError, protocol.Error } {
+/// Encodes a control. Nothing is sent before the handshake.
+priv fn encode(mut outbox: Outbox, wire: Wire, move control: Control) fails { protocol.Error } {
     if !wire.greeted { return }
     match move control {
         .Input(batch) => {
             for event in batch {
-                send(mut child, .Input(event), wire.generation, 1)?
+                outbox.push(.Input(event), wire.generation, 1)?
             }
         }
         .Resize { width, height } => {
             if wire.capabilities & protocol.CAP_RESIZE != 0 {
-                send(mut child, .Resize { width: width, height: height }, wire.generation, 1)?
+                outbox.push(.Resize { width: width, height: height }, wire.generation, 1)?
             }
         }
         .Clipboard(text) => {
             if wire.capabilities & protocol.CAP_CLIPBOARD != 0 {
-                send(mut child, .Clipboard(text), wire.generation, 1)?
+                outbox.push(.Clipboard(text), wire.generation, 1)?
             }
         }
     }
 }
 
-/// Handles every whole packet in `input`. True when something was sent to the
-/// main thread. Of several buffered frames only the last becomes an image.
-priv fn receive(mut child: std.sys.IoChild, mut wire: Wire, mut input: std.bytes.Bytes, updates: std.sync.Sink<Update>) -> bool
+/// Handles every whole packet in `input`. Of several buffered frames only the
+/// last becomes an image.
+priv fn receive(mut wire: Wire, mut pacer: Pacer, mut outbox: Outbox, mut input: std.bytes.Bytes, mut pending: Update)
     needs { appkit.Rt, appkit.Graphics }
-    fails { std.sys.IoError, protocol.Error }
+    fails { protocol.Error }
 {
-    let posted: bool = false
     loop {
         if wire.ended || input.len() < protocol.HEADER_LEN { break }
         let .Some(header) = protocol.decode(input.view_of()[0..32], protocol.MAX_PAYLOAD) else {
@@ -165,22 +508,25 @@ priv fn receive(mut child: std.sys.IoChild, mut wire: Wire, mut input: std.bytes
         let .Some(kind) = protocol.Kind.from_wire(header.kind) else { fail protocol.Error.Invalid }
         let payload = input.view_of()[32..total]
         if !wire.greeted {
-            greet(mut child, mut wire, header, kind, payload)?
+            greet(mut wire, mut outbox, header, kind, payload)?
         } else if header.generation != wire.generation || header.window != 1 {
             fail protocol.Error.Invalid
         } else if kind is .Frame {
             if !another_frame(input.view_of()[total..], header) {
-                post_frame(wire, payload, updates)?
-                posted = true
+                let width = wire.width
+                let height = wire.height
+                let picture = decode_frame(wire, payload)?
+                if pending.frame is .Some(old) {
+                    if old.width != width || old.height != height { pacer.clear() }
+                }
+                discard(pending.show(picture))
             }
         } else {
             let packet = protocol.Packet { kind: kind, generation: header.generation, window: header.window, payload: payload.to_vec() }
-            dispatch(mut wire, protocol.Message.decode(packet)?, updates)?
-            posted = true
+            dispatch(mut wire, mut pacer, protocol.Message.decode(packet)?, mut pending)?
         }
         input.consume(total)
     }
-    posted
 }
 
 /// Whether a whole frame follows, making the one before it stale.
@@ -192,8 +538,8 @@ priv fn another_frame(rest: [u8], current: protocol.Header) -> bool {
     }
 }
 
-priv fn greet(mut child: std.sys.IoChild, mut wire: Wire, header: protocol.Header, kind: protocol.Kind, payload: [u8])
-    fails { std.sys.IoError, protocol.Error }
+priv fn greet(mut wire: Wire, mut outbox: Outbox, header: protocol.Header, kind: protocol.Kind, payload: [u8])
+    fails { protocol.Error }
 {
     if !(kind is .Hello) || header.window != 0 || payload.len() != 4 { fail protocol.Error.Invalid }
     let offered = payload.load_u32_le(0)
@@ -202,10 +548,10 @@ priv fn greet(mut child: std.sys.IoChild, mut wire: Wire, header: protocol.Heade
     wire.greeted = true
     wire.generation = header.generation
     wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD))
-    send(mut child, .Hello { capabilities: wire.capabilities }, header.generation, 0)?
+    outbox.push(.Hello { capabilities: wire.capabilities }, header.generation, 0)?
 }
 
-priv fn post_frame(wire: Wire, payload: [u8], updates: std.sync.Sink<Update>)
+priv fn decode_frame(wire: Wire, payload: [u8]) -> Picture
     needs { appkit.Rt, appkit.Graphics }
     fails { protocol.Error }
 {
@@ -215,28 +561,32 @@ priv fn post_frame(wire: Wire, payload: [u8], updates: std.sync.Sink<Update>)
     if width != wire.width || height != wire.height { fail protocol.Error.Invalid }
     let image = appkit.image(width, height, payload[8..])
     if image.is_nil() { fail protocol.Error.Invalid }
-    let _ = updates.send(.Frame { width: width, height: height, image: image })
+    Picture { width: width, height: height, image: image }
 }
 
-priv fn dispatch(mut wire: Wire, move message: protocol.Message, updates: std.sync.Sink<Update>) fails { protocol.Error } {
+priv fn dispatch(mut wire: Wire, mut pacer: Pacer, move message: protocol.Message, mut pending: Update)
+    needs { appkit.Graphics }
+    fails { protocol.Error }
+{
     match move message {
         .Window { width, height, title } => {
             wire.width = width
             wire.height = height
-            let _ = updates.send(.Title(title))
+            pending.title = .Some(title)
         }
         .Pause => {
             wire.width = 0
             wire.height = 0
-            let _ = updates.send(.Hidden)
+            pacer.clear()
+            discard(pending.hide())
         }
         .Destroy => {
             wire.ended = true
-            let _ = updates.send(.Destroyed)
+            pending.destroyed = true
         }
         .Clipboard(text) => {
             if wire.capabilities & protocol.CAP_CLIPBOARD == 0 { fail protocol.Error.Invalid }
-            let _ = updates.send(.Clipboard(text))
+            pending.clipboard = .Some(text)
         }
         _ => fail protocol.Error.Invalid
     }
