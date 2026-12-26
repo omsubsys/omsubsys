@@ -51,7 +51,7 @@ make check   # rustfmt and clippy
 make test
 ```
 
-A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `Cargo.toml` pins `x11-bridge-protocol` to a git revision, so to build against your local protocol changes add this to `.cargo/config.toml`:
+A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `scripts/test-native` builds the Blood agent from current x11-bridge `main`, or uses a static Linux binary named by `OMSUBSYS_TEST_BRIDGE_BINARY`. `make dev` still expects the removed Rust agent. `Cargo.toml` pins `x11-bridge-protocol` to a git revision, so to build against your local protocol changes add this to `.cargo/config.toml`:
 
 ```toml
 [patch."https://github.com/omsubsys/x11-bridge.git"]

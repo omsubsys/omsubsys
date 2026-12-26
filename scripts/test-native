@@ -1,31 +1,45 @@
 #!/bin/sh
 # macOS AppKit -> system SSH -> disposable Linux desktop entry and Xvfb.
+# The Linux agent is OMSUBSYS_TEST_BRIDGE_BINARY, a static binary for Docker's
+# architecture, or else is built from the Blood sources in ../x11-bridge.
 set -eu
 cd "$(dirname "$0")/.."
 umask 077
+if [ -z "${OMSUBSYS_TEST_BRIDGE_BINARY:-}" ] &&
+    ! { [ -f ../x11-bridge/scripts/Dockerfile.blood ] && [ -f ../x11-bridge/blood/agent/main.blood ]; }; then
+    echo 'No Blood agent in ../x11-bridge. Check out current x11-bridge main there (the revision' >&2
+    echo 'pinned in Cargo.lock predates it), or set OMSUBSYS_TEST_BRIDGE_BINARY.' >&2
+    exit 1
+fi
 # OpenSSH appends a random suffix to ControlPath; keep it below macOS's
 # 104-byte Unix-domain socket limit even when TMPDIR itself is long.
 work=$(mktemp -d "${OMSUBSYS_TEST_TMPDIR:-/tmp}/omsubsys.XXXXXXXX")
 container=
+builder=
 cleanup() {
+    if [ -n "$builder" ]; then docker rm -f "$builder" >/dev/null; fi
     if [ -n "$container" ]; then docker rm -f "$container" >/dev/null; fi
     rm -rf "$work"
 }
 trap cleanup EXIT
 trap 'exit 1' INT TERM
-docker build -q -t omsubsys-launch-fixture -f ../x11-bridge/scripts/Dockerfile.xvfb ../x11-bridge >/dev/null
+agent=${OMSUBSYS_TEST_BRIDGE_BINARY:-}
+if [ -z "$agent" ]; then
+    echo 'Building the Blood agent from ../x11-bridge...'
+    docker build -q -t omsubsys-native-agent -f ../x11-bridge/scripts/Dockerfile.blood ../x11-bridge >/dev/null
+    builder=$(docker create omsubsys-native-agent)
+    agent="$work/x11-bridge-agent"
+    docker cp "$builder:/usr/local/bin/x11-bridge-agent" "$agent"
+fi
+docker build -q -t omsubsys-native-fixture tests/native >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f "$work/client"
-container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep omsubsys-launch-fixture 900)
+container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep omsubsys-native-fixture 900)
 docker cp "$work/client.pub" "$container:/tmp/test-client.pub"
 docker cp tests/native/fixture.c "$container:/tmp/fixture.c"
-if [ -n "${OMSUBSYS_TEST_BRIDGE_BINARY:-}" ]; then
-    docker cp "$OMSUBSYS_TEST_BRIDGE_BINARY" "$container:/tmp/pinned-bridge"
-fi
+docker cp "$agent" "$container:/tmp/x11-bridge-agent"
 docker exec -i "$container" sh -eu <<'LINUX'
 cc /tmp/fixture.c -o /usr/local/bin/omsubsys-fixture -lX11
-bridge=/work/target/debug/x11-bridge-agent
-if [ -f /tmp/pinned-bridge ]; then bridge=/tmp/pinned-bridge; fi
-install -m755 "$bridge" /usr/local/bin/x11-bridge-agent
+install -m755 /tmp/x11-bridge-agent /usr/local/bin/x11-bridge-agent
 install -d -o bridge -g bridge -m700 /home/bridge/.ssh
 install -o bridge -g bridge -m600 /tmp/test-client.pub /home/bridge/.ssh/authorized_keys
 install -d /usr/share/applications /run/sshd

@@ -4,6 +4,8 @@ Start with `git status --short`. Keep local targets, machine lists, VM disks and
 unrelated edits intact. Run `./scripts/agent-setup` once per checkout or after
 dependency changes. This fetches locked dependencies and creates the pinned
 sibling bridge checkout if absent. Existing bridge edits stay in place.
+The pinned revision has no Blood agent, so `./scripts/test-native` needs that
+checkout on current x11-bridge `main`, or `OMSUBSYS_TEST_BRIDGE_BINARY`.
 
 ## Pick the smallest test that observes the change
 
