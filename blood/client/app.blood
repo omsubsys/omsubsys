@@ -50,11 +50,14 @@ pub fn start(regular: bool) -> Application needs { Client } {
         .Ok(host) => app.configure(.Some(host.clone()))
         .Err(e) => app.launcher.set_status(e.message)
     }
-    app.launcher.present()
     if app.host.is_none() {
+        app.launcher.present()
         let commands = Vec.new<Command>()
         app.machines.present(mut commands)
         app.run_commands(move commands)
+    } else {
+        // The launcher appears once the machine is online.
+        app.show_pending = true
     }
     app
 }
@@ -67,6 +70,8 @@ priv fn Application.configure(mut a: Application, move host: Option<omcore.Host>
     a.launcher.set_install_available(false)
     a.launcher.clear("Checking connection…")
     a.host = host
+    let name = a.machine_name()
+    a.launcher.set_machine(a.paths, a.host.clone(), name)
     a.update_status_menu()
 }
 
@@ -82,11 +87,16 @@ priv fn Application.reload(mut a: Application) needs { Client } {
     }
 }
 
-priv fn Application.update_status_menu(mut a: Application) needs { Client } {
-    let name = match a.host.clone() {
+/// The saved profile's name, else the destination; "" with no machine.
+priv fn Application.machine_name(a: Application) -> str {
+    match a.host.clone() {
         .Some(host) => a.machines.display_name(host) ?? host.name()
         .None => ""
     }
+}
+
+priv fn Application.update_status_menu(mut a: Application) needs { Client } {
+    let name = a.machine_name()
     a.status_menu.update(name, a.connection)
 }
 
