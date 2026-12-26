@@ -1,0 +1,84 @@
+#!/bin/bash
+# Rebuild and relaunch the Blood client when its sources change. Like
+# scripts/dev-macos: it also installs the Blood agent from ../x11-bridge on the
+# selected host, replacing the agent there.
+# OMSUBSYS_DEV_NO_AGENT=1 leaves the host alone.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+bridge=${OMSUBSYS_BRIDGE_SOURCE:-../x11-bridge}
+error_log="$PWD/errors.txt"
+(umask 077; touch "$error_log")
+exec 2> >(tee -a "$error_log" >&2)
+echo "Dev error log: $error_log"
+# The Rust client prefers a target file in the checkout. The Blood client only
+# reads the override, so pass it on.
+if [[ -z ${OMSUBSYS_CONFIG-${OMARCHY_LAUNCHPAD_CONFIG-}} && -f omarchy-launchpad.local ]]; then
+    export OMSUBSYS_CONFIG="$PWD/omarchy-launchpad.local"
+fi
+dev_dir=$(mktemp -d "${TMPDIR:-/tmp}/omsubsys-dev.XXXXXX")
+reload_file="$dev_dir/reload"
+app_pid=
+
+fingerprint() {
+    {
+        find blood packaging crates/omsubsys-core/src/remote src/vm_run/run-headless.sh \
+            .github/guest-server-rev scripts \
+            "$bridge/blood" \
+            \( -name dist -o -name .blood -o -name __pycache__ \) -prune -o -type f -exec shasum {} + 2>/dev/null || true
+        shasum Cargo.toml
+    } | LC_ALL=C sort | shasum
+}
+
+stop_client() {
+    if [[ -n $app_pid ]]; then
+        touch "$reload_file"
+        attempts=0
+        while kill -0 "$app_pid" 2>/dev/null && ((attempts < 30)); do
+            sleep 0.1
+            attempts=$((attempts + 1))
+        done
+        if kill -0 "$app_pid" 2>/dev/null; then
+            echo 'App did not quit within 3s; terminating dev process.' >&2
+            kill "$app_pid" 2>/dev/null || true
+        fi
+        wait "$app_pid" 2>/dev/null || true
+        app_pid=
+        rm -f "$reload_file"
+    fi
+}
+
+cleanup() { stop_client; rm -f "$dev_dir/build"; rmdir "$dev_dir"; }
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+build() {
+    scripts/build-blood && { [[ -n ${OMSUBSYS_DEV_NO_AGENT-} ]] || scripts/install-blood-agent; }
+}
+
+rebuild() {
+    if build 2>&1 | tee "$dev_dir/build"; then
+        stop_client
+        OMSUBSYS_DEV_RELOAD_FILE="$reload_file" dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood &
+        app_pid=$!
+        echo "omsubsys dev process $app_pid. Watching Blood sources and build inputs."
+    else
+        { date -u '+[%Y-%m-%dT%H:%M:%SZ] dev build or agent installation failed'; cat "$dev_dir/build"; } >> "$error_log"
+        echo 'Dev build or agent installation failed. Keeping previous app running; waiting for edits.' >&2
+    fi
+}
+
+last=$(fingerprint)
+rebuild
+while :; do
+    sleep 1
+    if [[ -n $app_pid ]] && ! kill -0 "$app_pid" 2>/dev/null; then
+        wait "$app_pid" || echo "[$(date -u '+%Y-%m-%dT%H:%M:%SZ')] omsubsys exited with status $?." >&2
+        app_pid=
+    fi
+    current=$(fingerprint)
+    if [[ $current != "$last" ]]; then
+        last=$current
+        rebuild
+    fi
+done
