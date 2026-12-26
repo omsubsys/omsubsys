@@ -197,7 +197,7 @@ priv fn saved_addresses(b: Bench) -> str needs { std.sys.Fs } {
 
 /// The runtime's own script, as the Rust test writes it, except that it takes
 /// until the file `off` exists to shut down and leaves `gone` when it has.
-priv const STUB_QEMU: str = "#!/bin/bash\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\ntrap 'while [ ! -e \"$$script_dir/off\" ]; do sleep 0.05; done; : > \"$$script_dir/gone\"; exit 0' TERM\necho '[qemu-gpu] Ready. fixture' >&2\nwhile :; do sleep 0.1; done\n"
+priv const STUB_QEMU: str = "#!/bin/bash\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\ntrap 'for i in {1..400}; do [ -e \"$$script_dir/off\" ] && break; sleep 0.05; done; : > \"$$script_dir/gone\"; exit 0' TERM\necho '[qemu-gpu] Ready. fixture' >&2\nfor i in {1..1200}; do sleep 0.1; done\n"
 
 /// Writes the stub runtime under `root`; returns its scripts directory.
 priv fn stub_runtime(root: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
