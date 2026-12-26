@@ -69,6 +69,8 @@ priv fn select_target(mut a: client.Application, text: str) needs { client.Clien
 
 /// Asks to install apps where the controller must not explain how.
 priv fn install_is_ignored(mut a: client.Application) -> bool needs { client.Client } {
+    // An error left by an earlier step is not this request's.
+    a.error = ""
     a.launcher.set_install_available(true)
     client.Widgets.perform_click(a.launcher.views.install, 0)
     settle(mut a)
@@ -169,6 +171,62 @@ priv fn install_prompt(mut a: client.Application, path: str) -> bool needs { cli
     expect(a, offline && closed && back, "probing carries on behind the install prompt, and offline closes it")
 }
 
+/// The prompt belongs to the machine it was opened for: choosing another closes
+/// it, and its buttons must not answer for the new one.
+priv fn install_prompt_machine_change(mut a: client.Application) -> bool needs { client.Client } {
+    a.show_install_prompt(.Some("/var/empty/no-password-file"))
+    let .Some(old) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens before the machine changes") }
+    let .Some((reveal, _)) = old.password.clone() else { return expect(a, false, "it offers the password file") }
+    // Kept alive past the alert, to click them afterwards.
+    let _ = appkit.Rt.retain_raw(old.terminal)
+    let _ = appkit.Rt.retain_raw(old.cancel)
+    let _ = appkit.Rt.retain_raw(reveal)
+
+    select_target(mut a, "vm://omarchy:2222")
+    let gone = a.install_prompt.is_none() && appkit.Window.is_visible(old.window) == 0
+    let closed_ok = expect(a, gone, "changing the machine closes the install prompt") && old_buttons_do_nothing(mut a, old.terminal, old.cancel, reveal)
+    appkit.Rt.release(old.terminal)
+    appkit.Rt.release(old.cancel)
+    appkit.Rt.release(reveal)
+    if !closed_ok { return false }
+
+    select_target(mut a, "omsubsys-fixture")
+    let back = until_state(mut a, "●  Running") && reloaded(mut a)
+    expect(a, back, "the old machine comes back after the prompt test")
+}
+
+priv fn old_buttons_do_nothing(mut a: client.Application, terminal: appkit.Obj, cancel: appkit.Obj, reveal: appkit.Obj) -> bool needs { client.Client } {
+    // The new machine goes offline, which would close a prompt opened before
+    // the probe says so.
+    if !expect(a, until_state(mut a, "●  Offline"), "the new machine is found offline") { return false }
+    // A prompt for the new machine, which the old buttons must leave alone.
+    a.show_install_prompt(.None)
+    let .Some(new) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens for the new machine") }
+    settle(mut a)
+    a.error = ""
+
+    // First show that a click on a detached button still arrives.
+    let _ = appkit.drain()
+    client.Widgets.perform_click(reveal, 0)
+    let delivered = false
+    for event in appkit.drain() {
+        if event is .Action { sender } {
+            if sender == reveal { delivered = true }
+        }
+    }
+    if !expect(a, delivered, "a click on the old prompt's button still arrives") { return false }
+
+    client.Widgets.perform_click(reveal, 0)
+    client.Widgets.perform_click(cancel, 0)
+    client.Widgets.perform_click(terminal, 0)
+    settle(mut a)
+    let same = a.install_prompt.clone().map({ move p => p.window }) == .Some(new.window)
+    let untouched = same && a.error.is_empty()
+    client.Widgets.perform_click(new.cancel, 0)
+    settle(mut a)
+    expect(a, untouched && a.install_prompt.is_none(), "the old prompt's buttons do nothing")
+}
+
 priv fn command_line(a: client.Application) -> bool needs { client.Client } {
     let check = client.run_cli(["--check-target"])
     let malformed = client.run_cli(["--check-target", "two words"])
@@ -203,7 +261,8 @@ fn shell_scenario(mut a: client.Application) -> bool needs { client.Client, Prob
         return false
     }
     let passed = outage(mut a, path, scratch) && refresh_and_install(mut a) &&
-        install_prompt(mut a, path) && lost_window(mut a, scratch.directory) &&
+        install_prompt(mut a, path) && install_prompt_machine_change(mut a) &&
+        lost_window(mut a, scratch.directory) &&
         wake_by_second_instance(mut a, scratch) && command_line(a)
     lock.release()
     passed
