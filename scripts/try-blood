@@ -23,7 +23,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 # What is tried. The client is this checkout.
 x11_bridge_rev=f0ade938806eeff837f94563983d37b76e9c1bbd
 server_rev=d67d6ea17810bd81bae5343ad77f119e0a87ce05
-wayland_bridge_rev=63ac2981a5bbcbd2ba2a1b2386d89d9fe35ab5e9
+wayland_bridge_rev=63ac298cffaead672ba80db927dc0832bad48fdd
 
 marker=.omsubsys-try-mac
 host_dir=.omsubsys-try
