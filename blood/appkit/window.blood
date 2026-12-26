@@ -8,6 +8,8 @@ pub shareable extern service App {
     fn set_activation_policy(app: Obj, policy: i64) -> u8;
     @objc("activateIgnoringOtherApps:")
     fn activate(app: Obj, force: u8);
+    @objc("isActive")
+    fn is_active(app: Obj) -> u8;
     @objc("finishLaunching")
     fn finish_launching(app: Obj);
     @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
