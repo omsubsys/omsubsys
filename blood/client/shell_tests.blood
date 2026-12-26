@@ -1,0 +1,69 @@
+namespace client
+
+/// Whether a second process can take the lock now. `lockf` takes the same
+/// `flock` as the Rust client and fails with 75 when it is held.
+fn another_process_locks(path: str) -> bool needs { std.sys.Process, std.sys.Threads } {
+    match move start_job(["/usr/bin/lockf", "-k", "-n", "-s", "-t", "0", path.clone(), "/usr/bin/true"], 5_000_000_000, 1024) {
+        .Some(running) => running.take().ok
+        .None => false
+    }
+}
+
+/// True when `lock_instance` answers that the lock is held.
+fn lock_is_held(directory: str) -> bool needs { std.sys.Fs, StatusWidgets } {
+    match move try lock_instance(directory) {
+        .Ok(taken) => match move taken {
+            .Some(file) => {
+                std.sys.Fs.close_quiet(move file)
+                false
+            }
+            .None => true
+        }
+        .Err(_) => false
+    }
+}
+
+test "only_one_process_owns_lock_and_exit_releases_it" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, StatusWidgets } {
+        // Always a temporary directory: never a running client's lock.
+        // The test runner removes its temporary root.
+        let root = std.r#test.TempDir.with_prefix("omsubsys-instance")?.keep()
+        let directory = "$root/support"
+        let path = "$directory/instance.lock"
+        match move lock_instance(directory)? {
+            .Some(first) => {
+                assert !another_process_locks(path)
+                assert lock_is_held(directory)
+                std.sys.Fs.close_quiet(move first)
+            }
+            .None => assert false
+        }
+        assert another_process_locks(path)
+        assert std.sys.Fs.exists(path)?
+        assert std.sys.Fs.stat(path)?.mode & 0o777 == 0o600
+        assert std.sys.Fs.stat(directory)?.mode & 0o777 == 0o700
+
+        // A process that dies holding the lock releases it.
+        let holder = std.sys.spawn_io(std.sys.argv_command(["/usr/bin/lockf", "-k", "-t", "0", path.clone(), "/bin/cat"]), std.sys.SpawnOptions.piped())?
+        let waited: u64 = 0
+        while another_process_locks(path) && waited < 200 { waited += 1 }
+        assert lock_is_held(directory)
+        holder.abort()
+        let freed = false
+        for _ in 0..200 {
+            if another_process_locks(path) {
+                freed = true
+                break
+            }
+        }
+        assert freed
+    }
+}
+
+test "only the real profile shares the Rust client's notification" {
+    let real = "dev.app-omarchy-launchpad.omarchy-launchpad.show-manager"
+    assert show_notification("/Users/a/Library/Application Support/omarchy-launchpad", "/Users/a") == real
+    let scratch = show_notification("/tmp/x/Library/Application Support/omarchy-launchpad", "/Users/a")
+    assert scratch != real
+    assert scratch.starts_with("$real:")
+}
