@@ -43,6 +43,12 @@ scripts/bundle-blood blood/dist/omsubsys-blood blood/dist/omsubsys-blood.app oms
 OMSUBSYS_CONFIG=/path/to/scratch.local blood/dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
 ```
 
+A development build refuses to start without `OMSUBSYS_CONFIG`; only executables named `omsubsys` or
+`remote-viewer` inside a bundle may fall back to the real profile, so keep other names until the switch.
+The smoke runner also refuses without `OMSUBSYS_FIXTURE_SSH_CONFIG`, `OMSUBSYS_PASTEBOARD` and a
+disposable `HOME`, which `scripts/test-blood` provides. `appkit.general_pasteboard()` returns the
+pasteboard named by `OMSUBSYS_PASTEBOARD` when set.
+
 The scratch file holds one destination (`studio`, `user@host` or `vm://user:port`). Use the override:
 without it the client reads, and after machine management lands writes, the real configuration.
 
