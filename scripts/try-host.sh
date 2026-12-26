@@ -1,7 +1,7 @@
-# The Linux side of scripts/try-blood. It is sent over SSH and run as
-# `sh -c "$(this file)" try-host ACTION`. Everything it writes is in one folder
+# The Linux side of scripts/try-blood. It is sent over SSH and run by sh as
+# `try-host ACTION [TRIAL_ID [take-over]]`. Everything it writes is in one folder
 # of the home, ~/.omsubsys-try; nothing outside it is created, changed or
-# removed.
+# removed, and in it only the names listed here.
 set -eu
 umask 077
 root="$HOME/.omsubsys-try"
@@ -13,9 +13,27 @@ folders="incoming bin libexec h/.local/state/launchpad-server h/.local/state h/.
 
 die() { echo "$*" >&2; exit 1; }
 
+# An empty folder holds nothing to lose: an install stopped before its marker.
 ours() {
     [ ! -L "$root" ] || die "$root is a link. The trial does not use or remove it."
-    [ ! -e "$root" ] || [ -f "$marker" ] || die "$root exists and the trial did not make it."
+    [ ! -e "$root" ] || [ -f "$marker" ] || { [ -d "$root" ] && [ -z "$(ls -A "$root")" ]; } ||
+        die "$root exists and the trial did not make it."
+}
+
+# The marker names the Mac trial folder that installed it.
+owner() { cat "$marker" 2>/dev/null || true; }
+
+claimed_by() { # id, "take-over" or nothing
+    ours
+    found=$(owner)
+    [ -z "$found" ] || [ "$found" = "${1:-}" ] || [ "${2:-}" = take-over ] ||
+        die 'A trial in another Mac folder installed this. Use that folder (--dir), or --take-over.'
+}
+
+# A half-finished upload holds only the trial's names and the checksums.
+clean_incoming() {
+    for name in $files checksums; do rm -f "$root/incoming/$name"; done
+    for name in incoming/bin incoming/libexec incoming/h incoming; do rmdir "$root/$name" 2>/dev/null || true; done
 }
 
 # The processes running a program from the trial folder.
@@ -50,10 +68,13 @@ version_of() { # package, command...
     printf '%s\n' "$found"
 }
 
-case ${1:-} in
+action=${1:-}
+[ $# -eq 0 ] || shift
+case $action in
 preflight)
     # Reads only.
     echo "arch=$(uname -m)"
+    echo "shell=${SHELL##*/}"
     xwayland=$(version_of xorg-xwayland Xwayland -version)
     hyprland=$(version_of hyprland Hyprland --version)
     echo "xwayland=$xwayland"
@@ -67,23 +88,24 @@ preflight)
     else
         echo "session=none"
     fi
-    for tool in sha256sum tar gio dbus-run-session systemd-run hyprctl gliff-server omarchy-system-lock; do
+    for tool in sha256sum tar base64 gio dbus-run-session systemd-run hyprctl gliff-server omarchy-system-lock; do
         command -v "$tool" >/dev/null 2>&1 || echo "missing=$tool"
     done
     installed | while read -r _ path; do echo "installed=$path"; done
-    if [ -f "$marker" ]; then echo "trial=present"; else echo "trial=absent"; fi
+    echo "owner=$(owner)"
     ;;
 fingerprint)
     installed
     ;;
 install)
     # The files come as a tar on standard input.
-    ours
+    claimed_by "$@"
     mkdir -p "$root"
     chmod 700 "$root"
     # First, so that undo recognises whatever an interrupted install leaves.
-    : > "$marker"
-    rm -rf "$root/incoming"
+    printf '%s\n' "${1:-}" > "$marker"
+    clean_incoming
+    [ ! -e "$root/incoming" ] || die "$root/incoming holds something that is not the trial's; nothing was installed."
     mkdir -p "$root/incoming" "$root/bin" "$root/libexec" "$root/h"
     tar -xf - -C "$root/incoming"
     (cd "$root/incoming" && sha256sum --strict --check --quiet checksums) ||
@@ -95,11 +117,11 @@ install)
             mv -f "$root/incoming/$name" "$root/$name"
         fi
     done
-    rm -rf "$root/incoming"
+    clean_incoming
     cat "$root/versions"
     ;;
 stop)
-    ours
+    claimed_by "$@"
     for signal in TERM KILL; do
         found=$(trial_processes)
         [ -n "$found" ] || break
@@ -111,19 +133,17 @@ stop)
     done
     ;;
 list)
-    ours
+    claimed_by "$@"
     [ -e "$root" ] || { echo 'Nothing of the trial is on this host.'; exit 0; }
     echo "In $root:"
     (cd "$root" && find . ! -name . | sed 's|^\./|  |')
     trial_processes | while read -r pid program; do echo "  running: $program ($pid)"; done
     ;;
 remove)
-    ours
+    claimed_by "$@"
     [ -e "$root" ] || exit 0
     [ -z "$(trial_processes)" ] || die 'Trial programs are still running; nothing was removed.'
-    # A half-finished upload holds only the names above and the checksums.
-    for name in $files checksums; do rm -f "$root/incoming/$name"; done
-    for name in incoming/bin incoming/libexec incoming/h; do rmdir "$root/$name" 2>/dev/null || true; done
+    clean_incoming
     for name in $files; do rm -f "$root/$name"; done
     for name in $folders; do rmdir "$root/$name" 2>/dev/null || true; done
     left=$(cd "$root" && find . ! -name . ! -name .omsubsys-try-owner)
@@ -138,7 +158,6 @@ remove)
     ;;
 wayland)
     ours
-    shift
     agent="$root/bin/wayland-bridge-agent"
     [ -x "$agent" ] || die 'The trial is not installed on this host.'
     export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"

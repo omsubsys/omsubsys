@@ -8,6 +8,9 @@
 # OMSUBSYS_TEST_APP names a built client (scripts/build-blood) to run against the
 # trial as well; some of those checks open a window for a few seconds.
 # OMSUBSYS_TEST_BUILD=1 also lets scripts/try-blood do its own builds.
+# OMSUBSYS_TEST_SHELL=fish gives the host's user that login shell, and
+# OMSUBSYS_TEST_PLATFORM=linux/amd64 (with PROGRAMS built for it) emulates an
+# x86-64 host; either runs only looking, installing and undoing.
 # The quoted commands are run by eval or by the shell on the host.
 # shellcheck disable=SC2016,SC2034,SC2088,SC2329
 set -euo pipefail
@@ -26,9 +29,16 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 1' INT TERM
 
-docker build -q -t "$image" tests/native >/dev/null
+platform=(${OMSUBSYS_TEST_PLATFORM:+--platform "$OMSUBSYS_TEST_PLATFORM"})
+docker build ${platform[@]+"${platform[@]}"} -q -t "$image" tests/native >/dev/null
+if [[ -n ${OMSUBSYS_TEST_SHELL:-} ]]; then
+    printf 'FROM %s\nRUN apt-get update && apt-get install -y --no-install-recommends %s\nRUN chsh -s /usr/bin/%s bridge\n' \
+        "$image" "$OMSUBSYS_TEST_SHELL" "$OMSUBSYS_TEST_SHELL" |
+        docker build ${platform[@]+"${platform[@]}"} -q -t "$image-shell" - >/dev/null
+    image=$image-shell
+fi
 ssh-keygen -q -t ed25519 -N '' -f "$work/client"
-container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image" 2400)
+container=$(docker run ${platform[@]+"${platform[@]}"} -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image" 2400)
 docker cp "$work/client.pub" "$container:/tmp/test-client.pub"
 docker cp tests/native/fixture.c "$container:/tmp/fixture.c"
 docker exec -i "$container" sh -eu <<'LINUX'
@@ -42,11 +52,11 @@ install -d /usr/share/applications
 printf '[Desktop Entry]\nType=Application\nName=Fixture\nExec=/usr/local/bin/omsubsys-fixture\n' \
     >/usr/share/applications/omsubsys-fixture.desktop
 cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
-su bridge -c "touch ~/.Xauthority && chmod 600 ~/.Xauthority && xauth add :9 . $cookie"
-su bridge -c 'Xvfb :9 -auth "$HOME/.Xauthority" -nolisten tcp -screen 0 1024x768x24' >/tmp/xvfb.log 2>&1 &
+su -s /bin/sh bridge -c "touch ~/.Xauthority && chmod 600 ~/.Xauthority && xauth add :9 . $cookie"
+su -s /bin/sh bridge -c 'Xvfb :9 -auth "$HOME/.Xauthority" -nolisten tcp -screen 0 1024x768x24' >/tmp/xvfb.log 2>&1 &
 ssh-keygen -q -t ed25519 -N '' -f /tmp/host
 # The released setup the trial must leave alone.
-su bridge -c 'mkdir -p ~/.local/bin ~/.local/state/launchpad-server &&
+su -s /bin/sh bridge -c 'mkdir -p ~/.local/bin ~/.local/state/launchpad-server &&
     echo released-agent >~/.local/bin/x11-bridge-agent &&
     echo released-server >~/.local/bin/launchpad-server-0123456789 &&
     echo released-state >~/.local/state/launchpad-server/server.lock &&
@@ -128,6 +138,18 @@ check 'it reports the architecture and versions' says 'architecture'
 check 'it warns that there is no Hyprland' says 'WARNING: Hyprland was not found'
 check 'looking creates nothing' eval 'on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]] && unchanged'
 
+if [[ -n ${OMSUBSYS_TEST_SHELL:-}${OMSUBSYS_TEST_PLATFORM:-} ]]; then
+    [[ -z ${OMSUBSYS_TEST_SHELL:-} ]] ||
+        check 'it warns about the login shell' says "WARNING: The login shell is $OMSUBSYS_TEST_SHELL"
+    [[ -z ${OMSUBSYS_TEST_PLATFORM:-} ]] || check 'it finds an x86-64 host' says 'architecture   x86_64'
+    check 'it installs' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
+    check 'the installed setup is unchanged' unchanged
+    check 'the trial agent runs there' on_host 'DISPLAY=:9 ~/.omsubsys-try/bin/x11-bridge-agent --desktop list'
+    check 'undo removes it from both sides' eval 'try --undo --yes --remove-logs >"$work/out" 2>&1 && on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]] && unchanged'
+    [[ $failed == 0 ]] && echo 'try-blood: the host variant passed.'
+    exit "$failed"
+fi
+
 check 'without a terminal or --yes nothing is changed' eval '! try --no-run try-fixture </dev/null >"$work/out" 2>&1'
 check 'and the host stays as it was' eval 'on_host "test ! -e ~/.omsubsys-try" && unchanged'
 
@@ -136,7 +158,7 @@ check 'an upload cut halfway fails' eval '! try --yes --no-run try-fixture >"$wo
 check 'it says how to recover' says 'did not finish'
 check 'it left a partial upload behind' on_host 'test -e ~/.omsubsys-try/incoming && test ! -e ~/.omsubsys-try/bin/x11-bridge-agent'
 check 'the installed setup is unchanged' unchanged
-check 'undo removes a partial install' eval 'try --undo --yes >"$work/out" 2>&1'
+check 'undo removes a partial install' eval 'try --undo --yes --remove-logs >"$work/out" 2>&1'
 check 'nothing of it is left' eval 'on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]] && unchanged'
 
 : >"$work/cut"
@@ -202,11 +224,12 @@ sleep 2
 check 'the trial server starts, with its own socket' eval 'server_runs && on_host "test -S ~/.omsubsys-try/h/.local/state/launchpad-server/control.sock"'
 wait || true
 check 'with its own state, leaving the installed state alone' unchanged
-check 'no Wayland session is reported plainly' eval '! try --wayland try-fixture </dev/null >"$work/out" 2>&1 && says "No Hyprland session"'
+check 'no Wayland session is reported plainly' eval '! at_terminal "never shown" "" -- "${run_try[@]}" --wayland try-fixture && says "No Hyprland session"'
+check 'without a terminal no window is captured' eval '! try --wayland try-fixture </dev/null >"$work/out" 2>&1 && says "at a terminal"'
 check 'a second install replaces a running trial' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
 
 on_host 'echo mine >~/.omsubsys-try/keep-me'
-check 'undo keeps a folder holding something else' eval '! try --undo --yes >"$work/out" 2>&1 && says "keep-me" && on_host "test -f ~/.omsubsys-try/keep-me" && [[ -d $trial ]]'
+check 'undo keeps a folder holding something else' eval '! try --undo --yes --remove-logs >"$work/out" 2>&1 && says "keep-me" && on_host "test -f ~/.omsubsys-try/keep-me" && [[ -d $trial ]]'
 on_host 'rm ~/.omsubsys-try/keep-me'
 check 'installing again after that works' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
 host_server 30 >"$work/server.log" 2>&1 &
@@ -214,7 +237,7 @@ sleep 2
 check 'the trial server is running before undo' server_runs
 mkdir -p "$work/mac-home/Library/Preferences"
 : >"$work/mac-home/Library/Preferences/dev.omarchy.omsubsys.try.plist"
-check 'undo lists and removes the trial' eval 'try --undo --yes try-fixture >"$work/out" 2>&1'
+check 'undo lists and removes the trial' eval 'try --undo --yes --remove-logs try-fixture >"$work/out" 2>&1'
 check 'it removes the trial preferences' grep -qx 'delete dev.omarchy.omsubsys.try' "$work/defaults.log"
 check 'it listed what it removed' says 'libexec/omsubsys-server'
 check 'no trial program is left running' on_host '! ps -eo args | grep -q "[.]omsubsys-try"'
@@ -224,12 +247,12 @@ check 'the installed setup is as it was' unchanged
 check 'answering no changes nothing' eval '! at_terminal "[y/N]" "n\n" -- "${run_try[@]}" --no-run try-fixture && says "Nothing was changed" && on_host "test ! -e ~/.omsubsys-try"'
 check 'it asks for the host, and yes installs' eval 'at_terminal "SSH host to try it on:" "try-fixture\n" "[y/N]" "y\n" -- "${run_try[@]}" --no-run && on_host "test -x ~/.omsubsys-try/bin/omsubsys-server"'
 check 'answering no to undo keeps the trial' eval '! at_terminal "[y/N]" "n\n" -- "${run_try[@]}" --undo && on_host "test -x ~/.omsubsys-try/bin/omsubsys-server" && [[ -d $trial ]]'
-check 'answering yes twice removes it' eval 'at_terminal "[y/N]" "y\n" "[y/N]" "y\n" -- "${run_try[@]}" --undo && on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]]'
+check 'answering yes removes it, logs too' eval 'at_terminal "Remove this from" "y\n" "files? [y/N]" "y\n" "pictures too? [y/N]" "y\n" -- "${run_try[@]}" --undo && on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]]'
 
 if [[ -n ${OMSUBSYS_TEST_APP:-} ]]; then
     check 'Ctrl-C ends the client and says what is next' eval 'at_terminal "Its messages go to" "" "sleep:8" "\x03" -- "${run_try[@]}" --yes try-fixture && says "The client ended" && says "To remove the trial"'
     check 'no client is left running' eval '! pgrep -f "$trial/app/"'
-    check 'and it can be undone' eval 'try --undo --yes >"$work/out" 2>&1'
+    check 'and it can be undone' eval 'try --undo --yes --remove-logs >"$work/out" 2>&1'
 fi
 
 # Nothing handed to it: it builds the Linux programs and the client itself.
@@ -240,8 +263,61 @@ if [[ -n ${OMSUBSYS_TEST_BUILD:-} ]]; then
     check 'it prints the pinned versions' eval '. scripts/try-pins && says "x11 agent $x11_bridge_rev" && says "server    $server_rev" && says "wayland   $wayland_bridge_rev"'
     check 'the built agent runs on the host' on_host 'DISPLAY=:9 ~/.omsubsys-try/bin/x11-bridge-agent --desktop list'
     check 'the built client is in the trial folder' test -x "$work/built/app/omsubsys-blood.app/Contents/MacOS/omsubsys-blood"
-    check 'and it is undone' eval '"${built[@]}" --undo --yes >"$work/out" 2>&1 && on_host "test ! -e ~/.omsubsys-try"'
+    check 'and it is undone' eval '"${built[@]}" --undo --yes --remove-logs >"$work/out" 2>&1 && on_host "test ! -e ~/.omsubsys-try"'
 fi
+
+# Undo removes what the trial made and nothing else.
+install() { try --yes --no-run try-fixture >"$work/out" 2>&1; }
+check 'installing for the undo checks' install
+mkdir -p "$work/outside" "$trial/home" "$trial/pictures"
+echo mine >"$work/outside/x11-bridge-agent"
+ln -s "$work/outside" "$trial/host-programs/linked"
+mv "$trial/host-programs/arm64" "$work/arm64" && ln -s "$work/outside" "$trial/host-programs/arm64"
+for name in keep-top app/keep-app home/keep-home pictures/keep-picture; do echo mine >"$trial/$name"; done
+kept() { local name; for name in keep-top app/keep-app home/keep-home pictures/keep-picture; do [[ -f $trial/$name ]] || return 1; done; }
+logs_there() { compgen -G "$trial/logs/*/report.txt" >/dev/null; }
+check 'undo keeps unknown files, the logs, and what links lead to' eval 'try --undo --yes >"$work/out" 2>&1 && kept && logs_there && [[ -f $work/outside/x11-bridge-agent && ! -e $trial/app/omsubsys-blood.app && ! -e $trial/target.local ]]'
+check 'it lists what stays' eval 'says keep-top && says app/keep-app && says home/keep-home && says host-programs/linked'
+check 'logs go only when asked' eval 'try --undo --yes --remove-logs >"$work/out" 2>&1 && kept && ! logs_there'
+rm "$trial/keep-top" "$trial/app/keep-app" "$trial/home/keep-home" "$trial/pictures/keep-picture" \
+    "$trial/host-programs/linked" "$trial/host-programs/arm64"
+check 'and then the folder goes' eval 'try --undo --yes >"$work/out" 2>&1 && [[ ! -e $trial ]]'
+
+# Only programs from the trial folder are stopped, and before the host.
+check 'installing for the process check' install
+mkdir -p "$trial/home/Library/Caches/probe"
+cp /bin/sleep "$trial/home/Library/Caches/probe/sleeper"
+codesign --force --sign - "$trial/home/Library/Caches/probe/sleeper" 2>/dev/null
+"$trial/home/Library/Caches/probe/sleeper" 120 &
+inside=$!
+: >"$work/bystander.log"
+tail -f "$work/bystander.log" "$trial/app/omsubsys-blood.app/Contents/MacOS/omsubsys-blood" >/dev/null 2>&1 &
+bystander=$!
+sleep 1
+client_first() { [[ $(grep -n 'Stopping the trial client' "$work/out" | cut -d: -f1) -lt $(grep -n '^On try-fixture:' "$work/out" | cut -d: -f1) ]]; }
+check 'undo names the trial program and stops it' eval 'try --undo --yes --remove-logs >"$work/out" 2>&1 && says "sleeper ($inside)" && ! kill -0 $inside'
+check 'the client side goes before the host' client_first
+check 'a program that only names the folder keeps running' kill -0 "$bystander"
+kill "$bystander" 2>/dev/null || true
+wait 2>/dev/null || true
+
+# One host, one trial folder.
+other() { env HOME="$work/mac-home" OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" OMSUBSYS_TRY_BINARIES="$programs" OMSUBSYS_TRY_APP="$work/app.app" OMSUBSYS_TRY_DEFAULTS="$work/defaults" scripts/try-blood --dir "$work/other" "$@"; }
+check 'installing from the first folder' install
+check 'a second folder is refused' eval '! other --yes --no-run try-fixture >"$work/out" 2>&1 && says "another Mac folder"'
+check 'and cannot undo the first' eval '! other --undo --yes try-fixture >"$work/out" 2>&1 && on_host "test -x ~/.omsubsys-try/bin/omsubsys-server"'
+check 'it can take the host over' eval 'other --yes --no-run --take-over try-fixture >"$work/out" 2>&1'
+check 'after which the first leaves the host alone' eval '! try --undo --yes >"$work/out" 2>&1 && on_host "test -x ~/.omsubsys-try/bin/omsubsys-server" && [[ -d $trial ]]'
+check 'and the second removes it' eval 'other --undo --yes --remove-logs >"$work/out" 2>&1 && on_host "test ! -e ~/.omsubsys-try"'
+check 'the first then tidies up' eval 'try --undo --yes --remove-logs >"$work/out" 2>&1 && [[ ! -e $trial ]]'
+
+# An empty folder is what an install stopped before its first file leaves.
+on_host 'mkdir ~/.omsubsys-try'
+check 'an empty unmarked folder does not block an install' install
+check 'undo after it' eval 'try --undo --yes --remove-logs >"$work/out" 2>&1'
+on_host 'mkdir ~/.omsubsys-try'
+check 'or an undo' eval 'try --undo --yes try-fixture >"$work/out" 2>&1 && on_host "test ! -e ~/.omsubsys-try"'
+check 'the installed setup is unchanged after all of it' unchanged
 
 on_host 'mkdir ~/.omsubsys-try && echo other >~/.omsubsys-try/file'
 check 'a folder the trial did not make is not used' eval '! try --yes --no-run try-fixture >"$work/out" 2>&1 && says "did not make it"'

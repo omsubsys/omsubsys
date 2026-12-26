@@ -98,7 +98,10 @@ def main(argv):
         shown = "".join(c if c.isprintable() else "?" for c in title)
         print(f"  {number}. {width}x{height}  {shown}", file=sys.stderr)
     print("Number of the window to capture [1]: ", end="", file=sys.stderr, flush=True)
-    choice = sys.stdin.readline().strip() or "1"
+    line = sys.stdin.readline()
+    if not line:
+        sys.exit("wayland: no answer, so no window was captured")
+    choice = line.strip() or "1"
     if not choice.isdigit() or not 1 <= int(choice) <= len(windows):
         sys.exit("wayland: no such window")
     width, height, rgba = first_frame(command, windows[int(choice) - 1][0])

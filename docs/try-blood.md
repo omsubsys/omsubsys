@@ -16,23 +16,29 @@ programs, several minutes the first time) and the Blood toolchain
 | `scripts/try-blood --check HOST` | Looks at the host and prints versions and warnings. Changes nothing. |
 | `scripts/try-blood HOST` | Says what it will change, asks, installs the trial and runs the client. |
 | `scripts/try-blood --wayland HOST` | Lists Wayland windows and saves a picture of one. Sends no input. |
-| `scripts/try-blood --undo` | Lists what the trial installed, asks, and removes it. |
+| `scripts/try-blood --undo` | Stops the trial client, lists what the trial installed, asks, and removes it. Logs and pictures stay unless you say yes, and anything it did not make stays. |
 
 ## What it keeps apart
 
 - On the host everything is in `~/.omsubsys-try`. `~/.local/bin`, the installed
   server and its socket, and running applications are not touched.
-- On the Mac everything is in `~/omsubsys-try` (`--dir` changes it): the app, its
-  profile, its Dock apps and the logs. The installed omsubsys app keeps its own.
+- On the Mac the app, its profile, its Dock apps and the logs are in
+  `~/omsubsys-try` (`--dir` changes it). Outside it are `dist/` and `blood/dist/`
+  in this checkout, Docker images and build cache, possibly the preferences file
+  `dev.omarchy.omsubsys.try`, and a short-lived SSH socket in `~/.ssh`. The
+  installed omsubsys app keeps its own.
 
 ## What is shared
 
 - **The Mac clipboard**, by design, once clipboard exchange is in (see below).
-- **Your desktop session.** Applications opened in the trial are real ones.
-  Closing a window in the trial closes it.
-- **Chromium and web apps use the same browser profile.** A browser that the
-  installed setup already has open is the one the trial shows. The profile
-  cannot be separated without also moving the applications' other data.
+- **Your desktop session.** Applications opened in the trial are real ones. The
+  Mac window's close button only detaches; "Close Remote Window" closes the real
+  window. Opening or resizing a window in the trial can float, resize or raise
+  the real window under Hyprland.
+- **Chromium and web apps use the omsubsys browser profile**, under
+  `~/.local/share/omarchy-launchpad`, not your everyday one. A browser that the
+  installed setup already has open there is the one the trial shows. A custom
+  Chromium entry or another default browser uses its usual profile.
 - **Locking and unlocking** use the host's own lock screen.
 
 ## What the trial cannot check
@@ -83,9 +89,9 @@ if you cannot make it happen.
 
 | # | Do | Expect | If not, write down |
 | --- | --- | --- | --- |
-| 13 | With Chromium already open natively on the host, open Chromium and a web app in the trial, close their windows and open them again | They show and take input; reopening works. The profile is shared, as above. | Which one failed, and whether the host's own windows changed. |
+| 13 | With Chromium already open natively on the host, open Chromium and a web app in the trial, close their windows and open them again | They show and take input; reopening works. The omsubsys profile is shared, as above. | Which one failed, and whether the host's own windows changed. |
 | 14 | Open ChatGPT or another AppImage | It opens once and takes input. | Application name and `client.log`. |
-| 15 | Open an application that survives a disconnect, close the Mac window, open it again; then quit the app on the host while its window is open | The same session comes back; after the quit the Mac window closes and says so at most once. | What reappeared or stayed behind. |
+| 15 | Open an application that survives a disconnect, close the Mac window with its close button, open it again; then quit the app on the host while its window is open | The same session comes back; after the quit the Mac window closes and says so at most once. | What reappeared or stayed behind. |
 | 16 | A Dock application: check its icon and name, its menus, and Quit | Its own icon and name; Quit closes only that application. | What the Dock and menu showed. A pinned icon cannot start a trial app. |
 
 ### Connection
