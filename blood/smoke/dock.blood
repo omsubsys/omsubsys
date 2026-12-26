@@ -108,6 +108,23 @@ priv fn verify(passed: bool, name: str) -> bool needs { std.sys.Stdio } {
     passed
 }
 
+/// A Dock app made by a client bundle whose executable is `name`.
+priv fn versioned(scratch: str, name: str, icon: Vec<u8>, host: omcore.Host, app: omcore.App) -> bool needs { client.Client, Probe } {
+    let contents = "$scratch/$name-source.app/Contents"
+    let _ = try std.sys.Fs.make_dir_all("$contents/MacOS")
+    let _ = try std.sys.Fs.make_dir_all("$contents/Resources")
+    let _ = try std.sys.write_text("$contents/MacOS/$name", "#!/bin/sh\n")
+    let _ = try std.sys.Fs.write("$contents/Resources/omarchy-icon.png", icon.clone())
+    let _ = try std.sys.write_text("$contents/Info.plist",
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>9.8.7</string></dict></plist>")
+    let source = client.DockSource { executable: "$contents/MacOS/$name", marker: "" }
+    let bundle = made("$scratch/$name-apps", source, host, app, .None)
+    let version = output(["/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "$bundle/Contents/Info.plist"])
+    let development = client.is_development_copy("$bundle/Contents/MacOS/remote-viewer")
+    verify(version == .Some("9.8.7\n") && development == (name != "omsubsys"),
+        "a Dock app of $name has its version, development copy $development ($bundle)")
+}
+
 fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
     let target = a.paths.target.clone()
     let slash: u64 = 0
@@ -179,6 +196,10 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
     let failed = made(root, client.DockSource { executable: "$broken/MacOS/client", marker: "" }, host, renamed, .None)
     let ok = verify(failed.starts_with("error: ") && inode(viewer) == inner && names(root) == "$id.app ",
         "a failed update keeps the installed app and no staging directory ($failed)")
+    if !ok { return false }
+
+    // The version is the source client's; only a development one marks its copies.
+    let ok = versioned(scratch, "blood-client", fallback, host, renamed) && versioned(scratch, "omsubsys", fallback, host, renamed)
     if !ok { return false }
 
     // A stored pair that does not match the identifier is never overwritten.
