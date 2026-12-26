@@ -181,7 +181,7 @@ test "a child that writes a lot to standard error does not stall, and its last l
         let updates = std.sync.Channel.new<Update>(1)
         let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
         let sink = controls.sink()
-        let noisy = "yes 'Warning: something SSH says again and again' | head -n 100000 >&2; echo 'last words' >&2; exit 255"
+        let noisy = "yes 'Warning: something SSH says again and again' | head -n 100000 >&2; printf 'la\\001st\\177 wo\\302\\233rds\\n' >&2; exit 255"
         let args = StreamArgs { argv: sh_argv(noisy), updates: updates.sink(), controls: controls }
         let .Some(thread) = spawn_stream(move args) else {
             std.sync.Sink.close(sink)
