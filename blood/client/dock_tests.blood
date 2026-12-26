@@ -50,3 +50,30 @@ test "the guest server marker sits beside the target file" {
         assert relative.ends_with("/t.guest-server")
     }
 }
+
+test "an update swaps the bundles, so the installed path is never missing" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/dist/swap-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let _ = try std.sys.Fs.make_dir_all("$root/staged")
+        let _ = try std.sys.write_text("$root/staged/copy", "first")
+        assert (try install_bundle("$root/staged", "$root/installed")).is_ok()
+        let _ = try std.sys.Fs.make_dir_all("$root/staged")
+        let _ = try std.sys.write_text("$root/staged/copy", "second")
+        assert (try install_bundle("$root/staged", "$root/installed")).is_ok()
+        assert ((try std.sys.Fs.read_text("$root/installed/copy")).ok() ?? "") == "second"
+        // Only a swap leaves the previous copy where the new one was staged.
+        assert ((try std.sys.Fs.read_text("$root/staged/copy")).ok() ?? "") == "first"
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a Dock tool that runs out of time says so" {
+    provide { std.sys.SystemProcess } {
+        let said = match try dock_tool_output(["/bin/sleep", "5"], 100_000_000) {
+            .Ok(_) => ""
+            .Err(e) => e.message.clone()
+        }
+        assert said == "Timed out."
+    }
+}

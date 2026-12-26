@@ -10,7 +10,7 @@ pub struct App {
 
 pub const CATALOGUE_LIMIT: u64 = 1048576
 
-priv const VM_XWAYLAND_CHECK: str = "extensions=$$(timeout 5s systemd-run --user --pipe --wait --quiet xdpyinfo -queryExtensions) || {\n    echo 'Omarchy Xwayland is not ready.' >&2\n    exit 75\n}\nfor ext in Composite DAMAGE X-Resource XTEST; do\n    printf '%s\\n' \"$$extensions\" | grep -qw \"$$ext\" || { echo \"Missing Xwayland extension: $$ext\" >&2; exit 1; }\ndone\n"
+pub const VM_XWAYLAND_CHECK: str = "extensions=$$(timeout 5s systemd-run --user --pipe --wait --quiet xdpyinfo -queryExtensions) || {\n    echo 'Omarchy Xwayland is not ready.' >&2\n    exit 75\n}\nfor ext in Composite DAMAGE X-Resource XTEST; do\n    printf '%s\\n' \"$$extensions\" | grep -qw \"$$ext\" || { echo \"Missing Xwayland extension: $$ext\" >&2; exit 1; }\ndone\n"
 
 priv fn has_control(s: str) -> bool {
     for c in s.chars() {
@@ -42,18 +42,66 @@ pub fn parse_catalogue(data: str) -> Vec<App> fails { Invalid } {
     apps
 }
 
+/// One catalogue entry, from either the agent or the guest server.
+pub fn desktop_entry(id: str, name: str) -> App fails { Invalid } {
+    if !valid_field(id) || !valid_field(name) { fail Invalid { message: "Invalid desktop entry." } }
+    App { id: id.clone(), name: name.clone() }
+}
+
+/// Whether a failed command means a VM that is still starting, so it is worth
+/// trying again. `code` is SSH's exit status; `.None` when it was stopped.
+/// Port of `TaskFailure::vm_is_starting` in `transport.rs`.
+pub fn vm_is_starting(code: Option<u8>, message: str) -> bool {
+    match code {
+        .Some(75) => true // The guest's Xwayland probe is still failing.
+        // The guest RPC reader can see EOF and stop SSH before it exits.
+        .Some(255) | .None => starting_line(message)
+        _ => false
+    }
+}
+
+priv fn starting_line(message: str) -> bool {
+    for line in message.lines() {
+        if line.ends_with("Omarchy Xwayland is not ready.") || line.contains("Connection refused") ||
+            line.contains("Connection timed out") || line.contains("Operation timed out") ||
+            line.contains("Connection reset") || line.contains("Connection closed by ") {
+            return true
+        }
+    }
+    false
+}
+
 /// The shell command that runs `x11-bridge-agent ARGS...`. `vm` is true for
 /// `vm://` destinations, whose `open` and `attach-app` run through `helper`
-/// (the text of `remote/vm_apps.py`); work package "sessions" adds that.
+/// (the text of `remote/vm_apps.py`) when it is not "".
 pub fn agent_command(vm: bool, helper: str, args: [str]) -> str {
+    agent_command_sized(vm, helper, args, .None)
+}
+
+/// `agent_command` with the Mac's screen size, which only the VM wrapper's
+/// `open` takes, so that it can match the VM's display to it.
+pub fn agent_command_sized(vm: bool, helper: str, args: [str], display: Option<(u32, u32)>) -> str {
     let remote: str = if vm {
         "agent=\"$$HOME/.local/bin/x11-bridge-agent\"\n[ -x \"$$agent\" ] || { echo 'Use Set up access in Manage Machines to install the bridge agent.' >&2; exit 1; }\n"
     } else {
         "agent=\"$$HOME/.local/bin/x11-bridge-agent\"; [ -x \"$$agent\" ] || agent=$$(command -v x11-bridge-agent)\n[ -x \"$$agent\" ] || { echo 'Install the current x11-bridge-agent in ~/.local/bin on Linux.' >&2; exit 1; }\n"
     }
     if vm && args.len() == 1 && args[0] == "list" { remote.push(VM_XWAYLAND_CHECK) }
-    remote.push("exec \"$$agent\" --desktop")
-    for arg in args { push_shell_arg(mut remote, arg) }
+    let wrapped = vm && !helper.is_empty() && args.len() > 0 && (args[0] == "open" || args[0] == "attach-app")
+    if wrapped {
+        remote.push("exec /usr/bin/python3 -c")
+        push_shell_arg(mut remote, helper)
+        remote.push(" \"$$agent\"")
+    } else {
+        remote.push("exec \"$$agent\" --desktop")
+    }
+    let first: u64 = 0
+    if vm && args.len() > 0 && args[0] == "open" && display is .Some(size) {
+        push_shell_arg(mut remote, "open")
+        push_shell_arg(mut remote, "--host-display=${size.0}x${size.1}")
+        first = 1
+    }
+    for i in first..args.len() { push_shell_arg(mut remote, args[i]) }
     remote
 }
 

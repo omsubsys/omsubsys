@@ -37,6 +37,8 @@ pub shareable extern service DockTools {
 priv const DOCK_EXECUTABLE: str = "remote-viewer"
 priv const DOCK_METADATA: str = "Contents/Resources/desktop-entry.json"
 priv const DOCK_GUEST_MARKER: str = "Contents/Resources/guest-server-marker"
+/// In a bundle a development build made: its viewer needs the overrides too.
+priv const DOCK_DEVELOPMENT: str = "Contents/Resources/development-build"
 priv const DOCK_APP_ICON: str = "Contents/Resources/App.png"
 priv const DOCK_ICON: str = "Contents/Resources/App.icns"
 priv const DOCK_LOCALIZED_INFO: str = "Contents/Resources/en.lproj/InfoPlist.strings"
@@ -179,15 +181,29 @@ priv fn dock_revision_of(executable: str) -> str needs { std.sys.Fs } fails { st
     "3:${stat.dev}:${stat.inode}:${stat.len}:${ns / 1_000_000_000}:${ns % 1_000_000_000}"
 }
 
+/// Whether the bundle holding `executable` was made by a development build.
+pub fn is_development_copy(executable: str) -> bool needs { std.sys.Fs } {
+    dock_exists("${dock_parent_of(dock_parent_of(dock_parent_of(executable)))}/$DOCK_DEVELOPMENT")
+}
+
 priv fn dock_run_tool(move argv: Vec<str>) -> () needs { std.sys.Process } fails { DockError } {
+    let _ = dock_tool_output(move argv, 60_000_000_000)?
+}
+
+/// Runs a system tool for at most `timeout_ns` and returns what it printed.
+fn dock_tool_output(move argv: Vec<str>, timeout_ns: u64) -> str needs { std.sys.Process } fails { DockError } {
     let program = argv[0].clone()
     let command = std.sys.argv_command(argv)
     command.stdout = .Capture
-    std.sys.timeout(mut command, 60_000_000_000)
+    std.sys.timeout(mut command, timeout_ns)
     let output = try { std.sys.run_bytes(command, 65536)? } catch {
-        _ => fail DockError { message: "Cannot run $program" }
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail DockError { message: "Timed out." } }
+            fail DockError { message: "Cannot run $program" }
+        }
     }
-    if output.status == (.Code { code: 0 }) && !output.timed_out { return }
+    if output.timed_out { fail DockError { message: "Timed out." } }
+    if output.status == (.Code { code: 0 }) { return std.sys.decode_utf8_lossy(output.stdout) }
     let status: str = match output.status {
         .Code { code } => "exit status: $code"
         _ => "terminated"
@@ -307,7 +323,11 @@ priv fn dock_build_bundle(
     std.sys.Fs.make_dir_all("$resources/en.lproj")?
     let _ = std.sys.Fs.copy_file_with(source.executable, "$staged/Contents/MacOS/$DOCK_EXECUTABLE", std.sys.CopyOptions {})?
     // The viewer is the whole client; Blood cannot embed its scripts.
-    let original = "${dock_parent_of(dock_parent_of(source.executable))}/Resources"
+    let contents = dock_parent_of(dock_parent_of(source.executable))
+    let original = "$contents/Resources"
+    // The client's own version, which the build took from the package.
+    let version = dock_tool_output(["/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "$contents/Info.plist"],
+        60_000_000_000)?.trim().clone()
     for entry in std.sys.Fs.list(original)? {
         if entry.name != DOCK_UNUSED_RESOURCE && dock_is_file("$original/${entry.name}") {
             let _ = std.sys.Fs.copy_file_with("$original/${entry.name}", "$resources/${entry.name}", std.sys.CopyOptions {})?
@@ -315,6 +335,9 @@ priv fn dock_build_bundle(
     }
     std.sys.write_text("$staged/$DOCK_METADATA", encode_dock_metadata(metadata))?
     std.sys.write_text("$staged/$DOCK_GUEST_MARKER", source.marker)?
+    if !omcore.release_executable(source.executable) {
+        std.sys.write_text("$staged/$DOCK_DEVELOPMENT", "")?
+    }
     // macOS uses the localized display name when the base name matches the
     // bundle file name. The file name stays stable so existing Dock pins work.
     dock_write_plist("$staged/Contents/Info.plist", [
@@ -326,7 +349,7 @@ priv fn dock_build_bundle(
         ("CFBundlePackageType", "APPL"),
         ("CFBundleIconFile", "App.icns"),
         ("CFBundleVersion", "1"),
-        ("CFBundleShortVersionString", "0.1.0"),
+        ("CFBundleShortVersionString", version),
         ("LSMinimumSystemVersion", "14.4"),
         ("NSPrincipalClass", "NSApplication"),
     ], true)?
@@ -361,6 +384,16 @@ priv fn dock_build_bundle(
     dock_run_tool(["/usr/bin/codesign", "--force", "--sign", "-", staged.clone()])?
 }
 
+/// Puts `staged` at `bundle`. An update swaps the two in one step, so the
+/// pinned path is never missing, and leaves the previous copy at `staged`.
+fn install_bundle(staged: str, bundle: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dock_exists(bundle) {
+        std.sys.Fs.exchange(staged, bundle)?
+    } else {
+        std.sys.Fs.rename(staged, bundle)?
+    }
+}
+
 /// Creates or updates `root/<bundle id>.app` and returns its path. `icon` is
 /// the PNG the host sent; without it the bundle keeps the icon it has.
 pub fn prepare_dock_app(root: str, source: DockSource, host: omcore.Host, app: omcore.App, move icon: Option<Vec<u8>>) -> str
@@ -393,12 +426,7 @@ pub fn prepare_dock_app(root: str, source: DockSource, host: omcore.Host, app: o
     // The stage goes away however this ends; after a swap it holds the old copy.
     defer { let _ = try std.sys.Fs.remove_tree(stage) }
     dock_build_bundle(stage, staged, source, id, metadata, move icon, move saved_icon)?
-    if dock_exists(bundle) {
-        // A swap keeps the pinned path valid throughout an update.
-        std.sys.Fs.exchange(staged, bundle)?
-    } else {
-        std.sys.Fs.rename(staged, bundle)?
-    }
+    install_bundle(staged, bundle)?
     bundle
 }
 

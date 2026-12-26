@@ -25,6 +25,10 @@ shareable extern service Probe {
     @objc("displayNameAtPath:")
     fn display_name(manager: appkit.Obj, path: appkit.Obj) -> appkit.Obj;
     fn image_provider(image: appkit.Obj) -> appkit.Obj = "CGImageGetDataProvider";
+    @objc("respondsToSelector:")
+    fn responds(target: appkit.Obj, selector: appkit.Sel) -> u8;
+    @objc("performSelector:withObject:")
+    fn perform(target: appkit.Obj, selector: appkit.Sel, sender: appkit.Obj);
     fn copy_data(provider: appkit.Obj) -> appkit.Obj = "CGDataProviderCopyData";
     fn data_bytes(data: appkit.Obj, move range: CfRange, @ptr mut out: [u8]) = "CFDataGetBytes";
     @objc("name")

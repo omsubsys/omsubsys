@@ -34,23 +34,31 @@ scripts/test-blood e2e          # list apps, open a window, resize, click, type,
 
 Docker builds on a shared Mac are memory and disk hungry: run one `e2e` at a time.
 
+The guest server scenarios need `OMSUBSYS_TEST_GUEST_SERVER`, an absolute path to a static Linux
+`omsubsys-server`. A run that skips a scenario says so and exits 3, unless `OMSUBSYS_ALLOW_SKIP=1`.
+
 `e2e` uses the Docker guest of `scripts/test-native` and needs `../x11-bridge` or
 `OMSUBSYS_TEST_BRIDGE_BINARY`. To run the client by hand:
 
 ```sh
 . scripts/blood-env && (cd blood && "$BLOOD" build client.main -o dist/omsubsys-blood)
 scripts/bundle-blood blood/dist/omsubsys-blood blood/dist/omsubsys-blood.app omsubsys-blood dev.omarchy.omsubsys.blood
-OMSUBSYS_CONFIG=/path/to/scratch.local blood/dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
+mkdir -p /path/to/scratch-home && : > /path/to/scratch-home/.omsubsys-test-home
+HOME=/path/to/scratch-home OMSUBSYS_CONFIG=/path/to/scratch.local OMSUBSYS_PASTEBOARD=dev.omarchy.omsubsys.dev \
+    blood/dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
 ```
 
-A development build refuses to start without `OMSUBSYS_CONFIG`; only executables named `omsubsys` or
-`remote-viewer` inside a bundle may fall back to the real profile, so keep other names until the switch.
+A development build refuses to start unless it has both `OMSUBSYS_CONFIG` and a `HOME` marked as
+scratch by a file named `.omsubsys-test-home`: Dock apps, locks, VM data and VM keys live under `HOME`
+whatever the target file is. Only executables named `omsubsys` or `remote-viewer` inside a bundle may
+use the real profile, so keep other names until the switch; Dock copies made by a development build
+carry `Contents/Resources/development-build` and need the overrides too. `scripts/dev-blood` and
+`scripts/agent-ui-blood` set all this up.
 The smoke runner also refuses without `OMSUBSYS_FIXTURE_SSH_CONFIG`, `OMSUBSYS_PASTEBOARD` and a
 disposable `HOME`, which `scripts/test-blood` provides. `appkit.general_pasteboard()` returns the
 pasteboard named by `OMSUBSYS_PASTEBOARD` when set.
 
-The scratch file holds one destination (`studio`, `user@host` or `vm://user:port`). Use the override:
-without it the client reads, and after machine management lands writes, the real configuration.
+The target file holds one destination (`studio`, `user@host` or `vm://user:port`).
 
 The slice does: selected target, catalogue, one SSH `open` per launch, one SSH stream and thread per
 window, frames, title, keyboard, pointer, scroll, resize, second windows. Everything else is a stub.

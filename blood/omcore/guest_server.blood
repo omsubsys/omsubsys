@@ -1,0 +1,374 @@
+/// The guest server's control protocol: newline-delimited JSON over SSH. Port
+/// of `crates/omsubsys-core/src/guest_server.rs`, without the I/O. Window
+/// streams still use the bridge protocol.
+namespace omcore
+
+pub const GUEST_VERSION: u64 = 1
+pub const GUEST_MAX_REQUEST: u64 = 8192
+pub const GUEST_MAX_RESPONSE: u64 = 4194304
+
+/// The one place that knows what the installed server is called: the client
+/// runs `~/.local/bin/<prefix><revision>`. The Blood server builds as
+/// `omsubsys-server-blood`; whatever installs it must use this name.
+priv const INSTALLED_PREFIX: str = "launchpad-server-"
+
+/// A refusal by the server (`code` is its error code), or a reply this client
+/// cannot use (`code` is "").
+pub struct GuestFault {
+    pub code: str
+    pub message: str
+}
+
+pub struct GuestHello {
+    pub generation: str
+}
+
+pub struct GuestWindow {
+    pub handle: str
+    pub title: str
+    pub width: u64
+    pub height: u64
+}
+
+/// The argv that streams one window, from `resolve_attach`.
+pub struct GuestStream {
+    pub transport: str
+    pub argv: Vec<str>
+}
+
+pub fn guest_fault(message: str) -> GuestFault {
+    GuestFault { code: "", message: message.clone() }
+}
+
+/// The message the Rust client shows for a refusal.
+pub fn GuestFault.text(f: GuestFault) -> str {
+    if f.code.is_empty() { f.message.clone() } else { "Guest server: ${f.code}: ${f.message}" }
+}
+
+/// The file whose presence turns guest server mode on: the target file with the
+/// extension `guest-server`.
+pub fn guest_marker(paths: Paths) -> str {
+    let target = paths.target
+    let name: u64 = 0
+    for i in 0..target.len() {
+        if target.byte(i) == '/' { name = i + 1 }
+    }
+    let dot = target.len()
+    // A leading dot names a hidden file, not an extension.
+    for i in name + 1..target.len() {
+        if target.byte(i) == '.' { dot = i }
+    }
+    let stem = target[0..dot].clone()
+    "$stem.guest-server"
+}
+
+/// The revision from `.github/guest-server-rev`. It becomes part of a remote
+/// shell command, so only the characters the installer accepts pass.
+pub fn parse_guest_revision(text: str) -> str fails { Invalid } {
+    let revision = text.trim().clone()
+    let ok = !revision.is_empty() && revision != "." && revision != ".."
+    if !ok { fail Invalid { message: "Invalid guest server revision." } }
+    for i in 0..revision.len() {
+        let b = revision.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '_' || b == '-') {
+            fail Invalid { message: "Invalid guest server revision." }
+        }
+    }
+    revision
+}
+
+pub fn guest_server_name(revision: str) -> str {
+    "$INSTALLED_PREFIX$revision"
+}
+
+/// The shell command that connects to the account's server. `desktop_check` is
+/// "" or `VM_XWAYLAND_CHECK`.
+pub fn guest_connect_command(revision: str, desktop_check: str) -> str {
+    let name = guest_server_name(revision)
+    "set -eu\nserver=\"$$HOME/.local/bin/$name\"\nif [ ! -x \"$$server\" ]; then\n    echo 'Install the guest server using Set up access in omsubsys, or disable guest server mode.' >&2\n    exit 1\nfi\n${desktop_check}exec \"$$server\" connect"
+}
+
+@derive(std.Json)
+priv struct HelloRequest {
+    op: str
+    version: u64
+}
+
+@derive(std.Json)
+priv struct PlainRequest {
+    op: str
+}
+
+@derive(std.Json)
+priv struct LaunchRequest {
+    op: str
+    app: str
+}
+
+@derive(std.Json)
+priv struct AttachRequest {
+    op: str
+    handle: str
+    input: bool
+}
+
+@derive(std.Json)
+priv struct CloseRequest {
+    op: str
+    handle: str
+}
+
+pub enum GuestRequest {
+    Hello
+    ListApps
+    Snapshot
+    Launch { app: str }
+    ResolveAttach { handle: str }
+    Close { handle: str }
+}
+
+/// One request line, newline included.
+pub fn guest_request(request: GuestRequest) -> str fails { GuestFault } {
+    let json = match request {
+        .Hello => std.json.encode(HelloRequest { op: "hello", version: GUEST_VERSION })
+        .ListApps => std.json.encode(PlainRequest { op: "list_apps" })
+        .Snapshot => std.json.encode(PlainRequest { op: "snapshot" })
+        .Launch { app } => std.json.encode(LaunchRequest { op: "launch", app: app.clone() })
+        .ResolveAttach { handle } => std.json.encode(AttachRequest { op: "resolve_attach", handle: handle.clone(), input: true })
+        .Close { handle } => std.json.encode(CloseRequest { op: "close", handle: handle.clone() })
+    }
+    let line = "$json\n"
+    if line.len() > GUEST_MAX_REQUEST { fail guest_fault("Guest server request exceeds 8192 bytes.") }
+    line
+}
+
+priv const BAD_REPLY: str = "Invalid guest server response."
+
+/// Checks one reply line and answers the `ok` payload's bytes, or fails with
+/// the server's refusal. `line` includes its newline.
+pub fn guest_payload(line: [u8]) -> Vec<u8> fails { GuestFault } {
+    if line.is_empty() { fail guest_fault("Guest server closed the control connection.") }
+    if line.len() > GUEST_MAX_RESPONSE || line[line.len() - 1] != '\n' {
+        fail guest_fault("Invalid guest server response framing.")
+    }
+    try { read_envelope(line)? } catch {
+        std.json.Bad { .. } => fail guest_fault(BAD_REPLY)
+        std.Malformed { .. } => fail guest_fault(BAD_REPLY)
+        GuestFault { code, message } => fail GuestFault { code: code, message: message }
+    }
+}
+
+priv fn read_envelope(line: [u8]) -> Vec<u8> fails { std.json.Bad, std.Malformed, GuestFault } {
+    std.bytes.validate_utf8(line)?
+    let root = std.json.Cursor.new(line)
+    let .Some(doc) = root.next_doc()? else { fail guest_fault(BAD_REPLY) }
+    let count: u64 = 0
+    let ok: bool = false
+    let payload = Vec.new<u8>()
+    while doc.next_field()? is .Some(field) {
+        count += 1
+        if field.key_eq("ok") {
+            ok = true
+            payload = field.value.raw()?.to_vec()
+        } else if field.key_eq("error") {
+            payload = field.value.raw()?.to_vec()
+        } else {
+            fail guest_fault(BAD_REPLY)
+        }
+    }
+    if count != 1 || !root.at_end() { fail guest_fault(BAD_REPLY) }
+    if ok { return payload }
+    let error = std.json.Cursor.new(payload.view_of())
+    fail GuestFault { code: error.field("code")?.as_str()?, message: error.field("message")?.as_str()? }
+}
+
+priv fn read_hello(payload: [u8]) -> (u64, str, Vec<str>) fails { std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    let version = c.field("version")?.as_u64()?
+    let generation = c.field("generation")?.as_str()?
+    let offered = Vec.new<str>()
+    let list = c.field("capabilities")?
+    while list.next_elem()? is .Some(item) {
+        offered.push(item.as_str()?)
+    }
+    (version, generation, offered)
+}
+
+/// The handshake: the version must match and every capability be offered.
+pub fn guest_hello(line: [u8], required: [str]) -> GuestHello fails { GuestFault } {
+    let payload = guest_payload(line)?
+    let (version, generation, offered) = read_hello(payload.view_of()) catch {
+        std.json.Bad { .. } => fail guest_fault(BAD_REPLY)
+    }
+    if version != GUEST_VERSION || generation.is_empty() {
+        fail guest_fault("Incompatible guest server handshake.")
+    }
+    for capability in required {
+        if !offered.contains(capability) {
+            fail guest_fault("Guest server is missing capability: $capability.")
+        }
+    }
+    GuestHello { generation: generation }
+}
+
+priv fn read_windows(payload: [u8]) -> Vec<GuestWindow> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    let windows = Vec.new<GuestWindow>()
+    let list = c.field("windows")?
+    while list.next_elem()? is .Some(item) {
+        windows.push(GuestWindow {
+            handle: item.field("handle")?.as_str()?
+            // Only used to find a window again; their absence is not a fault.
+            title: item.str_or("title", "")?
+            width: item.u64_or("width", 0)?
+            height: item.u64_or("height", 0)?
+        })
+    }
+    windows
+}
+
+/// The visible windows. Handles must be present and unique.
+pub fn guest_snapshot(line: [u8]) -> Vec<GuestWindow> fails { GuestFault } {
+    let payload = guest_payload(line)?
+    let windows = read_windows(payload.view_of()) catch {
+        std.json.Bad { .. } => fail guest_fault(BAD_REPLY)
+    }
+    let handles = Vec.with_capacity<str>(windows.len())
+    for window in windows { handles.push(window.handle.clone()) }
+    handles.sort()
+    for i in 0..handles.len() {
+        if handles[i].is_empty() || (i > 0 && handles[i] == handles[i - 1]) {
+            fail guest_fault("Guest server returned invalid or duplicate windows.")
+        }
+    }
+    windows
+}
+
+priv fn read_handle(payload: [u8]) -> str fails { std.json.Bad } {
+    std.json.Cursor.new(payload).field("handle")?.as_str()?
+}
+
+/// The handle `launch` answers.
+pub fn guest_handle(line: [u8]) -> str fails { GuestFault } {
+    let payload = guest_payload(line)?
+    let handle = read_handle(payload.view_of()) catch {
+        std.json.Bad { .. } => fail guest_fault(BAD_REPLY)
+    }
+    if handle.is_empty() { fail guest_fault(BAD_REPLY) }
+    handle
+}
+
+priv fn read_stream(payload: [u8]) -> GuestStream fails { std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    let transport = c.field("transport")?.as_str()?
+    let argv = Vec.new<str>()
+    let list = c.field("argv")?
+    while list.next_elem()? is .Some(item) {
+        argv.push(item.as_str()?)
+    }
+    GuestStream { transport: transport, argv: argv }
+}
+
+pub fn guest_stream(line: [u8]) -> GuestStream fails { GuestFault } {
+    let payload = guest_payload(line)?
+    read_stream(payload.view_of()) catch {
+        std.json.Bad { .. } => fail guest_fault(BAD_REPLY)
+    }
+}
+
+priv fn read_app_list(payload: [u8]) -> Vec<App> fails { std.json.Bad } {
+    let c = std.json.Cursor.new(payload)
+    let entries = Vec.new<App>()
+    let list = c.field("apps")?
+    while list.next_elem()? is .Some(item) {
+        entries.push(App { id: item.field("id")?.as_str()?, name: item.field("name")?.as_str()? })
+    }
+    entries
+}
+
+pub fn guest_apps(line: [u8]) -> Vec<App> fails { GuestFault } {
+    let payload = guest_payload(line)?
+    let entries = read_app_list(payload.view_of()) catch {
+        std.json.Bad { .. } => fail guest_fault(BAD_REPLY)
+    }
+    let apps = Vec.new<App>()
+    for entry in entries {
+        apps.push(desktop_entry(entry.id, entry.name) catch {
+            Invalid { message } => fail guest_fault(message)
+        })
+    }
+    apps
+}
+
+pub fn guest_accepted(line: [u8]) -> bool fails { GuestFault } {
+    let payload = guest_payload(line)?
+    let c = std.json.Cursor.new(payload.view_of())
+    try { c.bool_or("accepted", false)? } catch {
+        std.json.Bad { .. } => false
+    }
+}
+
+priv fn has_control_byte(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+/// The shell command for a resolved stream. Only the shape this client knows
+/// is run, and every argument is quoted.
+pub fn guest_stream_command(stream: GuestStream, handle: str) -> str fails { GuestFault } {
+    let unexpected = guest_fault("Unexpected guest server stream command.")
+    if stream.argv.len() != 4 { fail unexpected }
+    let program = stream.argv[0]
+    if stream.transport != "x11-bridge-stdio" || !program.starts_with("/") || program.contains("\0") ||
+        stream.argv[1] != "stream" || stream.argv[2] != handle || handle.is_empty() ||
+        has_control_byte(handle) || stream.argv[3] != "--input" {
+        fail unexpected
+    }
+    let command: str = "exec"
+    for arg in stream.argv { push_shell_arg(mut command, arg) }
+    command
+}
+
+priv fn find_window(windows: [GuestWindow], handle: str) -> Option<u64> {
+    for i in 0..windows.len() {
+        if windows[i].handle == handle { return .Some(i) }
+    }
+    .None
+}
+
+pub fn guest_has_window(windows: [GuestWindow], handle: str) -> bool {
+    find_window(windows, handle).is_some()
+}
+
+pub const RECONNECT_ATTEMPTS: u32 = 4
+/// How long a window must keep working before its failures are forgotten.
+pub const HEALTHY_NS: u64 = 30_000_000_000
+
+/// Said when the server's generation changed: its handles are gone, and no
+/// property of a window proves it is the one the user was typing into.
+pub const RESTARTED: str = "The guest server restarted. Open the app again from omsubsys."
+
+/// Whether the window has worked long enough to start counting attempts afresh.
+pub struct Health {
+    /// Monotonic time the window began working, 0 while it does not.
+    pub since: u64
+    pub failures: u32
+}
+
+/// `Health` after a look at the window at `now`.
+pub fn observe_health(health: Health, now: u64, working: bool, healthy_ns: u64) -> Health {
+    if !working { return Health { since: 0, failures: health.failures } }
+    let since = if health.since == 0 { now } else { health.since }
+    let failures = if now - since >= healthy_ns { 0 } else { health.failures }
+    Health { since: since, failures: failures }
+}
+
+/// Seconds to wait before reconnect attempt number `failures`, or `.None` to
+/// give up. A window that never attached is not retried: asking the server to
+/// launch again could open a second copy.
+pub fn reconnect_delay(failures: u32, attached: bool, code: str) -> Option<u64> {
+    if !attached || failures > RECONNECT_ATTEMPTS || code == "stale_handle" || code == "restarted" { return .None }
+    .Some(failures.to_u64())
+}

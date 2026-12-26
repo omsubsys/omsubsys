@@ -188,14 +188,14 @@ pub fn gliff_unlock(geometry: Geometry, password: [u8]) -> Option<std.bytes.Byte
     .Some(out)
 }
 
-priv fn invalid() -> GliffError {
+priv fn gliff_invalid() -> GliffError {
     GliffError { message: "Invalid Gliff message." }
 }
 
 /// The number of fields of a message, at least `wanted`: newer servers append.
 priv fn fields(mut d: cbor.Decoder, body: [u8], wanted: u64) -> () fails { cbor.Error, GliffError } {
     let count = d.array(body)? ?? 0
-    if count < wanted { fail invalid() }
+    if count < wanted { fail gliff_invalid() }
 }
 
 priv fn message_body(mut d: cbor.Decoder, body: [u8], variant: u64) -> GliffMessage fails { cbor.Error, GliffError } {
@@ -210,7 +210,7 @@ priv fn message_body(mut d: cbor.Decoder, body: [u8], variant: u64) -> GliffMess
         fields(mut d, body, 11)?
         let codec = d.u64(body)?
         let chroma = d.u64(body)?
-        if codec > 3 || chroma > 2 { fail invalid() }
+        if codec > 3 || chroma > 2 { fail gliff_invalid() }
         // The pipeline is only for statistics.
         d.skip(body)?
         let width = d.u64(body)?
@@ -245,12 +245,12 @@ pub fn gliff_decode(body: [u8]) -> GliffMessage fails { GliffError } {
     let message = try {
         let d = cbor.Decoder.standard(body)?
         let outer = d.array(body)? ?? 0
-        if outer < 2 { fail invalid() }
+        if outer < 2 { fail gliff_invalid() }
         let variant = d.u64(body)?
         message_body(mut d, body, variant)?
     } catch {
-        cbor.Error { .. } => fail invalid()
-        GliffError { .. } => fail invalid()
+        cbor.Error { .. } => fail gliff_invalid()
+        GliffError { .. } => fail gliff_invalid()
     }
     message
 }

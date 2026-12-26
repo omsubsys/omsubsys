@@ -1,0 +1,80 @@
+/// The reply of `remote/icons.py`: for each icon a line `id<TAB>length`, then
+/// that many bytes of PNG. Port of `read_icons` in
+/// `crates/omsubsys-core/src/remote.rs`. Owned by work package "launcher".
+namespace omcore
+
+/// The most bytes a whole reply may hold.
+pub const ICONS_LIMIT: u64 = 16777216
+/// The longest header line, its newline included.
+pub const ICON_HEADER_LIMIT: u64 = 4112
+pub const ICON_MIN: u64 = 24
+pub const ICON_MAX: u64 = 98304
+pub const ICON_SIDE: u64 = 128
+
+pub struct Icon {
+    pub id: str
+    pub png: Vec<u8>
+}
+
+priv fn invalid() -> Invalid {
+    Invalid { message: "Invalid remote icon catalogue" }
+}
+
+priv fn be32(data: [u8], at: u64) -> u64 {
+    (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) | data[at + 3].to_u64()
+}
+
+/// A PNG no larger than `ICON_SIDE` square: anything else is not decoded.
+priv fn small_png(data: [u8]) -> bool {
+    let magic: [u8; 16] = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+    for i in 0..16 {
+        if data[i] != magic[i] { return false }
+    }
+    for at in [16u64, 20u64] {
+        let side = be32(data, at)
+        if side < 1 || side > ICON_SIDE { return false }
+    }
+    true
+}
+
+priv fn id_has_control(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+/// A record that breaks the framing fails the whole reply; an image that is not
+/// a small PNG is left out.
+pub fn parse_icons(data: [u8]) -> Vec<Icon> fails { Invalid } {
+    let icons = Vec.new<Icon>()
+    let remaining = ICONS_LIMIT
+    let at: u64 = 0
+    while at < data.len() {
+        let end = at
+        while end < data.len() && data[end] != '\n' && end - at < ICON_HEADER_LIMIT { end += 1 }
+        if end == data.len() || data[end] != '\n' { fail invalid() }
+        let size = end + 1 - at
+        if size > ICON_HEADER_LIMIT { fail invalid() }
+        let header = std.text.from_utf8_slice(data[at..end]) ?? ""
+        let fields = header.split("\t")
+        if fields.len() != 2 { fail invalid() }
+        let id = fields.get_cloned(0) ?? ""
+        let length = std.num.parse_u64(fields.get_cloned(1) ?? "") ?? 0
+        if length < ICON_MIN || length > ICON_MAX { fail invalid() }
+        if id.is_empty() || id.len() > 4096 || id_has_control(id) || size + length > remaining {
+            fail invalid()
+        }
+        remaining -= size + length
+        let from = end + 1
+        if length > data.len() - from { fail invalid() }
+        let image = data[from..from + length]
+        if small_png(image) {
+            let png = Vec.with_capacity<u8>(length)
+            for b in image { png.push(b) }
+            icons.push(Icon { id: id, png: png })
+        }
+        at = from + length
+    }
+    icons
+}
