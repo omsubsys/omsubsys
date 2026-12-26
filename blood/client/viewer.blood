@@ -1,22 +1,23 @@
 /// One remote window: an AppKit window showing a stream's frames and sending
-/// its input. Port of `src/viewer.rs` and the delivery half of
-/// `window_stream.rs` (motion coalescing and resize settling).
+/// its input. Port of `src/viewer.rs`; delivery to the stream is in
+/// `stream.blood`.
 namespace client
 
 const DEFAULT_WIDTH: f64 = 960.0
 const DEFAULT_HEIGHT: f64 = 720.0
-const RESIZE_SETTLE_NS: u64 = 100_000_000
+priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
 
 priv const SHIFT: u64 = 0x20000
 priv const CONTROL: u64 = 0x40000
 priv const OPTION: u64 = 0x80000
+priv const COMMAND: u64 = 0x100000
 
 pub linear struct Viewer {
     pub window: appkit.Obj
     pub view: appkit.Obj
     priv layer: appkit.Obj
     priv updates: std.sync.Channel<Update>
-    priv controls: std.sync.Sink<Control>
+    priv delivery: Delivery
     priv thread: std.sys.Thread<u8>
     /// Size of the last frame, (0, 0) before the first.
     pub frame_width: u32
@@ -28,8 +29,10 @@ pub linear struct Viewer {
     /// The window was already there: showing it must not take focus.
     priv quiet: bool
     priv modifiers: u64
-    priv viewport: appkit.Size
-    priv resize_since: u64
+    /// Keys sent as pressed and not yet as released.
+    priv keys: Vec<u32>
+    /// The app has been brought forward for this window.
+    priv activated: bool
     priv clipboard: ClipboardSync
 }
 
@@ -43,7 +46,7 @@ pub struct Shell {
 
 /// Starts the stream and creates its window, which appears with the first frame.
 pub fn open_viewer(move argv: Vec<str>, delegate: appkit.Obj) -> Option<Viewer>
-    needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads }
+    needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads, std.sys.Clock }
 {
     start_viewer(move argv, .None, delegate)
 }
@@ -51,7 +54,7 @@ pub fn open_viewer(move argv: Vec<str>, delegate: appkit.Obj) -> Option<Viewer>
 /// Starts a stream in a window kept by `Viewer.detach`. It is not ordered,
 /// focused or moved, so whoever was typing elsewhere carries on.
 pub fn open_viewer_in(move argv: Vec<str>, shell: Shell, delegate: appkit.Obj) -> Option<Viewer>
-    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, SessionWidgets }
+    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock, SessionWidgets }
 {
     // A minimised window is not "visible", and must not be ordered in.
     let shown = appkit.Window.is_visible(shell.window) != 0 || SessionWidgets.is_miniaturized(shell.window) != 0
@@ -68,10 +71,10 @@ pub fn open_viewer_in(move argv: Vec<str>, shell: Shell, delegate: appkit.Obj) -
 }
 
 priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate: appkit.Obj) -> Option<Viewer>
-    needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads }
+    needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads, std.sys.Clock }
 {
-    let updates = std.sync.Channel.new<Update>(0)
-    let controls = std.sync.Channel.new<Control>(0)
+    let updates = std.sync.Channel.new<Update>(1)
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
     let sink = controls.sink()
     let args = StreamArgs { argv: argv, updates: updates.sink(), controls: controls }
     match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_stream) {
@@ -89,7 +92,7 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 view: shell.view
                 layer: shell.layer
                 updates: updates
-                controls: sink
+                delivery: new_delivery(move sink)
                 thread: thread
                 frame_width: 0
                 frame_height: 0
@@ -98,8 +101,8 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 hidden: !shown
                 quiet: quiet
                 modifiers: 0
-                viewport: appkit.Size { width: 0.0, height: 0.0 }
-                resize_since: 0
+                keys: Vec.new<u32>()
+                activated: false
                 clipboard: ClipboardSync {}
             })
         }
@@ -115,8 +118,8 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
     }
 }
 
-fn Viewer.send(v: Viewer, move input: Vec<protocol.Input>) {
-    let _ = v.controls.send(.Input(input))
+fn Viewer.send(mut v: Viewer, move input: Vec<protocol.Input>) {
+    v.delivery.input(move input)
 }
 
 /// Applies what the stream reported. False once the window is finished; then
@@ -124,36 +127,39 @@ fn Viewer.send(v: Viewer, move input: Vec<protocol.Input>) {
 pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Clock }
 {
+    if v.delivery.overloaded {
+        out.push(.Report { message: OVERLOADED })
+        return false
+    }
     let alive: bool = true
     let image = appkit.nil()
     loop {
         let .Ok(update) = v.updates.try_recv() else { break }
-        match move update {
-            .Title(title) => {
-                appkit.set_title(v.window, title)
-                v.title = title
-            }
-            .Frame { width, height, image: next } => {
-                if !image.is_nil() { appkit.Graphics.image_release(image) }
-                image = next
-                v.frame_width = width
-                v.frame_height = height
-                v.frames += 1
-            }
-            .Hidden => {
-                if !image.is_nil() { appkit.Graphics.image_release(image) }
-                image = appkit.nil()
-                v.hidden = true
-                appkit.Window.hide(v.window, 0)
-                appkit.present(v.layer, appkit.nil())
-            }
-            .Destroyed => alive = false
-            .Clipboard(text) => v.clipboard.receive(move text)
-            .Failed(message) => {
-                out.push(.Report { message: message })
-                alive = false
-            }
+        v.delivery.apply(update)
+        if update.title is .Some(title) {
+            appkit.set_title(v.window, title)
+            v.title = title.clone()
         }
+        if update.hidden {
+            discard(image)
+            image = appkit.nil()
+            v.hidden = true
+            appkit.Window.hide(v.window, 0)
+            appkit.present(v.layer, appkit.nil())
+        }
+        if update.frame is .Some(picture) {
+            discard(image)
+            image = picture.image
+            v.frame_width = picture.width
+            v.frame_height = picture.height
+            v.frames += 1
+        }
+        if update.clipboard is .Some(text) { v.clipboard.receive(text.clone()) }
+        if !update.failed.is_empty() {
+            out.push(.Report { message: update.failed.clone() })
+            alive = false
+        }
+        if update.destroyed { alive = false }
     }
     if !image.is_nil() {
         appkit.present(v.layer, image)
@@ -162,36 +168,20 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
                 appkit.Window.order_front(v.window, 0)
             } else {
                 appkit.Window.show(v.window, 0)
-                appkit.App.activate(appkit.application(), 1)
+                // A window the guest maps again does not pull the app forward.
+                if !v.activated { appkit.App.activate(appkit.application(), 1) }
             }
+            v.activated = true
             v.hidden = false
         }
         v.quiet = false
     }
-    v.sync_viewport()
+    v.delivery.flush_motion()
+    if v.frame_width != 0 {
+        let size = appkit.Window.bounds(v.view)
+        v.delivery.sync_viewport((size.width, size.height), appkit.Window.in_live_resize(v.view) != 0, std.sys.Clock.now())
+    }
     alive
-}
-
-priv fn Viewer.sync_viewport(mut v: Viewer) needs { appkit.Ui, std.sys.Clock } {
-    if v.frame_width == 0 { return }
-    let now = std.sys.Clock.now()
-    let size = appkit.Window.bounds(v.view)
-    if size.width != v.viewport.width || size.height != v.viewport.height {
-        v.viewport = appkit.Size { width: size.width, height: size.height }
-        v.resize_since = now
-    }
-    if appkit.Window.in_live_resize(v.view) != 0 || v.resize_since == 0 || now - v.resize_since < RESIZE_SETTLE_NS {
-        return
-    }
-    v.resize_since = 0
-    let width = (size.width + 0.5).floor().to_u32()
-    let height = (size.height + 0.5).floor().to_u32()
-    if width == 0 || height == 0 || width > 16384 || height > 16384 ||
-        width.to_u64() * height.to_u64() * 4 + 8 > protocol.MAX_PAYLOAD.to_u64() ||
-        (width == v.frame_width && height == v.frame_height) {
-        return
-    }
-    let _ = v.controls.send(.Resize { width: width, height: height })
 }
 
 priv fn Viewer.remote_point(v: Viewer, x: f64, y: f64) -> Option<(u32, u32)> needs { appkit.Ui } {
@@ -200,6 +190,14 @@ priv fn Viewer.remote_point(v: Viewer, x: f64, y: f64) -> Option<(u32, u32)> nee
 }
 
 priv fn Viewer.sync_modifiers(mut v: Viewer, now: u64) {
+    // AppKit reports no key release while Command is down, so what is held
+    // when it goes down is released at once.
+    if now & COMMAND != 0 && v.modifiers & COMMAND == 0 {
+        while v.keys.len() > 0 {
+            let keysym = v.keys.pop() catch { std.NotFound { .. } => break }
+            v.send([.Key { keysym: keysym, pressed: false }])
+        }
+    }
     for (flag, keysym) in [(SHIFT, 0xffe1u32), (CONTROL, 0xffe3u32), (OPTION, 0xffe9u32)] {
         if v.modifiers & flag != now & flag {
             v.send([.Key { keysym: keysym, pressed: now & flag != 0 }])
@@ -223,7 +221,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
             if view != v.view { return }
             v.sync_modifiers(mods)
             if omcore.keysym(chars) is .Some(keysym) {
-                v.send([.Key { keysym: keysym, pressed: pressed }])
+                v.key(keysym, pressed, mods & COMMAND != 0)
             }
         }
         .Modifiers { view, mods } => {
@@ -242,7 +240,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
             // AppKit can deliver the activating click before the window is key.
             if view != v.view || appkit.Window.is_key(v.window) == 0 { return }
             if v.remote_point(x, y) is .Some(at) {
-                v.send([.Motion { x: at.0, y: at.1 }])
+                v.delivery.motion(at.0, at.1)
             }
         }
         .Scroll { view, x, y, dy, .. } => {
@@ -256,7 +254,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
             if window != v.window { return }
             if key {
                 if v.clipboard.offer() is .Some(text) {
-                    let _ = v.controls.send(.Clipboard(text))
+                    v.delivery.clipboard(text.clone())
                 }
             } else {
                 v.release_inputs()
@@ -269,7 +267,24 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
 
 priv fn Viewer.release_inputs(mut v: Viewer) {
     v.modifiers = 0
+    v.keys.clear()
     v.send([.ReleaseAll])
+}
+
+/// A Command shortcut arrives as the plain key, as from the Rust viewer. It is
+/// released at once: its release would never be reported.
+priv fn Viewer.key(mut v: Viewer, keysym: u32, pressed: bool, command: bool) {
+    let others = Vec.new<u32>()
+    for held in v.keys {
+        if held != keysym { others.push(held + 0) }
+    }
+    v.keys = others
+    if command {
+        if pressed { v.send([.Key { keysym: keysym, pressed: true }, .Key { keysym: keysym, pressed: false }]) }
+        return
+    }
+    if pressed { v.keys.push(keysym) }
+    v.send([.Key { keysym: keysym, pressed: pressed }])
 }
 
 /// Releases held input, ends the SSH connection and closes the window.
@@ -282,14 +297,14 @@ pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
 
 /// `close`, but the window stays where it is, blank, for `open_viewer_in`.
 pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics } {
-    let Viewer { window, view, layer, updates, controls, thread, .. } = v
-    let _ = controls.send(.Input([.ReleaseAll]))
-    std.sync.Sink.close(controls)
-    std.sync.Sink.release(move controls)
+    let Viewer { window, view, layer, updates, delivery, thread, .. } = v
+    // A full queue drops this; the agent releases everything when SSH ends.
+    delivery.input([.ReleaseAll])
+    delivery.close()
     let _ = std.sys.Thread.join(move thread)
     loop {
         let .Ok(update) = updates.try_recv() else { break }
-        if update is .Frame { image, .. } { appkit.Graphics.image_release(image) }
+        discard(update.image())
     }
     std.sync.Channel.release(move updates)
     appkit.present(layer, appkit.nil())
