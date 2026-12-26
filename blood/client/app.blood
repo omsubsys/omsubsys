@@ -193,7 +193,8 @@ priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Cli
         return
     }
     if !a.in_process {
-        match open_in_dock(a.paths, host, app) {
+        // Integration: pass the launcher's PNG for this app once it has icons.
+        match open_in_dock(a.paths, host, app, .None) {
             .Opened => {
                 a.launcher.set_status("Opened ${app.name} viewer.")
                 return
