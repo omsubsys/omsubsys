@@ -40,7 +40,7 @@ priv struct AgentPlan {
     pub refused: str
 }
 
-priv fn refused(message: str) -> AgentPlan { AgentPlan { argv: Vec.new<str>(), refused: message.clone() } }
+priv fn no_install(message: str) -> AgentPlan { AgentPlan { argv: Vec.new<str>(), refused: message.clone() } }
 
 priv fn agent_plan(paths: omcore.Paths, host: omcore.Host) -> AgentPlan
     needs { std.sys.Process, std.sys.Fs }
@@ -49,21 +49,21 @@ priv fn agent_plan(paths: omcore.Paths, host: omcore.Host) -> AgentPlan
     let guest = if (try std.sys.Fs.stat(marker)).ok() is .Some(stat) { stat.kind is .File } else { false }
     let archive = resource("linux-agents.tar")
     if archive is .None {
-        if guest { return refused("Use a release build to install the guest server.") }
+        if guest { return no_install("Use a release build to install the guest server.") }
         if source_installer() is .Some(installer) {
             return AgentPlan { argv: ["/bin/bash", installer.clone(), host.name()], refused: "" }
         }
-        return refused("Use a release build to install the bridge agent from omsubsys.")
+        return no_install("Use a release build to install the bridge agent from omsubsys.")
     }
     let revision: str = ""
     if guest {
         let path = bundled("guest-server-rev", ".github/guest-server-rev") ?? ""
         revision = ((try std.sys.Fs.read_text(path)).ok() ?? "").trim().clone()
-        if revision.is_empty() { return refused("Could not find the guest server revision.") }
+        if revision.is_empty() { return no_install("Could not find the guest server revision.") }
     }
     let script_path = bundled("install-linux.sh", "crates/omsubsys-core/src/remote/install-linux.sh") ?? ""
     let script: str = (try std.sys.Fs.read_text(script_path)).ok() ?? ""
-    if script.is_empty() { return refused("Could not find the install-linux.sh script.") }
+    if script.is_empty() { return no_install("Could not find the install-linux.sh script.") }
     AgentPlan { argv: omcore.install_agent_argv(paths, host, archive ?? "", script, revision), refused: "" }
 }
 
