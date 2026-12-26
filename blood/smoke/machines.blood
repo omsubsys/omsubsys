@@ -519,6 +519,97 @@ priv fn quit_with_vm(base: str) -> u64 needs { client.Client, Probe } {
     failures
 }
 
+priv fn vm_in(workspace: str, port: u16) -> omcore.Machine {
+    omcore.Machine {
+        name: "VM ${workspace[0..1].clone()}"
+        connection: .Vm { workspace: workspace.clone(), user: "omarchy", port: port, unattended: false, specs: omcore.VmSpecs {} }
+    }
+}
+
+priv fn remove_row(mut b: Bench, row: u64) needs { client.Client, Probe } {
+    let c = b.m.controls
+    b.m.select(row)
+    click(mut b, c.details_button)
+    click(mut b, c.remove)
+    click(mut b, c.remove)
+}
+
+/// Only a hand-edited file gives two VMs one port or one disk. Removing one of
+/// them must not delete the other's disk.
+priv fn duplicated_vms(base: str) -> u64 needs { client.Client, Probe } {
+    let first = "0123456789abcdef0123456789abcdef"
+    let second = "fedcba9876543210fedcba9876543210"
+    let port: u16 = 2301
+
+    // One port: the second machine goes, although the first is found first.
+    let root = "$base/one-port"
+    for workspace in [first.clone(), second.clone()] {
+        make_dir("$root/VMs/$workspace/shell")
+        put("$root/VMs/$workspace/shell/disk.img", "disk")
+    }
+    let scripts = stub_runtime(root)
+    let b = bench(root, "$root/ssh_config", [vm_in(first.clone(), port), vm_in(second.clone(), port)])
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+    let error = b.m.run_vm(helper, "VM", "$root/VMs/$second", port, omcore.VmSpecs {})
+    machines_expect(mut b, error.is_empty(), "the stub runtime starts: $error")
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while b.m.vm_message(port) != .Some("VM started.") && std.sys.Clock.now() < until { turn(mut b) }
+    remove_row(mut b, 1)
+    machines_expect(mut b, row_count(b) == 2, "removal waits for the runtime")
+    put("$scripts/off", "")
+    until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while row_count(b) > 1 && std.sys.Clock.now() < until { turn(mut b) }
+    let saved = read("$root/launchpad.machines.json")
+    machines_expect(mut b, saved.contains(first) && !saved.contains(second), "the chosen machine is removed")
+    machines_expect(mut b, exists("$root/VMs/$first/shell/disk.img") && !exists("$root/VMs/$second"), "and only its disk")
+    let failures = finish(move b)
+
+    // One disk, the workspace spelt two ways: neither is removed.
+    let root = "$base/one-disk"
+    make_dir("$root/VMs/$first/shell")
+    put("$root/VMs/$first/shell/disk.img", "disk")
+    let upper = "0123456789ABCDEF0123456789ABCDEF"
+    let b = bench(root, "$root/ssh_config", [vm_in(first.clone(), 2302), vm_in(upper.clone(), 2303)])
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    for row in [0u64, 1] {
+        remove_row(mut b, row)
+        machines_expect(mut b, shows(b.m.controls.feedback, "use the same disk"), "a shared disk is refused")
+        let back = b.m.controls.back
+        click(mut b, back)
+    }
+    machines_expect(mut b, row_count(b) == 2 && exists("$root/VMs/$first/shell/disk.img"), "nothing is removed")
+    failures + finish(move b)
+}
+
+/// Quitting during a catalogue check does not wait for a command that never
+/// answers.
+priv fn quit_during_check(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/hanging"
+    make_dir(root)
+    put("$root/transport.sh", "touch '$root/asked'\nexec sleep 20\n")
+    let studio = omcore.Machine { name: "studio", connection: .Remote { destination: "studio" } }
+    let b = bench(root, "transport:$root/transport.sh", [studio])
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    b.m.select(0)
+    let connect = b.m.controls.connect
+    click(mut b, connect)
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while !exists("$root/asked") && std.sys.Clock.now() < until { turn(mut b) }
+    machines_expect(mut b, exists("$root/asked") && b.m.busy(), "the check is under way")
+    let before = std.sys.Clock.now()
+    let failures = finish(move b)
+    let took = (std.sys.Clock.now() - before) / 1_000_000
+    if took >= 2_000 {
+        std.sys.Stdio.eprintln("FAIL machines: quitting does not wait for the catalogue (${took} ms)")
+        failures += 1
+    }
+    failures
+}
+
 /// TEST_VM_CONNECT: access failures are reported at once, a VM that is still
 /// starting is waited for, and the apps it answers with are passed on once.
 priv fn vm_connect(base: str) -> u64 needs { client.Client, Probe } {
@@ -762,6 +853,8 @@ fn machines_scenario(mut a: client.Application) -> bool needs { client.Client, P
     put(agents, "stub agents\n")
     failures += manage(base)
     failures += quit_with_vm(base)
+    failures += duplicated_vms(base)
+    failures += quit_during_check(base)
     failures += vm_connect(base)
     failures += repair(base)
     failures += unreadable(base)
