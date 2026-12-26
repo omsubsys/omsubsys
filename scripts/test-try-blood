@@ -5,6 +5,8 @@
 # PROGRAMS holds x11-bridge-agent, omsubsys-server and wayland-bridge-agent for
 # Docker's architecture (scripts/build-guest-binaries). OMSUBSYS_TEST_IMAGE
 # names this run's Docker tag.
+# OMSUBSYS_TEST_APP names a built client (scripts/build-blood) to run against the
+# trial as well; the last of those checks opens a window for a few seconds.
 # The quoted commands are run by eval or by the shell on the host.
 # shellcheck disable=SC2016,SC2088,SC2329
 set -euo pipefail
@@ -27,11 +29,20 @@ docker build -q -t "$image" tests/native >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f "$work/client"
 container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image" 600)
 docker cp "$work/client.pub" "$container:/tmp/test-client.pub"
+docker cp tests/native/fixture.c "$container:/tmp/fixture.c"
 docker exec -i "$container" sh -eu <<'LINUX'
 install -d -o bridge -g bridge -m700 /home/bridge/.ssh
 install -o bridge -g bridge -m600 /tmp/test-client.pub /home/bridge/.ssh/authorized_keys
 install -d /run/sshd
 passwd -d bridge >/dev/null
+# A desktop with one application.
+cc /tmp/fixture.c -o /usr/local/bin/omsubsys-fixture -lX11
+install -d /usr/share/applications
+printf '[Desktop Entry]\nType=Application\nName=Fixture\nExec=/usr/local/bin/omsubsys-fixture\n' \
+    >/usr/share/applications/omsubsys-fixture.desktop
+cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+su bridge -c "touch ~/.Xauthority && chmod 600 ~/.Xauthority && xauth add :9 . $cookie"
+su bridge -c 'Xvfb :9 -auth "$HOME/.Xauthority" -nolisten tcp -screen 0 1024x768x24' >/tmp/xvfb.log 2>&1 &
 ssh-keygen -q -t ed25519 -N '' -f /tmp/host
 # The released setup the trial must leave alone.
 su bridge -c 'mkdir -p ~/.local/bin ~/.local/state/launchpad-server &&
@@ -39,7 +50,7 @@ su bridge -c 'mkdir -p ~/.local/bin ~/.local/state/launchpad-server &&
     echo released-server >~/.local/bin/launchpad-server-0123456789 &&
     echo released-state >~/.local/state/launchpad-server/server.lock &&
     chmod 755 ~/.local/bin/*'
-/usr/sbin/sshd -p 2222 -h /tmp/host -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o AuthenticationMethods=publickey -o AllowUsers=bridge -o PermitRootLogin=no -o DisableForwarding=yes
+/usr/sbin/sshd -p 2222 -h /tmp/host -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o AuthenticationMethods=publickey -o AllowUsers=bridge -o PermitRootLogin=no -o DisableForwarding=yes -o 'SetEnv=DISPLAY=:9 LAUNCHPAD_IDLE_SECONDS=2'
 LINUX
 port=$(docker port "$container" 2222/tcp | cut -d: -f2)
 printf '[127.0.0.1]:%s ' "$port" >"$work/known_hosts"
@@ -82,7 +93,7 @@ mkdir -p "$work/mac-home" "$work/app.app/Contents/MacOS"
 trial=$work/trial
 try() {
     env HOME="$work/mac-home" OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" OMSUBSYS_TRY_BINARIES="$programs" \
-        OMSUBSYS_TRY_APP="$work/app.app" scripts/try-blood --dir "$trial" "$@"
+        OMSUBSYS_TRY_APP="${OMSUBSYS_TEST_APP:-$work/app.app}" scripts/try-blood --dir "$trial" "$@"
 }
 on_host() { docker exec -u bridge -e HOME=/home/bridge "$container" sh -c "$1"; }
 # Everything in the home but the trial and the SSH key, with contents.
@@ -97,6 +108,7 @@ check() { # description, command...
     if "$@" >"$work/check.out" 2>&1; then echo "ok   $what"; else
         echo "FAIL $what"
         sed 's/^/     /' "$work/check.out"
+        [[ ! -s $work/out ]] || tail -15 "$work/out" | sed 's/^/     | /'
         failed=1
     fi
 }
@@ -128,6 +140,54 @@ check 'running it again completes the install' eval 'try --yes --no-run try-fixt
 check 'it prints the versions' says 'omsubsys-server'
 check 'the installed setup is unchanged' unchanged
 check 'the trial agent lists applications' on_host 'DISPLAY=:9 ~/.omsubsys-try/bin/x11-bridge-agent --desktop list'
+
+# The client itself, as scripts/try-blood starts it.
+client() ( # executable, arguments... (a subshell, so that stopping it stops the client)
+    executable=$1
+    shift
+    exec env HOME="$trial/home" OMSUBSYS_CONFIG="$trial/target.local" OMSUBSYS_HOST_DIR=.omsubsys-try \
+        OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" OMSUBSYS_PASTEBOARD=dev.omarchy.omsubsys.try-test "$executable" "$@"
+)
+# A Dock viewer of the fixture, for long enough to open a session.
+viewer_reaches_the_trial_server() {
+    local viewer=$work/viewer.app pid found=1
+    cp -R "$trial/app/omsubsys-blood.app" "$viewer"
+    mv "$viewer/Contents/MacOS/omsubsys-blood" "$viewer/Contents/MacOS/remote-viewer"
+    printf '["try-fixture","omsubsys-fixture.desktop","Fixture","test"]' >"$viewer/Contents/Resources/desktop-entry.json"
+    printf '%s' "$trial/target.guest-server" >"$viewer/Contents/Resources/guest-server-marker"
+    : >"$viewer/Contents/Resources/development-build"
+    client "$viewer/Contents/MacOS/remote-viewer" >"$work/viewer.log" 2>&1 &
+    pid=$!
+    for _ in $(seq 30); do
+        sleep 1
+        if on_host 'ps -eo args | grep -q "[.]omsubsys-try/libexec/omsubsys-server" &&
+            ps -eo args | grep -q "[.]omsubsys-try/bin/x11-bridge-agent --display" &&
+            ps -eo args | grep -q "[o]msubsys-fixture$"'; then
+            found=0
+            break
+        fi
+    done
+    sleep 3
+    kill -0 "$pid" || found=1
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" || true
+    pkill -f "$viewer/Contents/MacOS/" || true
+    on_host 'ps -eo args' | grep -E 'omsubsys|bridge' || true
+    cat "$work/viewer.log"
+    on_host 'pkill -f "^/usr/local/bin/omsubsys-fixture$"' || true
+    return "$found"
+}
+if [[ -n ${OMSUBSYS_TEST_APP:-} ]]; then
+    mkdir -p "$trial/home"
+    : >"$trial/home/.omsubsys-test-home"
+    printf 'try-fixture\n' >"$trial/target.local"
+    : >"$trial/target.guest-server"
+    executable=$trial/app/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
+    check 'the client reads the applications through the trial agent' client "$executable" --check-target try-fixture
+    check 'the client installs nothing on the host' eval '! client "$executable" --install-agent try-fixture >"$work/out" 2>&1 && says "Not part of the trial"'
+    check 'a window of the client runs through the trial server' viewer_reaches_the_trial_server
+    check 'and the installed setup is still unchanged' unchanged
+fi
 check 'the trial server starts' on_host '~/.omsubsys-try/bin/omsubsys-server connect </dev/null; sleep 1; test -S ~/.omsubsys-try/h/.local/state/launchpad-server/control.sock'
 check 'with its own state, leaving the installed state alone' unchanged
 check 'no Wayland session is reported plainly' eval '! try --wayland try-fixture </dev/null >"$work/out" 2>&1 && says "No Hyprland session"'

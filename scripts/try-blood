@@ -20,10 +20,9 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 # shellcheck source=scripts/trial-common
 . "$repo/scripts/trial-common"
 
-# What is tried. The client is this checkout.
-x11_bridge_rev=f0ade938806eeff837f94563983d37b76e9c1bbd
-server_rev=d67d6ea17810bd81bae5343ad77f119e0a87ce05
-wayland_bridge_rev=63ac298cffaead672ba80db927dc0832bad48fdd
+# What is tried: the client is this checkout, the Linux programs are pinned.
+# shellcheck source=scripts/try-pins
+. "$repo/scripts/try-pins"
 
 marker=.omsubsys-try-mac
 host_dir=.omsubsys-try
@@ -155,7 +154,7 @@ build_app() {
     if [[ -z $built ]]; then
         echo 'Building the client...'
         "$repo/scripts/build-blood" >"$logs/build-client.log" 2>&1 || die "The client did not build: $logs/build-client.log"
-        built=$repo/blood/dist/omsubsys-blood.app
+        built=$repo/dist/omsubsys-blood.app
     fi
     rm -rf "$trial/app/omsubsys-blood.app"
     mkdir -p "$trial/app"
