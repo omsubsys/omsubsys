@@ -184,6 +184,10 @@ pub shareable extern service MachineWidgets {
     @objc("setFill")
     fn set_fill(color: appkit.Obj);
     fn fill_rect(move rect: appkit.Rect) = "NSRectFill";
+    @objc("performKeyEquivalent:")
+    fn key_equivalent(window: appkit.Obj, event: appkit.Obj) -> u8;
+    @objc("setString:")
+    fn set_editor_text(editor: appkit.Obj, text: appkit.Obj);
     @objc("processInfo")
     fn process_info(cls: appkit.Obj) -> appkit.Obj;
     @objc("physicalMemory")
