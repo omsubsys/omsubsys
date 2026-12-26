@@ -14,5 +14,8 @@ plutil -replace CFBundleName -string "$name" "$app/Contents/Info.plist"
 plutil -replace CFBundleDisplayName -string "$name" "$app/Contents/Info.plist" 2>/dev/null ||
     plutil -insert CFBundleDisplayName -string "$name" "$app/Contents/Info.plist"
 plutil -replace CFBundleIdentifier -string "$identifier" "$app/Contents/Info.plist"
+# Guest scripts and the server revision, which the client reads at run time.
+cp crates/omsubsys-core/src/remote/vm_apps.py "$app/Contents/Resources/vm_apps.py"
+cp .github/guest-server-rev "$app/Contents/Resources/guest-server-rev"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

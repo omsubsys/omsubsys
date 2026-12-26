@@ -1,6 +1,601 @@
-/// Work package "sessions": dialogs, reconnect after an outage, guest server mode.
+/// Work package "sessions": the direct agent's session, then the guest server's
+/// with everything that can go wrong while a window is open. The guest server
+/// part runs when `OMSUBSYS_TEST_GUEST_SERVER` names a Linux server binary.
 namespace smoke
 
+priv const TITLE: str = "omsubsys fixture"
+priv const PATIENCE_NS: u64 = 30_000_000_000
+
+/// Runs a shell command in the guest and answers its output.
+priv fn guest(paths: omcore.Paths, host: omcore.Host, command: str) -> str
+    needs { std.sys.Process, std.sys.Threads, std.sys.Stdio }
+{
+    let argv = omcore.ssh_argv(paths, host, .Interactive, command)
+    match move client.start_job(move argv, 20_000_000_000, 65536) {
+        .Some(job) => {
+            let result = job.take()
+            if !result.ok { std.sys.Stdio.eprintln("guest command failed: $command: ${result.error}") }
+            result.stdout.trim().clone()
+        }
+        .None => ""
+    }
+}
+
+/// How many copies of the fixture app the guest is running.
+priv fn copies(paths: omcore.Paths, host: omcore.Host) -> str needs { std.sys.Process, std.sys.Threads, std.sys.Stdio } {
+    guest(paths, host, "pgrep -fc '^/usr/local/bin/omsubsys-fixture$$' || true")
+}
+
+priv fn pump(mut a: client.Application, ns: u64) needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until { a.step() }
+}
+
+/// Steps until no session is left.
+priv fn wait_ended(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.sessions.len() > 0 && std.sys.Clock.now() < until { a.step() }
+    a.sessions.len() == 0
+}
+
+priv fn wait_error(mut a: client.Application, fragment: str) -> bool needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while !a.error.contains(fragment) && std.sys.Clock.now() < until { a.step() }
+    a.error.contains(fragment)
+}
+
+/// The fixture's window, shown in another Mac window than `before`.
+priv fn wait_new_window(mut a: client.Application, before: appkit.Obj, color: u32) -> Option<Seen> needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until {
+        a.step()
+        if find(a, TITLE) is .Some(seen) {
+            if seen.window != before && seen.color == color { return .Some(seen) }
+        }
+    }
+    .None
+}
+
+priv fn wait_shown(mut a: client.Application, color: u32) -> Option<Seen> needs { client.Client, Probe } {
+    wait_new_window(mut a, appkit.nil(), color)
+}
+
+priv fn check(a: client.Application, ok: bool, name: str) -> bool needs { std.sys.Stdio } {
+    if ok {
+        std.sys.Stdio.eprintln("ok   sessions: $name")
+    } else {
+        std.sys.Stdio.eprintln("FAIL sessions: $name (last error: ${a.error}; sessions: ${a.sessions.len()}; status: ${a.launcher.message})")
+    }
+    ok
+}
+
+priv fn fixture_app() -> omcore.App {
+    omcore.App { id: APP_ID, name: "omsubsys smoke fixture" }
+}
+
+priv fn launch(mut a: client.Application) needs { client.Client, Probe } {
+    a.error = ""
+    // The same path as the Open button: the application routes the command.
+    for i in 0..a.launcher.apps.len() {
+        if a.launcher.apps[i].id == APP_ID {
+            a.launcher.select(i)
+            client.Widgets.perform_click(a.launcher.open_button, 0)
+        }
+    }
+    a.step()
+}
+
+priv fn press_a(window: Seen) needs { appkit.Ui, Probe } {
+    let number = appkit.Window.number(window.window)
+    let events = appkit.class("NSEvent")
+    let key = appkit.string("a")
+    let at = appkit.Point { x: 10.0, y: 10.0 }
+    appkit.App.send_event(window.window, Probe.key_event(events, 10, at, 0, 0.0, number, 0, key, key, 0, 0))
+    appkit.App.send_event(window.window, Probe.key_event(events, 11, at, 0, 0.0, number, 0, key, key, 0, 0))
+    appkit.Rt.release(key)
+}
+
+priv fn end_sessions(mut a: client.Application) needs { client.Client } {
+    while a.sessions.len() > 0 {
+        let session = a.sessions.pop_linear() catch { std.NotFound { .. } => break }
+        session.close()
+    }
+}
+
+priv fn kill_fixture(paths: omcore.Paths, host: omcore.Host) needs { std.sys.Process, std.sys.Threads, std.sys.Stdio } {
+    let _ = guest(paths, host, "pkill -f '^/usr/local/bin/omsubsys-fixture$$' || true")
+}
+
+priv fn direct_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool needs { client.Client, Probe } {
+    launch(mut a)
+    if !check(a, wait_shown(mut a, RED).is_some(), "the app opens") { return false }
+    launch(mut a)
+    pump(mut a, 1_000_000_000)
+    let single = a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1"
+    if !check(a, single, "launching it again opens nothing twice") { return false }
+    kill_fixture(paths, host)
+    let ended = wait_ended(mut a)
+    check(a, ended && a.error.is_empty(), "the remote app closing ends the session quietly")
+}
+
+/// Restarts the guest server and replaces the app by an unrelated window with
+/// the same title and size, which records any input it receives.
+priv const IMPOSTOR: str = "python3 -c 'import ctypes as c, os, time; x=c.CDLL(\"libX11.so.6\"); V=c.c_void_p; L=c.c_ulong; P=c.POINTER; U=c.c_uint; I=c.c_int; x.XOpenDisplay.restype=V; d=V(x.XOpenDisplay(b\":9\")); x.XDefaultRootWindow.argtypes=[V]; x.XDefaultRootWindow.restype=L; r=x.XDefaultRootWindow(d); a=L(); b=L(); k=P(L)(); n=U(); x.XQueryTree.argtypes=[V,L,P(L),P(L),P(P(L)),P(U)]; x.XQueryTree(d,r,c.byref(a),c.byref(b),c.byref(k),c.byref(n)); x.XFetchName.argtypes=[V,L,P(c.c_char_p)]; named=lambda w,s: x.XFetchName(d,w,c.byref(s)) and s.value==b\"omsubsys fixture\"; old=[w for w in k[:n.value] if named(w,c.c_char_p())][0]; x.XGetGeometry.argtypes=[V,L,P(L),P(I),P(I),P(U),P(U),P(U),P(U)]; px=I(); py=I(); wide=U(); high=U(); bw=U(); depth=U(); x.XGetGeometry(d,old,c.byref(a),c.byref(px),c.byref(py),c.byref(wide),c.byref(high),c.byref(bw),c.byref(depth)); os.system(\"pkill -TERM -f \\\"launchpad-server-[^ ]* _serve$\\\"\"); time.sleep(0.3); os.system(\"pkill -f \\\"^/usr/local/bin/omsubsys-fixture$\\\"\"); x.XCreateSimpleWindow.argtypes=[V,L,I,I,U,U,U,L,L]; x.XCreateSimpleWindow.restype=L; w=x.XCreateSimpleWindow(d,r,0,0,wide,high,0,0,0x0000ff); x.XStoreName.argtypes=[V,L,c.c_char_p]; x.XStoreName(d,w,b\"omsubsys fixture\"); x.XInternAtom.argtypes=[V,c.c_char_p,I]; x.XInternAtom.restype=L; x.XChangeProperty.argtypes=[V,L,L,L,I,I,P(L),I]; x.XChangeProperty(d,r,x.XInternAtom(d,b\"_NET_CLIENT_LIST\",0),33,32,0,c.byref(L(w)),1); x.XSelectInput.argtypes=[V,L,c.c_long]; x.XSelectInput(d,w,15); x.XMapWindow.argtypes=[V,L]; x.XMapWindow(d,w); x.XSetInputFocus.argtypes=[V,L,I,L]; x.XFlush(d); time.sleep(0.2); x.XSetInputFocus(d,w,2,0); x.XFlush(d); event=(c.c_long*24)(); x.XNextEvent.argtypes=[V,c.c_void_p]; open(\"/tmp/impostor.input\",\"w\").close(); any(x.XNextEvent(d,event) or print(c.cast(event,P(I))[0],file=open(\"/tmp/impostor.input\",\"a\")) for _ in iter(int,1))' impostor"
+
+/// The guest server restarts, the app closes and something else looks just like
+/// it. Nothing must attach to that window or type into it.
+priv fn impostor_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, old: appkit.Obj) -> bool
+    needs { client.Client, Probe }
+{
+    a.error = ""
+    let _ = guest(paths, host, "rm -f /tmp/impostor.input; DISPLAY=:9 $IMPOSTOR >/tmp/impostor.log 2>&1 &")
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let attached = false
+    while a.sessions.len() > 0 && std.sys.Clock.now() < until {
+        a.step()
+        if a.sessions.len() > 0 && a.sessions[0].viewers.len() == 1 && a.sessions[0].viewers[0].window != old {
+            // A user would now be typing into it.
+            attached = true
+            let window = a.sessions[0].viewers[0].window
+            pump(mut a, 1_000_000_000)
+            if a.sessions.len() > 0 && a.sessions[0].viewers.len() == 1 {
+                press_a(Seen { window: window, view: window, width: 0, height: 0, color: 0 })
+                pump(mut a, 1_000_000_000)
+            }
+            break
+        }
+    }
+    let input = guest(paths, host, "cat /tmp/impostor.input 2>/dev/null | head -5")
+    let streams = guest(paths, host, "pgrep -fc '^[^ ]*x11-bridge-agent' || true")
+    let safe = !attached && a.sessions.len() == 0 && input.is_empty() && streams == "0"
+    let _ = check(a, safe, "a look-alike window after a restart gets no stream and no input (attached=$attached input=$input streams=$streams)")
+    let _ = guest(paths, host, "pkill -f ' impostor$$' || true")
+    safe
+}
+
+/// Steps until the first session has no window.
+priv fn wait_lost(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.sessions.len() > 0 && a.sessions[0].viewers.len() > 0 && std.sys.Clock.now() < until { a.step() }
+    a.sessions.len() > 0 && a.sessions[0].viewers.len() == 0
+}
+
+/// A Dock viewer run to its end with its alerts collected, none shown.
+priv fn run_dock_viewer(a: client.Application, paths: omcore.Paths, move entry: Result<client.DockEntry, str>, opener: Vec<str>) -> (u8, Vec<str>)
+    needs { client.Client, Probe }
+{
+    let alerts = client.Alerts { modal: false, shown: Vec.new<str>() }
+    let code = client.run_viewer_with(a.delegate, paths, move entry, opener, mut alerts)
+    (code, alerts.shown.clone())
+}
+
+/// What the Dock viewer exits with when it has no session to show.
+priv fn viewer_exits_part(a: client.Application, paths: omcore.Paths) -> bool needs { client.Client, Probe } {
+    let (bad, shown) = run_dock_viewer(a, paths, .Err("broken Dock entry"), ["/usr/bin/false"])
+    let refused = bad == 1 && shown.len() == 1 && shown[0] == "broken Dock entry"
+    let _ = check(a, refused, "an unusable Dock entry exits 1 and says why")
+    // A VM's Terminal entry opens a real terminal instead of a stream.
+    let vm = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+    let terminal = omcore.App { id: "omarchy-terminal.desktop", name: "Terminal" }
+    // `rm` stands in for Terminal, and removes the script it is given.
+    let entry = client.DockEntry { host: vm.clone(), app: terminal.clone(), guest_server: false }
+    let (opened, quiet) = run_dock_viewer(a, paths, .Ok(entry), ["/bin/rm"])
+    let worked = opened == 0 && quiet.is_empty()
+    let _ = check(a, worked, "a VM's Terminal entry opens Terminal and exits 0")
+    let second = client.DockEntry { host: vm, app: terminal, guest_server: false }
+    let (failed, why) = run_dock_viewer(a, paths, .Ok(second), ["/usr/bin/false"])
+    let reported = failed == 1 && why.len() == 1 && why[0].starts_with("Could not open Terminal.")
+    let _ = check(a, reported, "a Terminal that cannot open exits 1 and says why")
+    refused && worked && reported
+}
+
+/// `terminate:` is what the Dock menu's Quit sends. It must end in a normal
+/// close, with held keys released, and not end this process.
+priv fn quitting_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool needs { client.Client, Probe } {
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    pump(mut a, 500_000_000)
+    // The app closes while the viewer runs: a clean end.
+    let _ = guest(paths, host, "(sleep 6; pkill -f '^/usr/local/bin/omsubsys-fixture$$') >/dev/null 2>&1 &")
+    let entry = client.DockEntry { host: host.clone(), app: fixture_app(), guest_server: true }
+    let (code, shown) = run_dock_viewer(a, paths, .Ok(entry), ["/usr/bin/false"])
+    if !check(a, code == 0 && shown.is_empty() && copies(paths, host) == "0", "a Dock viewer whose app closes exits 0 quietly") { return false }
+
+    let second = client.DockEntry { host: host.clone(), app: fixture_app(), guest_server: true }
+    let viewer = client.new_viewer_app(paths, a.delegate, move second)
+    let errors = Vec.new<str>()
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let ready = false
+    while !ready && std.sys.Clock.now() < until && viewer.step(mut errors) {
+        ready = viewer.session.len() == 1 && viewer.session[0].viewers.len() == 1 && viewer.session[0].viewers[0].frames > 0
+    }
+    let held = false
+    if ready {
+        let window = viewer.session[0].viewers[0].window
+        let settle = std.sys.Clock.now() + 1_000_000_000
+        while std.sys.Clock.now() < settle && viewer.step(mut errors) {}
+        shift(window, true)
+        let press = std.sys.Clock.now() + 1_000_000_000
+        while std.sys.Clock.now() < press && viewer.step(mut errors) {}
+        held = guest(paths, host, SHIFT_STATE) == "down"
+    }
+    // Without this method `terminate:` would exit here, with status 0.
+    if Probe.responds(a.delegate, appkit.selector("applicationShouldTerminate:")) == 0 {
+        viewer.close()
+        return check(a, false, "the delegate handles a quit request")
+    }
+    Probe.perform(appkit.application(), appkit.selector("terminate:"), appkit.application())
+    let ended = !viewer.step(mut errors)
+    viewer.close()
+    pump(mut a, 1_000_000_000)
+    let released = guest(paths, host, SHIFT_STATE) == "up"
+    let clean = check(a, held && ended && released && errors.is_empty() && copies(paths, host) == "1", "Dock Quit closes the viewer and releases held keys (held=$held ended=$ended released=$released)")
+
+    // The main application takes the same request as its own Quit.
+    Probe.perform(appkit.application(), appkit.selector("terminate:"), appkit.application())
+    a.step()
+    let quitting = a.quit
+    a.quit = false
+    let _ = check(a, quitting, "a system quit reaches the application's own shutdown")
+    kill_fixture(paths, host)
+    clean && quitting
+}
+
+/// A window that draws and then fails every time is given up, and one that
+/// worked for a while starts afresh.
+priv fn flapping_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool needs { client.Client, Probe } {
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    pump(mut a, 500_000_000)
+    a.error = ""
+    launch(mut a)
+    if wait_drawn(mut a, appkit.nil()).is_none() { return check(a, false, "the app opens to be cut off") }
+    // `omcore.HEALTHY_NS`, shortened so this takes seconds.
+    a.sessions[0].healthy_ns = 8_000_000_000
+    for i in 0..4u64 {
+        if !cut_and_return(mut a, paths, host) { return check(a, false, "cut ${i + 1} of 4 reconnects") }
+    }
+    pump(mut a, 10_000_000_000)
+    if !cut_and_return(mut a, paths, host) { return check(a, false, "a window that worked for a while gets new attempts") }
+    let _ = check(a, true, "a window that worked for a while gets new attempts")
+    for i in 0..3u64 {
+        if !cut_and_return(mut a, paths, host) { return check(a, false, "quick cut ${i + 2} reconnects") }
+    }
+    let back = cut_and_return(mut a, paths, host)
+    let ended = wait_ended(mut a)
+    check(a, !back && ended && !a.error.is_empty(), "a window that keeps failing is given up, though each attempt drew")
+}
+
+priv fn cut_and_return(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool needs { client.Client, Probe } {
+    let _ = guest(paths, host, "(sleep 0.2; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
+    wait_lost(mut a) && wait_drawn(mut a, appkit.nil()).is_some()
+}
+
+/// Restarts the guest server so that it outlives the outages below. The fixture
+/// lets an idle one exit after 2 s, which would turn every network loss into a
+/// server restart; an installed one stays for 300 s.
+priv fn keep_server(paths: omcore.Paths, host: omcore.Host, server: str)
+    needs { std.sys.Process, std.sys.Threads, std.sys.Stdio }
+{
+    let _ = guest(paths, host, "pkill -TERM -f \"$server _serve$$\"; sleep 0.5; LAUNCHPAD_IDLE_SECONDS=900 nohup ~/.local/bin/$server _serve </dev/null >/dev/null 2>&1 &")
+}
+
+priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, server: str, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    // Checks that let the run go on still fail it.
+    let ok: bool = true
+    let .Some(revision) = client.guest_revision() else { return check(a, false, "the revision is bundled") }
+    let name = omcore.guest_server_name(revision)
+    let daemon = "pkill -TERM -f \"$name _serve$$\""
+    let _ = guest(paths, host, "rm -rf ~/.local/bin/$name; mkdir -p ~/.local/bin; ln -sf /usr/local/bin/x11-bridge-agent ~/.local/bin/x11-bridge-agent")
+    if (try std.sys.write_text(omcore.guest_marker(paths), "")).is_err() { return false }
+
+    a.error = ""
+    a.launcher.load_apps(paths, host)
+    if !check(a, wait_error(mut a, "Install the guest server"), "a missing server says how to install it") { return false }
+    launch(mut a)
+    let refused = wait_error(mut a, "Install the guest server") && wait_ended(mut a)
+    if !check(a, refused, "a launch without the server ends with the same advice") { return false }
+
+    let entry = client.DockEntry { host: host.clone(), app: fixture_app(), guest_server: true }
+    let (code, shown) = run_dock_viewer(a, paths, .Ok(entry), ["/usr/bin/false"])
+    let advised = code == 1 && shown.len() == 1 && shown[0].contains("Install the guest server")
+    if !check(a, advised, "a Dock viewer without the server exits 1 and says why") { return false }
+
+    // Uploaded over SSH's standard input.
+    let upload: Vec<str> = ["/bin/sh", "-c", "file=$$1; shift; exec \"$$@\" < \"$$file\"", "sh", server.clone()]
+    for part in omcore.ssh_argv(paths, host, .Interactive, "cat > ~/.local/bin/$name && chmod 755 ~/.local/bin/$name") {
+        upload.push(part.clone())
+    }
+    let uploaded = match move client.start_job(move upload, 30_000_000_000, 4096) {
+        .Some(job) => job.take().ok
+        .None => false
+    }
+    if !check(a, uploaded, "the guest server is installed") { return false }
+
+    a.error = ""
+    a.launcher.load_apps(paths, host)
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while !a.launcher.message.ends_with(" apps") && std.sys.Clock.now() < until { a.step() }
+    let listed = a.error.is_empty() && a.launcher.apps.len() == 1 && a.launcher.apps[0].id == APP_ID
+    if !check(a, listed, "the guest server lists apps") { return false }
+
+    launch(mut a)
+    let .Some(first) = wait_shown(mut a, RED) else { return check(a, false, "the guest server's window shows") }
+    ok = check(a, a.sessions[0].is_guest() && copies(paths, host) == "1", "the guest server's window shows") && ok
+    launch(mut a)
+    pump(mut a, 1_000_000_000)
+    if !check(a, a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1", "launching it again opens nothing twice") {
+        return false
+    }
+    // The key also opens a dialog in the guest, a second window of the app that
+    // reconnecting must not confuse with the first.
+    press_a(first)
+    let .Some(green) = wait_shown(mut a, GREEN) else { return check(a, false, "input reaches the guest") }
+    // Long enough for the control connection to have seen both windows.
+    pump(mut a, 3_500_000_000)
+
+    // Handles die with the server: the app is left running and not guessed at.
+    let _ = guest(paths, host, daemon)
+    let stopped = wait_ended(mut a)
+    ok = check(a, stopped && a.error.contains("Open the app again") && copies(paths, host) == "1", "a restarted server is not reattached") && ok
+    ok = check(a, a.notice == "${fixture_app().name}: ${a.error}", "a lost window reaches the notification hook") && ok
+    if !stopped { return false }
+    kill_fixture(paths, host)
+    launch(mut a)
+    let .Some(again) = wait_shown(mut a, RED) else { return check(a, false, "it opens again after a restart") }
+    // Long enough for the control connection to have seen the window.
+    pump(mut a, 3_500_000_000)
+    if !impostor_part(mut a, paths, host, again.window) { return false }
+    kill_fixture(paths, host)
+    keep_server(paths, host, name)
+    launch(mut a)
+    let .Some(third) = wait_shown(mut a, RED) else { return check(a, false, "it opens again after the look-alike") }
+    press_a(third)
+    let .Some(restarted) = wait_shown(mut a, GREEN) else { return check(a, false, "input reaches the guest again") }
+    pump(mut a, 500_000_000)
+
+    // The network goes: new connections fail and the open ones are cut.
+    let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    let gone = wait_lost(mut a)
+    launch(mut a)
+    ok = check(a, a.launcher.message == "Reconnecting to ${fixture_app().name}…", "Open while reconnecting says so") && ok
+    pump(mut a, 1_500_000_000)
+    remove(outage)
+    if !check(a, gone, "a lost network closes the window and keeps the session") { return false }
+    let .Some(back) = wait_new_window(mut a, restarted.window, GREEN) else {
+        return check(a, false, "the window returns with the network")
+    }
+    if !check(a, a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1", "the window returns with the network") {
+        return false
+    }
+    pump(mut a, 500_000_000)
+
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+
+    // Remote close, asked for from the viewer's menu.
+    launch(mut a)
+    if !check(a, wait_shown(mut a, RED).is_some(), "it opens afresh from the launcher") { return false }
+    end_sessions(mut a)
+    pump(mut a, 500_000_000)
+    let entry = client.DockEntry { host: host.clone(), app: fixture_app(), guest_server: true }
+    let viewer = client.new_viewer_app(paths, a.delegate, move entry)
+    let errors = Vec.new<str>()
+    let shown = std.sys.Clock.now() + PATIENCE_NS
+    let ready = false
+    while !ready && std.sys.Clock.now() < shown && viewer.step(mut errors) {
+        ready = viewer.session.len() == 1 && viewer.session[0].viewers.len() == 1 && viewer.session[0].viewers[0].frames > 0
+    }
+    let attached = ready && !viewer.close_item.is_nil() && copies(paths, host) == "1"
+    ok = check(a, attached, "the Dock viewer attaches to the running app") && ok
+    Probe.perform(a.delegate, appkit.selector("bloodAction:"), viewer.close_item)
+    let closing = std.sys.Clock.now() + PATIENCE_NS
+    let open = true
+    while open && std.sys.Clock.now() < closing { open = viewer.step(mut errors) }
+    viewer.close()
+    let closed = !open && errors.is_empty() && copies(paths, host) == "0"
+    if !check(a, attached && closed, "Close Remote Window closes the guest app and the viewer") {
+        for error in errors { std.sys.Stdio.eprintln(error) }
+        return false
+    }
+
+    if !quitting_part(mut a, paths, host) { return false }
+
+    // An outage longer than four attempts gives up, and says why.
+    launch(mut a)
+    if !check(a, wait_shown(mut a, RED).is_some(), "the app opens again") { return false }
+    let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    let started = std.sys.Clock.now()
+    let gave_up = wait_ended(mut a)
+    let waited = (std.sys.Clock.now() - started) / 1_000_000_000
+    remove(outage)
+    ok = check(a, gave_up && !a.error.is_empty() && waited >= 10, "a long outage gives up after four attempts (${waited}s)") && ok
+    ok && gave_up && waited >= 10 && copies(paths, host) == "1"
+}
+
+/// Prints "down" or "up" for Shift as the guest's X server has it. XTEST input
+/// shows here, which is what a key stuck in the guest means.
+priv const SHIFT_STATE: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\"); x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(b\":9\")); x.XKeysymToKeycode.argtypes=[c.c_void_p,c.c_ulong]; n=x.XKeysymToKeycode(d,0xffe1); k=(c.c_char*32)(); x.XQueryKeymap.argtypes=[c.c_void_p,c.c_char*32]; x.XQueryKeymap(d,k); print(\"down\" if k.raw[n//8]>>(n%8)&1 else \"up\")'"
+
+/// Prints the name of the guest window that has X input focus.
+priv const FOCUS: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\"); x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(b\":9\")); w=c.c_ulong(); r=c.c_int(); x.XGetInputFocus(d,c.byref(w),c.byref(r)); n=c.c_char_p(); x.XFetchName.argtypes=[c.c_void_p,c.c_ulong,c.POINTER(c.c_char_p)]; x.XFetchName(d,w,c.byref(n)); print((n.value or b\"none\").decode())'"
+
+/// Gives the fixture's main window X input focus.
+priv const GIVE_FOCUS: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\"); V=c.c_void_p; L=c.c_ulong; P=c.POINTER; x.XOpenDisplay.restype=V; d=V(x.XOpenDisplay(b\":9\")); x.XDefaultRootWindow.argtypes=[V]; x.XDefaultRootWindow.restype=L; a=L(); b=L(); k=P(L)(); n=c.c_uint(); x.XQueryTree.argtypes=[V,L,P(L),P(L),P(P(L)),P(c.c_uint)]; x.XQueryTree(d,x.XDefaultRootWindow(d),c.byref(a),c.byref(b),c.byref(k),c.byref(n)); x.XFetchName.argtypes=[V,L,P(c.c_char_p)]; x.XSetInputFocus.argtypes=[V,L,c.c_int,L]; named=lambda w,s: x.XFetchName(d,w,c.byref(s)) and s.value==b\"omsubsys fixture\"; [x.XSetInputFocus(d,w,2,0) for w in k[:n.value] if named(w,c.c_char_p())]; x.XSync(d,0)'"
+
+/// Repaints the fixture's window for two seconds, so that frames are on their
+/// way when the connection dies.
+priv const REPAINT: str = "python3 -c 'import ctypes as c, time; x=c.CDLL(\"libX11.so.6\"); V=c.c_void_p; L=c.c_ulong; P=c.POINTER; x.XOpenDisplay.restype=V; d=V(x.XOpenDisplay(b\":9\")); x.XDefaultRootWindow.argtypes=[V]; x.XDefaultRootWindow.restype=L; a=L(); b=L(); k=P(L)(); n=c.c_uint(); x.XQueryTree.argtypes=[V,L,P(L),P(L),P(P(L)),P(c.c_uint)]; x.XQueryTree(d,x.XDefaultRootWindow(d),c.byref(a),c.byref(b),c.byref(k),c.byref(n)); x.XFetchName.argtypes=[V,L,P(c.c_char_p)]; x.XSetWindowBackground.argtypes=[V,L,L]; x.XClearWindow.argtypes=[V,L]; named=lambda w,s: x.XFetchName(d,w,c.byref(s)) and s.value==b\"omsubsys fixture\"; ws=[w for w in k[:n.value] if named(w,c.c_char_p())]; [(x.XSetWindowBackground(d,w,(0xff0000,0x00ff00)[i%2]), x.XClearWindow(d,w), x.XFlush(d), time.sleep(0.03)) for i in range(70) for w in ws]'"
+
+/// Focuses the streamed window as a window manager would, and waits until the
+/// guest reports it. The fixture has no window manager, its dialog takes focus
+/// whenever a key is released, and the agent drops keys for an unfocused window.
+priv fn focus(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool
+    needs { client.Client, Probe }
+{
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until {
+        let _ = guest(paths, host, GIVE_FOCUS)
+        pump(mut a, 500_000_000)
+        if guest(paths, host, FOCUS) == TITLE { return true }
+    }
+    false
+}
+
+priv fn shift(window: appkit.Obj, down: bool) needs { appkit.Ui, Probe } {
+    let number = appkit.Window.number(window)
+    let events = appkit.class("NSEvent")
+    let empty = appkit.string("")
+    let at = appkit.Point { x: 10.0, y: 10.0 }
+    // FlagsChanged, with the generic and the left-hand Shift bits.
+    let mods: u64 = if down { 0x20002 } else { 0 }
+    appkit.App.send_event(window, Probe.key_event(events, 12, at, mods, 0.0, number, 0, empty, empty, 0, 56))
+    appkit.Rt.release(empty)
+}
+
+/// The first session's window once it has drawn, if it is not `before`.
+priv fn wait_drawn(mut a: client.Application, before: appkit.Obj) -> Option<appkit.Obj> needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until && a.sessions.len() > 0 {
+        a.step()
+        if a.sessions.len() > 0 && a.sessions[0].viewers.len() == 1 {
+            if a.sessions[0].viewers[0].frames > 0 && a.sessions[0].viewers[0].window != before {
+                return .Some(a.sessions[0].viewers[0].window)
+            }
+        }
+    }
+    .None
+}
+
+/// The connection dies while Shift is held: the guest must see it released.
+/// The window is busy at that moment; with a still one the bridge sees its input
+/// end and releases the key before anything else can go wrong.
+priv fn held_key_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    let name = "a key held as the connection dies is released in the guest"
+    for round in 0..8u64 {
+        // A session of its own: every cut counts towards giving up.
+        end_sessions(mut a)
+        kill_fixture(paths, host)
+        pump(mut a, 500_000_000)
+        launch(mut a)
+        let .Some(window) = wait_drawn(mut a, appkit.nil()) else { return check(a, false, name) }
+        // Past the first snapshot of the control connection.
+        pump(mut a, 3_500_000_000)
+        if !focus(mut a, paths, host) { return check(a, false, "the guest window takes focus") }
+        shift(window, true)
+        pump(mut a, 700_000_000)
+        if guest(paths, host, SHIFT_STATE) != "down" { return check(a, false, "Shift reaches the guest and stays down") }
+        let cut = "rm -f /tmp/shift; $REPAINT >/dev/null 2>&1 & (sleep 0.5; pkill -u bridge -f '^sshd: bridge'; sleep 2; DISPLAY=:9 $SHIFT_STATE > /tmp/shift) >/dev/null 2>&1 &"
+        let _ = guest(paths, host, cut)
+        // No reconnection, which might release the key itself, before the sample.
+        if (try std.sys.write_text(outage, "")).is_err() { return false }
+        pump(mut a, 3_500_000_000)
+        remove(outage)
+        let .Some(again) = wait_drawn(mut a, appkit.nil()) else { return check(a, false, name) }
+        let after = guest(paths, host, "cat /tmp/shift")
+        if after != "up" { return check(a, false, "$name (round ${round + 1}: $after)") }
+        // The reconnected viewer holds nothing, so the next press is sent.
+        pump(mut a, 500_000_000)
+        if !focus(mut a, paths, host) { return check(a, false, "the guest window takes focus again") }
+        shift(again, true)
+        pump(mut a, 700_000_000)
+        let pressed = guest(paths, host, SHIFT_STATE)
+        shift(again, false)
+        pump(mut a, 300_000_000)
+        if pressed != "down" { return check(a, false, "Shift works after the reconnect") }
+    }
+    check(a, true, name)
+}
+
+/// Nine viewers of one app against one guest, past the point where streams that
+/// each hold a control connection use up the server's sixteen.
+priv fn many_viewers_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, server: str) -> bool
+    needs { client.Client, Probe }
+{
+    a.error = ""
+    let streams = "pgrep -fc '^[^ ]*$server stream ' || true"
+    let shown: u64 = 0
+    while shown < 9 {
+        let .Some(session) = client.start_session_in(paths, host.clone(), fixture_app(), true) else { break }
+        a.sessions.push_linear(session)
+        let index = a.sessions.len() - 1
+        let until = std.sys.Clock.now() + PATIENCE_NS
+        let drawn = false
+        while !drawn && a.sessions.len() == index + 1 && std.sys.Clock.now() < until && a.error.is_empty() {
+            a.step()
+            if a.sessions.len() == index + 1 && a.sessions[index].viewers.len() == 1 {
+                drawn = a.sessions[index].viewers[0].frames > 0
+            }
+        }
+        if !drawn { break }
+        shown += 1
+    }
+    let open = guest(paths, host, streams)
+    let all = shown == 9 && a.sessions.len() == 9 && a.error.is_empty() && open == "9" && copies(paths, host) == "1"
+    let _ = check(a, all, "nine viewers of one app attach to one guest ($shown shown, $open streams)")
+    end_sessions(mut a)
+    pump(mut a, 1_500_000_000)
+    let left = guest(paths, host, streams)
+    let closed = left == "0" && copies(paths, host) == "1"
+    let _ = check(a, closed, "closing them ends their streams and leaves the app running ($left left)")
+    // The control connections are free again.
+    a.error = ""
+    launch(mut a)
+    let again = wait_drawn(mut a, appkit.nil()).is_some()
+    let _ = check(a, again, "a viewer attaches after they are closed")
+    all && closed && again
+}
+
+priv fn remove(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot remove $path: $kind")
+    }
+}
+
 fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
-    true
+    let paths = a.paths.clone()
+    let .Some(host) = a.host.clone() else { return false }
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    pump(mut a, 500_000_000)
+    if !viewer_exits_part(a, paths) { return false }
+    if !direct_part(mut a, paths, host) { return false }
+    let .Some(server) = std.sys.Env.var_non_empty("OMSUBSYS_TEST_GUEST_SERVER") else {
+        std.sys.Stdio.eprintln("skip sessions: guest server (set OMSUBSYS_TEST_GUEST_SERVER)")
+        return true
+    }
+    let .Some(outage) = std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_OUTAGE") else { return false }
+    let passed = guest_part(mut a, paths, host, server, outage)
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    if passed {
+        // Both run even if the first fails.
+        if client.guest_revision() is .Some(revision) {
+            keep_server(paths, host, omcore.guest_server_name(revision))
+        }
+        let released = held_key_part(mut a, paths, host, outage)
+        let flapping = flapping_part(mut a, paths, host)
+        end_sessions(mut a)
+        kill_fixture(paths, host)
+        pump(mut a, 500_000_000)
+        let many = if client.guest_revision() is .Some(revision) {
+            many_viewers_part(mut a, paths, host, omcore.guest_server_name(revision))
+        } else {
+            false
+        }
+        end_sessions(mut a)
+        kill_fixture(paths, host)
+        passed = released && flapping && many
+    }
+    remove(omcore.guest_marker(paths))
+    a.error = ""
+    passed
 }
