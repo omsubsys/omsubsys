@@ -61,6 +61,17 @@ int main(int argc, char **argv) {
         fflush(stdout);
         for (;;) {
             XNextEvent(d, &e);
+            if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == 'y') {
+                // Paints once, after the fixture's own redraw for the key.
+                static unsigned long tone = 0x0000ff;
+                struct timespec pause = { 0, 50000000 };
+                nanosleep(&pause, NULL);
+                GC gc = XCreateGC(d, found, 0, NULL);
+                XSetForeground(d, gc, tone);
+                XFillRectangle(d, found, gc, 0, 0, 32, 32);
+                XFreeGC(d, gc);
+                tone ^= 0x00ffff;
+            }
             if (e.type == KeyPress) printf("down %lu\n", XLookupKeysym(&e.xkey, 0));
             if (e.type == KeyRelease) printf("up %lu\n", XLookupKeysym(&e.xkey, 0));
             fflush(stdout);
@@ -176,6 +187,22 @@ priv fn guest_clipboard(mut a: client.Application, paths: omcore.Paths, host: om
     pump(mut a, 500_000_000)
     let copied = appkit.read_text(board) ?? ""
     viewer_check(a, untouched && copied == "from linux", "a guest copy reaches the pasteboard when focus is lost (got '$copied')")
+}
+
+/// After ten quiet seconds the guest changes once. It must be on screen soon,
+/// with nothing following it to push it through.
+priv fn quiet_change(mut a: client.Application, window: Seen) -> bool needs { client.Client, Probe, ViewerProbe } {
+    viewer_focus(window.window, true)
+    pump(mut a, 10_000_000_000)
+    let before = color(window.view)
+    let started = std.sys.Clock.now()
+    // 16 is the Y key.
+    appkit.App.send_event(window.window, key_down(window.window, "y", 16, 0))
+    while color(window.view) == before && std.sys.Clock.now() - started < 3_000_000_000 { a.step() }
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    viewer_focus(window.window, false)
+    // The guest waits 50 ms before painting.
+    viewer_check(a, color(window.view) != before && took < 400, "one change after ten idle seconds is on screen soon ($took ms)")
 }
 
 priv fn guest_keys(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, window: appkit.Obj) -> bool
@@ -316,7 +343,8 @@ fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Pro
     let built = guest(paths, host, "cat > /tmp/vtool.c <<'VTOOL'\n$VTOOL\nVTOOL\ncc /tmp/vtool.c -o /tmp/vtool -lX11 && nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null & sleep 3; cat /tmp/vtool.keys")
     if !viewer_check(a, built.contains("watching"), "the guest tool builds and watches the window") { return false }
     let passed = guest_clipboard(mut a, paths, host, window.window) &&
-        guest_keys(mut a, paths, host, window.window) &&
+        quiet_change(mut a, window) &&
+            guest_keys(mut a, paths, host, window.window) &&
         guest_window(mut a, paths, host, window)
     end_sessions(mut a)
     passed = passed && dock_menu_part(a, paths, host)
