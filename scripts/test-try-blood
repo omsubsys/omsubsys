@@ -1,0 +1,148 @@
+#!/bin/bash
+# scripts/try-blood against a disposable SSH host: install, leave the installed
+# setup alone, cope with an upload cut halfway, and undo. No window is opened.
+#   scripts/test-try-blood PROGRAMS
+# PROGRAMS holds x11-bridge-agent, omsubsys-server and wayland-bridge-agent for
+# Docker's architecture (scripts/build-guest-binaries). OMSUBSYS_TEST_IMAGE
+# names this run's Docker tag.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ $# == 1 && -x $1/omsubsys-server ]] || { echo 'Usage: scripts/test-try-blood PROGRAMS' >&2; exit 2; }
+programs=$(cd "$1" && pwd)
+image=${OMSUBSYS_TEST_IMAGE:-omsubsys-try}-fixture
+umask 077
+work=$(mktemp -d /tmp/omsubsys-try.XXXXXXXX)
+work=$(cd "$work" && pwd -P)
+container=
+cleanup() {
+    [[ -z $container ]] || docker rm -f "$container" >/dev/null
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+docker build -q -t "$image" tests/native >/dev/null
+ssh-keygen -q -t ed25519 -N '' -f "$work/client"
+container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image" 600)
+docker cp "$work/client.pub" "$container:/tmp/test-client.pub"
+docker exec -i "$container" sh -eu <<'LINUX'
+install -d -o bridge -g bridge -m700 /home/bridge/.ssh
+install -o bridge -g bridge -m600 /tmp/test-client.pub /home/bridge/.ssh/authorized_keys
+install -d /run/sshd
+passwd -d bridge >/dev/null
+ssh-keygen -q -t ed25519 -N '' -f /tmp/host
+# The released setup the trial must leave alone.
+su bridge -c 'mkdir -p ~/.local/bin ~/.local/state/launchpad-server &&
+    echo released-agent >~/.local/bin/x11-bridge-agent &&
+    echo released-server >~/.local/bin/launchpad-server-0123456789 &&
+    echo released-state >~/.local/state/launchpad-server/server.lock &&
+    chmod 755 ~/.local/bin/*'
+/usr/sbin/sshd -p 2222 -h /tmp/host -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o AuthenticationMethods=publickey -o AllowUsers=bridge -o PermitRootLogin=no -o DisableForwarding=yes
+LINUX
+port=$(docker port "$container" 2222/tcp | cut -d: -f2)
+printf '[127.0.0.1]:%s ' "$port" >"$work/known_hosts"
+docker exec "$container" cat /tmp/host.pub >>"$work/known_hosts"
+# Ends the connection after 500 KB of upload while the file `cut` exists.
+cat >"$work/relay.py" <<'PY'
+import os, socket, sys, threading
+peer = socket.create_connection((sys.argv[1], int(sys.argv[2])))
+def back():
+    while data := peer.recv(65536):
+        os.write(1, data)
+    os._exit(0)
+threading.Thread(target=back, daemon=True).start()
+left = 500_000 if os.path.exists(sys.argv[3]) else None
+while data := os.read(0, 65536):
+    if left is not None:
+        if len(data) >= left:
+            peer.sendall(data[:left])
+            os._exit(1)
+        left -= len(data)
+    peer.sendall(data)
+peer.shutdown(socket.SHUT_WR)
+threading.Event().wait(30)
+PY
+cat >"$work/config" <<CONFIG
+Host try-fixture
+    HostName 127.0.0.1
+    User bridge
+    Port $port
+    IdentityFile "$work/client"
+    IdentitiesOnly yes
+    IdentityAgent none
+    UserKnownHostsFile "$work/known_hosts"
+    GlobalKnownHostsFile /dev/null
+    ProxyCommand /usr/bin/python3 -I "$work/relay.py" %h %p "$work/cut"
+CONFIG
+
+mkdir -p "$work/mac-home" "$work/app.app/Contents/MacOS"
+: >"$work/app.app/Contents/MacOS/omsubsys-blood"
+trial=$work/trial
+try() {
+    env HOME="$work/mac-home" OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" OMSUBSYS_TRY_BINARIES="$programs" \
+        OMSUBSYS_TRY_APP="$work/app.app" scripts/try-blood --dir "$trial" "$@"
+}
+on_host() { docker exec -u bridge -e HOME=/home/bridge "$container" sh -c "$1"; }
+# Everything in the home but the trial and the SSH key, with contents.
+home_state() {
+    on_host 'cd ~ && find . -path ./.omsubsys-try -prune -o -path ./.ssh -prune -o -print | sort &&
+        find . -path ./.omsubsys-try -prune -o -path ./.ssh -prune -o -type f -exec sha256sum {} + | sort'
+}
+failed=0
+check() { # description, command...
+    local what=$1
+    shift
+    if "$@" >"$work/check.out" 2>&1; then echo "ok   $what"; else
+        echo "FAIL $what"
+        sed 's/^/     /' "$work/check.out"
+        failed=1
+    fi
+}
+says() { grep -q -- "$1" "$work/out"; }
+
+before=$(home_state)
+unchanged() { [[ $(home_state) == "$before" ]] || { diff <(echo "$before") <(home_state); return 1; }; }
+
+check 'looking at the host succeeds' eval 'try --check try-fixture >"$work/out"'
+check 'it reports the architecture and versions' says 'architecture'
+check 'it warns that there is no Hyprland' says 'WARNING: Hyprland was not found'
+check 'looking creates nothing' eval 'on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]] && unchanged'
+
+check 'without a terminal or --yes nothing is changed' eval '! try --no-run try-fixture </dev/null >"$work/out" 2>&1'
+check 'and the host stays as it was' eval 'on_host "test ! -e ~/.omsubsys-try" && unchanged'
+
+: >"$work/cut"
+check 'an upload cut halfway fails' eval '! try --yes --no-run try-fixture >"$work/out" 2>&1'
+check 'it says how to recover' says 'did not finish'
+check 'it left a partial upload behind' on_host 'test -e ~/.omsubsys-try/incoming && test ! -e ~/.omsubsys-try/bin/x11-bridge-agent'
+check 'the installed setup is unchanged' unchanged
+check 'undo removes a partial install' eval 'try --undo --yes >"$work/out" 2>&1'
+check 'nothing of it is left' eval 'on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]] && unchanged'
+
+: >"$work/cut"
+check 'interrupted again' eval '! try --yes --no-run try-fixture >"$work/out" 2>&1'
+rm "$work/cut"
+check 'running it again completes the install' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
+check 'it prints the versions' says 'omsubsys-server'
+check 'the installed setup is unchanged' unchanged
+check 'the trial agent lists applications' on_host 'DISPLAY=:9 ~/.omsubsys-try/bin/x11-bridge-agent --desktop list'
+check 'the trial server starts' on_host '~/.omsubsys-try/bin/omsubsys-server connect </dev/null; sleep 1; test -S ~/.omsubsys-try/h/.local/state/launchpad-server/control.sock'
+check 'with its own state, leaving the installed state alone' unchanged
+check 'no Wayland session is reported plainly' eval '! try --wayland try-fixture </dev/null >"$work/out" 2>&1 && says "No Hyprland session"'
+check 'a second install replaces a running trial' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
+
+on_host 'echo mine >~/.omsubsys-try/keep-me'
+check 'undo keeps a folder holding something else' eval '! try --undo --yes >"$work/out" 2>&1 && says "keep-me" && on_host "test -f ~/.omsubsys-try/keep-me" && [[ -d $trial ]]'
+on_host 'rm ~/.omsubsys-try/keep-me'
+check 'the trial server is running before undo' on_host '~/.omsubsys-try/bin/omsubsys-server connect </dev/null; sleep 1; ps -eo args | grep -q "[.]omsubsys-try/libexec"'
+check 'undo lists and removes the trial' eval 'try --undo --yes try-fixture >"$work/out" 2>&1'
+check 'it listed what it removed' says 'libexec/omsubsys-server'
+check 'no trial program is left running' on_host '! ps -eo args | grep -q "[.]omsubsys-try"'
+check 'no trial file is left on either side' eval 'on_host "test ! -e ~/.omsubsys-try" && [[ ! -e $trial ]]'
+check 'the installed setup is as it was' unchanged
+
+on_host 'mkdir ~/.omsubsys-try && echo other >~/.omsubsys-try/file'
+check 'a folder the trial did not make is not used' eval '! try --yes --no-run try-fixture >"$work/out" 2>&1 && says "did not make it"'
+check 'or changed' on_host 'test "$(cat ~/.omsubsys-try/file)" = other && test "$(ls -A ~/.omsubsys-try)" = file'
+[[ $failed == 0 ]] && echo 'try-blood: all checks passed.'
+exit "$failed"

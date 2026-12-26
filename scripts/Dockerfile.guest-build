@@ -1,0 +1,50 @@
+# One static Linux program from an omsubsys repository, built with the released
+# Blood toolchain. The build context is a checkout of that repository; see
+# scripts/build-guest-binaries. Keep the version and checksums the same as
+# .github/workflows/release.yml's.
+FROM debian:bookworm-slim AS build
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils ca-certificates clang-16 curl git \
+    && rm -rf /var/lib/apt/lists/*
+
+ARG TARGETARCH
+# 1 runs the x86-64 compiler under qemu, for Macs where Rosetta stops it with
+# "bss_size overflow".
+ARG BLOOD_USE_QEMU=0
+RUN if [ "$BLOOD_USE_QEMU" = 1 ]; then \
+        apt-get update && apt-get install -y --no-install-recommends qemu-user \
+        && rm -rf /var/lib/apt/lists/*; \
+    fi
+RUN case "$TARGETARCH" in \
+        arm64) asset=arm64; checksum=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;; \
+        amd64) asset=x86_64; checksum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;; \
+        *) exit 1 ;; \
+    esac \
+    && curl -fsSL --retry 3 "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-$asset.tar.gz" -o /tmp/blood.tar.gz \
+    && printf '%s  %s\n' "$checksum" /tmp/blood.tar.gz | sha256sum -c - \
+    && mkdir /opt/blood \
+    && tar -xzf /tmp/blood.tar.gz -C /opt/blood \
+    && rm /tmp/blood.tar.gz
+
+WORKDIR /work
+COPY . .
+# Where the package is, its entry ("" for the default) and the linker wrapper.
+ARG PACKAGE_DIR
+ARG ENTRY
+ARG CC_WRAPPER
+ENV BLOOD_TOOLCHAIN=local BLOOD_CPU=generic
+RUN blood_run() { \
+        if [ "$BLOOD_USE_QEMU" = 1 ]; then qemu-x86_64 -cpu max /opt/blood/blood "$@"; \
+        else /opt/blood/blood "$@"; fi; \
+    }; \
+    export BLOOD_CC="/work/$CC_WRAPPER" \
+    && cd "/work/$PACKAGE_DIR" \
+    && if [ -f package.lock ] || [ -f ../package.lock ]; then blood_run pkg fetch; fi \
+    && blood_run build $ENTRY -o /program \
+    && readelf -lW /program > /tmp/program-headers \
+    && readelf -dW /program > /tmp/dynamic-section \
+    && ! grep -q INTERP /tmp/program-headers \
+    && ! grep -q NEEDED /tmp/dynamic-section
+
+FROM scratch
+COPY --from=build /program /program
