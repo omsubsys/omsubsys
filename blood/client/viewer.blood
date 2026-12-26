@@ -35,6 +35,8 @@ pub linear struct Viewer {
     /// The app has been brought forward for this window.
     priv activated: bool
     priv clipboard: ClipboardSync
+    /// The last focus change it was told of.
+    priv focused: bool
 }
 
 /// The Mac window of a viewer whose stream is gone.
@@ -110,6 +112,7 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 keys: Vec.new<u32>()
                 activated: false
                 clipboard: ClipboardSync {}
+                focused: false
             })
         }
         .Err(error) => {
@@ -258,6 +261,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
         }
         .WindowKey { window, key } => {
             if window != v.window { return }
+            v.focused = key
             if key {
                 if v.clipboard.offer() is .Some(text) {
                     v.delivery.clipboard(text.clone())
@@ -294,7 +298,7 @@ priv fn Viewer.key(mut v: Viewer, keysym: u32, pressed: bool, command: bool) {
 }
 
 /// Releases held input, ends the SSH connection and closes the window.
-pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
+pub fn Viewer.close(move v: Viewer) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let shell = v.detach()
     appkit.Window.hide(shell.window, 0)
     appkit.App.clear_delegate(shell.window, 0)
@@ -302,16 +306,21 @@ pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
 }
 
 /// `close`, but the window stays where it is, blank, for `open_viewer_in`.
-pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics } {
-    let Viewer { window, view, layer, updates, delivery, thread, frames, quiet, .. } = v
+pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard } {
+    let Viewer { window, view, layer, updates, delivery, thread, frames, quiet, clipboard, focused, .. } = v
+    let sync = clipboard
     // A full queue drops this; the agent releases everything when SSH ends.
     delivery.input([.ReleaseAll])
     delivery.close()
     let _ = std.sys.Thread.join(move thread)
     loop {
         let .Ok(update) = updates.try_recv() else { break }
+        if update.clipboard is .Some(text) { sync.receive(text.clone()) }
         discard(update.image())
     }
+    // Text copied in the guest is written when the window loses focus, and this
+    // one will not be told: a dropped connection must not lose it.
+    if focused { sync.deliver() }
     std.sync.Channel.release(move updates)
     appkit.present(layer, appkit.nil())
     // Still quiet with no frame: it was adopted from a viewer that had drawn.

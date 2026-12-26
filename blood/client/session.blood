@@ -258,7 +258,7 @@ priv fn Guest.retry(mut g: Guest, message: str, code: str, drew: bool, limit: u3
 /// Keeps a lost connection's window while the app reconnects, so it can still
 /// be seen and given up on, and comes back where it was. It is left in place:
 /// position, size, Space and keyboard focus stay as the user has them.
-priv fn Guest.stand_in(mut g: Guest, app_name: str, move lost: Viewer) needs { appkit.Ui, appkit.Graphics } {
+priv fn Guest.stand_in(mut g: Guest, app_name: str, move lost: Viewer) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let shell = lost.detach()
     appkit.set_title(shell.window, "Reconnecting to $app_name…")
     g.placeholder.push(shell)
@@ -695,7 +695,7 @@ pub fn Session.reopen(s: Session) needs { appkit.Ui, SessionWidgets } {
 }
 
 /// Closes every window and ends every connection.
-pub fn Session.close(move s: Session) needs { appkit.Ui, appkit.Graphics } {
+pub fn Session.close(move s: Session) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let Session { watch, guest, viewers, .. } = s
     watch.drain_with({ move w => w.end() })
     guest.drain_with({ move g => g.end() })

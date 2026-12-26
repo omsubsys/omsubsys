@@ -108,7 +108,7 @@ pub linear struct ViewerState {
     pub alive: bool
 }
 
-pub fn ViewerState.close(move s: ViewerState) needs { appkit.Ui, appkit.Graphics } {
+pub fn ViewerState.close(move s: ViewerState) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let ViewerState { app, .. } = s
     app.close()
 }
@@ -143,7 +143,7 @@ pub fn new_viewer_ticker() -> ViewerTicker needs { Client } {
 }
 
 /// Disposes of a viewer parked where nothing should be.
-priv fn discard_parked(move parked: Option<ViewerState>) needs { appkit.Ui, appkit.Graphics } {
+priv fn discard_parked(move parked: Option<ViewerState>) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     match move parked {
         .Some(state) => {
             let ViewerState { app, .. } = state
@@ -153,7 +153,7 @@ priv fn discard_parked(move parked: Option<ViewerState>) needs { appkit.Ui, appk
     }
 }
 
-priv fn ViewerTicker.park(t: ViewerTicker, move state: ViewerState) needs { appkit.Ui, appkit.Graphics } {
+priv fn ViewerTicker.park(t: ViewerTicker, move state: ViewerState) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     discard_parked(std.hot.box_take<Option<ViewerState>>(t.slot))
     std.hot.box_put(t.slot, Option<ViewerState>.Some(state))
 }
@@ -210,7 +210,7 @@ pub fn viewer_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
     }
 }
 
-pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Ui, appkit.Graphics } {
+pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let ViewerApp { session, .. } = v
     session.drain_with({ move s => s.close() })
 }
