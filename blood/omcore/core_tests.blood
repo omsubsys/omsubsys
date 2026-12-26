@@ -81,3 +81,19 @@ test "maps characters and navigation to X keysyms" {
     assert keysym("ab") == .None
     assert keysym("") == .None
 }
+
+test "the lab transport replaces ssh and needs a scratch target" {
+    let paths = test_paths(.Some("transport:/l/transport.sh"))
+    assert lab_transport(paths) == .Some("/l/transport.sh")
+    let probe = ssh_argv(paths, .Ssh("studio"), .Probe, "")
+    assert probe[0] == "/bin/sh"
+    assert probe[3] == "studio"
+    assert probe[4] == "/l/transport.sh"
+    assert probe[5] == "true"
+    assert !probe.contains("/usr/bin/ssh")
+    let run = ssh_argv(paths, .Ssh("studio"), .Interactive, "list")
+    assert run[5] == "list"
+    assert lab_transport(test_paths(.Some("/w/config"))) == .None
+    // Without OMSUBSYS_CONFIG the override is ignored.
+    assert fixture("", .Some("/l/transport.sh"), .None) == .None
+}

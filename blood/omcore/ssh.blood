@@ -15,6 +15,19 @@ pub enum SshMode {
 /// The argument vector, program first. `remote` is the shell command to run on
 /// the host; "" adds none.
 pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+    if lab_transport(paths) is .Some(script) {
+        // As the Rust lab runs it: the script sees the host as `$$0` and the
+        // remote command as `$$1`.
+        let lab: Vec<str> = ["/bin/sh", "-c", "script=$$1; shift; . \"$$script\""]
+        lab.push(host.name())
+        lab.push(script.clone())
+        if mode is .Probe {
+            lab.push("true")
+        } else if !remote.is_empty() {
+            lab.push(remote.clone())
+        }
+        return lab
+    }
     let argv: Vec<str> = ["/usr/bin/ssh"]
     let destination: str = ""
     let is_vm: bool = false
