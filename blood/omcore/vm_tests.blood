@@ -493,7 +493,9 @@ test "the seeding script removes only the container it is given" {
         assert text_of("$root/calls") == "$removal$removal"
         for name in ["other", "omsubsys-seed-abc", "omsubsys-seed-0123456789abcdef0123456789abcdef0"] {
             let command = std.sys.command("/bin/bash")
-            for arg in ["../scripts/prepare-vm-disk", "--stop", name] { std.sys.arg(mut command, arg.clone()) }
+            std.sys.arg(mut command, "../scripts/prepare-vm-disk")
+            std.sys.arg(mut command, "--stop")
+            std.sys.arg(mut command, name.clone())
             command.env = .Some(["PATH=$root:/usr/bin:/bin", "DOCKER_HOST=unix:///nowhere.sock"])
             command.stdout = .Capture
             command.stderr = .Capture
