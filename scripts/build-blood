@@ -3,10 +3,11 @@
 # as scripts/build-macos plus the scripts the Rust client compiles into itself
 # (Blood cannot embed files).
 #   scripts/build-blood              dist/omsubsys-blood.app, its own identifier
-#   scripts/build-blood --shipping   dist/omsubsys.app with the released identity
 #   scripts/build-blood --resources APP
 #                                    add the Resources to a built bundle and
 #                                    sign it again (test and lab bundles)
+# The executable must not be called omsubsys before the switch: only that name
+# (and a Dock copy's) may start without OMSUBSYS_CONFIG and use the real profile.
 # OMSUBSYS_LINUX_AGENTS names a directory of prebuilt Linux agents to bundle.
 set -eu
 cd "$(dirname "$0")/.."
@@ -45,15 +46,12 @@ sign() {
 
 case "$#:${1:-}" in
     0:) name=omsubsys-blood identifier=dev.omarchy.omsubsys.blood ;;
-    1:--shipping)
-        name=omsubsys
-        identifier=$(plutil -extract CFBundleIdentifier raw packaging/Info.plist) ;;
     2:--resources)
         [ -d "$2/Contents/MacOS" ] || { echo "$2 is not an app bundle." >&2; exit 1; }
         add_resources "$2"
         sign "$2"
         exit ;;
-    *) echo 'Usage: scripts/build-blood [--shipping | --resources APP]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/build-blood [--resources APP]' >&2; exit 2 ;;
 esac
 
 . scripts/blood-env

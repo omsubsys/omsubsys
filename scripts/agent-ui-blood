@@ -57,6 +57,7 @@ with tempfile.TemporaryDirectory(prefix="launchpad-") as tmp:
     env = dict(HOME=tmp, TMPDIR=tmp, PATH="/usr/bin:/bin:/usr/sbin:/sbin",
                http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9",
                OMSUBSYS_CONFIG=str(config),
+               OMSUBSYS_PASTEBOARD=f"dev.omarchy.omsubsys.lab.{os.getpid()}",
                OMSUBSYS_FIXTURE_TRANSPORT=str(root / "transport.sh"),
                OMSUBSYS_DEV_RELOAD_FILE=str(root / "quit"))
     print(f"{NAME} | {args.mode} | {root}", flush=True)

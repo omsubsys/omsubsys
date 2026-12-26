@@ -3,6 +3,11 @@
 # scripts/dev-macos: it also installs the Blood agent from ../x11-bridge on the
 # selected host, replacing the agent there.
 # OMSUBSYS_DEV_NO_AGENT=1 leaves the host alone.
+#
+# A development build never uses the installed app's profile. The target file is
+# OMSUBSYS_CONFIG, else omarchy-launchpad.local in the checkout. Machines, locks
+# and Dock bundles go under dist/dev-home (OMSUBSYS_DEV_HOME), and copy and paste
+# uses a private pasteboard (OMSUBSYS_PASTEBOARD= uses the real one).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 bridge=${OMSUBSYS_BRIDGE_SOURCE:-../x11-bridge}
@@ -10,11 +15,10 @@ error_log="$PWD/errors.txt"
 (umask 077; touch "$error_log")
 exec 2> >(tee -a "$error_log" >&2)
 echo "Dev error log: $error_log"
-# The Rust client prefers a target file in the checkout. The Blood client only
-# reads the override, so pass it on.
-if [[ -z ${OMSUBSYS_CONFIG-${OMARCHY_LAUNCHPAD_CONFIG-}} && -f omarchy-launchpad.local ]]; then
-    export OMSUBSYS_CONFIG="$PWD/omarchy-launchpad.local"
-fi
+export OMSUBSYS_CONFIG=${OMSUBSYS_CONFIG:-${OMARCHY_LAUNCHPAD_CONFIG:-$PWD/omarchy-launchpad.local}}
+dev_home=${OMSUBSYS_DEV_HOME:-$PWD/dist/dev-home}
+(umask 077; mkdir -p "$dev_home")
+export OMSUBSYS_PASTEBOARD=${OMSUBSYS_PASTEBOARD-dev.omarchy.omsubsys.dev}
 dev_dir=$(mktemp -d "${TMPDIR:-/tmp}/omsubsys-dev.XXXXXX")
 reload_file="$dev_dir/reload"
 app_pid=
@@ -59,7 +63,7 @@ build() {
 rebuild() {
     if build 2>&1 | tee "$dev_dir/build"; then
         stop_client
-        OMSUBSYS_DEV_RELOAD_FILE="$reload_file" dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood &
+        HOME="$dev_home" OMSUBSYS_DEV_RELOAD_FILE="$reload_file" dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood &
         app_pid=$!
         echo "omsubsys dev process $app_pid. Watching Blood sources and build inputs."
     else
