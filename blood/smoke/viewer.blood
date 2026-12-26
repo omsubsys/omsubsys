@@ -245,13 +245,13 @@ priv fn guest_keys(mut a: client.Application, paths: omcore.Paths, host: omcore.
     if !viewer_check(a, wait_key(mut a, paths, host, "down 98\nup 98"), "losing focus releases it") { return false }
 
     // AppKit reports no release while Command is down.
-    let _ = guest(paths, host, "pkill -f 'vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+    let _ = guest(paths, host, "pkill -f '^/tmp/vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
     pump(mut a, 500_000_000)
     viewer_focus(window, true)
     appkit.App.send_event(window, key_down(window, "b", HELD_KEY, 0))
     appkit.App.send_event(window, key_down(window, "k", 40, 0x100000))
     let both = wait_key(mut a, paths, host, "up 98") && wait_key(mut a, paths, host, "down 107\nup 107")
-    viewer_check(a, both, "pressing Command releases held keys, and its shortcut does not stay down")
+    viewer_check(a, both, "pressing Command releases held keys, and its shortcut does not stay down (guest='${keys_seen(paths, host)}')")
 }
 
 priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, window: Seen) -> bool
@@ -278,7 +278,7 @@ priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcor
 
     // Closing with a key held must release it in the guest.
     viewer_focus(window.window, true)
-    let _ = guest(paths, host, "pkill -f 'vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+    let _ = guest(paths, host, "pkill -f '^/tmp/vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
     pump(mut a, 500_000_000)
     appkit.App.send_event(window.window, key_down(window.window, "b", HELD_KEY, 0))
     if !viewer_check(a, wait_key(mut a, paths, host, "down 98"), "a key is held before closing") { return false }
