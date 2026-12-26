@@ -1,6 +1,97 @@
-/// `--check-target`, `--select-target` and `--install-agent`. Work package
-/// "shell": port `check_target` of `src/main.rs`.
+/// `--check-target`, `--select-target` and `--install-agent`. Port of
+/// `check_target` of `src/main.rs` and `CatalogueCheck` of
+/// `src/machines/connect.rs`. Owned by work package "shell".
 namespace client
+
+priv const INSTALL_NS: u64 = 600_000_000_000
+
+priv struct CliError {
+    message: str
+}
+
+priv fn refused(message: str) -> CliError {
+    CliError { message: message.clone() }
+}
+
+priv fn cli_host(paths: omcore.Paths, action: str, targets: [str]) -> omcore.Host
+    needs { std.sys.Fs }
+    fails { CliError }
+{
+    let parsed = if targets.len() == 1 {
+        try omcore.parse_host(targets[0])
+    } else if targets.len() == 0 && action == "--check-target" {
+        try omcore.load_host(paths.target)
+    } else {
+        fail refused("Usage: omsubsys $action DESTINATION")
+    }
+    match parsed {
+        .Ok(host) => host.clone()
+        .Err(e) => fail refused(e.message)
+    }
+}
+
+/// Waits for the catalogue, retrying while a VM starts, and counts it.
+priv fn check_catalogue(paths: omcore.Paths, host: omcore.Host) -> u64
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+    fails { CliError }
+{
+    let catalogue = start_catalogue(paths, host)
+    let outcome: Option<Attempt> = .None
+    while outcome.is_none() {
+        outcome = catalogue.poll()
+        if outcome.is_none() { std.sys.Clock.sleep(std.time.millis(25)) }
+    }
+    catalogue.close()
+    match move outcome {
+        .Some(.Ready(apps)) => {
+            if apps.len() == 0 { fail refused("No desktop apps found. Log in to Omarchy and try again.") }
+            apps.len()
+        }
+        .Some(.Failed(message)) => fail refused(message)
+        _ => fail refused("Timed out reading desktop apps.")
+    }
+}
+
+priv fn install(paths: omcore.Paths, host: omcore.Host)
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
+    fails { CliError }
+{
+    let .Some(job) = install_agent(paths, host) else { fail refused("Cannot install the bridge agent.") }
+    let deadline = std.sys.Clock.now() + INSTALL_NS
+    while !job.done() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(25))
+    }
+    let finished = job.done()
+    if !finished {
+        // A job cannot be stopped; its own timeout ends it.
+        let _ = job.take()
+        fail refused("Timed out installing the bridge agent.")
+    }
+    let result = job.take()
+    if !result.ok { fail refused(result.error) }
+}
+
+priv fn run_action(action: str, targets: [str])
+    needs { Client }
+    fails { CliError }
+{
+    let paths = omcore.paths()
+    let host = cli_host(paths, action, targets)?
+    if action == "--install-agent" {
+        install(paths, host)?
+        return
+    }
+    let count = check_catalogue(paths, host)?
+    if action == "--select-target" {
+        try { omcore.save_host(paths.target, host)? } catch {
+            std.sys.IoError { kind, path } => fail refused("${std.sys.IoError { kind: kind, path: path }}")
+        }
+    }
+    let line = "${host.name()} ready ($count apps).\n"
+    try { std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())? } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Cannot write the result.")
+    }
+}
 
 /// `.Some(exit code)` when `args` (without the program name) named a command
 /// line action, `.None` to start the app.
@@ -10,6 +101,13 @@ pub fn run_cli(args: [str]) -> Option<u8> needs { Client } {
     if action != "--check-target" && action != "--select-target" && action != "--install-agent" {
         return .None
     }
-    std.sys.Stdio.eprintln("$action is not ported yet.")
-    .Some(1u8)
+    try {
+        run_action(action, args[1..args.len()])?
+        .Some(0u8)
+    } catch {
+        CliError { message } => {
+            std.sys.Stdio.eprintln(message)
+            .Some(1u8)
+        }
+    }
 }
