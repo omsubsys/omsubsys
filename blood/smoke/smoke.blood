@@ -197,8 +197,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Th
                 sessions_scenario(mut application) && machines_scenario(mut application) &&
                 vm_scenario(mut application) && unlock_scenario(mut application) &&
                 dock_scenario(mut application)
-            application.shutdown()
-            if passed { 0u8 } else { 1u8 }
+            // Last: it needs the application itself, not a borrow of it.
+            let (finished, ticked) = menu_tracking_scenario(move application)
+            finished.shutdown()
+            if passed && ticked { 0u8 } else { 1u8 }
         }
     }
 }

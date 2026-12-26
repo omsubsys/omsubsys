@@ -69,7 +69,7 @@ test "only the real profile shares the Rust client's notification" {
 }
 
 test "a lost window's notification passes its texts as arguments, not script" {
-    let argv = lost_window_argv("Calc", "it said \"quit\"")
+    let argv = lost_window_argv("/usr/bin/osascript", "Calc", "it said \"quit\"")
     assert argv[0] == "/usr/bin/osascript"
     assert argv[argv.len() - 3] == "--"
     assert argv[argv.len() - 2] == "it said \"quit\""

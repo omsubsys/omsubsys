@@ -39,7 +39,8 @@ priv fn outage(mut a: client.Application, path: str, scratch: omcore.Paths) -> b
     let _ = try std.sys.Fs.remove_tree(path)
     let back = until_state(mut a, "●  Running") && reloaded(mut a)
     settle(mut a)
-    expect(a, back && enabled(a.status_menu.open), "it recovers and reloads the catalogue")
+    if !expect(a, back && enabled(a.status_menu.open), "it recovers and reloads the catalogue") { return false }
+    expect(a, !a.launcher.is_visible(), "the second launch made while offline does not pop up later")
 }
 
 priv fn wake_by_second_instance(mut a: client.Application, scratch: omcore.Paths) -> bool needs { client.Client } {
@@ -72,7 +73,7 @@ priv fn install_is_ignored(mut a: client.Application) -> bool needs { client.Cli
     a.launcher.set_install_available(true)
     client.Widgets.perform_click(a.launcher.views.install, 0)
     settle(mut a)
-    a.error.is_empty()
+    a.error.is_empty() && a.install_prompts == 0
 }
 
 /// Refresh rereads the selected target; the install prompt is for an online VM.
@@ -94,10 +95,41 @@ priv fn refresh_and_install(mut a: client.Application) -> bool needs { client.Cl
     let title = appkit.to_str(client.StatusWidgets.item_title(a.status_menu.open))
     if !expect(a, unset && title == "Set Up omsubsys…", "Refresh of an unusable target closes the launcher and says why") { return false }
 
+    a.launcher.hide()
+    a.open_first_window()
+    settle(mut a)
+    if !expect(a, !a.launcher.is_visible(), "with no machine selected the launcher stays closed") { return false }
+
     a.error = ""
     select_target(mut a, "omsubsys-fixture")
     let back = until_state(mut a, "●  Running") && reloaded(mut a)
     expect(a, back && a.error.is_empty(), "Refresh of the old target brings its catalogue back")
+}
+
+/// A stub stands for osascript and records what it was given.
+priv fn lost_window(mut a: client.Application, scratch: str) -> bool needs { client.Client } {
+    let script = "$scratch/notify"
+    let heard = "$scratch/heard"
+    let body = "#!/bin/sh\nprintf '%s|' \"$$@\" >> '$heard'\n"
+    let written = try std.sys.Fs.write_atomic(script, std.bytes.of_str(body).view_of())
+    let marked = try std.sys.run_bytes(std.sys.argv_command(["/bin/chmod", "700", script.clone()]), 64)
+    if written.is_err() || marked.is_err() { return expect(a, false, "the notification stub is written") }
+    let real = a.notifier.clone()
+    a.notifier = script.clone()
+
+    a.launcher.present()
+    a.window_lost("Shown", "gone")
+    let quiet = a.pending_notices() == 0
+    a.launcher.hide()
+    a.window_lost("Calc", "it said \"quit\"")
+    let posted = a.pending_notices() == 1
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    while a.pending_notices() > 0 && std.sys.Clock.now() < deadline { a.step() }
+    a.notifier = real
+    let collected = a.pending_notices() == 0
+    let told: str = std.sys.Fs.read_text(heard) ?? ""
+    let right = told.ends_with("--|it said \"quit\"|omsubsys: Calc|")
+    expect(a, quiet && posted && right && collected, "a window lost with the launcher hidden posts one notification, then lets go of it")
 }
 
 priv fn command_line(a: client.Application) -> bool needs { client.Client } {
@@ -134,7 +166,35 @@ fn shell_scenario(mut a: client.Application) -> bool needs { client.Client, Prob
         return false
     }
     let passed = outage(mut a, path, scratch) && refresh_and_install(mut a) &&
+        lost_window(mut a, scratch.directory) &&
         wake_by_second_instance(mut a, scratch) && command_line(a)
     lock.release()
     passed
+}
+
+/// Runs the loop as an open menu does, where only the menu timer can move the
+/// application, until the status menu shows `state`.
+fn menu_tracking_scenario(move a: client.Application) -> (client.Application, bool) needs { client.Client, Probe } {
+    let .Some(path) = std.sys.Env.var("OMSUBSYS_FIXTURE_OUTAGE") else { return (a, false) }
+    if !until_state(mut a, "●  Running") { return (a, expect(a, false, "the machine is running before the menu opens")) }
+    let ticker = client.new_menu_ticker()
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())
+    let offline: client.Application = tracked(ticker, move a, "●  Offline")
+    let saw_offline = menu_state(offline) == "●  Offline"
+    let _ = try std.sys.Fs.remove_tree(path)
+    let back: client.Application = tracked(ticker, move offline, "●  Running")
+    let saw_back = menu_state(back) == "●  Running"
+    ticker.close()
+    let ok = expect(back, saw_offline && saw_back, "probing and the status menu carry on while a menu is tracking")
+    (back, ok)
+}
+
+priv fn tracked(ticker: client.MenuTicker, move a: client.Application, state: str) -> client.Application
+    needs { client.Client, Probe }
+{
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    loop (app: client.Application = a) {
+        if menu_state(app) == state || std.sys.Clock.now() >= deadline { break app }
+        continue(ticker.track(move app, 500_000_000))
+    }
 }
