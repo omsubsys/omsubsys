@@ -122,6 +122,13 @@ priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Cli
             .Unavailable => {}
         }
     }
+    // A second launch brings the first one forward instead of attaching twice.
+    for i in 0..a.sessions.len() {
+        if a.sessions[i].is_for(host, app.id) {
+            a.sessions[i].reopen()
+            return
+        }
+    }
     if start_session(a.paths, host.clone(), move app) is .Some(session) {
         a.sessions.push_linear(session)
     } else {
