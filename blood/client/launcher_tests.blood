@@ -191,3 +191,239 @@ test "a catalogue request that runs out of time says so once and stops" {
         assert std.sys.Clock.now() - now < 3_000_000_000
     }
 }
+
+test "a catalogue whose connection is cut is asked for again" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        // As SSH ends when the network drops under it: exit 255 and not a word.
+        let script = "test -e $root/cut && { printf 'calc.desktop\\tCalculator\\n'; exit 0; }; : > $root/cut; exit 255"
+        let started = std.sys.Clock.now()
+        let request = catalogue_of(vm_paths(root), .Ssh("studio"), ["/bin/sh", "-c", script.clone()], catalogue_clock(false, started))
+        assert answer(mut request) is .Some(.Ready(_))
+        assert std.sys.Clock.now() - started >= 1_000_000_000
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "an app list is asked for again when the name did not resolve" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        // The network is gone again just as the list is read, and DNS with it.
+        let script = "test -e $root/named && { printf 'calc.desktop\\tCalculator\\n'; exit 0; }; : > $root/named; echo 'ssh: Could not resolve hostname studio: nodename nor servname provided, or not known' >&2; exit 255"
+        let request = catalogue_of(vm_paths(root), .Ssh("studio"), ["/bin/sh", "-c", script], catalogue_clock(false, std.sys.Clock.now()))
+        assert answer(mut request) is .Some(.Ready(_))
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a connection that stays cut is reported after three more tries" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let started = std.sys.Clock.now()
+        let script = "echo 'Connection closed by UNKNOWN port 65535' >&2; exit 255"
+        let request = catalogue_of(vm_paths("/var/empty"), .Ssh("studio"), ["/bin/sh", "-c", script], catalogue_clock(false, started))
+        // 1, 2 and 4 s of pauses; `answer` waits five at a time.
+        let outcome: Option<Attempt> = match answer(mut request) {
+            .Some(done) => Option.Some(done.clone())
+            .None => answer(mut request)
+        }
+        assert outcome is .Some(.Failed(_))
+        assert std.sys.Clock.now() - started >= 7_000_000_000
+        request.close()
+    }
+}
+
+test "a try that hangs after a cut connection leaves the reason standing" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let script = "test -e $root/cut && exec sleep 20; : > $root/cut; echo 'Connection reset by peer' >&2; exit 255"
+        let now = std.sys.Clock.now()
+        // Two of the thirty seconds are left.
+        let clock = CatalogueClock { vm: false, started: now - 28_000_000_000, next_attempt: now }
+        let request = catalogue_of(vm_paths(root), .Ssh("studio"), ["/bin/sh", "-c", script], clock)
+        let message: str = match answer(mut request) {
+            .Some(.Failed(why)) => why.clone()
+            _ => ""
+        }
+        assert message.trim() == "Connection reset by peer"
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+/// A control command that greets, then closes its output on an app list request
+/// until `answers` exists, which the first one creates. It counts the requests.
+fn control(root: str, answers: str) -> Vec<str> {
+    let hello = "{\"ok\":{\"version\":1,\"generation\":\"fixture\",\"capabilities\":[\"list_apps\"]}}"
+    let apps = "{\"ok\":{\"apps\":[{\"id\":\"calc.desktop\",\"name\":\"Calculator\"}]}}"
+    let script = "read -r hello; echo '$hello'; read -r request; echo >> $root/asked; test -e $answers && { echo '$apps'; exec cat >/dev/null; }; : > $root/cut; exec >&-; exec cat >/dev/null"
+    ["/bin/sh", "-c", script]
+}
+
+fn asked(root: str) -> u64 needs { std.sys.Fs } {
+    let lines: Option<str> = try std.sys.Fs.read_text("$root/asked")
+    match lines {
+        .Some(text) => text.len()
+        .None => 0
+    }
+}
+
+/// Polls for `ns`; true when the request gave no answer in that time.
+fn silent_for(mut c: Catalogue, ns: u64) -> bool
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until {
+        if c.poll() is .Some(_) { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
+test "an app list request whose control connection closes is made again" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let request = guest_catalogue_of(vm_paths(root), .Ssh("studio"), control(root, "$root/cut"), catalogue_clock(false, std.sys.Clock.now()))
+        let apps: str = match answer(mut request) {
+            .Some(.Ready(listed)) => listed[0].name.clone()
+            _ => ""
+        }
+        assert apps == "Calculator"
+        assert asked(root) == 2
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "an app list request that is always cut ends with the reason" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let request = guest_catalogue_of(vm_paths(root), .Ssh("studio"), control(root, "$root/never"), catalogue_clock(false, std.sys.Clock.now()))
+        let outcome: Option<Attempt> = match answer(mut request) {
+            .Some(done) => Option.Some(done.clone())
+            .None => answer(mut request)
+        }
+        let reason: str = match outcome {
+            .Some(.Failed(why)) => why.clone()
+            _ => ""
+        }
+        assert reason == "Guest server closed the control connection."
+        assert asked(root) == 4
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a machine changed between tries gets no further request" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let request = guest_catalogue_of(vm_paths(root), .Ssh("studio"), control(root, "$root/cut"), catalogue_clock(false, std.sys.Clock.now()))
+        // Until the first try is lost and the second is waiting its turn.
+        assert silent_for(mut request, 500_000_000)
+        // What clearing the launcher does.
+        request.cancel()
+        assert silent_for(mut request, 2_000_000_000)
+        assert asked(root) == 1
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "only a cut connection is worth asking again" {
+    assert lost("", 255)
+    // SSH killed before it could exit.
+    assert connection_cut(job_reply(JobResult { ok: false, stdout: "", error: "", exit: .None }))
+    // The guest server's relay ended under the request.
+    assert lost("Guest server closed the control connection.", 1)
+    assert !lost("Guest server closed the control connection. Install the guest server using Set up access in omsubsys, or disable guest server mode.", 1)
+    assert !lost("Received disconnect from x: Too many authentication failures", 255)
+    assert lost("ssh: Could not resolve hostname studio: nodename nor servname provided, or not known", 255)
+    assert !lost("x11-bridge-agent: no display", 1)
+    assert !connection_cut(job_reply(JobResult { ok: true, stdout: "broken", error: "", exit: .Some(0u8) }))
+    let refused = job_reply(JobResult { ok: false, stdout: "", error: "Too many authentication failures\nConnection closed by x", exit: .Some(255u8) })
+    assert read_attempt(true, refused) is .Failed
+    // Sshd not up yet: the VM wait and the app list both go on.
+    let closed = job_reply(JobResult { ok: false, stdout: "", error: "ssh: connect to host 127.0.0.1 port 2222: Connection refused", exit: .Some(255u8) })
+    assert read_attempt(true, closed) is .Retry
+    assert connection_cut(closed)
+}
+
+fn lost(error: str, code: u8) -> bool {
+    connection_cut(job_reply(JobResult { ok: false, stdout: "", error: "$error", exit: .Some(code) }))
+}
+
+/// What one SSH failure says, and whether each of the three waits tries again.
+priv struct Said {
+    pub text: str
+    pub list: bool
+    pub session: bool
+    pub vm: bool
+}
+
+priv fn tried(text: str) -> Said { Said { text: text.clone(), list: true, session: true, vm: true } }
+priv fn final_answer(text: str) -> Said { Said { text: text.clone(), list: false, session: false, vm: false } }
+
+test "every SSH failure but a refusal is tried again" {
+    let table: Vec<Said> = [
+        tried("ssh: connect to host h port 22: No route to host")
+        tried("ssh: connect to host h port 22: Network is unreachable")
+        tried("ssh: connect to host h port 22: Network is down")
+        tried("ssh: connect to host h port 22: Host is down")
+        tried("ssh: connect to host h port 22: Can't assign requested address")
+        tried("Timeout, server h not responding.")
+        tried("ssh: connect to host h port 22: Connection refused")
+        tried("ssh: connect to host h port 22: Operation timed out")
+        tried("kex_exchange_identification: read: Connection reset by peer")
+        tried("Connection closed by UNKNOWN port 65535")
+        tried("client_loop: send disconnect: Broken pipe")
+        tried("Corrupted MAC on input.\nssh_dispatch_run_fatal: message authentication code incorrect")
+        // Manage Machines answers a mistyped name at once.
+        Said { text: "ssh: Could not resolve hostname h: nodename nor servname provided, or not known", list: true, session: true, vm: false }
+        final_answer("bridge@h: Permission denied (publickey).")
+        final_answer("bridge@h: Permission denied (publickey,password).")
+        final_answer("Permission denied, please try again.")
+        final_answer("Received disconnect from 127.0.0.1 port 22:2: Too many authentication failures")
+        final_answer("Authentication failed.")
+        final_answer("Received disconnect from 127.0.0.1 port 22:14: No supported authentication methods available")
+        final_answer("Host key verification failed.")
+        final_answer("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @")
+    ]
+    let wrong: Vec<str> = Vec.new()
+    for said in table {
+        if lost(said.text.clone(), 255) != said.list { wrong.push("app list: ${said.text}") }
+        if omcore.may_reconnect(true, "", said.text) != said.session { wrong.push("session: ${said.text}") }
+        if vm_is_starting(255, said.text) != said.vm { wrong.push("VM wait: ${said.text}") }
+    }
+    assert wrong == []
+}
+
+priv fn answered(mut check: CatalogueCheck) -> Option<str>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let until = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < until {
+        if check.poll() is .Some(answer) { return .Some(answer.error.clone()) }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    .None
+}
+
+test "Manage Machines answers a mistyped host name at once" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let temp = std.r#test.TempDir.with_prefix("unknown-name")?
+        let root = temp.path().clone()
+        // Stands in for SSH, so no name is looked up.
+        let script = "$root/ssh.sh"
+        let wrote: Option<()> = try std.sys.Fs.write(script, std.bytes.of_str("echo >> $root/asked\necho 'ssh: Could not resolve hostname studoi: not known' >&2\nexit 255\n"))
+        assert wrote.is_some()
+        let paths = vm_paths(root)
+        paths.fixture_ssh_config = .Some("transport:$script")
+        let check = machine_catalogue_check(paths, .Ssh("studoi"))
+        let said = answered(mut check)
+        check.close()
+        assert (said ?? "no answer").contains("Could not resolve hostname")
+        assert asked(root) == 1
+        temp.close()?
+    }
+}

@@ -108,7 +108,7 @@ pub linear struct ViewerState {
     pub alive: bool
 }
 
-pub fn ViewerState.close(move s: ViewerState) needs { appkit.Ui, appkit.Graphics } {
+pub fn ViewerState.close(move s: ViewerState) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let ViewerState { app, .. } = s
     app.close()
 }
@@ -143,7 +143,7 @@ pub fn new_viewer_ticker() -> ViewerTicker needs { Client } {
 }
 
 /// Disposes of a viewer parked where nothing should be.
-priv fn discard_parked(move parked: Option<ViewerState>) needs { appkit.Ui, appkit.Graphics } {
+priv fn discard_parked(move parked: Option<ViewerState>) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     match move parked {
         .Some(state) => {
             let ViewerState { app, .. } = state
@@ -153,7 +153,7 @@ priv fn discard_parked(move parked: Option<ViewerState>) needs { appkit.Ui, appk
     }
 }
 
-priv fn ViewerTicker.park(t: ViewerTicker, move state: ViewerState) needs { appkit.Ui, appkit.Graphics } {
+priv fn ViewerTicker.park(t: ViewerTicker, move state: ViewerState) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     discard_parked(std.hot.box_take<Option<ViewerState>>(t.slot))
     std.hot.box_put(t.slot, Option<ViewerState>.Some(state))
 }
@@ -202,7 +202,16 @@ pub fn viewer_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
             // Absent while the main loop, or an outer tick, has it.
             if std.hot.try_box_take<Option<ViewerState>>(slot) is .Some(parked) {
                 match move parked {
-                    .Some(state) => std.hot.box_put(slot, Option<ViewerState>.Some(advance(state)))
+                    .Some(state) => {
+                        let next = advance(state)
+                        // The process must not wait for the menu to be closed.
+                        if !next.alive {
+                            if MenuTicking.main_menu(appkit.application()) is .Some(bar) {
+                                MenuTicking.cancel_tracking(bar)
+                            }
+                        }
+                        std.hot.box_put(slot, Option<ViewerState>.Some(next))
+                    }
                     .None => std.hot.box_put(slot, Option<ViewerState>.None)
                 }
             }
@@ -210,7 +219,13 @@ pub fn viewer_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
     }
 }
 
-pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Ui, appkit.Graphics } {
+/// An alert holds the loop until it is dismissed, so what is held in the guest
+/// is released before one is shown, as losing the focus to it does in Rust.
+pub fn ViewerApp.release_input(mut v: ViewerApp) needs { appkit.Ui } {
+    if v.session.len() > 0 { v.session[0].release_input() }
+}
+
+pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let ViewerApp { session, .. } = v
     session.drain_with({ move s => s.close() })
 }
@@ -293,6 +308,7 @@ priv fn view_until_done(move viewer: ViewerApp, mut alerts: Alerts) -> u8 needs 
         }
         // With the guest server an error can leave the window usable.
         if !errors.is_empty() && app.session.len() > 0 && app.session[0].is_guest() {
+            app.release_input()
             show_error(mut alerts, std.text.join(errors, "\n"))
         }
         continue(ViewerState { app: app, errors: Vec.new<str>(), alive: true })

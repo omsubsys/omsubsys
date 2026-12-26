@@ -1,0 +1,17 @@
+namespace client
+
+priv const SHIFT_FLAG: u64 = 0x20000
+priv const CONTROL_FLAG: u64 = 0x40000
+
+test "a Shift let go under a menu is released when tracking is over" {
+    let watch = TrackingWatch {}
+    assert !watch.ended(false)
+    assert !watch.ended(true)
+    assert !watch.ended(true)
+    assert watch.ended(false)
+    assert !watch.ended(false)
+
+    assert modifier_changes(SHIFT_FLAG, 0) == [.Key { keysym: 0xffe1, pressed: false }]
+    assert modifier_changes(SHIFT_FLAG, SHIFT_FLAG).len() == 0
+    assert modifier_changes(0, CONTROL_FLAG) == [.Key { keysym: 0xffe3, pressed: true }]
+}

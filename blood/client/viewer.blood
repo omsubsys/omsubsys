@@ -5,7 +5,7 @@ namespace client
 
 const DEFAULT_WIDTH: f64 = 960.0
 const DEFAULT_HEIGHT: f64 = 720.0
-priv const FRAME_NAME: str = "omsubsys Viewer"
+pub const FRAME_NAME: str = "omsubsys Viewer"
 priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
 
 priv const SHIFT: u64 = 0x20000
@@ -32,9 +32,13 @@ pub linear struct Viewer {
     priv modifiers: u64
     /// Keys sent as pressed and not yet as released.
     priv keys: Vec<u32>
+    priv watch: TrackingWatch
     /// The app has been brought forward for this window.
     priv activated: bool
     priv clipboard: ClipboardSync
+    /// The last focus change it was told of.
+    priv focused: bool
+    priv asked: u64
 }
 
 /// The Mac window of a viewer whose stream is gone.
@@ -43,13 +47,46 @@ pub struct Shell {
     pub window: appkit.Obj
     pub view: appkit.Obj
     priv layer: appkit.Obj
+    /// A picture has been shown in it. Until then the user is still waiting for
+    /// the window to appear, and it appears as a new one does.
+    priv drew: bool
+    /// Monotonic time the user asked for the app.
+    priv asked: u64
+}
+
+/// How long after asking the user is still waiting for the window.
+priv const FOCUS_GRACE_NS: u64 = 10_000_000_000
+
+/// Whether a window that has never drawn takes the keyboard with its first
+/// picture. Later than this, with omsubsys no longer in front, the user has
+/// moved on, and what they are typing must not land in the guest.
+pub fn takes_focus(active: bool, since_asked_ns: u64) -> bool {
+    active || since_asked_ns <= FOCUS_GRACE_NS
+}
+
+/// How a hidden window returns with a picture.
+pub enum Arrival {
+    /// Ordered in behind whatever has the keyboard.
+    Behind
+    /// Shown and made key, without pulling the app forward.
+    Show
+    /// Shown, and the app brought to the front.
+    Front
+}
+
+/// `quiet` for a window kept from a lost connection, `shown_before` for one the
+/// guest hid and maps again.
+pub fn arrival(quiet: bool, shown_before: bool, active: bool, since_asked_ns: u64) -> Arrival {
+    if quiet { return .Behind }
+    if shown_before { return .Show }
+    if takes_focus(active, since_asked_ns) { .Front } else { .Behind }
 }
 
 /// Starts the stream and creates its window, which appears with the first frame.
-pub fn open_viewer(move argv: Vec<str>, delegate: appkit.Obj) -> Option<Viewer>
+pub fn open_viewer(move argv: Vec<str>, delegate: appkit.Obj, asked: u64) -> Option<Viewer>
     needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads, std.sys.Clock }
 {
-    start_viewer(move argv, .None, delegate)
+    start_viewer(move argv, .None, delegate, asked)
 }
 
 /// Starts a stream in a window kept by `Viewer.detach`. It is not ordered,
@@ -59,7 +96,7 @@ pub fn open_viewer_in(move argv: Vec<str>, shell: Shell, delegate: appkit.Obj) -
 {
     // A minimised window is not "visible", and must not be ordered in.
     let shown = appkit.Window.is_visible(shell.window) != 0 || SessionWidgets.is_miniaturized(shell.window) != 0
-    match move start_viewer(move argv, .Some((shell, shown)), delegate) {
+    match move start_viewer(move argv, .Some((shell, shown)), delegate, shell.asked) {
         .Some(viewer) => {
             // It will not be told that it is key, having been so all along.
             if appkit.Window.is_key(viewer.window) != 0 {
@@ -71,7 +108,7 @@ pub fn open_viewer_in(move argv: Vec<str>, shell: Shell, delegate: appkit.Obj) -
     }
 }
 
-priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate: appkit.Obj) -> Option<Viewer>
+priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate: appkit.Obj, asked: u64) -> Option<Viewer>
     needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads, std.sys.Clock }
 {
     let updates = std.sync.Channel.new<Update>(1)
@@ -80,15 +117,16 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
     let args = StreamArgs { argv: argv, updates: updates.sink(), controls: controls }
     match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_stream) {
         .Ok(thread) => {
-            let quiet = kept.is_some()
             let (shell, shown) = match kept {
                 .Some(found) => found
                 .None => {
                     let (window, view) = appkit.window("omsubsys", DEFAULT_WIDTH, DEFAULT_HEIGHT, delegate)
                     appkit.remember_frame(window, FRAME_NAME)
-                    (Shell { window: window, view: view, layer: appkit.frame_layer(view) }, false)
+                    (Shell { window: window, view: view, layer: appkit.frame_layer(view), drew: false, asked: asked }, false)
                 }
             }
+            // Only a window that has been on screen comes back without a fuss.
+            let quiet = shell.drew
             .Some(Viewer {
                 window: shell.window
                 view: shell.view
@@ -104,8 +142,11 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 quiet: quiet
                 modifiers: 0
                 keys: Vec.new<u32>()
+                watch: TrackingWatch {}
                 activated: false
                 clipboard: ClipboardSync {}
+                focused: false
+                asked: shell.asked
             })
         }
         .Err(error) => {
@@ -129,6 +170,15 @@ fn Viewer.send(mut v: Viewer, move input: Vec<protocol.Input>) {
 pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Clock }
 {
+    // A key let go while a menu is tracking is never reported. Modifiers are
+    // left, so that a click meanwhile is still, say, a Shift-click, and are
+    // asked for when tracking is over.
+    let tracking = appkit.tracking()
+    if tracking { v.release_keys() }
+    // Only the key window is owed what is held; any other was told of none.
+    if v.watch.ended(tracking) && v.frames != 0 && appkit.Window.is_key(v.window) != 0 {
+        v.sync_modifiers(appkit.modifiers_now())
+    }
     if v.delivery.overloaded {
         out.push(.Report { message: OVERLOADED })
         return false
@@ -166,12 +216,14 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     if !image.is_nil() {
         appkit.present(v.layer, image)
         if v.hidden {
-            if v.quiet {
-                appkit.Window.order_front(v.window, 0)
-            } else {
-                appkit.Window.show(v.window, 0)
-                // A window the guest maps again does not pull the app forward.
-                if !v.activated { appkit.App.activate(appkit.application(), 1) }
+            let active = appkit.App.is_active(appkit.application()) != 0
+            match arrival(v.quiet, v.activated, active, std.sys.Clock.now() - v.asked) {
+                .Behind => appkit.Window.order_front(v.window, 0)
+                .Show => appkit.Window.show(v.window, 0)
+                .Front => {
+                    appkit.Window.show(v.window, 0)
+                    appkit.App.activate(appkit.application(), 1)
+                }
             }
             v.activated = true
             v.hidden = false
@@ -191,21 +243,46 @@ priv fn Viewer.remote_point(v: Viewer, x: f64, y: f64) -> Option<(u32, u32)> nee
     protocol.map_pointer((size.width, size.height), (v.frame_width, v.frame_height), (x, y))
 }
 
+/// Releases the held keys that are not modifiers.
+priv fn Viewer.release_keys(mut v: Viewer) {
+    while v.keys.len() > 0 {
+        let keysym = v.keys.pop() catch { std.NotFound { .. } => break }
+        v.send([.Key { keysym: keysym, pressed: false }])
+    }
+}
+
 priv fn Viewer.sync_modifiers(mut v: Viewer, now: u64) {
     // AppKit reports no key release while Command is down, so what is held
     // when it goes down is released at once.
     if now & COMMAND != 0 && v.modifiers & COMMAND == 0 {
-        while v.keys.len() > 0 {
-            let keysym = v.keys.pop() catch { std.NotFound { .. } => break }
-            v.send([.Key { keysym: keysym, pressed: false }])
-        }
+        v.release_keys()
     }
-    for (flag, keysym) in [(SHIFT, 0xffe1u32), (CONTROL, 0xffe3u32), (OPTION, 0xffe9u32)] {
-        if v.modifiers & flag != now & flag {
-            v.send([.Key { keysym: keysym, pressed: now & flag != 0 }])
-        }
-    }
+    for change in modifier_changes(v.modifiers, now) { v.send([change]) }
     v.modifiers = now
+}
+
+/// The key events that take the guest from the modifiers `held` to `now`.
+pub fn modifier_changes(held: u64, now: u64) -> Vec<protocol.Input> {
+    let changes = Vec.new<protocol.Input>()
+    for (flag, keysym) in [(SHIFT, 0xffe1u32), (CONTROL, 0xffe3u32), (OPTION, 0xffe9u32)] {
+        if held & flag != now & flag {
+            changes.push(.Key { keysym: keysym, pressed: now & flag != 0 })
+        }
+    }
+    changes
+}
+
+/// Notices that a menu or a live resize has been tracked and is over, when
+/// what was done to the modifiers meanwhile has to be asked for.
+pub struct TrackingWatch {
+    priv seen: bool = false
+}
+
+/// True once, on the first turn after tracking.
+pub fn TrackingWatch.ended(mut w: TrackingWatch, tracking: bool) -> bool {
+    let over = w.seen && !tracking
+    w.seen = tracking
+    over
 }
 
 /// Handles an event for this window or its view; others are ignored.
@@ -254,6 +331,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
         }
         .WindowKey { window, key } => {
             if window != v.window { return }
+            v.focused = key
             if key {
                 if v.clipboard.offer() is .Some(text) {
                     v.delivery.clipboard(text.clone())
@@ -267,7 +345,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
     }
 }
 
-priv fn Viewer.release_inputs(mut v: Viewer) {
+pub fn Viewer.release_inputs(mut v: Viewer) {
     v.modifiers = 0
     v.keys.clear()
     v.send([.ReleaseAll])
@@ -290,7 +368,7 @@ priv fn Viewer.key(mut v: Viewer, keysym: u32, pressed: bool, command: bool) {
 }
 
 /// Releases held input, ends the SSH connection and closes the window.
-pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
+pub fn Viewer.close(move v: Viewer) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let shell = v.detach()
     appkit.Window.hide(shell.window, 0)
     appkit.App.clear_delegate(shell.window, 0)
@@ -298,17 +376,37 @@ pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
 }
 
 /// `close`, but the window stays where it is, blank, for `open_viewer_in`.
-pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics } {
-    let Viewer { window, view, layer, updates, delivery, thread, .. } = v
+pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard } {
+    let board = appkit.general_pasteboard()
+    v.detach_to(board)
+}
+
+/// `detach`, writing a waiting guest copy to `board`.
+pub fn Viewer.detach_to(move v: Viewer, board: appkit.Obj) -> Shell needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard } {
+    let Viewer { window, view, layer, updates, delivery, thread, frames, quiet, clipboard, focused, asked, .. } = v
+    let sync = clipboard
     // A full queue drops this; the agent releases everything when SSH ends.
     delivery.input([.ReleaseAll])
     delivery.close()
     let _ = std.sys.Thread.join(move thread)
     loop {
         let .Ok(update) = updates.try_recv() else { break }
+        if update.clipboard is .Some(text) { sync.receive(text.clone()) }
         discard(update.image())
     }
+    // Text copied in the guest is written when the window loses focus, and this
+    // one will not be told: a dropped connection must not lose it.
+    sync.finish(board, focused)
     std.sync.Channel.release(move updates)
     appkit.present(layer, appkit.nil())
-    Shell { window: window, view: view, layer: layer }
+    // Still quiet with no frame: it was adopted from a viewer that had drawn.
+    Shell { window: window, view: view, layer: layer, drew: frames > 0 || quiet, asked: asked }
+}
+
+/// When the user asked for the app this window shows.
+pub fn Viewer.asked(v: Viewer) -> u64 { v.asked }
+
+/// Whether its first picture will bring it, and the app, to the front.
+pub fn Viewer.will_activate(v: Viewer) -> bool {
+    v.hidden && !v.quiet
 }
