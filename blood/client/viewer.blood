@@ -39,6 +39,9 @@ pub struct Shell {
     pub window: appkit.Obj
     pub view: appkit.Obj
     priv layer: appkit.Obj
+    /// A picture has been shown in it. Until then the user is still waiting for
+    /// the window to appear, and it appears as a new one does.
+    priv drew: bool
 }
 
 /// Starts the stream and creates its window, which appears with the first frame.
@@ -76,14 +79,15 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
     let args = StreamArgs { argv: argv, updates: updates.sink(), controls: controls }
     match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_stream) {
         .Ok(thread) => {
-            let quiet = kept.is_some()
             let (shell, shown) = match kept {
                 .Some(found) => found
                 .None => {
                     let (window, view) = appkit.window("omsubsys", DEFAULT_WIDTH, DEFAULT_HEIGHT, delegate)
-                    (Shell { window: window, view: view, layer: appkit.frame_layer(view) }, false)
+                    (Shell { window: window, view: view, layer: appkit.frame_layer(view), drew: false }, false)
                 }
             }
+            // Only a window that has been on screen comes back without a fuss.
+            let quiet = shell.drew
             .Some(Viewer {
                 window: shell.window
                 view: shell.view
@@ -282,7 +286,7 @@ pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
 
 /// `close`, but the window stays where it is, blank, for `open_viewer_in`.
 pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics } {
-    let Viewer { window, view, layer, updates, controls, thread, .. } = v
+    let Viewer { window, view, layer, updates, controls, thread, frames, quiet, .. } = v
     let _ = controls.send(.Input([.ReleaseAll]))
     std.sync.Sink.close(controls)
     std.sync.Sink.release(move controls)
@@ -293,5 +297,11 @@ pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics
     }
     std.sync.Channel.release(move updates)
     appkit.present(layer, appkit.nil())
-    Shell { window: window, view: view, layer: layer }
+    // Still quiet with no frame: it was adopted from a viewer that had drawn.
+    Shell { window: window, view: view, layer: layer, drew: frames > 0 || quiet }
+}
+
+/// Whether its first picture will bring it, and the app, to the front.
+pub fn Viewer.will_activate(v: Viewer) -> bool {
+    v.hidden && !v.quiet
 }
