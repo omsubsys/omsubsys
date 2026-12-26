@@ -571,7 +571,7 @@ priv fn duplicated_vms(base: str) -> u64 needs { client.Client, Probe } {
     make_dir("$root/VMs/$first/shell")
     put("$root/VMs/$first/shell/disk.img", "disk")
     let upper = "0123456789ABCDEF0123456789ABCDEF"
-    let b = bench(root, "$root/ssh_config", [vm_in(first.clone(), 2302), vm_in(upper.clone(), 2303)])
+    let b = bench(root, "$root/ssh_config", [vm_in(first.clone(), 2302), vm_in(upper, 2303)])
     b.m.present(mut Vec.new<client.Command>())
     machines_settle(mut b)
     for row in [0u64, 1] {
