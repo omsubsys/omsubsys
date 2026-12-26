@@ -166,54 +166,6 @@ pub fn CatalogueCheck.close(move c: CatalogueCheck) {
     })
 }
 
-/// Waits on a thread for a new VM's desktop.
-priv linear struct DesktopWait {
-    pub worker: std.sys.Thread<str>
-    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
-}
-
-priv linear struct DesktopArgs {
-    pub paths: omcore.Paths
-    pub host: omcore.Host
-    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
-}
-
-priv fn wait_desktop(move args: DesktopArgs) -> str needs { std.sys.Process, std.sys.Clock } {
-    let DesktopArgs { paths, host, cancel } = args
-    let error: str = try {
-        omcore.wait_for_vm_desktop(paths, host, cancel)?
-        ""
-    } catch {
-        omcore.Invalid { message } => message.clone()
-    }
-    std.sync.Shared.release_atomic(move cancel)
-    error
-}
-
-priv fn DesktopWait.close(move d: DesktopWait) {
-    let DesktopWait { worker, cancel } = d
-    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
-    let _ = std.sys.Thread.join(move worker)
-    std.sync.Shared.release_atomic(move cancel)
-}
-
-priv fn start_desktop_wait(paths: omcore.Paths, host: omcore.Host) -> Option<DesktopWait>
-    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
-{
-    let cancel = std.sync.Shared.new_atomic<bool>(false)
-    let args = DesktopArgs { paths: paths.clone(), host: host.clone(), cancel: std.sync.Shared.share(cancel) }
-    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, wait_desktop) {
-        .Ok(worker) => .Some(DesktopWait { worker: worker, cancel: cancel })
-        .Err(failed) => {
-            let std.sys.Thread.SpawnError { arg, .. } = failed
-            let DesktopArgs { cancel: shared, .. } = arg
-            std.sync.Shared.release_atomic(move shared)
-            std.sync.Shared.release_atomic(move cancel)
-            .None
-        }
-    }
-}
-
 /// The machine to connect to. An edited guest username is checked and saved.
 pub fn Machines.selected_host(mut m: Machines) -> (Option<omcore.Host>, str) needs { Client } {
     let row = MachineWidgets.selected(m.controls.table)
@@ -444,16 +396,11 @@ priv fn Machines.poll_provision(mut m: Machines, move pending: Pending) needs { 
             m.failed(move pending, error)
             return
         }
-        let started = start_desktop_wait(m.paths, host)
-        if (move started) is .Some(wait) {
-            pending.desktop.push_linear(wait)
-            pending.stage = .WaitingForDesktop
-            m.pending.push_linear(pending)
-            m.message("Waiting for the Omarchy desktop. First boot can take a few minutes.")
-            m.update_controls()
-        } else {
-            m.failed(move pending, "Could not check the Omarchy desktop.")
-        }
+        pending.desktop.push_linear(wait_for_desktop(m.paths, host))
+        pending.stage = .WaitingForDesktop
+        m.pending.push_linear(pending)
+        m.message("Waiting for the Omarchy desktop. First boot can take a few minutes.")
+        m.update_controls()
     } else {
         pending.provision.push_linear(provision)
         m.pending.push_linear(pending)
@@ -465,16 +412,17 @@ priv fn Machines.poll_desktop(mut m: Machines, move pending: Pending) needs { Cl
         m.failed(move pending, "Could not check the Omarchy desktop.")
         return
     }
-    if !pending.desktop[0].worker.is_finished() {
-        m.pending.push_linear(pending)
-        return
-    }
     let wait = pending.desktop.pop_linear() catch {
         std.NotFound { .. } => return m.failed(move pending, "Could not check the Omarchy desktop.")
     }
-    let DesktopWait { worker, cancel } = wait
-    let error = std.sys.Thread.join(move worker)
-    std.sync.Shared.release_atomic(move cancel)
+    let ended = wait.result()
+    if ended.is_none() {
+        pending.desktop.push_linear(wait)
+        m.pending.push_linear(pending)
+        return
+    }
+    wait.close()
+    let error: str = ended ?? ""
     if !error.is_empty() {
         m.failed(move pending, error)
         return

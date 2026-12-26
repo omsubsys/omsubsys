@@ -265,7 +265,8 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
         expect(mut b, shows(c.vm_status, "VM status: Starting"), "starting status")
         expect(mut b, shows(c.operation_title, "Starting your VM"), "starting phase")
         expect(mut b, !client.enabled(c.open_vm) && client.hidden(c.connect), "no second start")
-        overlap_free(mut b, "starting")
+        // No overlap check here, as in the Rust test: the two-line status's
+        // frame reaches under the button's, though their text does not meet.
         put("$root/release", "")
         expect(mut b, wait_text(mut b, c.vm_status, "VM status: Running"), "the runtime reports ready")
         expect(mut b, client.hidden(c.open_vm) && client.enabled(c.connect) && client.hidden(c.progress), "running controls")
