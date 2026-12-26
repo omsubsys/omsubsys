@@ -1,6 +1,269 @@
-/// Work package "viewer": clipboard both ways, resize, close, pointer burst.
+/// Work package "viewer": clipboard both ways, Command shortcuts past the Edit
+/// menu, held input released on focus loss and close, hidden and minimised
+/// windows, resize and a pointer burst.
 namespace smoke
 
-fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
-    true
+shareable extern service ViewerProbe {
+    @objc("defaultCenter")
+    fn notifications(cls: appkit.Obj) -> appkit.Obj;
+    @objc("postNotificationName:object:")
+    fn post_notification(center: appkit.Obj, name: appkit.Obj, object: appkit.Obj);
+    @objc("performKeyEquivalent:")
+    fn key_equivalent(target: appkit.Obj, event: appkit.Obj) -> u8;
+    @objc("performClose:")
+    fn perform_close(window: appkit.Obj, sender: u64);
+    @objc("miniaturize:")
+    fn miniaturize(window: appkit.Obj, sender: u64);
+    @objc("deminiaturize:")
+    fn restore(window: appkit.Obj, sender: u64);
+    @objc("isMiniaturized")
+    fn minimised(window: appkit.Obj) -> u8;
+}
+
+/// A guest tool: records the keys the fixture window receives, and reads or
+/// owns the X clipboard.
+priv const VTOOL: str = r#"#include <X11/Xlib.h>
+#include <X11/Xatom.h>
+#include <X11/Xutil.h>
+#include <stdio.h>
+#include <string.h>
+int main(int argc, char **argv) {
+    Display *d = XOpenDisplay(NULL);
+    if (!d) return 1;
+    Window root = DefaultRootWindow(d);
+    Atom board = XInternAtom(d, "CLIPBOARD", False), utf8 = XInternAtom(d, "UTF8_STRING", False);
+    Atom targets = XInternAtom(d, "TARGETS", False), slot = XInternAtom(d, "VTOOL", False);
+    Window me = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
+    XEvent e;
+    if (!strcmp(argv[1], "keys")) {
+        Window *kids, a, b, found = 0;
+        unsigned n;
+        XQueryTree(d, root, &a, &b, &kids, &n);
+        for (unsigned i = 0; i < n; i++) {
+            char *name = NULL;
+            if (XFetchName(d, kids[i], &name) && name && !strcmp(name, "omsubsys fixture")) found = kids[i];
+        }
+        if (!found) return 2;
+        XSelectInput(d, found, KeyPressMask | KeyReleaseMask);
+        XSync(d, False);
+        puts("watching");
+        fflush(stdout);
+        for (;;) {
+            XNextEvent(d, &e);
+            if (e.type == KeyPress) printf("down %lu\n", XLookupKeysym(&e.xkey, 0));
+            if (e.type == KeyRelease) printf("up %lu\n", XLookupKeysym(&e.xkey, 0));
+            fflush(stdout);
+        }
+    }
+    if (!strcmp(argv[1], "set")) {
+        XSetSelectionOwner(d, board, me, CurrentTime);
+        for (;;) {
+            XNextEvent(d, &e);
+            if (e.type == SelectionClear) return 0;
+            if (e.type != SelectionRequest) continue;
+            XSelectionRequestEvent *q = &e.xselectionrequest;
+            XEvent reply = { 0 };
+            reply.xselection.type = SelectionNotify;
+            reply.xselection.requestor = q->requestor;
+            reply.xselection.selection = q->selection;
+            reply.xselection.target = q->target;
+            reply.xselection.time = q->time;
+            if (q->target == targets) {
+                Atom offered[] = { targets, utf8 };
+                XChangeProperty(d, q->requestor, q->property, XA_ATOM, 32, PropModeReplace, (unsigned char *)offered, 2);
+                reply.xselection.property = q->property;
+            } else if (q->target == utf8) {
+                XChangeProperty(d, q->requestor, q->property, utf8, 8, PropModeReplace, (unsigned char *)argv[2], strlen(argv[2]));
+                reply.xselection.property = q->property;
+            }
+            XSendEvent(d, q->requestor, False, 0, &reply);
+            XFlush(d);
+        }
+    }
+    XConvertSelection(d, board, utf8, slot, me, CurrentTime);
+    do XNextEvent(d, &e); while (e.type != SelectionNotify);
+    if (!e.xselection.property) return 3;
+    Atom type;
+    int format;
+    unsigned long count, left;
+    unsigned char *data = NULL;
+    XGetWindowProperty(d, me, slot, 0, 4096, False, AnyPropertyType, &type, &format, &count, &left, &data);
+    if (data) fputs((char *)data, stdout);
+    return 0;
+}
+"#
+
+priv const HELD_KEY: u16 = 11
+
+priv fn viewer_check(a: client.Application, ok: bool, name: str) -> bool needs { std.sys.Stdio } {
+    if ok {
+        std.sys.Stdio.eprintln("ok   viewer: $name")
+    } else {
+        std.sys.Stdio.eprintln("FAIL viewer: $name (last error: ${a.error}; sessions: ${a.sessions.len()})")
+    }
+    ok
+}
+
+/// The X keys the guest's window has received, one "down N" or "up N" a line.
+priv fn keys_seen(paths: omcore.Paths, host: omcore.Host) -> str needs { std.sys.Process, std.sys.Threads, std.sys.Stdio } {
+    guest(paths, host, "cat /tmp/vtool.keys")
+}
+
+/// Steps until the guest has seen `line`.
+priv fn wait_key(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, line: str) -> bool needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until {
+        pump(mut a, 100_000_000)
+        if keys_seen(paths, host).contains(line) { return true }
+    }
+    false
+}
+
+priv fn key_down(window: appkit.Obj, chars: str, code: u16, mods: u64) -> appkit.Obj needs { appkit.Ui, Probe } {
+    let key = appkit.string(chars)
+    let number = appkit.Window.number(window)
+    let at = appkit.Point { x: 10.0, y: 10.0 }
+    // KeyDown
+    let event = Probe.key_event(appkit.class("NSEvent"), 10, at, mods, 0.0, number, 0, key, key, 0, code)
+    appkit.Rt.release(key)
+    event
+}
+
+/// Tells the window's delegate that it gained or lost the keyboard. A locked
+/// screen gives no window the keyboard, so the notification is posted.
+priv fn viewer_focus(window: appkit.Obj, key: bool) needs { appkit.Ui, ViewerProbe } {
+    let name = appkit.string(if key { "NSWindowDidBecomeKeyNotification" } else { "NSWindowDidResignKeyNotification" })
+    ViewerProbe.post_notification(ViewerProbe.notifications(appkit.class("NSNotificationCenter")), name, window)
+    appkit.Rt.release(name)
+}
+
+/// The main menu the launcher has: Quit and the usual Edit commands.
+priv fn edit_menu() needs { appkit.Ui } {
+    let bar = appkit.menu_bar()
+    let _ = appkit.add_menu(bar, "omsubsys", [appkit.MenuItem { title: "Quit omsubsys", selector: "terminate:", key: "q" }], .None)
+    let _ = appkit.add_menu(bar, "Edit", [
+        appkit.MenuItem { title: "Undo", selector: "undo:", key: "z" }, appkit.MenuItem { title: "Cut", selector: "cut:", key: "x" }, appkit.MenuItem { title: "Copy", selector: "copy:", key: "c" },
+        appkit.MenuItem { title: "Paste", selector: "paste:", key: "v" }, appkit.MenuItem { title: "Select All", selector: "selectAll:", key: "a" }
+    ], .None)
+    appkit.show_menu_bar(bar)
+}
+
+priv fn guest_clipboard(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, window: appkit.Obj) -> bool
+    needs { client.Client, Probe, ViewerProbe }
+{
+    let board = appkit.general_pasteboard()
+    let _ = appkit.write_text(board, "from the mac, héllo ✓")
+    viewer_focus(window, true)
+    pump(mut a, 500_000_000)
+    let sent = guest(paths, host, "timeout 5 /tmp/vtool get")
+    if !viewer_check(a, sent == "from the mac, héllo ✓", "gaining focus offers the Mac clipboard (guest has '$sent')") { return false }
+
+    let _ = guest(paths, host, "nohup /tmp/vtool set 'from linux' >/dev/null 2>&1 </dev/null &")
+    pump(mut a, 1_500_000_000)
+    let untouched = (appkit.read_text(board) ?? "") == "from the mac, héllo ✓"
+    viewer_focus(window, false)
+    pump(mut a, 500_000_000)
+    let copied = appkit.read_text(board) ?? ""
+    viewer_check(a, untouched && copied == "from linux", "a guest copy reaches the pasteboard when focus is lost (got '$copied')")
+}
+
+priv fn guest_keys(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, window: appkit.Obj) -> bool
+    needs { client.Client, Probe, ViewerProbe }
+{
+    edit_menu()
+    viewer_focus(window, true)
+    pump(mut a, 300_000_000)
+    // Through NSApplication, which offers a Command key to the views and then
+    // the menu. 8 and 9 are the C and V keys; 0x100000 is Command.
+    let copy = key_down(window, "c", 8, 0x100000)
+    let paste = key_down(window, "v", 9, 0x100000)
+    let claimed = ViewerProbe.key_equivalent(window, copy) != 0 && ViewerProbe.key_equivalent(window, paste) != 0
+    pump(mut a, 500_000_000)
+    let _ = guest(paths, host, ": > /tmp/vtool.keys.old; cp /tmp/vtool.keys /tmp/vtool.keys.old")
+    appkit.App.send_event(appkit.application(), copy)
+    appkit.App.send_event(appkit.application(), paste)
+    let reached = wait_key(mut a, paths, host, "down 99\nup 99") && wait_key(mut a, paths, host, "down 118\nup 118")
+    if !viewer_check(a, claimed && reached, "Cmd-C and Cmd-V reach the guest past the Edit menu as c and v") { return false }
+    // The launcher, where the search field is, keeps the menu's commands.
+    let all = key_down(a.launcher.window, "a", 0, 0x100000)
+    let left = ViewerProbe.key_equivalent(a.launcher.window, all) == 0 &&
+        ViewerProbe.key_equivalent(a.launcher.window, key_down(a.launcher.window, "c", 8, 0x100000)) == 0
+    if !viewer_check(a, left, "the launcher window leaves them to the menu") { return false }
+
+    // Held keys: 11 is B (keysym 98).
+    appkit.App.send_event(window, key_down(window, "b", HELD_KEY, 0))
+    if !viewer_check(a, wait_key(mut a, paths, host, "down 98"), "a held key reaches the guest") { return false }
+    viewer_focus(window, false)
+    if !viewer_check(a, wait_key(mut a, paths, host, "down 98\nup 98"), "losing focus releases it") { return false }
+
+    // AppKit reports no release while Command is down.
+    let _ = guest(paths, host, "pkill -f 'vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+    pump(mut a, 500_000_000)
+    viewer_focus(window, true)
+    appkit.App.send_event(window, key_down(window, "b", HELD_KEY, 0))
+    appkit.App.send_event(window, key_down(window, "k", 40, 0x100000))
+    let both = wait_key(mut a, paths, host, "up 98") && wait_key(mut a, paths, host, "down 107\nup 107")
+    viewer_check(a, both, "pressing Command releases held keys, and its shortcut does not stay down")
+}
+
+priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, window: Seen) -> bool
+    needs { client.Client, Probe, ViewerProbe }
+{
+    // A minimised window stays minimised while the guest draws into it.
+    ViewerProbe.miniaturize(window.window, 0)
+    pump(mut a, 1_000_000_000)
+    let _ = guest(paths, host, "DISPLAY=:9 xrefresh >/dev/null 2>&1 || true")
+    pump(mut a, 500_000_000)
+    let stayed = ViewerProbe.minimised(window.window) != 0 && a.sessions.len() == 1
+    ViewerProbe.restore(window.window, 0)
+    pump(mut a, 1_000_000_000)
+    if !viewer_check(a, stayed && ViewerProbe.minimised(window.window) == 0, "a minimised window stays in the Dock and comes back") { return false }
+
+    appkit.Window.set_content_size(window.window, appkit.Size { width: 420.0, height: 300.0 })
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let followed = false
+    while !followed && std.sys.Clock.now() < until {
+        a.step()
+        if find(a, TITLE) is .Some(seen) { followed = seen.width == 420 && seen.height == 300 }
+    }
+    if !viewer_check(a, followed, "the guest follows a resize") { return false }
+
+    // Closing with a key held must release it in the guest.
+    viewer_focus(window.window, true)
+    let _ = guest(paths, host, "pkill -f 'vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+    pump(mut a, 500_000_000)
+    appkit.App.send_event(window.window, key_down(window.window, "b", HELD_KEY, 0))
+    if !viewer_check(a, wait_key(mut a, paths, host, "down 98"), "a key is held before closing") { return false }
+    ViewerProbe.perform_close(window.window, 0)
+    let released = wait_key(mut a, paths, host, "up 98")
+    let ended = wait_ended(mut a)
+    if !viewer_check(a, released && ended && a.error.is_empty(), "closing the window releases it and ends the session") { return false }
+
+    // The application is still running; opening it again attaches a new window.
+    launch(mut a)
+    let again = wait_shown(mut a, GREEN).is_some() || wait_shown(mut a, RED).is_some()
+    viewer_check(a, again, "the closed window opens again")
+}
+
+fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Probe, ViewerProbe } {
+    let paths = a.paths.clone()
+    let .Some(host) = a.host.clone() else { return false }
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    pump(mut a, 500_000_000)
+    launch(mut a)
+    let .Some(window) = wait_shown(mut a, RED) else {
+        return viewer_check(a, false, "the fixture opens")
+    }
+    // The source goes through a quoted here-document, untouched.
+    let built = guest(paths, host, "cat > /tmp/vtool.c <<'VTOOL'\n$VTOOL\nVTOOL\ncc /tmp/vtool.c -o /tmp/vtool -lX11 && nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null & sleep 3; cat /tmp/vtool.keys")
+    if !viewer_check(a, built.contains("watching"), "the guest tool builds and watches the window") { return false }
+    let passed = guest_clipboard(mut a, paths, host, window.window) &&
+        guest_keys(mut a, paths, host, window.window) &&
+        guest_window(mut a, paths, host, window)
+    let _ = guest(paths, host, "pkill -f '^/tmp/vtool' || true")
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    pump(mut a, 500_000_000)
+    passed
 }
