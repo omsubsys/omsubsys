@@ -5,6 +5,7 @@ namespace client
 
 const DEFAULT_WIDTH: f64 = 960.0
 const DEFAULT_HEIGHT: f64 = 720.0
+priv const FRAME_NAME: str = "omsubsys Viewer"
 priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
 
 priv const SHIFT: u64 = 0x20000
@@ -84,6 +85,7 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 .Some(found) => found
                 .None => {
                     let (window, view) = appkit.window("omsubsys", DEFAULT_WIDTH, DEFAULT_HEIGHT, delegate)
+                    appkit.remember_frame(window, FRAME_NAME)
                     (Shell { window: window, view: view, layer: appkit.frame_layer(view) }, false)
                 }
             }
