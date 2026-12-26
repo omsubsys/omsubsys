@@ -1,6 +1,275 @@
-/// Work package "unlock": lock detection and password entry against a stub gliff.
+/// Work package "unlock": lock detection, the lock command and password entry
+/// against stubs for Hyprland and gliff. They stand in for the machine through
+/// the lab transport, so nothing leaves this Mac and nothing is locked.
 namespace smoke
 
+priv const PASSWORD: str = "Sm0ke pass~|word!"
+
+priv fn nibble(c: u8) -> u8 {
+    if c <= '9' { c - '0' } else { c - 'a' + 10 }
+}
+
+priv fn hex_bytes(mut out: std.bytes.Bytes, hex: str) {
+    for i in 0..hex.len() / 2 {
+        out.push_byte(nibble(hex.byte(i * 2)) * 16 + nibble(hex.byte(i * 2 + 1)))
+    }
+}
+
+/// HelloAck, a 64 x 64 stream and one video frame, as `gliff-proto` sends them.
+priv fn server_frames() -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for (body, payload) in [
+        ("8200840182f464746573748080", 0u64),
+        ("82018b0102f6184018401903e840f618401840181e", 0u64),
+        ("8202860100f5800300", 3u64),
+    ] {
+        let data = std.bytes.Bytes.new()
+        hex_bytes(mut data, body.clone())
+        out.push_u32_le(data.len().to_u32())
+        out.push_u32_le(payload.to_u32())
+        out.push_bytes(data.view_of())
+        for i in 0..payload { out.push_byte(1) }
+    }
+    out.view_of().to_vec()
+}
+
+priv fn write_stubs(dir: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all("$dir/bin")
+    let stubs = [
+        ("hyprctl", "cat '$dir/state.json'"),
+        ("systemctl", "exit 0"),
+        ("systemd-run", "while [ \"$${1#--}\" != \"$$1\" ]; do shift; done; exec \"$$@\""),
+        ("omarchy-system-lock", "[ ! -f '$dir/slow-lock' ] || exec sleep 20\necho '{\"locked\": true}' > '$dir/state.json'"),
+        ("gliff-server", "[ ! -f '$dir/closes-output' ] || { exec 1>&-; exec sleep 8; }\necho \"$$*\" > '$dir/gliff.args'; cat '$dir/frames'; cat > '$dir/input.bin'; :"),
+    ]
+    for (name, body) in stubs {
+        let path = "$dir/bin/$name"
+        let _ = try std.sys.write_text(path, "#!/bin/sh\n$body\n")
+        if output(["/bin/chmod", "755", path.clone()]).is_none() { return false }
+    }
+    // The check made before the password is sent (the only one, besides the
+    // mirror, that wakes the display) gets no answer with `unconfirmed` present,
+    // and reads unlocked with `unlocked-at-check` present.
+    let fail_check = "case \"$$1\" in *gliff-server*) ;; *omarchy-brightness-display*) [ ! -f '$dir/unconfirmed' ] || { echo '{}'; exit 0; }\n[ ! -f '$dir/unlocked-at-check' ] || { echo '{\"locked\": false}'; exit 0; } ;; esac"
+    let transport = "printf '%s\\n' \"$$1\" >> '$dir/commands.log'\nenv >> '$dir/env.log'\n$fail_check\nPATH='$dir/bin':/usr/bin:/bin\nexport PATH\nexec /bin/sh -c \"$$1\"\n"
+    let _ = try std.sys.write_text("$dir/transport.sh", transport)
+    let _ = try std.sys.write_text("$dir/state.json", "{\"locked\": false}\n")
+    (try std.sys.Fs.write("$dir/frames", server_frames())).is_ok()
+}
+
+struct Lab {
+    pub paths: omcore.Paths
+    pub host: omcore.Host
+    pub dir: str
+    pub reports: str
+}
+
+/// Runs the prompt as the main loop does until `done`, for at most `seconds`.
+priv fn pump_prompt(mut prompt: client.LockPrompt, mut lab: Lab, seconds: u64, done: (client.LockPrompt, str) -> bool from { })
+    -> bool needs { client.Client, Probe }
+{
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
+    loop {
+        appkit.run_once(0.02)
+        let commands = Vec.new<client.Command>()
+        appkit.pooled() {
+            for event in appkit.drain() {
+                prompt.handle(event, mut commands)
+            }
+        }
+        prompt.tick(lab.paths, .Some(lab.host.clone()), mut commands)
+        for command in commands {
+            if command is .Report { message } {
+                lab.reports.push(message)
+                lab.reports.push("\n")
+            }
+        }
+        if done(prompt, lab.reports) { return true }
+        if std.sys.Clock.now() > deadline { return false }
+    }
+}
+
+priv fn status_of(prompt: client.LockPrompt) -> str needs { client.Client } {
+    match prompt.form() {
+        .Some(form) => appkit.to_str(client.UnlockWidgets.text(form.status))
+        .None => "(no window)"
+    }
+}
+
+priv fn read_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    (try std.sys.Fs.read(path)).ok() ?? []
+}
+
+priv fn contains(data: [u8], part: [u8]) -> bool {
+    if part.len() > data.len() { return false }
+    for at in 0..data.len() - part.len() + 1 {
+        if std.bytes.eq(data[at..at + part.len()], part) { return true }
+    }
+    false
+}
+
+priv fn expected_keys() -> Vec<u8> {
+    match move omcore.gliff_unlock(omcore.Geometry { width: 64, height: 64, scale_milli: 1000 }, std.bytes.of_str(PASSWORD).view_of()) {
+        .Some(keys) => keys.view_of().to_vec()
+        .None => []
+    }
+}
+
+/// The file at `path` does not hold the password.
+priv fn clean(path: str) -> bool needs { std.sys.Fs } {
+    !std.sys.decode_utf8_lossy(read_bytes(path)).contains("Sm0ke")
+}
+
 fn unlock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
-    true
+    let target = a.paths.target.clone()
+    let slash: u64 = 0
+    for i in 0..target.len() {
+        if target.byte(i) == '/' { slash = i }
+    }
+    let dir = "${target[0..slash]}/unlock"
+    if !write_stubs(dir) { return verify(false, "unlock stubs could not be written") }
+    let paths = a.paths.clone()
+    paths.fixture_ssh_config = .Some("transport:$dir/transport.sh")
+    let .Ok(host) = try omcore.parse_host("omsubsys-fixture") else { return false }
+    let lab = Lab { paths: paths, host: host, dir: dir.clone(), reports: "" }
+    let prompt = client.new_lock_prompt()
+    let passed = unlock_steps(mut prompt, mut lab)
+    prompt.close()
+    passed && unlocked_at_check_steps(mut lab) && lingering_mirror_steps(mut lab) && slow_lock_quit_steps(mut lab)
+}
+
+/// A host found unlocked just before sending gets nothing: the keys would be
+/// typed into its desktop.
+priv fn unlocked_at_check_steps(mut lab: Lab) -> bool needs { client.Client, Probe } {
+    let dir = lab.dir.clone()
+    lab.reports = ""
+    let prompt = client.new_lock_prompt()
+    let commands = Vec.new<client.Command>()
+    prompt.lock(lab.paths, lab.host.clone(), mut commands)
+    let ready = pump_prompt(mut prompt, mut lab, 10, { p, _reports => p.is_visible() && status_of(p).is_empty() })
+    let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
+    let before = read_bytes("$dir/input.bin")
+    let _ = try std.sys.write_text("$dir/unlocked-at-check", "")
+    let clicked = match prompt.form() {
+        .Some(form) => {
+            let value = appkit.string(PASSWORD)
+            client.UnlockWidgets.set_text(form.password, value)
+            appkit.Rt.release(value)
+            Probe.click(form.unlock, 0)
+            true
+        }
+        .None => false
+    }
+    let closed = clicked && pump_prompt(mut prompt, mut lab, 8, { p, _reports => p.form().is_none() })
+    let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
+    let after = read_bytes("$dir/input.bin")
+    prompt.close()
+    let _ = try std.sys.Fs.remove("$dir/unlocked-at-check")
+    let _ = try std.sys.write_text("$dir/state.json", "{\"locked\": false}\n")
+    verify(ready && closed && !before.is_empty() && std.bytes.eq(before.view_of(), after.view_of()),
+        "a host found unlocked before sending gets no keys, and the window closes")
+}
+
+/// A mirror that closes its output and keeps running must not hold the window.
+priv fn lingering_mirror_steps(mut lab: Lab) -> bool needs { client.Client, Probe } {
+    let dir = lab.dir.clone()
+    let _ = try std.sys.write_text("$dir/closes-output", "")
+    lab.reports = ""
+    let prompt = client.new_lock_prompt()
+    let commands = Vec.new<client.Command>()
+    prompt.lock(lab.paths, lab.host.clone(), mut commands)
+    let shown = pump_prompt(mut prompt, mut lab, 10, { p, _reports => p.is_visible() })
+    let started = std.sys.Clock.now()
+    let ended = shown && pump_prompt(mut prompt, mut lab, 10, { _p, reports => reports.contains("Gliff disconnected.") })
+    prompt.close()
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    let _ = try std.sys.Fs.remove("$dir/closes-output")
+    let _ = try std.sys.write_text("$dir/state.json", "{\"locked\": false}\n")
+    verify(ended && took < 4_000, "a mirror that closes its output but keeps running is ended (${took} ms)")
+}
+
+/// Quitting does not wait out a lock command.
+priv fn slow_lock_quit_steps(mut lab: Lab) -> bool needs { client.Client, Probe } {
+    let dir = lab.dir.clone()
+    let _ = try std.sys.write_text("$dir/slow-lock", "")
+    lab.reports = ""
+    let prompt = client.new_lock_prompt()
+    let commands = Vec.new<client.Command>()
+    prompt.lock(lab.paths, lab.host.clone(), mut commands)
+    let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
+    let started = std.sys.Clock.now()
+    prompt.close()
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    let _ = try std.sys.Fs.remove("$dir/slow-lock")
+    verify(lab.reports.is_empty() && took < 6_000, "quitting does not wait for the lock command (${took} ms)")
+}
+
+priv fn unlock_steps(mut prompt: client.LockPrompt, mut lab: Lab) -> bool needs { client.Client, Probe } {
+    let dir = lab.dir.clone()
+    let commands = Vec.new<client.Command>()
+    prompt.request(mut commands)
+    let told = pump_prompt(mut prompt, mut lab, 8, { _p, reports => reports.contains("Omarchy is already unlocked.") })
+    if !verify(told && prompt.form().is_none(), "asking to unlock an unlocked machine says so") { return false }
+
+    lab.reports = ""
+    prompt.lock(lab.paths, lab.host.clone(), mut commands)
+    let shown = pump_prompt(mut prompt, mut lab, 10, { p, _reports => p.is_visible() })
+    if !verify(shown && lab.reports.is_empty(), "locking opens the password window (${lab.reports})") { return false }
+    let ready = pump_prompt(mut prompt, mut lab, 10, { p, _reports => status_of(p).is_empty() })
+    let args = std.sys.decode_utf8_lossy(read_bytes("$dir/gliff.args"))
+    let .Some(form) = prompt.form() else { return false }
+    let secure = appkit.class("NSSecureTextField")
+    let ok = verify(ready && args == "--stdio --low-bandwidth\n" && Probe.is_kind(form.password, secure) != 0 &&
+        client.UnlockWidgets.can_become_key(form.window) != 0,
+        "the mirror starts and the password field is a secure one")
+    if !ok { return false }
+
+    let want = expected_keys()
+    // The lock cannot be confirmed: nothing is sent and the copy is wiped.
+    let _ = try std.sys.write_text("$dir/unconfirmed", "")
+    let value = appkit.string(PASSWORD)
+    client.UnlockWidgets.set_text(form.password, value)
+    appkit.Rt.release(value)
+    Probe.click(form.unlock, 0)
+    let held = pump_prompt(mut prompt, mut lab, 3, { p, _reports => p.held_password_bytes() > 0 })
+    let gave_up = pump_prompt(mut prompt, mut lab, 8, { p, _reports => status_of(p) == "Could not confirm the lock. Try again." })
+    let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
+    let ok = verify(held && gave_up && !want.is_empty() && !contains(read_bytes("$dir/input.bin").view_of(), want.view_of()) &&
+        prompt.held_password_bytes() == 0 && appkit.to_str(client.UnlockWidgets.text(form.password)).is_empty(),
+        "an unconfirmed lock gets no password, and the window's copy is wiped")
+    if !ok { return false }
+    let _ = try std.sys.Fs.remove("$dir/unconfirmed")
+
+    let value = appkit.string(PASSWORD)
+    client.UnlockWidgets.set_text(form.password, value)
+    appkit.Rt.release(value)
+    Probe.click(form.unlock, 0)
+    let typed = pump_prompt(mut prompt, mut lab, 10, { p, _reports => status_of(p) == "Checking password…" })
+    let sent = pump_prompt(mut prompt, mut lab, 3, { _p, _reports => true }) && typed
+    let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
+    let input = read_bytes("$dir/input.bin")
+    let field = appkit.to_str(client.UnlockWidgets.text(form.password))
+    if !verify(sent && !want.is_empty() && contains(input.view_of(), want.view_of()) && field.is_empty() &&
+        prompt.held_password_bytes() == 0,
+        "the click, Escape, password and Enter reach gliff and the field is emptied") { return false }
+
+    if !verify(clean("$dir/commands.log") && clean("$dir/env.log") && clean("$dir/gliff.args") && !lab.reports.contains("Sm0ke"),
+        "the password is in no command, environment or message") { return false }
+
+    let refused = pump_prompt(mut prompt, mut lab, 8, { p, _reports => status_of(p) == "Omarchy is still locked. Try again." })
+    if !verify(refused, "a machine that stays locked asks again") { return false }
+
+    for (entry, answer) in [("", "Enter your Linux password."), ("é", "Enter a password using printable ASCII.")] {
+        let value = appkit.string(entry.clone())
+        client.UnlockWidgets.set_text(form.password, value)
+        appkit.Rt.release(value)
+        Probe.click(form.unlock, 0)
+        let wanted = answer.clone()
+        let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
+        if !verify(status_of(prompt) == wanted, "'$entry' is refused with '$answer'") { return false }
+    }
+
+    let _ = try std.sys.write_text("$dir/state.json", "{\"locked\": false}\n")
+    let closed = pump_prompt(mut prompt, mut lab, 8, { p, _reports => p.form().is_none() })
+    verify(closed && lab.reports.is_empty(), "unlocking closes the window")
 }

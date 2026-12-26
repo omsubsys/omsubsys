@@ -1,6 +1,6 @@
-/// Prepares a private, unbooted VM disk and pins its SSH identity. Work
-/// package "vm": port `src/vm_run/provision.rs` and the runtime install and
-/// factory image halves of `src/vm_run.rs`.
+/// Prepares a private, unbooted VM disk and pins its SSH identity, on a worker
+/// thread. Port of `prepare_vm` of `src/vm_run/provision.rs`; the steps are in
+/// `omcore/vm.blood`.
 namespace client
 
 pub struct Provisioned {
@@ -11,27 +11,225 @@ pub struct Provisioned {
     pub name: str
 }
 
+pub struct VmRequest {
+    /// The VM data directory.
+    pub data: str
+    /// `Paths.vm_ssh`.
+    pub keys: str
+    pub workspace: str
+    pub name: str
+    pub user: str
+    pub port: u16
+}
+
 pub linear struct Provision {
+    /// Empty once the worker was joined, or when none started.
+    priv worker: Vec<std.sys.Thread<Provisioned>>
+    priv steps: std.sync.Channel<omcore.VmStep>
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    priv received: u64
+    /// Set when setup could not start.
+    priv refused: str
     priv done: bool
 }
 
-/// `data` is the VM data directory. `password` is wiped when setup ends.
-pub fn prepare_vm(data: str, workspace: str, name: str, user: str, port: u16, move password: Vec<u8>) -> Provision
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
+priv linear struct ProvisionJob {
+    pub tools: omcore.VmTools
+    pub request: VmRequest
+    pub password: Vec<u8>
+    pub progress: std.sync.Sink<omcore.VmStep>
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// `password` is wiped when setup ends.
+pub fn prepare_vm(move request: VmRequest, move password: Vec<u8>) -> Provision
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
-    Provision { done: false }
+    let install = bundled("install-vm-runtime", "scripts/install-vm-runtime")
+    let disk = bundled("prepare-vm-disk", "scripts/prepare-vm-disk")
+    let tools = omcore.vm_tools(install ?? "", disk ?? "")
+    let missing: str = if disk.is_none() {
+        "Could not find the prepare-vm-disk script."
+    } else if install.is_none() {
+        "Could not find the install-vm-runtime script."
+    } else {
+        ""
+    }
+    start_provision(move tools, move request, move password, missing)
+}
+
+/// `prepare_vm` with the programs to run; `refused` reports without running any.
+pub fn start_provision(move tools: omcore.VmTools, move request: VmRequest, move password: Vec<u8>, refused: str) -> Provision
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let p = Provision {
+        worker: Vec.new_linear<std.sys.Thread<Provisioned>>()
+        steps: std.sync.Channel<omcore.VmStep>.unbounded()
+        cancel: std.sync.Shared.new_atomic<bool>(false)
+        received: 0
+        refused: refused.clone()
+        done: false
+    }
+    if !refused.is_empty() {
+        omcore.wipe(mut password)
+        return p
+    }
+    let job = ProvisionJob {
+        tools: tools
+        request: request
+        password: password
+        progress: p.steps.sink()
+        cancel: std.sync.Shared.share(p.cancel)
+    }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, run_provision) {
+        .Ok(worker) => p.worker.push_linear(worker)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = failed
+            let ProvisionJob { password, progress, cancel, .. } = arg
+            omcore.wipe(mut password)
+            std.sync.Sink.release(move progress)
+            std.sync.Shared.release_atomic(move cancel)
+            p.refused = "VM setup stopped unexpectedly."
+        }
+    }
+    p
+}
+
+priv fn run_provision(move job: ProvisionJob) -> Provisioned
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random }
+{
+    let ProvisionJob { tools, request, password, progress, cancel } = job
+    let helper: str = ""
+    let error: str = try {
+        let _ = progress.try_send(.Text { line: "Checking Docker…" })
+        omcore.check_docker(tools, cancel)?
+        let _ = progress.try_send(.Text { line: "Preparing the Omarchy runtime…" })
+        helper = omcore.install_vm_runtime(tools, "${request.data}/Runtime", cancel)?
+        let disk = omcore.DiskRequest {
+            helper: helper.clone()
+            keys: request.keys.clone()
+            workspace: request.workspace.clone()
+            user: request.user.clone()
+            port: request.port
+        }
+        omcore.prepare_disk(tools, disk, mut password, progress, cancel)?
+        ""
+    } catch {
+        omcore.Invalid { message } => message
+    }
+    omcore.wipe(mut password)
+    std.sync.Sink.release(move progress)
+    std.sync.Shared.release_atomic(move cancel)
+    Provisioned { error: error, helper: helper, workspace: request.workspace.clone(), name: request.name.clone() }
 }
 
 /// The next setup step to show, if any.
-pub fn Provision.progress(mut p: Provision) -> Option<str> { .None }
+pub fn Provision.progress(mut p: Provision) -> Option<str> {
+    let latest: Option<str> = .None
+    loop {
+        match move p.steps.try_recv() {
+            .Ok(step) => match step {
+                .Text { line } => latest = .Some(line.clone())
+                .Received { bytes, total } => {
+                    p.received += bytes
+                    latest = .Some(omcore.download_line(p.received, total))
+                }
+            }
+            .Err(_) => break
+        }
+    }
+    latest
+}
 
 /// `.Some` once, when setup finished.
 pub fn Provision.result(mut p: Provision) -> Option<Provisioned> {
     if p.done { return .None }
+    if !p.refused.is_empty() {
+        p.done = true
+        return .Some(Provisioned { error: p.refused.clone(), helper: "", workspace: "", name: "" })
+    }
+    if p.worker.len() == 0 || !p.worker[0].is_finished() { return .None }
+    let worker = p.worker.pop_linear() catch { std.NotFound { .. } => return .None }
     p.done = true
-    .Some(Provisioned { error: "VM setup is not ported yet.", helper: "", workspace: "", name: "" })
+    .Some(std.sys.Thread.join(move worker))
 }
 
+/// Interrupts a running setup and waits for it to remove what it staged.
 pub fn Provision.close(move p: Provision) {
-    let Provision { .. } = p
+    let Provision { worker, steps, cancel, .. } = p
+    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+    worker.drain_with({ move running =>
+        let _ = std.sys.Thread.join(move running)
+    })
+    std.sync.Channel.release(move steps)
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+/// Waiting, off the main thread, for a started VM's desktop to answer.
+pub linear struct DesktopWait {
+    /// Empty once the worker was joined, or when none started.
+    priv worker: Vec<std.sys.Thread<str>>
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    priv done: bool
+}
+
+priv linear struct DesktopJob {
+    pub paths: omcore.Paths
+    pub host: omcore.Host
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn run_desktop_wait(move job: DesktopJob) -> str needs { std.sys.Process, std.sys.Clock } {
+    let DesktopJob { paths, host, cancel } = job
+    let error: str = try {
+        omcore.wait_for_vm_desktop(paths, host, cancel)?
+        ""
+    } catch {
+        omcore.Invalid { message } => message
+    }
+    std.sync.Shared.release_atomic(move cancel)
+    error
+}
+
+/// Gives the desktop of `host` ten minutes to answer over SSH.
+pub fn wait_for_desktop(paths: omcore.Paths, host: omcore.Host) -> DesktopWait
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let w = DesktopWait {
+        worker: Vec.new_linear<std.sys.Thread<str>>()
+        cancel: std.sync.Shared.new_atomic<bool>(false)
+        done: false
+    }
+    let job = DesktopJob { paths: paths.clone(), host: host.clone(), cancel: std.sync.Shared.share(w.cancel) }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, run_desktop_wait) {
+        .Ok(worker) => w.worker.push_linear(worker)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = failed
+            let DesktopJob { cancel, .. } = arg
+            std.sync.Shared.release_atomic(move cancel)
+        }
+    }
+    w
+}
+
+/// `.Some` once, when the wait ended: "" or why the desktop is not there.
+pub fn DesktopWait.result(mut w: DesktopWait) -> Option<str> {
+    if w.done { return .None }
+    if w.worker.len() == 0 {
+        w.done = true
+        return .Some("Could not check the Omarchy desktop.")
+    }
+    if !w.worker[0].is_finished() { return .None }
+    let worker = w.worker.pop_linear() catch { std.NotFound { .. } => return .None }
+    w.done = true
+    .Some(std.sys.Thread.join(move worker))
+}
+
+pub fn DesktopWait.close(move w: DesktopWait) {
+    let DesktopWait { worker, cancel, .. } = w
+    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+    worker.drain_with({ move running =>
+        let _ = std.sys.Thread.join(move running)
+    })
+    std.sync.Shared.release_atomic(move cancel)
 }

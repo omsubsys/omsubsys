@@ -85,6 +85,24 @@ pub struct Paths {
     pub fixture_ssh_config: Option<str>
 }
 
+priv const TRANSPORT: str = "transport:"
+
+/// The lab's stand-in for SSH wins over a fixture config, but only beside a
+/// scratch target file, so it can never run against the user's profile.
+priv fn fixture(chosen: str, move transport: Option<str>, move config: Option<str>) -> Option<str> {
+    match move transport {
+        .Some(script) => if chosen.is_empty() { config } else { .Some("$TRANSPORT$script") }
+        .None => config
+    }
+}
+
+/// The lab's stand-in for SSH (`scripts/agent-ui-blood`), from
+/// `OMSUBSYS_FIXTURE_TRANSPORT`. While it is set, launches are simulated.
+pub fn lab_transport(paths: Paths) -> Option<str> {
+    let value = paths.fixture_ssh_config.clone()?
+    if value.starts_with(TRANSPORT) { .Some(value[TRANSPORT.len()..value.len()].clone()) } else { .None }
+}
+
 /// Reads `HOME`, `OMSUBSYS_CONFIG` (or the older `OMARCHY_LAUNCHPAD_CONFIG`)
 /// and `OMSUBSYS_FIXTURE_SSH_CONFIG`.
 pub fn paths() -> Paths needs { std.sys.Env } {
@@ -92,10 +110,11 @@ pub fn paths() -> Paths needs { std.sys.Env } {
     let directory = "$home/Library/Application Support/omarchy-launchpad"
     let chosen = std.sys.Env.var("OMSUBSYS_CONFIG") ?? (std.sys.Env.var("OMARCHY_LAUNCHPAD_CONFIG") ?? "")
     Paths {
-        target: if chosen.is_empty() { "$directory/$TARGET_FILE" } else { chosen }
+        target: if chosen.is_empty() { "$directory/$TARGET_FILE" } else { chosen.clone() }
         directory: directory
         vm_ssh: "$home/.ssh/seams-vm"
-        fixture_ssh_config: std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_SSH_CONFIG")
+        fixture_ssh_config: fixture(chosen, std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_TRANSPORT"),
+            std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_SSH_CONFIG"))
     }
 }
 

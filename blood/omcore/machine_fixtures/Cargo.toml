@@ -1,0 +1,17 @@
+# Regenerates and checks the fixtures of `../machine_tests.blood` with the Rust
+# client's own profile code. Run `./check` from anywhere.
+[package]
+name = "machine-fixtures"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[[bin]]
+name = "machine-fixtures"
+path = "main.rs"
+
+[dependencies]
+omsubsys-core = { path = "../../../crates/omsubsys-core" }
+serde_json = "1"
+
+[workspace]

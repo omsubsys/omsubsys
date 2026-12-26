@@ -15,6 +15,19 @@ pub enum SshMode {
 /// The argument vector, program first. `remote` is the shell command to run on
 /// the host; "" adds none.
 pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+    if lab_transport(paths) is .Some(script) {
+        // As the Rust lab runs it: the script sees the host as `$$0` and the
+        // remote command as `$$1`.
+        let lab: Vec<str> = ["/bin/sh", "-c", "script=$$1; shift; . \"$$script\""]
+        lab.push(host.name())
+        lab.push(script.clone())
+        if mode is .Probe {
+            lab.push("true")
+        } else if !remote.is_empty() {
+            lab.push(remote.clone())
+        }
+        return lab
+    }
     let argv: Vec<str> = ["/usr/bin/ssh"]
     let destination: str = ""
     let is_vm: bool = false
@@ -42,7 +55,7 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
             argv.push("-i")
             argv.push("${paths.vm_ssh}/client")
             argv.push("-o")
-            argv.push("UserKnownHostsFile=${paths.vm_ssh}/known_hosts")
+            argv.push("UserKnownHostsFile=${config_path("${paths.vm_ssh}/known_hosts")}")
             for a in ["-oHostKeyAlgorithms=ssh-ed25519", "-oUpdateHostKeys=no", "-oIdentitiesOnly=yes",
                 "-oIdentityAgent=none", "-oGlobalKnownHostsFile=/dev/null", "-oControlPath=none"] {
                 argv.push(a.clone())
@@ -71,6 +84,13 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
         argv.push(remote.clone())
     }
     argv
+}
+
+/// `path` as one word of a `-o` value. ssh splits these like a config line, so
+/// a space in `HOME` would otherwise name two files, and it expands `%`.
+priv fn config_path(path: str) -> str {
+    let escaped = path.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
+    "\"$escaped\""
 }
 
 priv fn without_extension(path: str) -> str {
