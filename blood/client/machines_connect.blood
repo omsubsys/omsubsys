@@ -4,7 +4,6 @@
 namespace client
 
 priv const CONNECT_SECOND_NS: u64 = 1_000_000_000
-priv const CONNECT_INSTALL_NS: u64 = 600_000_000_000
 priv const MISSING_AGENT: str = "Use Set up access in Manage Machines to install the bridge agent."
 
 @derive(Copy, Eq)
@@ -21,7 +20,7 @@ pub linear struct Pending {
     pub stage: Stage
     pub started: u64
     pub check: Vec<CatalogueCheck>
-    pub install: Vec<Job>
+    pub install: Vec<AgentInstall>
     pub provision: Vec<Provision>
     pub desktop: Vec<DesktopWait>
 }
@@ -32,7 +31,7 @@ pub fn new_pending(move host: omcore.Host, stage: Stage, started: u64) -> Pendin
         stage: stage
         started: started
         check: Vec.new_linear<CatalogueCheck>()
-        install: Vec.new_linear<Job>()
+        install: Vec.new_linear<AgentInstall>()
         provision: Vec.new_linear<Provision>()
         desktop: Vec.new_linear<DesktopWait>()
     }
@@ -41,9 +40,7 @@ pub fn new_pending(move host: omcore.Host, stage: Stage, started: u64) -> Pendin
 pub fn Pending.close(move p: Pending) {
     let Pending { check, install, provision, desktop, .. } = p
     check.drain_with({ move c => c.close() })
-    install.drain_with({ move j =>
-        let _ = j.take()
-    })
+    install.drain_with({ move i => i.close() })
     provision.drain_with({ move p => p.close() })
     desktop.drain_with({ move d => d.close() })
 }
@@ -65,7 +62,7 @@ pub struct CatalogueAnswer {
     pub error: str
 }
 
-priv fn refused(error: str) -> Option<CatalogueAnswer> {
+priv fn no_apps(error: str) -> Option<CatalogueAnswer> {
     .Some(CatalogueAnswer { apps: Vec.new<omcore.App>(), error: error.clone() })
 }
 
@@ -118,7 +115,7 @@ pub fn CatalogueCheck.poll(mut c: CatalogueCheck, paths: omcore.Paths, mut retir
         while c.job.len() > 0 {
             retired.push_linear(c.job.pop_linear() catch { std.NotFound { .. } => break })
         }
-        return refused(if vm && c.waiting_for_vm {
+        return no_apps(if vm && c.waiting_for_vm {
             "Timed out waiting for Omarchy's SSH service and desktop. Sign in to Omarchy if needed and try again."
         } else {
             "Timed out reading desktop apps."
@@ -128,7 +125,7 @@ pub fn CatalogueCheck.poll(mut c: CatalogueCheck, paths: omcore.Paths, mut retir
         if now >= c.next_attempt {
             let started = catalogue_job(paths, c.host, c.guest, limit - (now - c.started))
             if (move started) is .Some(job) { c.job.push_linear(job) }
-            else { return refused("Cannot start SSH.") }
+            else { return no_apps("Cannot start SSH.") }
         }
         return .None
     }
@@ -147,14 +144,14 @@ pub fn CatalogueCheck.poll(mut c: CatalogueCheck, paths: omcore.Paths, mut retir
         let outcome: str = if result.ok { "ready" } else { "failed" }
         std.sys.Stdio.eprintln("[vm-connect] Catalogue $outcome on ${c.host.name()} after ${(now - c.started) / CONNECT_SECOND_NS}s.")
     }
-    if !result.ok { return refused(result.error) }
+    if !result.ok { return no_apps(result.error) }
     match try omcore.parse_catalogue(result.stdout) {
         .Ok(apps) => if apps.len() == 0 {
-            refused("No desktop apps found. Log in to Omarchy and try again.")
+            no_apps("No desktop apps found. Log in to Omarchy and try again.")
         } else {
             .Some(CatalogueAnswer { apps: apps.clone(), error: "" })
         }
-        .Err(e) => refused(e.message)
+        .Err(e) => no_apps(e.message)
     }
 }
 
@@ -233,9 +230,7 @@ pub fn Machines.connect(mut m: Machines, install: bool) needs { Client } {
     if found.clone() is .Some(host) {
         let pending = new_pending(host.clone(), if install { .Installing } else { .Checking }, std.sys.Clock.now())
         if install {
-            let started = install_agent(m.paths, host)
-            if (move started) is .Some(job) { pending.install.push_linear(job) }
-            else { error = "Cannot start SSH." }
+            pending.install.push_linear(start_agent_install(m.paths, host))
         } else {
             let started = check_catalogue(m.paths, host)
             if (move started) is .Some(check) { pending.check.push_linear(check) }
@@ -334,27 +329,21 @@ priv fn Machines.poll_check(mut m: Machines, move pending: Pending, mut out: Vec
 }
 
 priv fn Machines.poll_install(mut m: Machines, move pending: Pending) needs { Client } {
-    let expired = std.sys.Clock.now() - pending.started >= CONNECT_INSTALL_NS
+    let stopped = "Could not install the bridge agent."
     if pending.install.len() == 0 {
-        m.failed(move pending, "Cannot start SSH.")
+        m.failed(move pending, stopped)
         return
     }
-    if !pending.install[0].done() {
-        if !expired {
-            m.pending.push_linear(pending)
-            return
-        }
-        // The job ends by its own time limit.
-        while pending.install.len() > 0 {
-            m.retired.push_linear(pending.install.pop_linear() catch { std.NotFound { .. } => break })
-        }
-        m.failed(move pending, "Timed out installing the bridge agent.")
+    let install = pending.install.pop_linear() catch { std.NotFound { .. } => return m.failed(move pending, stopped) }
+    let ended = install.result()
+    if ended.is_none() {
+        pending.install.push_linear(install)
+        m.pending.push_linear(pending)
         return
     }
-    let job = pending.install.pop_linear() catch { std.NotFound { .. } => return m.failed(move pending, "Cannot start SSH.") }
-    let result = job.take()
-    if !result.ok {
-        let error: str = if expired { "Timed out installing the bridge agent." } else { result.error.clone() }
+    install.close()
+    let error: str = ended ?? ""
+    if !error.is_empty() {
         m.failed(move pending, error)
         return
     }
@@ -427,17 +416,11 @@ priv fn Machines.poll_desktop(mut m: Machines, move pending: Pending) needs { Cl
         m.failed(move pending, error)
         return
     }
-    let started = install_agent(m.paths, pending.host)
-    if (move started) is .Some(job) {
-        pending.install.push_linear(job)
-        pending.stage = .Installing
-        pending.started = std.sys.Clock.now()
-        m.pending.push_linear(pending)
-        m.message("Installing the bridge agent…")
-        m.update_controls()
-    } else {
-        m.failed(move pending, "Cannot start SSH.")
-    }
+    pending.install.push_linear(start_agent_install(m.paths, pending.host))
+    pending.stage = .Installing
+    m.pending.push_linear(pending)
+    m.message("Installing the bridge agent…")
+    m.update_controls()
 }
 
 /// Ends the operation and says what went wrong and what to try.

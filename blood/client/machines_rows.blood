@@ -79,7 +79,7 @@ priv fn row_label(cell: appkit.Obj, value: str, move frame: appkit.Rect, size: f
 pub fn rebuild_rows(source: appkit.Obj, saved: [omcore.Machine], active: Option<omcore.Host>) needs { appkit.Ui, MachineWidgets } {
     let cells = appkit.Rt.new_object(appkit.class("NSMutableArray"))
     for i in 0..saved.len() {
-        let current = match active.clone() {
+        let current = match active {
             .Some(host) => saved[i].matches(host)
             .None => false
         }

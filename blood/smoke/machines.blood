@@ -36,7 +36,10 @@ priv fn make_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
 }
 
 priv fn read(path: str) -> str needs { std.sys.Fs } {
-    try { std.sys.Fs.read_text(path)? } catch { _ => "<missing>" }
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "<missing>"
+        std.Malformed { .. } => "<not text>"
+    }
 }
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } {
