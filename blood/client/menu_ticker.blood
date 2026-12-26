@@ -22,6 +22,10 @@ pub shareable extern service MenuTicking {
     fn box_number(cls: appkit.Obj, value: u64) -> appkit.Obj;
     @objc("unsignedLongLongValue")
     fn number_value(number: appkit.Obj) -> u64;
+    @objc("cancelTracking")
+    fn cancel_tracking(menu: appkit.Obj);
+    @objc("mainMenu")
+    fn main_menu(app: appkit.Obj) -> Option<appkit.Obj>;
     @objc("invalidate")
     fn invalidate(timer: appkit.Obj);
 

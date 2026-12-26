@@ -58,6 +58,10 @@ pub shareable extern service Window {
     fn center(window: Obj);
     @objc("setFrameUsingName:")
     fn set_frame_using(window: Obj, name: Obj) -> u8;
+    @objc("currentRunLoop")
+    fn current_run_loop(cls: Obj) -> Obj;
+    @objc("currentMode")
+    fn current_mode(run_loop: Obj) -> Option<Obj>;
     @objc("setFrameAutosaveName:")
     fn set_frame_autosave(window: Obj, name: Obj) -> u8;
     @objc("isVisible")
@@ -136,12 +140,39 @@ pub fn window(title: str, width: f64, height: f64, delegate: Obj) -> (Obj, Obj) 
     (w, view)
 }
 
+/// Whether AppKit is tracking a menu or a live resize: what this is called from
+/// is then a timer, and key releases go elsewhere.
+pub fn tracking() -> bool needs { Rt, Window } {
+    pooled() {
+        let run_loop = Window.current_run_loop(class("NSRunLoop"))
+        match Window.current_mode(run_loop) {
+            .Some(mode) => to_str(mode) == "NSEventTrackingRunLoopMode"
+            .None => false
+        }
+    }
+}
+
+/// Stops windows of this process from saving where they are, which goes to the
+/// user's real preferences whatever `HOME` is. The smoke run does this.
+pub fn forget_frames() needs { Rt } {
+    let app = class("NSApplication")
+    Rt.set_associated(app, selector("bloodForgetFrames"), app, 0)
+}
+
+/// The name a window's place is remembered under, or "".
+pub fn frame_name(window: Obj) -> str needs { Rt } {
+    to_str(associated(window, "bloodFrameName"))
+}
+
 /// Puts `window` where the last one of this `name` was, and keeps saving its
 /// place under it. A window with no saved place stays where it is.
 pub fn remember_frame(window: Obj, name: str) needs { Rt, Window } {
     let saved = string(name)
-    let _ = Window.set_frame_using(window, saved)
-    let _ = Window.set_frame_autosave(window, saved)
+    Rt.set_associated(window, selector("bloodFrameName"), saved, 1)
+    if associated(class("NSApplication"), "bloodForgetFrames").is_nil() {
+        let _ = Window.set_frame_using(window, saved)
+        let _ = Window.set_frame_autosave(window, saved)
+    }
     Rt.release(saved)
 }
 

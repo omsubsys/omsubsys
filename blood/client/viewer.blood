@@ -129,6 +129,8 @@ fn Viewer.send(mut v: Viewer, move input: Vec<protocol.Input>) {
 pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Clock }
 {
+    // A key let go while a menu is tracking is never reported.
+    if (v.keys.len() > 0 || v.modifiers != 0) && appkit.tracking() { v.release_inputs() }
     if v.delivery.overloaded {
         out.push(.Report { message: OVERLOADED })
         return false
@@ -267,7 +269,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
     }
 }
 
-priv fn Viewer.release_inputs(mut v: Viewer) {
+pub fn Viewer.release_inputs(mut v: Viewer) {
     v.modifiers = 0
     v.keys.clear()
     v.send([.ReleaseAll])

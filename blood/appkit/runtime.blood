@@ -38,8 +38,12 @@ pub shareable extern service Rt {
     fn new_object(cls: Obj) -> Obj;
     @objc("init")
     fn init(o: Obj) -> Obj;
-    @objc("UTF8String")
-    fn utf8(o: Obj) -> Option<str>;
+    @objc("dataUsingEncoding:")
+    fn data_using(o: Obj, encoding: u64) -> Obj;
+    @objc("length")
+    fn data_length(data: Obj) -> u64;
+    @objc("getBytes:length:")
+    fn data_bytes(data: Obj, mut into: [u8], length: u64);
     @objc("addObject:")
     fn add_object(array: Obj, item: Obj);
     @objc("objectAtIndex:")
@@ -87,7 +91,15 @@ pub fn string(text: str) -> Obj needs { Rt } {
 /// The text of an `NSString`, or "" for nil.
 pub fn to_str(o: Obj) -> str needs { Rt } {
     if o.is_nil() { return "" }
-    Rt.utf8(o) ?? ""
+    // By length: a C string would end at the first NUL.
+    pooled() {
+        // NSUTF8StringEncoding
+        let data = Rt.data_using(o, 4)
+        let bytes = Vec.filled<u8>(Rt.data_length(data), 0)
+        let size = bytes.len()
+        Rt.data_bytes(data, mut bytes, size)
+        std.sys.decode_utf8_lossy(bytes)
+    }
 }
 
 /// Runs `body` inside its own autorelease pool.

@@ -213,6 +213,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Th
     provide { client.Services, Probe, ViewerProbe } {
         appkit.pooled() {
             let application = client.start(false)
+            // AppKit keeps window places in the real preferences, whatever HOME is.
+            appkit.forget_frames()
             application.in_process = true
             let passed = pasteboard_is_private() && drive_window(mut application) && launcher_scenario(mut application) &&
                 shell_scenario(mut application) && viewer_scenario(mut application) &&

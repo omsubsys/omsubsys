@@ -180,6 +180,7 @@ priv fn Application.install_apps(mut a: Application) needs { Client } {
     buttons.push("Open Omarchy Terminal")
     buttons.push("Cancel")
     if password_file.is_some() { buttons.push("Show guest password file") }
+    for i in 0..a.sessions.len() { a.sessions[i].release_input() }
     let choice = appkit.alert(
         "Install apps in Omarchy",
         "In Omarchy Terminal, run omarchy pkg add followed by the package name. If prompted, enter your guest password.\n\nThen return to omsubsys and click Refresh to find the new app. Apps with a desktop launcher appear in omsubsys.",
