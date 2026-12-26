@@ -1,18 +1,105 @@
-/// One launcher per user. Work package "shell": port `src/instance.rs` (a
-/// lock on `<directory>/instance.lock`, mode 0600, never unlinked) and
-/// `activate_existing` of `src/ui.rs`.
+/// One launcher per user. Port of `src/instance.rs` and `activate_existing` of
+/// `src/ui.rs`. Owned by work package "shell".
 namespace client
 
+priv const SHOW_MANAGER: str = "dev.app-omarchy-launchpad.omarchy-launchpad.show-manager"
+priv const SUPPORT: str = "Library/Application Support/omarchy-launchpad"
+
+/// Posted to the lock's owner by `appkit.post`.
+pub const SHOW_EVENT: str = "shell.show"
+
 pub linear struct InstanceLock {
-    priv held: bool
+    priv file: std.os.Fd
+    priv observer: appkit.Obj
+}
+
+/// Locks `<directory>/instance.lock`; `.None` when another process holds it.
+/// The file is never unlinked: two processes could then lock different files
+/// at the same path. The kernel releases the lock when the process exits.
+pub fn lock_instance(directory: str) -> Option<std.os.Fd>
+    needs { std.sys.Fs, StatusWidgets }
+    fails { std.sys.IoError }
+{
+    std.sys.Fs.make_dir_all(directory)?
+    make_private(directory)
+    let path = std.path.OsPath.from_str("$directory/instance.lock")
+    let file = std.sys.Fs.open_mode_os(path, .ReadWriteCreate, 0o600)?
+    try { std.sys.Fs.lock(file, .ExclusiveNonBlocking)? } catch {
+        std.sys.IoError { kind, path } => {
+            std.sys.Fs.close_quiet(move file)
+            if kind is .WouldBlock { return .None }
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+    }
+    .Some(file)
+}
+
+priv fn make_private(directory: str) needs { StatusWidgets } {
+    provide { std.mem.Arena } {
+        if (try std.ffi.CStr.from_str(directory)) is .Ok(path) {
+            let _ = StatusWidgets.change_mode(path, 0o700)
+        }
+    }
+}
+
+/// The notification a second launcher posts. The real profile uses the Rust
+/// client's name, so either client wakes the other; any other directory, as in
+/// a test, gets its own, so it never reaches a running client.
+pub fn show_notification(directory: str, home: str) -> str {
+    if directory == "$home/$SUPPORT" { SHOW_MANAGER } else { "$SHOW_MANAGER:$directory" }
+}
+
+priv fn notification(paths: omcore.Paths) -> appkit.Obj needs { appkit.Ui, StatusWidgets } {
+    let home = appkit.to_str(StatusWidgets.home_directory())
+    appkit.string(show_notification(paths.directory, home))
+}
+
+/// Asks the launcher that holds the lock to show its window.
+pub fn activate_existing(paths: omcore.Paths) needs { appkit.Ui, StatusWidgets } {
+    appkit.pooled() {
+        let name = notification(paths)
+        StatusWidgets.post(StatusWidgets.distributed_center(appkit.class("NSDistributedNotificationCenter")), name, 0)
+        appkit.Rt.release(name)
+    }
+}
+
+@c_fn("blood_shell_show")
+pub fn shell_show_imp(this: appkit.Obj, cmd: appkit.Sel, note: appkit.Obj) {
+    provide { appkit.Rt, appkit.App } { appkit.post(this, SHOW_EVENT) }
+}
+
+priv fn listen(paths: omcore.Paths) -> appkit.Obj needs { appkit.Ui, StatusWidgets } {
+    let cls = appkit.subclass("BloodShellObserver", "NSObject", [
+        appkit.Method { sel: "bloodShellShow:", imp: StatusWidgets.shell_show_callback().raw(), types: "v@:@" }
+    ])
+    let observer = appkit.Rt.new_object(cls)
+    let name = notification(paths)
+    let center = StatusWidgets.distributed_center(appkit.class("NSDistributedNotificationCenter"))
+    // NSNotificationSuspensionBehaviorDeliverImmediately
+    StatusWidgets.observe(center, observer, appkit.selector("bloodShellShow:"), name, 0, 4)
+    appkit.Rt.release(name)
+    observer
 }
 
 /// `.None` when another launcher holds the lock; it has then been told to show
 /// its window.
-pub fn acquire_instance(paths: omcore.Paths) -> Option<InstanceLock> needs { appkit.Ui, std.sys.Fs } {
-    .Some(InstanceLock { held: false })
+pub fn acquire_instance(paths: omcore.Paths) -> Option<InstanceLock>
+    needs { appkit.Ui, std.sys.Fs, StatusWidgets }
+    fails { std.sys.IoError }
+{
+    match move lock_instance(paths.directory)? {
+        .Some(file) => .Some(InstanceLock { file: file, observer: listen(paths) })
+        .None => {
+            activate_existing(paths)
+            .None
+        }
+    }
 }
 
-pub fn InstanceLock.release(move l: InstanceLock) {
-    let InstanceLock { .. } = l
+pub fn InstanceLock.release(move l: InstanceLock) needs { appkit.Ui, std.sys.Fs, StatusWidgets } {
+    let InstanceLock { file, observer } = l
+    let center = StatusWidgets.distributed_center(appkit.class("NSDistributedNotificationCenter"))
+    StatusWidgets.stop_observing(center, observer)
+    appkit.Rt.release(observer)
+    std.sys.Fs.close_quiet(move file)
 }

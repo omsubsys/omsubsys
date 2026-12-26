@@ -1,0 +1,629 @@
+/// The launcher's AppKit classes and its look. Port of the view half of
+/// `src/launcher.rs`. Owned by work package "launcher".
+namespace client
+
+priv const WIDTH: f64 = 376.0
+priv const HEIGHT: f64 = 556.0
+priv const INSET: f64 = 24.0
+priv const LIST_WIDTH: f64 = WIDTH - 2.0 * INSET
+priv const ROW_HEIGHT: f64 = 40.0
+
+priv const PANEL: u32 = 0x1d1f29
+priv const BORDER: u32 = 0x3a3f5b
+priv const SELECTION: u32 = 0x272936
+priv const TEXT: u32 = 0xb5bfe2
+priv const MUTED: u32 = 0x969fc2
+priv const GREEN: u32 = 0x9dbb61
+
+priv const TRUNCATE_TAIL: u64 = 4
+priv const TRUNCATE_MIDDLE: u64 = 5
+
+pub extern service Widgets {
+    fn rect_fill(move rect: appkit.Rect) = "NSRectFill";
+    fn autorelease(o: appkit.Obj) -> appkit.Obj = "objc_autorelease";
+    fn selector_string(sel: appkit.Sel) -> appkit.Obj = "NSStringFromSelector";
+    @c_symbol("blood_launcher_cancel")
+    fn launcher_cancel_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
+    @c_symbol("blood_launcher_search")
+    fn launcher_search_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj, appkit.Obj, appkit.Sel) -> u8>;
+    @c_symbol("blood_launcher_selection")
+    fn launcher_draw_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, move appkit.Rect) -> ()>;
+    @c_symbol("blood_launcher_cell")
+    fn launcher_cell_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj, appkit.Obj, i64) -> appkit.Obj>;
+    @c_symbol("blood_launcher_row")
+    fn launcher_row_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj, i64) -> appkit.Obj>;
+    @c_symbol("blood_launcher_added")
+    fn launcher_added_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj, appkit.Obj, i64) -> ()>;
+    @c_symbol("blood_launcher_selected")
+    fn launcher_selected_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
+
+    @objc("colorWithSRGBRed:green:blue:alpha:")
+    fn srgb(cls: appkit.Obj, red: f64, green: f64, blue: f64, alpha: f64) -> appkit.Obj;
+    @objc("labelColor")
+    fn label_color(cls: appkit.Obj) -> appkit.Obj;
+    @objc("setFill")
+    fn set_fill(color: appkit.Obj);
+    @objc("systemFontOfSize:")
+    fn system_font(cls: appkit.Obj, size: f64) -> appkit.Obj;
+    @objc("boldSystemFontOfSize:")
+    fn bold_font(cls: appkit.Obj, size: f64) -> appkit.Obj;
+    @objc("fontWithName:size:")
+    fn named_font(cls: appkit.Obj, name: appkit.Obj, size: f64) -> Option<appkit.Obj>;
+    @objc("monospacedSystemFontOfSize:weight:")
+    fn mono_font(cls: appkit.Obj, size: f64, weight: f64) -> appkit.Obj;
+    @objc("appearanceNamed:")
+    fn appearance(cls: appkit.Obj, name: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setAppearance:")
+    fn set_appearance(window: appkit.Obj, appearance: appkit.Obj);
+    @objc("setBackgroundColor:")
+    fn set_background(view: appkit.Obj, color: appkit.Obj);
+    @objc("setDrawsBackground:")
+    fn set_draws_background(view: appkit.Obj, value: u8);
+    @objc("setHasShadow:")
+    fn set_has_shadow(window: appkit.Obj, value: u8);
+    @objc("setMovableByWindowBackground:")
+    fn set_movable(window: appkit.Obj, value: u8);
+    @objc("setBoxType:")
+    fn set_box_type(box: appkit.Obj, kind: u64);
+    @objc("setTitlePosition:")
+    fn set_title_position(box: appkit.Obj, position: u64);
+    @objc("setCornerRadius:")
+    fn set_corner_radius(box: appkit.Obj, radius: f64);
+    @objc("setBorderWidth:")
+    fn set_border_width(box: appkit.Obj, width: f64);
+    @objc("setBorderColor:")
+    fn set_border_color(box: appkit.Obj, color: appkit.Obj);
+    @objc("setFillColor:")
+    fn set_fill_color(box: appkit.Obj, color: appkit.Obj);
+
+    @objc("labelWithString:")
+    fn label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("wrappingLabelWithString:")
+    fn wrapping_label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("setFrame:")
+    fn set_frame(view: appkit.Obj, move frame: appkit.Rect);
+    @objc("setFont:")
+    fn set_font(view: appkit.Obj, font: appkit.Obj);
+    @objc("setTextColor:")
+    fn set_text_color(field: appkit.Obj, color: appkit.Obj);
+    @objc("setUsesSingleLineMode:")
+    fn set_single_line(field: appkit.Obj, value: u8);
+    @objc("setLineBreakMode:")
+    fn set_line_break(field: appkit.Obj, mode: u64);
+    @objc("setStringValue:")
+    fn set_string_value(field: appkit.Obj, value: appkit.Obj);
+    @objc("stringValue")
+    fn string_value(field: appkit.Obj) -> appkit.Obj;
+    @objc("setToolTip:")
+    fn set_tool_tip(view: appkit.Obj, text: appkit.Obj);
+    @objc("setAccessibilityLabel:")
+    fn set_accessibility_label(view: appkit.Obj, text: appkit.Obj);
+    @objc("setBezeled:")
+    fn set_bezeled(field: appkit.Obj, value: u8);
+    @objc("setPlaceholderString:")
+    fn set_placeholder(field: appkit.Obj, text: appkit.Obj);
+    @objc("currentEditor")
+    fn current_editor(field: appkit.Obj) -> Option<appkit.Obj>;
+
+    @objc("buttonWithTitle:target:action:")
+    fn button(cls: appkit.Obj, title: appkit.Obj, target: appkit.Obj, action: appkit.Sel) -> appkit.Obj;
+    @objc("setBordered:")
+    fn set_bordered(button: appkit.Obj, value: u8);
+    @objc("setContentTintColor:")
+    fn set_tint(view: appkit.Obj, color: appkit.Obj);
+    // `color` is 0: a nil handle cannot cross FFI.
+    @objc("setContentTintColor:")
+    fn clear_tint(view: appkit.Obj, color: u64);
+    @objc("setKeyEquivalent:")
+    fn set_key_equivalent(button: appkit.Obj, key: appkit.Obj);
+    @objc("setEnabled:")
+    fn set_enabled(control: appkit.Obj, value: u8);
+    @objc("isEnabled")
+    fn is_enabled(control: appkit.Obj) -> u8;
+    @objc("setHidden:")
+    fn set_hidden(view: appkit.Obj, value: u8);
+    @objc("isHidden")
+    fn is_hidden(view: appkit.Obj) -> u8;
+    @objc("performClick:")
+    fn perform_click(button: appkit.Obj, sender: u64);
+    @objc("setTarget:")
+    fn set_target(control: appkit.Obj, target: appkit.Obj);
+    @objc("setAction:")
+    fn set_action(control: appkit.Obj, action: appkit.Sel);
+    @objc("setDoubleAction:")
+    fn set_double_action(table: appkit.Obj, action: appkit.Sel);
+
+    @objc("initWithIdentifier:")
+    fn init_column(column: appkit.Obj, identifier: appkit.Obj) -> appkit.Obj;
+    @objc("addTableColumn:")
+    fn add_column(table: appkit.Obj, column: appkit.Obj);
+    @objc("setWidth:")
+    fn set_width(column: appkit.Obj, width: f64);
+    @objc("setEditable:")
+    fn set_editable(column: appkit.Obj, value: u8);
+    @objc("setStyle:")
+    fn set_table_style(table: appkit.Obj, style: u64);
+    @objc("setUsesAutomaticRowHeights:")
+    fn set_automatic_heights(table: appkit.Obj, value: u8);
+    @objc("setIntercellSpacing:")
+    fn set_spacing(table: appkit.Obj, move size: appkit.Size);
+    @objc("setRowHeight:")
+    fn set_row_height(table: appkit.Obj, height: f64);
+    @objc("setHeaderView:")
+    fn set_header_view(table: appkit.Obj, view: u64);
+    @objc("setDataSource:")
+    fn set_data_source(table: appkit.Obj, source: appkit.Obj);
+    // `source` is 0: a nil handle cannot cross FFI.
+    @objc("setDataSource:")
+    fn clear_data_source(table: appkit.Obj, source: u64);
+    @objc("reloadData")
+    fn reload_data(table: appkit.Obj);
+    @objc("reloadDataForRowIndexes:columnIndexes:")
+    fn reload_rows(table: appkit.Obj, rows: appkit.Obj, columns: appkit.Obj);
+    @objc("numberOfRows")
+    fn number_of_rows(table: appkit.Obj) -> i64;
+    @objc("selectedRow")
+    fn selected_row(table: appkit.Obj) -> i64;
+    @objc("isRowSelected:")
+    fn is_row_selected(table: appkit.Obj, row: i64) -> u8;
+    @objc("indexSetWithIndex:")
+    fn index_set(cls: appkit.Obj, index: u64) -> appkit.Obj;
+    @objc("indexSetWithIndexesInRange:")
+    fn index_range(cls: appkit.Obj, move range: NsRange) -> appkit.Obj;
+    @objc("selectRowIndexes:byExtendingSelection:")
+    fn select_rows(table: appkit.Obj, rows: appkit.Obj, extending: u8);
+    @objc("scrollRowToVisible:")
+    fn scroll_to_row(table: appkit.Obj, row: i64);
+    @objc("rowViewAtRow:makeIfNecessary:")
+    fn row_view_at(table: appkit.Obj, row: i64, make: u8) -> Option<appkit.Obj>;
+    @objc("viewAtColumn:")
+    fn view_at_column(row: appkit.Obj, column: i64) -> Option<appkit.Obj>;
+    @objc("numberOfColumns")
+    fn number_of_columns(row: appkit.Obj) -> i64;
+    // The next three are how a test reads a row back.
+    @objc("viewAtColumn:row:makeIfNecessary:")
+    fn cell_at(table: appkit.Obj, column: i64, row: i64, make: u8) -> appkit.Obj;
+    @objc("textColor")
+    fn text_color(field: appkit.Obj) -> appkit.Obj;
+    @objc("blueComponent")
+    fn blue_of(color: appkit.Obj) -> f64;
+    @objc("isSelected")
+    fn is_selected(row: appkit.Obj) -> u8;
+
+    @objc("setDocumentView:")
+    fn set_document_view(scroll: appkit.Obj, view: appkit.Obj);
+    @objc("setHasVerticalScroller:")
+    fn set_has_vertical_scroller(scroll: appkit.Obj, value: u8);
+    @objc("setAutohidesScrollers:")
+    fn set_autohides(scroll: appkit.Obj, value: u8);
+    @objc("setScrollerStyle:")
+    fn set_scroller_style(scroll: appkit.Obj, style: u64);
+
+    @objc("imageWithSystemSymbolName:accessibilityDescription:")
+    fn symbol(cls: appkit.Obj, name: appkit.Obj, description: u64) -> Option<appkit.Obj>;
+    @objc("initWithData:")
+    fn image_with_data(image: appkit.Obj, data: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setImageScaling:")
+    fn set_image_scaling(view: appkit.Obj, scaling: u64);
+    @objc("setImage:")
+    fn set_image(view: appkit.Obj, image: appkit.Obj);
+    @objc("image")
+    fn image_of(view: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("isTemplate")
+    fn is_template(image: appkit.Obj) -> u8;
+    @objc("setImageView:")
+    fn set_cell_image(cell: appkit.Obj, view: appkit.Obj);
+    @objc("imageView")
+    fn cell_image(cell: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setTextField:")
+    fn set_cell_text(cell: appkit.Obj, field: appkit.Obj);
+    @objc("textField")
+    fn cell_text(cell: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setObject:forKey:")
+    fn put(dictionary: appkit.Obj, value: appkit.Obj, key: appkit.Obj);
+    @objc("objectForKey:")
+    fn lookup(dictionary: appkit.Obj, key: appkit.Obj) -> Option<appkit.Obj>;
+
+}
+
+@derive(Copy)
+@repr(C) pub struct NsRange {
+    pub location: u64
+    pub length: u64
+}
+
+priv fn color(rgb: u32) -> appkit.Obj needs { appkit.Ui, Widgets } {
+    let red = ((rgb >> 16) & 255).to_f64() / 255.0
+    let green = ((rgb >> 8) & 255).to_f64() / 255.0
+    let blue = (rgb & 255).to_f64() / 255.0
+    Widgets.srgb(appkit.class("NSColor"), red, green, blue, 1.0)
+}
+
+priv fn system_font(size: f64) -> appkit.Obj needs { appkit.Ui, Widgets } {
+    Widgets.system_font(appkit.class("NSFont"), size)
+}
+
+priv fn mono(size: f64) -> appkit.Obj needs { appkit.Ui, Widgets } {
+    let name = appkit.string("Iosevka")
+    defer appkit.Rt.release(name)
+    let cls = appkit.class("NSFont")
+    Widgets.named_font(cls, name, size) ?? Widgets.mono_font(cls, size, 0.0)
+}
+
+priv fn rect(x: f64, y: f64, width: f64, height: f64) -> appkit.Rect {
+    appkit.Rect { x: x, y: y, width: width, height: height }
+}
+
+pub fn set_text(field: appkit.Obj, text: str) needs { appkit.Ui, Widgets } {
+    let value = appkit.string(text)
+    Widgets.set_string_value(field, value)
+    appkit.Rt.release(value)
+}
+
+pub fn set_tool_tip(view: appkit.Obj, text: str) needs { appkit.Ui, Widgets } {
+    let value = appkit.string(text)
+    Widgets.set_tool_tip(view, value)
+    appkit.Rt.release(value)
+}
+
+priv fn set_accessibility(view: appkit.Obj, text: str) needs { appkit.Ui, Widgets } {
+    let value = appkit.string(text)
+    Widgets.set_accessibility_label(view, value)
+    appkit.Rt.release(value)
+}
+
+priv fn set_key(button: appkit.Obj, key: str) needs { appkit.Ui, Widgets } {
+    let value = appkit.string(key)
+    Widgets.set_key_equivalent(button, value)
+    appkit.Rt.release(value)
+}
+
+// Callbacks. They hold no Blood state: what a row needs hangs off the table's
+// data source, and key commands become events.
+
+@c_fn("blood_launcher_cancel")
+pub fn launcher_cancel_imp(this: appkit.Obj, cmd: appkit.Sel, sender: appkit.Obj) {
+    provide { appkit.Rt, appkit.Window } { appkit.Window.hide(this, 0) }
+}
+
+/// Arrows and Return leave the search field as events, so the list filters what
+/// was typed before it moves or opens.
+@c_fn("blood_launcher_search")
+pub fn launcher_search_imp(this: appkit.Obj, cmd: appkit.Sel, control: appkit.Obj, editor: appkit.Obj, command: appkit.Sel) -> u8 {
+    provide { appkit.Rt, appkit.App, Widgets } {
+        let name = appkit.to_str(Widgets.selector_string(command))
+        let event: str = if name == "insertNewline:" {
+            "launcher.return"
+        } else if name == "moveDown:" {
+            "launcher.down"
+        } else if name == "moveUp:" {
+            "launcher.up"
+        } else {
+            ""
+        }
+        if event.is_empty() { return 0 }
+        appkit.post(control, event)
+        1
+    }
+}
+
+@c_fn("blood_launcher_selection")
+pub fn launcher_selection_imp(this: appkit.Obj, cmd: appkit.Sel, move dirty: appkit.Rect) {
+    provide { appkit.Ui, Widgets } {
+        Widgets.set_fill(color(SELECTION))
+        Widgets.rect_fill(dirty)
+    }
+}
+
+priv fn tint_cell(cell: appkit.Obj, selected: bool) needs { appkit.Ui, Widgets } {
+    if Widgets.cell_text(cell) is .Some(name) {
+        Widgets.set_text_color(name, color(if selected { GREEN } else { TEXT }))
+    }
+    if Widgets.cell_image(cell) is .Some(icon) {
+        if Widgets.image_of(icon) is .Some(image) {
+            if Widgets.is_template(image) != 0 {
+                Widgets.set_tint(icon, color(if selected { GREEN } else { MUTED }))
+            }
+        }
+    }
+}
+
+priv fn tint_row(row: appkit.Obj) needs { appkit.Ui, Widgets } {
+    if Widgets.number_of_columns(row) > 0 {
+        if Widgets.view_at_column(row, 0) is .Some(cell) { tint_cell(cell, Widgets.is_selected(row) != 0) }
+    }
+}
+
+/// An autoreleased cell for one application.
+priv fn app_cell(id: appkit.Obj, name: appkit.Obj, image: Option<appkit.Obj>) -> appkit.Obj needs { appkit.Ui, Widgets } {
+    let cell = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTableCellView")), rect(0.0, 0.0, LIST_WIDTH, ROW_HEIGHT))
+    let icon = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSImageView")), rect(12.0, 12.0, 16.0, 16.0))
+    Widgets.set_image_scaling(icon, 0)
+    match image {
+        .Some(found) => Widgets.set_image(icon, found)
+        .None => {
+            let symbol = appkit.string("square.on.square")
+            if Widgets.symbol(appkit.class("NSImage"), symbol, 0) is .Some(fallback) {
+                Widgets.set_image(icon, fallback)
+            }
+            appkit.Rt.release(symbol)
+        }
+    }
+    let label = Widgets.label(appkit.class("NSTextField"), name)
+    Widgets.set_font(label, system_font(14.0))
+    Widgets.set_single_line(label, 1)
+    Widgets.set_line_break(label, TRUNCATE_TAIL)
+    Widgets.set_frame(label, rect(38.0, 10.0, LIST_WIDTH - 48.0, 19.0))
+    appkit.Window.set_autoresizing(label, 2)
+    appkit.Window.add_subview(cell, icon)
+    appkit.Window.add_subview(cell, label)
+    Widgets.set_cell_image(cell, icon)
+    Widgets.set_cell_text(cell, label)
+    set_tool_tip(cell, "${appkit.to_str(name)}\n${appkit.to_str(id)}")
+    appkit.Rt.release(icon)
+    Widgets.autorelease(cell)
+}
+
+@c_fn("blood_launcher_cell")
+pub fn launcher_cell_imp(this: appkit.Obj, cmd: appkit.Sel, table: appkit.Obj, column: appkit.Obj, row: i64) -> appkit.Obj {
+    provide { appkit.Ui, Widgets } {
+        let rows = appkit.associated(this, "bloodLauncherRows")
+        if row < 0 || row.to_u64() >= appkit.Rt.count(rows) { return appkit.nil() }
+        let entry = appkit.Rt.object_at(rows, row.to_u64())
+        let id = appkit.Rt.object_at(entry, 0)
+        let image = Widgets.lookup(appkit.associated(this, "bloodLauncherIcons"), id)
+        let cell = app_cell(id, appkit.Rt.object_at(entry, 1), image)
+        tint_cell(cell, Widgets.is_row_selected(table, row) != 0)
+        cell
+    }
+}
+
+@c_fn("blood_launcher_row")
+pub fn launcher_row_imp(this: appkit.Obj, cmd: appkit.Sel, table: appkit.Obj, row: i64) -> appkit.Obj {
+    provide { appkit.Ui, Widgets } {
+        let view = appkit.Window.init_frame(appkit.Rt.alloc(row_class()), rect(0.0, 0.0, 0.0, 0.0))
+        Widgets.autorelease(view)
+    }
+}
+
+@c_fn("blood_launcher_added")
+pub fn launcher_added_imp(this: appkit.Obj, cmd: appkit.Sel, table: appkit.Obj, view: appkit.Obj, row: i64) {
+    provide { appkit.Ui, Widgets } { tint_row(view) }
+}
+
+@c_fn("blood_launcher_selected")
+pub fn launcher_selected_imp(this: appkit.Obj, cmd: appkit.Sel, note: appkit.Obj) {
+    provide { appkit.Ui, Widgets } {
+        let table = appkit.Input.notification_object(note) ?? return
+        let count = Widgets.number_of_rows(table)
+        loop (row: i64 = 0) {
+            if row >= count { break }
+            if Widgets.row_view_at(table, row, 0) is .Some(view) { tint_row(view) }
+            continue(row + 1)
+        }
+    }
+}
+
+priv fn method<F>(move sel: str, imp: std.ffi.CFn<F>, move types: str) -> appkit.Method {
+    appkit.Method { sel: sel, imp: imp.raw(), types: types }
+}
+
+priv fn row_class() -> appkit.Obj needs { appkit.Ui, Widgets } {
+    appkit.subclass("BloodLauncherRow", "NSTableRowView", [
+        method("drawSelectionInRect:", Widgets.launcher_draw_callback(), "v@:{CGRect={CGPoint=dd}{CGSize=dd}}")
+    ])
+}
+
+priv fn window_class() -> appkit.Obj needs { appkit.Ui, Widgets } {
+    // A borderless window takes keyboard input only when it says so.
+    appkit.subclass("BloodLauncherWindow", "NSWindow", [
+        method("canBecomeKeyWindow", appkit.Callbacks.yes(), "B@:")
+        method("cancelOperation:", Widgets.launcher_cancel_callback(), "v@:@")
+    ])
+}
+
+priv fn list_class() -> appkit.Obj needs { appkit.Ui, Widgets } {
+    appkit.subclass("BloodLauncherList", "NSObject", [
+        method("numberOfRowsInTableView:", appkit.Callbacks.rows(), "q@:@")
+        method("tableView:viewForTableColumn:row:", Widgets.launcher_cell_callback(), "@@:@@q")
+        method("tableView:rowViewForRow:", Widgets.launcher_row_callback(), "@@:@q")
+        method("tableView:didAddRowView:forRow:", Widgets.launcher_added_callback(), "v@:@@q")
+        method("tableViewSelectionDidChange:", Widgets.launcher_selected_callback(), "v@:@")
+    ])
+}
+
+priv fn search_class() -> appkit.Obj needs { appkit.Ui, Widgets } {
+    appkit.subclass("BloodLauncherSearch", "NSObject", [
+        method("control:textView:doCommandBySelector:", Widgets.launcher_search_callback(), "B@:@@:")
+    ])
+}
+
+/// The launcher's controls. AppKit keeps them alive through the window; `list`,
+/// `editing`, `rows` and `icons` are the launcher's to release.
+@derive(Copy)
+pub struct LauncherViews {
+    pub window: appkit.Obj
+    pub search: appkit.Obj
+    pub host: appkit.Obj
+    pub table: appkit.Obj
+    pub status: appkit.Obj
+    pub open: appkit.Obj
+    pub install: appkit.Obj
+    pub refresh: appkit.Obj
+    pub lock: appkit.Obj
+    pub machines: appkit.Obj
+    pub close: appkit.Obj
+    /// The table's data source and delegate.
+    pub list: appkit.Obj
+    /// The search field's delegate.
+    pub editing: appkit.Obj
+    /// `[id, name]` per listed application.
+    pub rows: appkit.Obj
+    /// Desktop id to `NSImage`.
+    pub icons: appkit.Obj
+}
+
+priv fn link_button(content: appkit.Obj, title: str, target: appkit.Obj, frame: appkit.Rect, size: f64) -> appkit.Obj
+    needs { appkit.Ui, Widgets }
+{
+    let text = appkit.string(title)
+    let button = Widgets.button(appkit.class("NSButton"), text, target, appkit.selector("bloodAction:"))
+    appkit.Rt.release(text)
+    Widgets.set_bordered(button, 0)
+    Widgets.set_font(button, system_font(size))
+    Widgets.set_tint(button, color(MUTED))
+    Widgets.set_frame(button, frame)
+    appkit.Window.add_subview(content, button)
+    button
+}
+
+/// Builds the borderless panel. Buttons and double clicks report to `target`.
+pub fn build_launcher(target: appkit.Obj) -> LauncherViews needs { appkit.Ui, Widgets } {
+    let frame = rect(0.0, 0.0, WIDTH, HEIGHT)
+    let window = appkit.Window.init_window(appkit.Rt.alloc(window_class()), frame, 0, 2, 0)
+    appkit.Window.set_released_when_closed(window, 0)
+    appkit.set_title(window, "omsubsys")
+    let dark = appkit.string("NSAppearanceNameDarkAqua")
+    if Widgets.appearance(appkit.class("NSAppearance"), dark) is .Some(appearance) {
+        Widgets.set_appearance(window, appearance)
+    }
+    appkit.Rt.release(dark)
+    Widgets.set_background(window, color(PANEL))
+    Widgets.set_has_shadow(window, 1)
+    Widgets.set_movable(window, 1)
+    appkit.Window.center(window)
+    let content = appkit.Window.content_view(window) ?? appkit.nil()
+
+    let border = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSBox")), frame)
+    appkit.Window.set_autoresizing(border, 18)
+    Widgets.set_box_type(border, 4)
+    Widgets.set_title_position(border, 0)
+    Widgets.set_corner_radius(border, 0.0)
+    Widgets.set_border_width(border, 2.0)
+    Widgets.set_border_color(border, color(BORDER))
+    Widgets.set_fill_color(border, color(PANEL))
+    appkit.Window.add_subview(content, border)
+    appkit.Rt.release(border)
+
+    let apps = appkit.string("Apps")
+    let title = Widgets.label(appkit.class("NSTextField"), apps)
+    appkit.Rt.release(apps)
+    Widgets.set_font(title, Widgets.bold_font(appkit.class("NSFont"), 26.0))
+    Widgets.set_text_color(title, Widgets.label_color(appkit.class("NSColor")))
+    Widgets.set_frame(title, rect(INSET, HEIGHT - 56.0, LIST_WIDTH - 38.0, 34.0))
+    appkit.Window.add_subview(content, title)
+
+    let search = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTextField")), rect(INSET, HEIGHT - 128.0, LIST_WIDTH, 30.0))
+    Widgets.set_bezeled(search, 1)
+    Widgets.set_font(search, system_font(14.0))
+    let placeholder = appkit.string("Search apps")
+    Widgets.set_placeholder(search, placeholder)
+    Widgets.set_accessibility_label(search, placeholder)
+    appkit.Rt.release(placeholder)
+    set_tool_tip(search, "Search by app name or desktop ID")
+
+    let empty = appkit.string("")
+    let host = Widgets.label(appkit.class("NSTextField"), empty)
+    appkit.Rt.release(empty)
+    Widgets.set_font(host, mono(12.0))
+    Widgets.set_text_color(host, color(MUTED))
+    Widgets.set_single_line(host, 1)
+    Widgets.set_line_break(host, TRUNCATE_MIDDLE)
+    Widgets.set_frame(host, rect(INSET, HEIGHT - 80.0, LIST_WIDTH - 106.0, 19.0))
+    appkit.Window.add_subview(content, host)
+
+    let machines = link_button(content, "Machines…", target, rect(WIDTH - INSET - 96.0, HEIGHT - 83.0, 96.0, 26.0), 12.0)
+
+    let list = appkit.Rt.new_object(list_class())
+    let rows = appkit.Rt.new_object(appkit.class("NSMutableArray"))
+    let icons = appkit.Rt.new_object(appkit.class("NSMutableDictionary"))
+    appkit.Rt.set_associated(list, appkit.selector("bloodLauncherRows"), rows, 1)
+    // `rows_imp` reads the same array under appkit's key.
+    appkit.Rt.set_associated(list, appkit.selector("bloodRows"), rows, 1)
+    appkit.Rt.set_associated(list, appkit.selector("bloodLauncherIcons"), icons, 1)
+
+    let table = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTableView")), rect(0.0, 0.0, LIST_WIDTH, 420.0))
+    let identifier = appkit.string("app")
+    let column = Widgets.init_column(appkit.Rt.alloc(appkit.class("NSTableColumn")), identifier)
+    appkit.Rt.release(identifier)
+    Widgets.set_width(column, LIST_WIDTH)
+    Widgets.set_editable(column, 0)
+    Widgets.add_column(table, column)
+    appkit.Rt.release(column)
+    // NSTableViewStylePlain
+    Widgets.set_table_style(table, 4)
+    Widgets.set_automatic_heights(table, 0)
+    Widgets.set_background(table, color(PANEL))
+    Widgets.set_spacing(table, appkit.Size { width: 0.0, height: 2.0 })
+    Widgets.set_header_view(table, 0)
+    Widgets.set_row_height(table, ROW_HEIGHT)
+    set_accessibility(table, "Apps")
+    Widgets.set_data_source(table, list)
+    appkit.App.set_delegate(table, list)
+    Widgets.set_target(table, target)
+    Widgets.set_double_action(table, appkit.selector("bloodAction:"))
+
+    let scroll = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSScrollView")), rect(INSET, 98.0, LIST_WIDTH, HEIGHT - 236.0))
+    Widgets.set_background(scroll, color(PANEL))
+    Widgets.set_draws_background(scroll, 1)
+    Widgets.set_has_vertical_scroller(scroll, 1)
+    Widgets.set_autohides(scroll, 1)
+    // NSScrollerStyleOverlay
+    Widgets.set_scroller_style(scroll, 1)
+    Widgets.set_document_view(scroll, table)
+
+    let reading = appkit.string("Reading installed applications over SSH…")
+    let status = Widgets.wrapping_label(appkit.class("NSTextField"), reading)
+    appkit.Rt.release(reading)
+    Widgets.set_font(status, system_font(12.0))
+    Widgets.set_text_color(status, color(MUTED))
+    Widgets.set_frame(status, rect(INSET, 54.0, LIST_WIDTH, 34.0))
+
+    let close = link_button(content, "×", window, rect(WIDTH - INSET - 28.0, HEIGHT - 52.0, 28.0, 28.0), 12.0)
+    Widgets.set_action(close, appkit.selector("orderOut:"))
+    Widgets.set_font(close, mono(16.0))
+    set_key(close, "\u{1b}")
+    set_tool_tip(close, "Close launcher")
+    set_accessibility(close, "Close launcher")
+
+    appkit.Window.add_subview(content, search)
+    appkit.Window.add_subview(content, scroll)
+    appkit.Window.add_subview(content, status)
+    let refresh = link_button(content, "Refresh", target, rect(INSET, 18.0, 60.0, 30.0), 12.0)
+    set_tool_tip(refresh, "Refresh apps")
+    let lock = link_button(content, "Lock", target, rect(92.0, 18.0, 48.0, 30.0), 12.0)
+    set_tool_tip(lock, "Lock Omarchy")
+    let install = link_button(content, "Install apps…", target, rect(148.0, 18.0, 96.0, 30.0), 12.0)
+    set_tool_tip(install, "Install apps in the Omarchy VM")
+    Widgets.set_hidden(install, 1)
+    Widgets.set_enabled(install, 0)
+    let open = link_button(content, "Open App", target, rect(WIDTH - INSET - 100.0, 18.0, 100.0, 30.0), 13.0)
+    Widgets.set_bordered(open, 1)
+    Widgets.clear_tint(open, 0)
+    set_key(open, "\r")
+    Widgets.set_enabled(open, 0)
+
+    let editing = appkit.Rt.new_object(search_class())
+    appkit.App.set_delegate(search, editing)
+    let _ = appkit.Window.make_first_responder(window, search)
+    appkit.Rt.release(search)
+    appkit.Rt.release(table)
+    appkit.Rt.release(scroll)
+    LauncherViews {
+        window: window
+        search: search
+        host: host
+        table: table
+        status: status
+        open: open
+        install: install
+        refresh: refresh
+        lock: lock
+        machines: machines
+        close: close
+        list: list
+        editing: editing
+        rows: rows
+        icons: icons
+    }
+}

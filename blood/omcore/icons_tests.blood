@@ -1,0 +1,84 @@
+namespace omcore
+
+/// A PNG header claiming `width` x `height`, padded to `length` bytes.
+fn png(width: u32, height: u32, length: u64) -> Vec<u8> {
+    let out: Vec<u8> = [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82]
+    for side in [width, height] {
+        out.push((side >> 24).to_u8())
+        out.push(((side >> 16) & 255).to_u8())
+        out.push(((side >> 8) & 255).to_u8())
+        out.push((side & 255).to_u8())
+    }
+    while out.len() < length { out.push(0) }
+    out
+}
+
+fn record(mut into: std.bytes.Bytes, id: str, image: [u8]) {
+    into.push_str("$id\t${image.len()}\n")
+    into.push_bytes(image)
+}
+
+fn ids(data: [u8]) -> str {
+    match try parse_icons(data) {
+        .Ok(icons) => {
+            let out: str = ""
+            for icon in icons { out.push("${icon.id};") }
+            out
+        }
+        .Err(e) => "error"
+    }
+}
+
+fn unreadable(text: str) -> bool {
+    ids(std.bytes.of_str(text).view_of()) == "error"
+}
+
+test "icon replies keep small PNGs and drop other images" {
+    let reply = std.bytes.Bytes.new()
+    record(mut reply, "a.desktop", png(128, 1, 24).view_of())
+    record(mut reply, "wide.desktop", png(129, 16, 24).view_of())
+    record(mut reply, "zero.desktop", png(16, 0, 24).view_of())
+    record(mut reply, "text.desktop", std.bytes.of_str("not a png, but long enough to frame").view_of())
+    record(mut reply, "b.desktop", png(16, 16, ICON_MAX).view_of())
+    assert ids(reply.view_of()) == "a.desktop;b.desktop;"
+    assert ids(std.bytes.of_str("").view_of()) == ""
+}
+
+test "icon parsing limits" {
+    for header in ["\t24\n", "a\t23\n", "a\t98305\n", "a\t-1\n", "a\tx\n", "a 24\n", "a\u{1}\t24\n"] {
+        let reply = std.bytes.Bytes.new()
+        reply.push_str(header)
+        reply.push_bytes(png(16, 16, 24).view_of())
+        assert ids(reply.view_of()) == "error"
+    }
+    // The size bounds hold for a record that is otherwise whole.
+    for image in [std.bytes.of_str("twenty-three bytes long").view_of(), png(16, 16, ICON_MAX + 1).view_of()] {
+        let reply = std.bytes.Bytes.new()
+        record(mut reply, "a", image)
+        assert ids(reply.view_of()) == "error"
+    }
+    // Cut short, and a header with no end.
+    assert unreadable("a\t24\nshort")
+    assert unreadable("a\t24")
+    let long = std.bytes.Bytes.new()
+    let name: str = ""
+    for _ in 0..4096 { name.push("x") }
+    record(mut long, name, png(16, 16, 24).view_of())
+    assert ids(long.view_of()) != "error"
+    let longer = std.bytes.Bytes.new()
+    record(mut longer, "x$name", png(16, 16, 24).view_of())
+    assert ids(longer.view_of()) == "error"
+}
+
+test "a reply past 16 MiB is rejected" {
+    let image = png(16, 16, ICON_MAX)
+    let reply = std.bytes.Bytes.new()
+    let count: u64 = 0
+    while reply.len() + image.len() + 16 <= ICONS_LIMIT {
+        record(mut reply, "a", image.view_of())
+        count += 1
+    }
+    assert ids(reply.view_of()) != "error"
+    record(mut reply, "a", image.view_of())
+    assert ids(reply.view_of()) == "error"
+}
