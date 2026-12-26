@@ -594,6 +594,21 @@ priv fn quit_during_check(base: str) -> u64 needs { client.Client, Probe } {
     let b = bench(root, "transport:$root/transport.sh", [studio])
     b.m.present(mut Vec.new<client.Command>())
     machines_settle(mut b)
+
+    // The guest password is read whole, however many bytes it takes.
+    let typed = "p\u{e9}\u{20ac}\u{1f511} word"
+    client.set_field(b.m.controls.guest_password, typed)
+    let read = client.read_secret(b.m.controls.guest_password)
+    let whole = if (move read) is .Some(secret) {
+        let same = std.bytes.eq(secret.view_of(), std.bytes.of_str(typed))
+        omcore.wipe(mut secret)
+        same
+    } else {
+        false
+    }
+    machines_expect(mut b, whole, "a password outside ASCII is read whole")
+    client.set_field(b.m.controls.guest_password, "")
+
     b.m.select(0)
     let connect = b.m.controls.connect
     click(mut b, connect)
