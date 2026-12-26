@@ -27,6 +27,7 @@ priv const VTOOL: str = r#"#include <X11/Xlib.h>
 #include <X11/Xutil.h>
 #include <stdio.h>
 #include <string.h>
+#include <time.h>
 int main(int argc, char **argv) {
     Display *d = XOpenDisplay(NULL);
     if (!d) return 1;
@@ -35,7 +36,7 @@ int main(int argc, char **argv) {
     Atom targets = XInternAtom(d, "TARGETS", False), slot = XInternAtom(d, "VTOOL", False);
     Window me = XCreateSimpleWindow(d, root, 0, 0, 1, 1, 0, 0, 0);
     XEvent e;
-    if (!strcmp(argv[1], "keys")) {
+    if (!strcmp(argv[1], "keys") || !strcmp(argv[1], "paint")) {
         Window *kids, a, b, found = 0;
         unsigned n;
         XQueryTree(d, root, &a, &b, &kids, &n);
@@ -44,6 +45,16 @@ int main(int argc, char **argv) {
             if (XFetchName(d, kids[i], &name) && name && !strcmp(name, "omsubsys fixture")) found = kids[i];
         }
         if (!found) return 2;
+        if (!strcmp(argv[1], "paint")) {
+            GC gc = XCreateGC(d, found, 0, NULL);
+            for (unsigned long tone = 0;; tone += 0x000811) {
+                XSetForeground(d, gc, tone & 0xffffff);
+                XFillRectangle(d, found, gc, 0, 0, 32, 32);
+                XSync(d, False);
+                struct timespec pause = { 0, 50000000 };
+                nanosleep(&pause, NULL);
+            }
+        }
         XSelectInput(d, found, KeyPressMask | KeyReleaseMask);
         XSync(d, False);
         puts("watching");
@@ -260,6 +271,37 @@ priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcor
     viewer_check(a, size.width == 420.0 && size.height == 300.0, "it opens again where and as large as it was (${size.width} x ${size.height})")
 }
 
+/// The Dock viewer's frames keep arriving while its run loop is in the mode of
+/// an open menu or a live resize. Nothing else takes turns then.
+priv fn dock_menu_part(a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool
+    needs { client.Client, Probe }
+{
+    let entry = client.DockEntry { host: host.clone(), app: fixture_app(), guest_server: false }
+    let ticker = client.new_viewer_ticker()
+    let state = client.viewer_state(client.new_viewer_app(paths, a.delegate, entry))
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let started = loop (current: client.ViewerState = state) {
+        let next = ticker.step(move current)
+        let shown = next.app.session.len() > 0 && next.app.session[0].viewers.len() > 0 &&
+            next.app.session[0].viewers[0].frames > 0
+        if shown || !next.alive || std.sys.Clock.now() >= until { break next }
+        continue(next)
+    }
+    let _ = guest(paths, host, "nohup /tmp/vtool paint >/dev/null 2>&1 </dev/null &")
+    let before = frames_of(started)
+    let tracked = ticker.track(move started, 2_000_000_000)
+    let during = frames_of(tracked) - before
+    let _ = guest(paths, host, "pkill -f '^/tmp/vtool paint' || true")
+    ticker.close()
+    tracked.close()
+    viewer_check(a, before > 0 && during > 20, "the Dock viewer keeps showing frames while a menu or resize holds the run loop ($during in 2 s)")
+}
+
+priv fn frames_of(state: client.ViewerState) -> u64 {
+    if state.app.session.len() == 0 || state.app.session[0].viewers.len() == 0 { return 0 }
+    state.app.session[0].viewers[0].frames
+}
+
 fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Probe, ViewerProbe } {
     let paths = a.paths.clone()
     let .Some(host) = a.host.clone() else { return false }
@@ -276,6 +318,8 @@ fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Pro
     let passed = guest_clipboard(mut a, paths, host, window.window) &&
         guest_keys(mut a, paths, host, window.window) &&
         guest_window(mut a, paths, host, window)
+    end_sessions(mut a)
+    passed = passed && dock_menu_part(a, paths, host)
     let _ = guest(paths, host, "pkill -f '^/tmp/vtool' || true")
     end_sessions(mut a)
     kill_fixture(paths, host)

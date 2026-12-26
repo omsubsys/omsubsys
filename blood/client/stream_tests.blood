@@ -73,6 +73,21 @@ test "saturated motion retries the latest position without detaching" {
     std.sync.Channel.release(move controls)
 }
 
+test "a live resize sends no sizes until it ends, then one" {
+    let (delivery, controls) = queue()
+    delivery.frame_size = (96, 64)
+    for i in 0..60u64 {
+        delivery.sync_viewport(((200 + i).to_f64(), 180.0), true, i * 16_000_000)
+    }
+    assert next(controls) == .None
+    delivery.sync_viewport((259.0, 180.0), false, 2_000_000_000)
+    assert next(controls) == .Some(.Resize { width: 259, height: 180 })
+    delivery.sync_viewport((259.0, 180.0), false, 3_000_000_000)
+    assert next(controls) == .None
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
 test "saturated resize retries after the viewport settles again" {
     let (delivery, controls) = queue()
     delivery.frame_size = (96, 64)
