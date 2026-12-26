@@ -206,6 +206,18 @@ test "a catalogue whose connection is cut is asked for again" {
     }
 }
 
+test "an app list is asked for again when the name did not resolve" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        // The network is gone again just as the list is read, and DNS with it.
+        let script = "test -e $root/named && { printf 'calc.desktop\\tCalculator\\n'; exit 0; }; : > $root/named; echo 'ssh: Could not resolve hostname studio: nodename nor servname provided, or not known' >&2; exit 255"
+        let request = catalogue_of(vm_paths(root), .Ssh("studio"), ["/bin/sh", "-c", script], catalogue_clock(false, std.sys.Clock.now()))
+        assert answer(mut request) is .Some(.Ready(_))
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
 test "a connection that stays cut is reported after three more tries" {
     provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
         let started = std.sys.Clock.now()
@@ -326,7 +338,7 @@ test "only a cut connection is worth asking again" {
     assert lost("Guest server closed the control connection.", 1)
     assert !lost("Guest server closed the control connection. Install the guest server using Set up access in omsubsys, or disable guest server mode.", 1)
     assert !lost("Received disconnect from x: Too many authentication failures", 255)
-    assert !lost("ssh: Could not resolve hostname studio: nodename nor servname provided, or not known", 255)
+    assert lost("ssh: Could not resolve hostname studio: nodename nor servname provided, or not known", 255)
     assert !lost("x11-bridge-agent: no display", 1)
     assert !connection_cut(job_reply(JobResult { ok: true, stdout: "broken", error: "", exit: .Some(0u8) }))
     let refused = job_reply(JobResult { ok: false, stdout: "", error: "Too many authentication failures\nConnection closed by x", exit: .Some(255u8) })

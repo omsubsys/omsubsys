@@ -71,16 +71,16 @@ pub fn account_refused(text: str) -> bool {
 /// Whether a command that ended with `code` lost its connection, was turned away
 /// by a machine that is not listening or ran out of time: what may be tried again.
 pub fn connection_lost(text: str, code: i32) -> bool {
-    // A name that does not resolve is most likely wrong, when nothing was
-    // connected to it. A reconnect has been, and there it is the network.
-    if account_refused(text) || text.contains(UNKNOWN_HOST) { return false }
+    if account_refused(text) { return false }
     let quiet = true
     let relay_ended = false
     for line in text.lines() {
         let line = line.trim()
         if line.contains("Connection closed") || line.contains("Connection reset") || line.contains("closed by remote host") ||
             line.contains("Broken pipe") || line.contains("Connection refused") || line.contains("timed out") ||
-            line.contains("Timed out") {
+            line.contains("Timed out") ||
+            // A network that drops takes name resolution with it.
+            line.contains(UNKNOWN_HOST) {
             return true
         }
         // The guest server's line and SSH's warnings are often all there is.

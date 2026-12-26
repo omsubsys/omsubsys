@@ -62,9 +62,7 @@ test "a machine that is not listening, or whose name is lost with the network, i
     let closed = "ssh: connect to host studio port 22: Connection refused"
     let unnamed = "ssh: Could not resolve hostname studio: nodename nor servname provided, or not known"
     assert !account_refused(closed) && !account_refused(unnamed)
-    assert connection_lost(closed, 255)
-    // A list is not asked again for a name nothing has been connected to.
-    assert !connection_lost(unnamed, 255)
+    assert connection_lost(closed, 255) && connection_lost(unnamed, 255)
 }
 
 test "an alert shows the refusal, not what SSH said after it" {
