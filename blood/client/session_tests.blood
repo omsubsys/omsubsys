@@ -240,7 +240,7 @@ test "the terminal script is private, connects strictly and is cleaned up on fai
         assert std.sys.Fs.stat(path)?.mode.to_u32() & 0x1ff == 0x1c0
         let script = std.sys.Fs.read_text(path)?
         assert script.starts_with("#!/bin/sh\n/bin/rm -f -- \"$$0\"\nexec /usr/bin/ssh '-F' '/dev/null'")
-        assert script.contains("'UserKnownHostsFile=/h/a b/known_hosts'")
+        assert script.contains("'UserKnownHostsFile=\"/h/a b/known_hosts\"'")
         assert script.ends_with("'-tt' '-x' '-oBatchMode=yes' '-oStrictHostKeyChecking=yes' '--' '127.0.0.1'\n")
         std.sys.Fs.remove(path)?
         assert open_terminal_with(paths, host, temp.clone(), ["/usr/bin/false"]).starts_with("Could not open Terminal.")

@@ -45,7 +45,7 @@ test "the agent archive is piped to the install script over the pinned connectio
         let host = omcore.parse_host("vm://guest:2222")?
         let argv = omcore.install_agent_argv(paths, host, "$root/agents.tar", "\necho script", "abc")
         assert argv.contains("-oStrictHostKeyChecking=yes")
-        assert argv.contains("UserKnownHostsFile=$root/keys/known_hosts")
+        assert argv.contains("UserKnownHostsFile=\"$root/keys/known_hosts\"")
         assert argv[argv.len() - 1] == "set -- 'abc'\necho script"
         // With `cat` in place of `ssh`, the wrapper feeds it the archive.
         let piped: Vec<str> = argv[0..5].to_vec()
