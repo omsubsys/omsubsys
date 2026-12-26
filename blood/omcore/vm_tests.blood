@@ -387,6 +387,24 @@ priv fn pinned(tools: VmTools, keys: str, port: u16, public: str) -> str
     error
 }
 
+test "interrupting a setup script lets its cleanup run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = temp()?
+        script("$root/setup", "here=$$(dirname \"$$0\")\ntrap 'rm -f \"$$here/temporary\"' EXIT\ntrap 'exit 1' HUP INT TERM\n: > \"$$here/temporary\"\nsleep 20")?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        let timed = run_until(["/bin/sh", "$root/setup"], 1_000_000_000, cancel, "late")
+        std.sync.Shared.release_atomic(move cancel)
+        assert timed == "late"
+        assert !there("$root/temporary")
+        remove_quietly(root)
+    }
+}
+
+priv fn wait_for_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while !there(path) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(50)) }
+}
+
 priv linear struct Canceller {
     pub marker: str
     pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
@@ -411,7 +429,7 @@ test "cancelling while the guest is configured stops that container and no other
         let root = temp()?
         stub_vm(root)?
         script("$root/prepare-vm-disk",
-            "here=$$(dirname \"$$0\")\nif [[ $$1 == --stop ]]; then echo \"$$2\" >> \"$$here/stopped\"; exit 0; fi\ncat >/dev/null\nprintf %s \"$$OMSUBSYS_SEED_CONTAINER\" > \"$$here/container\"\nsleep 8")?
+            "here=$$(dirname \"$$0\")\nif [[ $$1 == --stop ]]; then sleep 1; echo \"$$2\" >> \"$$here/stopped\"; exit 0; fi\ncat >/dev/null\nprintf %s \"$$OMSUBSYS_SEED_CONTAINER\" > \"$$here/container\"\nsleep 8")?
         let channel = std.sync.Channel<VmStep>.unbounded()
         let progress = channel.sink()
         let cancel = std.sync.Shared.new_atomic<bool>(false)
@@ -449,6 +467,9 @@ test "cancelling while the guest is configured stops that container and no other
         std.sync.Channel.release(move channel)
         assert seen
         assert error == "VM setup was interrupted."
+        // The removal runs on its own, and the stub takes a second over it.
+        assert !there("$root/stopped")
+        wait_for_file("$root/stopped")
         let name = text_of("$root/container")
         assert name.starts_with("omsubsys-seed-") && name.len() > 30
         assert text_of("$root/stopped") == "$name\n"
@@ -464,11 +485,22 @@ test "the seeding script removes only the container it is given" {
         let command = std.sys.command("/bin/bash")
         std.sys.arg(mut command, "../scripts/prepare-vm-disk")
         std.sys.arg(mut command, "--stop")
-        std.sys.arg(mut command, "omsubsys-seed-abc")
+        std.sys.arg(mut command, "omsubsys-seed-0123456789abcdef0123456789abcdef")
         command.env = .Some(["PATH=$root:/usr/bin:/bin", "DOCKER_HOST=unix:///nowhere.sock"])
         command.stdout = .Capture
         let _ = std.sys.Process.run(command)?
-        let removal = "--host unix:///nowhere.sock rm -f omsubsys-seed-abc\n"
+        let removal = "--host unix:///nowhere.sock rm -f omsubsys-seed-0123456789abcdef0123456789abcdef\n"
+        assert text_of("$root/calls") == "$removal$removal"
+        for name in ["other", "omsubsys-seed-abc", "omsubsys-seed-0123456789abcdef0123456789abcdef0"] {
+            let command = std.sys.command("/bin/bash")
+            std.sys.arg(mut command, "../scripts/prepare-vm-disk")
+            std.sys.arg(mut command, "--stop")
+            std.sys.arg(mut command, name.clone())
+            command.env = .Some(["PATH=$root:/usr/bin:/bin", "DOCKER_HOST=unix:///nowhere.sock"])
+            command.stdout = .Capture
+            command.stderr = .Capture
+            assert std.sys.Process.run_status(command)?.status != (.Code { code: 0 })
+        }
         assert text_of("$root/calls") == "$removal$removal"
         remove_quietly(root)
     }

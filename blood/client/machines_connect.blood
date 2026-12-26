@@ -45,16 +45,9 @@ pub fn Pending.close(move p: Pending) {
     desktop.drain_with({ move d => d.close() })
 }
 
-/// Reads a machine's apps. A VM that is still starting is asked again each
-/// second, for up to a minute; anything else gets one try and 30 seconds.
+/// Reads a machine's apps with the launcher's cancellable request.
 pub linear struct CatalogueCheck {
-    priv host: omcore.Host
-    priv guest: bool
-    priv started: u64
-    priv next_attempt: u64
-    priv job: Vec<Job>
-    priv asking: Vec<GuestRequest>
-    priv waiting_for_vm: bool
+    priv request: Catalogue
 }
 
 pub struct CatalogueAnswer {
@@ -67,125 +60,32 @@ priv fn no_apps(error: str) -> Option<CatalogueAnswer> {
     .Some(CatalogueAnswer { apps: Vec.new<omcore.App>(), error: error.clone() })
 }
 
-priv fn catalogue_ns(host: omcore.Host) -> u64 {
-    if host is .LocalVm { .. } { 60 * CONNECT_SECOND_NS } else { 30 * CONNECT_SECOND_NS }
-}
-
-/// Asks once, through the guest server or the direct agent. False when nothing
-/// started.
-priv fn CatalogueCheck.begin(mut c: CatalogueCheck, paths: omcore.Paths, timeout_ns: u64) -> bool
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
+pub fn machine_catalogue_check(paths: omcore.Paths, host: omcore.Host) -> CatalogueCheck
+    needs { std.sys.Clock, std.sys.Fs }
 {
-    if c.guest {
-        let asked: Option<GuestRequest> = start_guest_catalogue(paths, c.host)
-        if (move asked) is .Some(request) {
-            c.asking.push_linear(request)
-            return true
-        }
-        return false
-    }
-    let vm = c.host is .LocalVm { .. }
-    let argv = omcore.ssh_argv(paths, c.host, .Interactive, omcore.agent_command(vm, "", ["list"]))
-    let started = start_job(move argv, timeout_ns, omcore.CATALOGUE_LIMIT)
-    if (move started) is .Some(job) {
-        c.job.push_linear(job)
-        return true
-    }
-    false
-}
-
-/// `.None` when the command could not be started.
-pub fn machine_catalogue_check(paths: omcore.Paths, host: omcore.Host) -> Option<CatalogueCheck>
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
-{
-    let now = std.sys.Clock.now()
-    let check = CatalogueCheck {
-        host: host.clone()
-        guest: guest_mode(paths)
-        started: now
-        next_attempt: now
-        job: Vec.new_linear<Job>()
-        asking: Vec.new_linear<GuestRequest>()
-        waiting_for_vm: false
-    }
-    if !check.begin(paths, catalogue_ns(host)) {
-        check.close()
-        return .None
-    }
-    .Some(check)
+    CatalogueCheck { request: start_catalogue(paths, host) }
 }
 
 /// `.Some` once: the apps, or why they could not be read.
-pub fn CatalogueCheck.poll(mut c: CatalogueCheck, paths: omcore.Paths, mut retired: Vec<Job>) -> Option<CatalogueAnswer>
+pub fn CatalogueCheck.poll(mut c: CatalogueCheck) -> Option<CatalogueAnswer>
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
 {
-    let now = std.sys.Clock.now()
-    let vm = c.host is .LocalVm { .. }
-    let limit = catalogue_ns(c.host)
-    if now - c.started >= limit {
-        while c.job.len() > 0 {
-            retired.push_linear(c.job.pop_linear() catch { std.NotFound { .. } => break })
-        }
-        while c.asking.len() > 0 {
-            let request = c.asking.pop_linear() catch { std.NotFound { .. } => break }
-            request.cancel()
-            let _ = request.take()
-        }
-        return no_apps(if vm && c.waiting_for_vm {
-            "Timed out waiting for Omarchy's SSH service and desktop. Sign in to Omarchy if needed and try again."
-        } else {
-            "Timed out reading desktop apps."
-        })
-    }
-    if c.job.len() == 0 && c.asking.len() == 0 {
-        if now >= c.next_attempt && !c.begin(paths, limit - (now - c.started)) {
-            return no_apps("Cannot start SSH.")
-        }
-        return .None
-    }
-    let result: JobResult = if c.asking.len() > 0 {
-        if !c.asking[0].done() { return .None }
-        let request = c.asking.pop_linear() catch { std.NotFound { .. } => return .None }
-        request.take()
-    } else {
-        if !c.job[0].done() { return .None }
-        let job = c.job.pop_linear() catch { std.NotFound { .. } => return .None }
-        job.take()
-    }
-    if !result.ok && vm && omcore.vm_is_starting(result.exit, result.error) {
-        if !c.waiting_for_vm {
-            std.sys.Stdio.eprintln("[vm-connect] Waiting for SSH and Xwayland on ${c.host.name()}.")
-        }
-        c.waiting_for_vm = true
-        c.next_attempt = now + CONNECT_SECOND_NS
-        return .None
-    }
-    if c.waiting_for_vm {
-        let outcome: str = if result.ok { "ready" } else { "failed" }
-        std.sys.Stdio.eprintln("[vm-connect] Catalogue $outcome on ${c.host.name()} after ${(now - c.started) / CONNECT_SECOND_NS}s.")
-    }
-    if !result.ok { return no_apps(result.error) }
-    match try omcore.parse_catalogue(result.stdout) {
-        .Ok(apps) => if apps.len() == 0 {
+    let outcome = c.request.poll()?
+    match move outcome {
+        .Ready(apps) => if apps.len() == 0 {
             no_apps("No desktop apps found. Log in to Omarchy and try again.")
         } else {
             .Some(CatalogueAnswer { apps: apps.clone(), error: "" })
         }
-        .Err(e) => no_apps(e.message)
+        .Retry => .None
+        .Failed(message) => no_apps(message)
     }
 }
 
-/// Ends a guest server request at once; blocks until a direct agent's command
-/// ends, within its own time limit.
+/// Ends the command under way and returns at once.
 pub fn CatalogueCheck.close(move c: CatalogueCheck) {
-    let CatalogueCheck { job, asking, .. } = c
-    job.drain_with({ move j =>
-        let _ = j.take()
-    })
-    asking.drain_with({ move r =>
-        r.cancel()
-        let _ = r.take()
-    })
+    let CatalogueCheck { request } = c
+    request.close()
 }
 
 /// The machine to connect to. An edited guest username is checked and saved.
@@ -257,9 +157,7 @@ pub fn Machines.connect(mut m: Machines, install: bool) needs { Client } {
         if install {
             pending.install.push_linear(start_agent_install(m.paths, host))
         } else {
-            let started = machine_catalogue_check(m.paths, host)
-            if (move started) is .Some(check) { pending.check.push_linear(check) }
-            else { error = "Cannot start SSH." }
+            pending.check.push_linear(machine_catalogue_check(m.paths, host))
         }
         if error.is_empty() {
             let guest = guest_mode(m.paths)
@@ -287,7 +185,6 @@ pub fn Machines.connect(mut m: Machines, install: bool) needs { Client } {
 
 /// Polls connection checks and VMs; a finished connection emits `Connected`.
 pub fn Machines.tick(mut m: Machines, mut out: Vec<Command>) needs { Client } {
-    m.reap()
     if MachineWidgets.selected(m.controls.table) != m.selection { m.selection_changed() }
     m.poll_runtime()
     if m.vms.len() > 0 { m.poll_vms(mut out) }
@@ -301,32 +198,13 @@ pub fn Machines.tick(mut m: Machines, mut out: Vec<Command>) needs { Client } {
     }
 }
 
-/// Joins the retired jobs that have ended.
-priv fn Machines.reap(mut m: Machines) {
-    let running = Vec.new_linear<Job>()
-    while m.retired.len() > 0 {
-        let job = m.retired.pop_linear() catch { std.NotFound { .. } => break }
-        if job.done() {
-            let _ = job.take()
-        } else {
-            running.push_linear(job)
-        }
-    }
-    while running.len() > 0 {
-        m.retired.push_linear(running.pop_linear() catch { std.NotFound { .. } => break })
-    }
-    running.drain_with({ move j =>
-        let _ = j.take()
-    })
-}
-
 priv fn Machines.poll_check(mut m: Machines, move pending: Pending, mut out: Vec<Command>) needs { Client } {
     if pending.check.len() == 0 {
         m.failed(move pending, "Cannot start SSH.")
         return
     }
     let check = pending.check.pop_linear() catch { std.NotFound { .. } => return m.failed(move pending, "Cannot start SSH.") }
-    let answer = check.poll(m.paths, mut m.retired)
+    let answer = check.poll()
     if (move answer) is .Some(found) {
         check.close()
         let host = pending.host.clone()
@@ -372,16 +250,11 @@ priv fn Machines.poll_install(mut m: Machines, move pending: Pending) needs { Cl
         m.failed(move pending, error)
         return
     }
-    let started = machine_catalogue_check(m.paths, pending.host)
-    if (move started) is .Some(check) {
-        pending.check.push_linear(check)
-        pending.stage = .Checking
-        m.pending.push_linear(pending)
-        m.message("Bridge agent installed. Checking desktop apps…")
-        m.update_controls()
-    } else {
-        m.failed(move pending, "Cannot start SSH.")
-    }
+    pending.check.push_linear(machine_catalogue_check(m.paths, pending.host))
+    pending.stage = .Checking
+    m.pending.push_linear(pending)
+    m.message("Bridge agent installed. Checking desktop apps…")
+    m.update_controls()
 }
 
 priv fn Machines.poll_provision(mut m: Machines, move pending: Pending) needs { Client } {
