@@ -27,7 +27,7 @@ programs, several minutes the first time) and the Blood toolchain
 
 ## What is shared
 
-- **The Mac clipboard**, by design.
+- **The Mac clipboard**, by design, once clipboard exchange is in (see below).
 - **Your desktop session.** Applications opened in the trial are real ones.
   Closing a window in the trial closes it.
 - **Chromium and web apps use the same browser profile.** A browser that the
@@ -37,6 +37,8 @@ programs, several minutes the first time) and the Blood toolchain
 
 ## What the trial cannot check
 
+- **Clipboard exchange, for now.** It is not in this build yet; it arrives with
+  the viewer changes. Skip step 7 until this line is gone.
 - **Installing agents from the app.** "Set up access" and the command line
   install write to `~/.local/bin`, so the trial refuses them on your hosts.
 - **Local VM setup.** Use `scripts/trial-vm`, which keeps a VM in a folder of
@@ -65,7 +67,7 @@ if you cannot make it happen.
 | --- | --- | --- | --- |
 | 5 | Click into a covered window and an unfocused one; click near the right edge and just above the Dock, once with a notification showing on the host and once without | Each click lands where the pointer is. | Where you clicked, where it landed, whether a notification was up. |
 | 6 | Drag to select text, scroll with the trackpad both ways; if you have one, use an application that locks the pointer | Selection follows the pointer; scrolling is smooth and the right way; a locked pointer stays usable and comes back. | Application and what the pointer did. |
-| 7 | Copy on the Mac and paste in a remote window, then copy there and paste in a Mac application. Include several lines and non-ASCII text | The text arrives unchanged both ways. | Direction and what arrived; not any private text. |
+| 7 | **[Not in this build yet]** Copy on the Mac and paste in a remote window, then copy there and paste in a Mac application. Include several lines and non-ASCII text | The text arrives unchanged both ways. | Direction and what arrived; not any private text. |
 
 ### Windows and picture
 

@@ -299,7 +299,7 @@ undo() {
     while IFS= read -r bundle; do
         "$lsregister" -u "$bundle" >/dev/null 2>&1 || true
     done < <(find "$trial" -type d -name '*.app' -prune)
-    [[ ! -f $preferences ]] || defaults delete "$app_identifier" || true
+    [[ ! -f $preferences ]] || "${OMSUBSYS_TRY_DEFAULTS:-defaults}" delete "$app_identifier" || true
     rm -rf "$trial"
     echo "Removed $trial."
     echo 'If you kept a trial app in the Dock, drag its icon out; macOS keeps the placeholder.'
@@ -320,6 +320,7 @@ case $mode in
         python3 -I "$repo/scripts/try-wayland.py" "$picture" -- "${ssh_command[@]}" "$host" "$(host_script wayland)" |
             tee "$logs/wayland.log"
         echo "Picture (it shows that window's contents): $picture"
+        echo "Note: this check has been run against a mock compositor only, never a real Hyprland."
         ;;
     run)
         ask_host
@@ -330,7 +331,8 @@ What this will do:
   On this Mac, only inside $trial:
     build the client and the Linux programs, and run the client with its own
     profile, Dock folder and settings. The installed omsubsys app is not touched.
-    The clipboard is the Mac's one clipboard, so the trial shares it.
+    Clipboard exchange is not in this build yet. Once it is, the trial shares
+    the Mac's one clipboard with the installed app.
   On $host, only inside ~/$host_dir:
     upload the X11 agent, Wayland agent and server, and run them from there.
     ~/.local/bin, the installed server and running applications are not touched.
