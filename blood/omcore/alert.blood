@@ -1,0 +1,93 @@
+/// Text that came from a guest or from SSH, made fit to log and to show, and
+/// what is said when reconnecting is given up.
+namespace omcore
+
+/// The most of the first line, and of the last, that an alert shows, in bytes.
+priv const HEADLINE_LIMIT: u64 = 300
+priv const REASON_LIMIT: u64 = 200
+
+/// `text` without control characters other than newlines and tabs, and without
+/// the characters that reorder text, so that nothing from the guest can act on a
+/// terminal or make an alert read as something else.
+pub fn printable(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let len = bytes.view_of().len()
+    let kept = Vec.new<u8>()
+    let i: u64 = 0
+    while i < len {
+        let byte = bytes.view_of()[i]
+        let second: u8 = if i + 1 < len { bytes.view_of()[i + 1] } else { 0 }
+        let third: u8 = if i + 2 < len { bytes.view_of()[i + 2] } else { 0 }
+        // U+0080 to U+009F, then U+061C.
+        if (byte == 0xc2 && second < 0xa0) || (byte == 0xd8 && second == 0x9c) {
+            i += 2
+            continue
+        }
+        // U+200E, U+200F and U+202A to U+202E; U+2066 to U+2069.
+        if byte == 0xe2 && ((second == 0x80 && (third == 0x8e || third == 0x8f || (third >= 0xaa && third <= 0xae))) ||
+            (second == 0x81 && third >= 0xa6 && third <= 0xa9)) {
+            i += 3
+            continue
+        }
+        if byte == '\n' || byte == '\t' || (byte >= 32 && byte != 127) { kept.push(byte) }
+        i += 1
+    }
+    std.text.from_utf8_slice(kept.view_of()) ?? ""
+}
+
+/// Whether SSH said this in passing, not about why it ended.
+priv fn is_chatter(line: str) -> bool {
+    line.starts_with("Warning:") || line.starts_with("**") || line.starts_with("debug") ||
+        line.starts_with("Pseudo-terminal")
+}
+
+/// `text` cut to at most `limit` bytes, at a character boundary.
+priv fn cut(text: str, limit: u64) -> str {
+    if text.len() <= limit { return text.clone() }
+    let end = limit
+    while end > 0 && text.byte(end) >= 0x80 && text.byte(end) < 0xc0 { end -= 1 }
+    "${text[0..end]}…"
+}
+
+/// What an alert says of a failure: its first line, which tells what happened,
+/// and the last line after it that is not chatter, which tells why.
+pub fn alert_text(text: str) -> str {
+    let clean = printable(text)
+    let first: str = ""
+    let last: str = ""
+    for line in clean.lines() {
+        let line = line.trim()
+        if line.is_empty() { continue }
+        if is_chatter(line) { continue }
+        if first.is_empty() { first = line.clone() } else { last = line.clone() }
+    }
+    // Chatter is better than nothing.
+    if first.is_empty() {
+        for line in clean.lines() {
+            if !line.trim().is_empty() { first = line.trim().clone() }
+        }
+    }
+    let shown = cut(first, HEADLINE_LIMIT)
+    if last.is_empty() { shown } else { "$shown ${cut(last, REASON_LIMIT)}" }
+}
+
+priv fn how_long(seconds: u64) -> str {
+    if seconds < 45 {
+        "$seconds seconds"
+    } else if seconds < 90 {
+        "about a minute"
+    } else {
+        "about ${(seconds + 30) / 60} minutes"
+    }
+}
+
+/// The message when `host` is given up, `seconds` after the window was lost.
+/// `kept_closing` when the window came back each time and was lost at once.
+/// `reason` is the last failure's message, on the lines after.
+pub fn gave_up(host: str, seconds: u64, kept_closing: bool, reason: str) -> str {
+    if kept_closing {
+        "Gave up reconnecting to $host: the window closed each time it came back.\n$reason"
+    } else {
+        "Couldn't reconnect to $host after ${how_long(seconds)}.\n$reason"
+    }
+}

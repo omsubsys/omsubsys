@@ -1,0 +1,32 @@
+namespace omcore
+
+test "control and reordering characters are removed" {
+    let hostile = "a\u{1b}[31m\u{7}b\u{9b}c\u{61c}d\u{200e}e\u{202e}f\u{2066}g\u{2069}h\u{7f}i\r\n\tj é…"
+    assert printable(hostile) == "a[31mbcdefghi\n\tj é…"
+}
+
+test "an alert says what happened and the last reason" {
+    let said = "Guest server closed the control connection.\nWarning: Permanently added 'h' to the list of known hosts.\n** WARNING: connection is not using a post-quantum key exchange algorithm.\nold noise\n\nConnection reset by 10.0.0.1 port 22\n** You may need to upgrade.\n"
+    assert alert_text(said) == "Guest server closed the control connection. Connection reset by 10.0.0.1 port 22"
+    assert alert_text("Only one line.") == "Only one line."
+    assert alert_text("") == ""
+    assert alert_text("Warning: nothing else was said.") == "Warning: nothing else was said."
+    assert alert_text("Headline.\n\u{202e}reversed\u{7}") == "Headline. reversed"
+}
+
+test "an alert stays short however much the guest says" {
+    let long: str = ""
+    for _ in 0..600u64 { long.push("é") }
+    let shown = alert_text("$long\n$long")
+    assert shown.len() < 520 && shown.ends_with("é…")
+}
+
+test "giving up says which host, after how long and why" {
+    assert gave_up("me@box", 56, false, "No route to host") ==
+        "Couldn't reconnect to me@box after about a minute.\nNo route to host"
+    assert gave_up("box", 7, false, "r") == "Couldn't reconnect to box after 7 seconds.\nr"
+    assert gave_up("box", 200, false, "r") == "Couldn't reconnect to box after about 3 minutes.\nr"
+    assert gave_up("box", 9, true, "r").starts_with("Gave up reconnecting to box: the window closed each time it came back.")
+    assert alert_text(gave_up("box", 56, false, "ssh failed.\nNo route to host")) ==
+        "Couldn't reconnect to box after about a minute. No route to host"
+}

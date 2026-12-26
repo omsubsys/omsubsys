@@ -143,13 +143,49 @@ test "attempts and drops are counted apart" {
     assert first.drops == 1 && first.attempts == 0 && pause == .Some(1)
     let (tried, _, granted) = fail_times(first, false, 4)
     assert granted == 4 && tried.drops == 1 && tried.attempts == 4
+    // It took attempts to come back, so the connection was at fault.
     let back = observe_window(tried, 9000, true, HEALTHY_NS)
-    assert back.attempts == 0 && back.drops == 1
+    assert back.attempts == 0 && back.drops == 0
     let (second, again) = after_failure(back, true, RECONNECT_ATTEMPTS)
-    assert second.drops == 2 && again == .Some(1)
+    assert second.drops == 1 && again == .Some(1)
 }
 
-test "drops are forgotten only after the window has worked for a while" {
+test "short outages one after another never use up the window" {
+    let retries = Retries { since: 0, drops: 0, attempts: 0 }
+    let now: u64 = 1_000_000_000
+    for _ in 0..50u64 {
+        // Lost almost as soon as it drew, and one attempt finds no network.
+        retries = observe_window(retries.clone(), now, true, HEALTHY_NS)
+        let (lost, first) = after_failure(retries, true, RECONNECT_ATTEMPTS)
+        let (missed, second) = after_failure(lost, false, RECONNECT_ATTEMPTS)
+        assert first.is_some() && second == .Some(1)
+        retries = missed
+        now += 5_000_000_000
+    }
+}
+
+test "a crash straight after every attach is given up, more slowly each time" {
+    let retries = Retries { since: 0, drops: 0, attempts: 0 }
+    let waited: u64 = 0
+    let tries: u64 = 0
+    let now: u64 = 1_000_000_000
+    loop {
+        // It draws, and dies at once; the next attach works first time.
+        retries = observe_window(retries.clone(), now, true, HEALTHY_NS)
+        retries = observe_window(retries.clone(), now + HEALTHY_NS - 1, true, HEALTHY_NS)
+        let (next, pause) = after_failure(retries, true, RECONNECT_ATTEMPTS)
+        retries = next
+        let .Some(seconds) = pause else { break }
+        assert seconds >= 1
+        waited += seconds
+        tries += 1
+        now += 10_000_000_000
+        assert tries <= DROP_LIMIT.to_u64()
+    }
+    assert tries == DROP_LIMIT.to_u64() && waited == 15
+}
+
+test "drops are forgotten once the window has lasted" {
     let dropped = Retries { since: 0, drops: 3, attempts: 0 }
     let first = observe_window(dropped, 1000, true, HEALTHY_NS)
     let early = observe_window(first.clone(), 1000 + HEALTHY_NS - 1, true, HEALTHY_NS)
@@ -163,7 +199,7 @@ test "drops are forgotten only after the window has worked for a while" {
     let flapping = Retries { since: 0, drops: 0, attempts: 0 }
     let (ended, _, granted) = fail_times(flapping, true, 10)
     assert granted == DROP_LIMIT && ended.drops == 10
-    assert HEALTHY_NS == 30_000_000_000 && DROP_LIMIT == 4
+    assert HEALTHY_NS == 2_000_000_000 && DROP_LIMIT == 4
 }
 
 test "a window that never attached, is stale or is another server's is not retried" {
