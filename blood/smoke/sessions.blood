@@ -691,10 +691,11 @@ priv fn two_viewers_part(mut a: client.Application, paths: omcore.Paths, host: o
     pump(mut a, 500_000_000)
     if !focus(mut a, paths, host) { return check(a, false, "the guest window takes focus") }
     // Only the app in front has a key window. With the screen locked, or someone
-    // using another app, the window order stands in.
+    // using another app, only the window order can be checked. `scripts/test-blood`
+    // reports a "skip" line as an incomplete run.
     let keys = key(one)
     if !keys {
-        std.sys.Stdio.eprintln("note sessions: KEY WINDOW NOT CHECKED, the Mac will not activate this app; checking window order only")
+        std.sys.Stdio.eprintln("skip sessions: key window checks (the screen is locked or another app is in front, so this app cannot be activated)")
     }
 
     if !drop_one(mut a, paths, host, server, outage, "-n", 1) { return check(a, false, "one of two connections drops") }
