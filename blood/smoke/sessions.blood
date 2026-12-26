@@ -89,13 +89,15 @@ priv fn wait_status(mut a: client.Application, status: str) -> bool needs { clie
     a.launcher.message == status
 }
 
-/// Signals the guest server. A stopped one accepts a request and holds it.
-priv fn signal_server(paths: omcore.Paths, host: omcore.Host, signal: str)
+/// Puts a four-second wait in front of the guest server, or takes it away, so
+/// that a list request is still under way when the connection is cut.
+priv fn slow_server(paths: omcore.Paths, host: omcore.Host, slow: bool)
     needs { std.sys.Process, std.sys.Threads, std.sys.Stdio, std.sys.Fs }
 {
     if client.guest_revision() is .Some(revision) {
-        let name = omcore.guest_server_name(revision)
-        let _ = guest(paths, host, "pkill -$signal -f \"$name _serve$$\"")
+        let file = "~/.local/bin/${omcore.guest_server_name(revision)}"
+        let wrap = "mv $file $file.real && printf '#!/bin/sh\\nsleep 4\\nexec \"$$0.real\" \"$$@\"\\n' > $file && chmod 755 $file"
+        let _ = guest(paths, host, if slow { wrap } else { "mv -f $file.real $file" })
     }
 }
 
@@ -117,14 +119,14 @@ priv fn second_drop(mut a: client.Application, paths: omcore.Paths, host: omcore
     remove(outage)
     if !offline { return false }
     a.error = ""
-    signal_server(paths, host, "STOP")
+    slow_server(paths, host, true)
     let cut = wait_status(mut a, "Reading installed apps…") && {
         pump(mut a, 1_000_000_000)
         cut_connections(paths, host, outage)
     }
     pump(mut a, 1_000_000_000)
     remove(outage)
-    signal_server(paths, host, "CONT")
+    slow_server(paths, host, false)
     let until = std.sys.Clock.now() + PATIENCE_NS
     while a.launcher.apps.len() == 0 && a.error.is_empty() && std.sys.Clock.now() < until { a.step() }
     cut && a.error.is_empty() && a.launcher.apps.len() > 0
@@ -136,7 +138,7 @@ priv fn forgotten_list(mut a: client.Application, paths: omcore.Paths, host: omc
     needs { client.Client, Probe }
 {
     let out = Vec.new<client.Command>()
-    signal_server(paths, host, "STOP")
+    slow_server(paths, host, true)
     a.launcher.load_apps(paths, host)
     let held = std.sys.Clock.now() + 1_000_000_000
     while std.sys.Clock.now() < held { a.launcher.tick(mut out) }
@@ -146,7 +148,7 @@ priv fn forgotten_list(mut a: client.Application, paths: omcore.Paths, host: omc
     while std.sys.Clock.now() < lost { a.launcher.tick(mut out) }
     a.launcher.clear("No machine selected.")
     remove(outage)
-    signal_server(paths, host, "CONT")
+    slow_server(paths, host, false)
     let after = std.sys.Clock.now() + 4_000_000_000
     while std.sys.Clock.now() < after { a.launcher.tick(mut out) }
     cut && out.is_empty() && a.launcher.apps.len() == 0 && a.launcher.message == "No machine selected."
@@ -482,7 +484,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let listed = a.error.is_empty() && a.launcher.apps.len() == 1 && a.launcher.apps[0].id == APP_ID
     if !check(a, listed, "the guest server lists apps") { return false }
 
-    // One that outlasts the checks, to stop and continue.
+    // A server that outlasts the checks below.
     keep_server(paths, host, name)
     if !check(a, second_drop(mut a, paths, host, outage), "a list lost to a second drop is read again") { return false }
     if !check(a, forgotten_list(mut a, paths, host, outage), "a list asked for again is dropped with its machine") { return false }
