@@ -16,7 +16,7 @@ test "parses ssh and vm destinations and rejects option injection" {
 }
 
 fn test_paths(move config: Option<str>) -> Paths {
-    Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h/.ssh/seams-vm", fixture_ssh_config: config }
+    Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h/.ssh/seams-vm", fixture_ssh_config: config, host_dir: .None }
 }
 
 test "static ssh keeps the user's configuration and strict host keys" {

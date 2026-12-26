@@ -154,6 +154,7 @@ priv fn failure_report(mut a: client.Application, host: omcore.Host) -> bool nee
         directory: a.paths.directory.clone()
         vm_ssh: a.paths.vm_ssh.clone()
         fixture_ssh_config: .Some("/var/empty/no-such-config")
+        host_dir: .None
     }
     a.launcher.load_apps(broken, host)
     let said: str = ""

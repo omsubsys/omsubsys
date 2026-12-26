@@ -86,7 +86,7 @@ test "closing does not wait for a probe in flight" {
         let config = "$root/ssh_config"
         let written = try std.sys.Fs.write_atomic(config, std.bytes.of_str("Host *\n    ProxyCommand /bin/sleep 6\n").view_of())
         assert written.is_ok()
-        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .Some(config.clone()) }
+        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .Some(config.clone()), host_dir: .None }
         let probing = new_reachability()
         assert probing.tick(paths, .Ssh("silent")) is .Checking
         let started = std.sys.Clock.now()

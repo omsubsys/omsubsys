@@ -9,7 +9,7 @@ lowercase() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]'; }
 # later delete it: absolute, plain, not the home folder or a settings folder,
 # and either absent, empty, or holding MARKER.
 trial_folder() {
-    local trial=$1 marker=$2 real_home parent rest= inside home
+    local trial=$1 marker=$2 real_home parent rest='' inside home
     [[ $trial == /* ]] || { echo 'Give the trial folder as an absolute path.' >&2; return 1; }
     [[ $trial != *[[:space:]\"\'\\%\$]* ]] || { echo "The trial folder path must have no spaces or quotes: $trial" >&2; return 1; }
     while [[ $trial == *//* ]]; do trial=${trial//\/\//\/}; done

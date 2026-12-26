@@ -1,0 +1,553 @@
+#!/bin/bash
+# Try the Blood client, agents and server on a real machine, beside the
+# installed setup. See docs/try-blood.md.
+#
+#   scripts/try-blood [HOST]            check the host, say what will change,
+#                                       install the trial and run the client
+#   scripts/try-blood --check [HOST]    only look at the host
+#   scripts/try-blood --wayland [HOST]  check the Wayland agent: list the
+#                                       windows and save one picture
+#   scripts/try-blood --undo [HOST]     list and remove the trial
+#
+# Options: --dir DIR (the Mac folder, by default ~/omsubsys-try), --yes (do not
+# ask), --no-run (install but do not start the client), --take-over (replace what
+# a trial in another folder put on the host). With --undo: --mac-only (leave
+# hosts alone), --remove-logs (delete logs and pictures without asking).
+# For tests: OMSUBSYS_TRY_BINARIES names a folder of ready Linux programs,
+# OMSUBSYS_TRY_APP a ready app bundle, OMSUBSYS_FIXTURE_SSH_CONFIG an SSH
+# configuration for a disposable host and OMSUBSYS_TRY_SSH a stand-in for ssh.
+set -euo pipefail
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+# shellcheck source=scripts/trial-common
+. "$repo/scripts/trial-common"
+
+# What is tried: the client is this checkout, the Linux programs are pinned.
+# shellcheck source=scripts/try-pins
+. "$repo/scripts/try-pins"
+
+marker=.omsubsys-try-mac
+host_dir=.omsubsys-try
+app_identifier=dev.omarchy.omsubsys.try
+
+die() { echo "$*" >&2; exit 1; }
+usage() { sed -n '2,14s/^# \{0,1\}//p' "$0" >&2; exit 2; }
+
+mode=run host='' trial=$HOME/omsubsys-try yes=0 run=1 mac_only=0 remove_logs=0 take_over=''
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --check) mode=check ;;
+        --wayland) mode=wayland ;;
+        --undo) mode=undo ;;
+        --yes) yes=1 ;;
+        --no-run) run=0 ;;
+        --mac-only) mac_only=1 ;;
+        --remove-logs) remove_logs=1 ;;
+        --take-over) take_over='take-over' ;;
+        --dir) [[ $# -gt 1 ]] || usage; trial=$2; shift ;;
+        -*) usage ;;
+        *) [[ -z $host ]] || usage; host=$1 ;;
+    esac
+    shift
+done
+trial=$(trial_folder "$trial" "$marker")
+
+valid_host() { [[ $1 =~ ^[A-Za-z0-9_][A-Za-z0-9_.@-]*$ ]]; }
+
+# `ask QUESTION` is the answer alone; `confirm` takes --yes for one.
+ask() {
+    [[ -t 0 ]] || die 'Nothing was changed: there is no terminal to ask. Use --yes to go on without asking.'
+    local answer
+    printf '%s [y/N] ' "$1"
+    read -r answer
+    [[ $answer == y || $answer == Y || $answer == yes ]]
+}
+confirm() { [[ $yes == 1 ]] || ask "$1"; }
+
+# The same strictness as the client: known hosts and keys only.
+ssh_command=("${OMSUBSYS_TRY_SSH:-/usr/bin/ssh}")
+[[ -z ${OMSUBSYS_FIXTURE_SSH_CONFIG:-} ]] || ssh_command+=(-F "$OMSUBSYS_FIXTURE_SSH_CONFIG")
+ssh_command+=(-T -x -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=8
+    -oServerAliveInterval=10 -oServerAliveCountMax=3 -oControlMaster=no -oControlPath=none --)
+
+# The shell command that runs one action of try-host.sh. The script travels as
+# base64, so the login shell on the host, whichever it is, has nothing to read
+# in it, and standard input stays free for the upload. It is decoded before it
+# is run: a host that cannot decode it must not look like one that did the work.
+host_script() {
+    printf "sh -c 'try_script=\$(printf %%s %s | base64 -d) || exit 125; eval \"\$try_script\"' try-host %s" \
+        "$(base64 <"$repo/scripts/try-host.sh" | tr -d '\n')" "$1"
+}
+remote() { "${ssh_command[@]}" "$host" "$(host_script "$1")"; }
+
+ask_host() {
+    if [[ -z $host ]]; then
+        [[ -t 0 ]] || die 'Name the SSH host.'
+        printf 'SSH host to try it on: '
+        read -r host
+    fi
+    valid_host "$host" || die "Not an SSH host name: $host"
+}
+
+recorded_hosts() { if [[ -f $trial/hosts ]]; then cat "$trial/hosts"; fi; }
+
+# Which trial this is, so that two folders never share one install on a host.
+trial_id() { if [[ -f $trial/id ]]; then cat "$trial/id"; fi; }
+
+# ---- what the host has ----
+
+value_of() { printf '%s\n' "$facts" | sed -n "s/^$1=//p"; }
+
+newer_or_same() { [[ $(printf '%s\n%s\n' "$2" "$1" | sort -V | head -1) == "$2" ]]; }
+
+check_host() {
+    echo "Looking at $host (nothing is changed)..."
+    facts=$(remote preflight </dev/null) || die "Could not look at $host. Try: ssh $host true"
+    case $(value_of arch) in
+        x86_64) arch=amd64 ;;
+        aarch64) arch=arm64 ;;
+        *) die "Unsupported host architecture: $(value_of arch)" ;;
+    esac
+    local xwayland hyprland tool owner shell
+    xwayland=$(value_of xwayland)
+    hyprland=$(value_of hyprland)
+    owner=$(value_of owner)
+    shell=$(value_of shell)
+    echo "  architecture   $(value_of arch)"
+    echo "  xorg-xwayland  ${xwayland:-not found}"
+    echo "  Hyprland       ${hyprland:-not found}"
+    echo "  session        $(value_of session)"
+    warnings=()
+    [[ -z $owner || $owner == "$(trial_id)" ]] ||
+        warnings+=('A trial in another Mac folder is installed on this host.')
+    case $shell in
+        '' | sh | bash | zsh | dash) ;;
+        fish) warnings+=("The login shell is fish. Neither the installed client nor this one can connect with it: both send POSIX shell commands.") ;;
+        *) warnings+=("The login shell is $shell. The client, like the installed one, sends POSIX shell commands, which it may not understand.") ;;
+    esac
+    [[ -n $xwayland ]] || warnings+=('XWayland was not found, so X11 applications cannot be shown.')
+    if [[ -n $xwayland ]] && newer_or_same "$xwayland" 26.0.99.901; then
+        warnings+=("XWayland $xwayland ignores synthetic modifier keys for older agents: with the INSTALLED agent, capitals, shifted symbols and Ctrl or Alt shortcuts may not type. The trial agent has the fix; check typing in both.")
+    fi
+    [[ -n $hyprland ]] || warnings+=('Hyprland was not found. The Wayland agent only works with Hyprland.')
+    if [[ -n $hyprland && $hyprland != 0.57.2 ]]; then
+        warnings+=("The Wayland agent has been tested with Hyprland 0.57.2 only, and this is $hyprland.")
+    fi
+    [[ $(value_of session) == hyprland ]] ||
+        warnings+=('No Hyprland session is visible to systemd. Log in to the desktop on the host first.')
+    if [[ $(value_of enforce_permissions) == 1 ]]; then
+        warnings+=("Hyprland's ecosystem:enforce_permissions is on: it may ask about, or refuse, screen capture by the trial's Wayland agent.")
+    fi
+    for tool in $(value_of missing); do
+        case $tool in
+            sha256sum|tar|base64) die "The host has no $tool; the trial cannot be installed." ;;
+            gliff-server|omarchy-system-lock) warnings+=("$tool is missing: locking and unlocking will not work.") ;;
+            *) warnings+=("$tool is missing on the host.") ;;
+        esac
+    done
+    local warning
+    for warning in ${warnings[@]+"${warnings[@]}"}; do echo "  WARNING: $warning"; done
+}
+
+# ---- binaries ----
+
+build_programs() {
+    programs=$trial/host-programs/$arch
+    mkdir -p "$programs"
+    local name
+    if [[ -n ${OMSUBSYS_TRY_BINARIES:-} ]]; then
+        for name in x11-bridge-agent omsubsys-server wayland-bridge-agent; do
+            cp "$OMSUBSYS_TRY_BINARIES/$name" "$programs/$name"
+        done
+        rm -f "$programs/pins"
+        return
+    fi
+    local pins="$x11_bridge_rev $server_rev $wayland_bridge_rev"
+    if [[ -f $programs/pins && $(cat "$programs/pins") == "$pins" ]]; then return; fi
+    echo "Building the Linux programs for $arch with Docker (the first time takes several minutes)..."
+    OMSUBSYS_X11_BRIDGE_REV=$x11_bridge_rev OMSUBSYS_SERVER_REV=$server_rev \
+        OMSUBSYS_WAYLAND_BRIDGE_REV=$wayland_bridge_rev \
+        "$repo/scripts/build-guest-binaries" "$programs" "$arch" 2>&1 | tee "$logs/build-host.log"
+    printf '%s\n' "$pins" >"$programs/pins"
+}
+
+build_app() {
+    local built=${OMSUBSYS_TRY_APP:-}
+    if [[ -z $built ]]; then
+        echo 'Building the client...'
+        "$repo/scripts/build-blood" >"$logs/build-client.log" 2>&1 || die "The client did not build: $logs/build-client.log"
+        built=$repo/dist/omsubsys-blood.app
+    fi
+    rm -rf "$trial/app/omsubsys-blood.app"
+    mkdir -p "$trial/app"
+    cp -R "$built" "$trial/app/omsubsys-blood.app"
+    # An identifier of its own, so its preferences are its own too.
+    local plist=$trial/app/omsubsys-blood.app/Contents/Info.plist
+    if [[ -f $plist ]]; then
+        plutil -replace CFBundleIdentifier -string "$app_identifier" "$plist"
+        codesign --force --sign - "$trial/app/omsubsys-blood.app"
+    fi
+}
+
+versions() {
+    local revision dirty=
+    revision=$(git -C "$repo" rev-parse HEAD)
+    [[ -z $(git -C "$repo" status --porcelain --untracked-files=no) ]] || dirty=' (with local changes)'
+    echo "client    $revision$dirty"
+    if [[ -n ${OMSUBSYS_TRY_BINARIES:-} ]]; then
+        echo "programs  taken from OMSUBSYS_TRY_BINARIES"
+    else
+        echo "x11 agent $x11_bridge_rev"
+        echo "server    $server_rev"
+        echo "wayland   $wayland_bridge_rev"
+    fi
+    (cd "$programs" && shasum -a 256 x11-bridge-agent omsubsys-server wayland-bridge-agent)
+}
+
+# ---- what the trial writes on this Mac ----
+
+# Every name the trial creates in its folder. A folder named here is the trial's
+# whole: the app it copied and the client's own profile. Nothing else is removed.
+own_names() {
+    printf '%s\n' target.local target.machines.json target.launch target.guest-server \
+        app/omsubsys-blood.app home/.omsubsys-test-home home/.ssh/seams-vm \
+        'home/Library/Application Support/omarchy-launchpad' home/Library/Caches \
+        home/Library/HTTPStorages home/Library/Preferences 'home/Library/Saved Application State'
+    local arch_name name
+    for arch_name in amd64 arm64; do
+        for name in x11-bridge-agent omsubsys-server wayland-bridge-agent pins; do
+            echo "host-programs/$arch_name/$name"
+        done
+    done
+    stage_names
+    # The hosts and the trial's identity are how a later --undo reaches them.
+    [[ $mac_only == 1 ]] || printf '%s\n' hosts id
+}
+stage_names() {
+    printf 'stage/%s\n' versions checksums bin/x11-bridge-agent bin/wayland-bridge-agent \
+        bin/omsubsys-server bin/agent-for-server libexec/omsubsys-server
+}
+# Logs and pictures: kept unless the user says otherwise.
+record_names() {
+    (cd "$trial" && for name in logs/*/report.txt logs/*/build-host.log logs/*/build-client.log \
+        logs/*/client.log logs/*/wayland.log pictures/wayland-*.png; do
+        if [[ -f $name ]] && plain "$name"; then echo "$name"; fi
+    done)
+}
+# The lists of names are one per line, so a name with a control character, which
+# could be read as two, is never put on one: it stays, and is listed.
+plain() { [[ $1 != *[[:cntrl:]]* ]]; }
+own_folders() { # deepest first
+    printf '%s\n' stage/bin stage/libexec stage host-programs/amd64 host-programs/arm64 host-programs app \
+        'home/Library/Application Support' home/Library home/.ssh home
+    (cd "$trial" && for name in logs/*/; do if [[ -d $name ]] && plain "$name"; then echo "${name%/}"; fi; done)
+    printf '%s\n' logs pictures
+}
+
+# True if a folder on the way to NAME is a link: it could lead anywhere.
+through_link() {
+    local rest=$1 path=$trial
+    while [[ $rest == */* ]]; do
+        path=$path/${rest%%/*}
+        rest=${rest#*/}
+        [[ ! -L $path ]] || return 0
+    done
+    return 1
+}
+
+# `remove_names <list`: exactly those, and nothing reached through a link.
+remove_names() {
+    local name
+    while IFS= read -r name; do
+        through_link "$name" || rm -rf "${trial:?}/$name"
+    done
+}
+
+# What is in the folder and not on the list in $1 (newline separated).
+others() {
+    local listed=$1 folders entry name covered
+    folders=$(own_folders)
+    (cd "$trial" && find . ! -name . \( ! -type d -o -empty \) -print0) | while IFS= read -r -d '' entry; do
+        entry=${entry#./}
+        # An empty one of the trial's own folders goes with the rest.
+        if plain "$entry" && [[ -d $trial/$entry && ! -L $trial/$entry ]] && grep -qxF -- "$entry" <<<"$folders"; then
+            continue
+        fi
+        covered=0
+        while IFS= read -r name; do
+            [[ $entry == "$name" || $entry == "$name"/* ]] && covered=1 && break
+        done <<<"$listed"
+        [[ $covered == 1 || $entry == "$marker" ]] || printf '%s\n' "${entry//[[:cntrl:]]/?}"
+    done
+}
+
+make_trial_folder() {
+    umask 077
+    mkdir -p "$trial"
+    : >"$trial/$marker"
+    local name
+    for name in app stage host-programs home logs pictures; do
+        [[ ! -L $trial/$name ]] || die "$trial/$name is a link; the trial does not write through it."
+    done
+    [[ -f $trial/id ]] || od -An -N16 -tx1 /dev/urandom | tr -d ' \n' >"$trial/id"
+}
+
+# ---- install ----
+
+install_host() {
+    local stage=$trial/stage
+    stage_names | remove_names
+    mkdir -p "$stage/bin" "$stage/libexec"
+    cp "$programs/x11-bridge-agent" "$programs/wayland-bridge-agent" "$stage/bin/"
+    cp "$programs/omsubsys-server" "$stage/libexec/"
+    # The server keeps its state under HOME. It gets a HOME of the trial's own,
+    # so the installed server's socket and lock are never shared, and what it
+    # starts gets the real HOME back.
+    cat >"$stage/bin/omsubsys-server" <<'WRAPPER'
+#!/bin/sh
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+export OMSUBSYS_TRY_HOME="${OMSUBSYS_TRY_HOME:-$HOME}"
+if [ -z "${XAUTHORITY:-}" ] && [ -f "$OMSUBSYS_TRY_HOME/.Xauthority" ]; then
+    export XAUTHORITY="$OMSUBSYS_TRY_HOME/.Xauthority"
+fi
+export HOME="$root/h" LAUNCHPAD_X11_BRIDGE="$root/bin/agent-for-server"
+exec "$root/libexec/omsubsys-server" "$@"
+WRAPPER
+    cat >"$stage/bin/agent-for-server" <<'WRAPPER'
+#!/bin/sh
+root=$(cd "$(dirname "$0")/.." && pwd -P)
+export HOME="${OMSUBSYS_TRY_HOME:-$HOME}"
+unset OMSUBSYS_TRY_HOME
+exec "$root/bin/x11-bridge-agent" "$@"
+WRAPPER
+    versions >"$stage/versions"
+    (cd "$stage" && shasum -a 256 versions bin/* libexec/* >checksums)
+    # Recorded before the upload, so --undo knows the host if this is interrupted.
+    grep -qxF "$host" "$trial/hosts" 2>/dev/null || printf '%s\n' "$host" >>"$trial/hosts"
+    local claim output
+    claim="$(trial_id) $take_over"
+    remote "stop $claim" </dev/null
+    output=$(COPYFILE_DISABLE=1 tar -C "$stage" --no-xattrs -cf - versions checksums bin libexec | remote "install $claim") &&
+        [[ $output == *'omsubsys-try: done' ]] ||
+        die "The install on $host did not finish. Run this again, or scripts/try-blood --undo --dir $trial."
+    stage_names | remove_names
+    rmdir "$stage/bin" "$stage/libexec" "$stage" 2>/dev/null || true
+}
+
+# ---- run ----
+
+run_client() {
+    printf '%s\n' "$host" >"$trial/target.local"
+    : >"$trial/target.guest-server"
+    mkdir -p "$trial/home"
+    : >"$trial/home/.omsubsys-test-home"
+    local executable=$trial/app/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
+    echo "Starting the trial client. Quit it from its menu, or press Ctrl-C here."
+    echo "Its messages go to $logs/client.log"
+    local status=0
+    # Ctrl-C ends the client; this script goes on to say what is next.
+    trap : INT
+    env HOME="$trial/home" OMSUBSYS_CONFIG="$trial/target.local" OMSUBSYS_HOST_DIR="$host_dir" \
+        "$executable" 2>&1 | tee "$logs/client.log" || status=$?
+    echo "The client ended (status $status)."
+    echo "Logs for a report: $logs"
+    echo "To remove the trial: scripts/try-blood --undo --dir $trial"
+}
+
+new_logs() {
+    logs=$trial/logs/$(date +%Y%m%d-%H%M%S)
+    mkdir -p "$logs"
+}
+
+# ---- undo ----
+
+# "PID NAME" for each process whose program is a file inside the trial folder.
+# The program's own path decides, never what a command line mentions.
+trial_processes() {
+    # In the C locale lsof escapes a path that is not ASCII.
+    { LC_ALL=en_US.UTF-8 /usr/sbin/lsof -nP -a -d txt -Fpn 2>/dev/null || true; } | awk -v root="$trial/" '
+        BEGIN { root = tolower(root) }
+        /^p/ { pid = substr($0, 2); first = 1; next }
+        /^n/ && first {
+            first = 0
+            path = substr($0, 2)
+            if (index(tolower(path), root) == 1) { n = split(path, part, "/"); print pid, part[n] }
+        }'
+}
+
+# The client goes first: left running, it would reconnect and start a new server.
+stop_client() {
+    local running pid name
+    running=$(trial_processes)
+    [[ -n $running ]] || return 0
+    echo 'Running on this Mac from the trial folder:'
+    while read -r pid name; do echo "  $name ($pid)"; done <<<"$running"
+    confirm 'Stop them?' || die 'Nothing was removed.'
+    echo 'Stopping the trial client.'
+    while read -r pid name; do kill "$pid" 2>/dev/null || true; done <<<"$running"
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        [[ -n $(trial_processes) ]] || return 0
+        sleep 1
+    done
+    while read -r pid name; do kill -9 "$pid" 2>/dev/null || true; done <<<"$(trial_processes)"
+}
+
+undo_host() {
+    echo
+    echo "On $host:"
+    local id claim output
+    id=$(trial_id)
+    # A placeholder keeps the arguments in their places when the folder is gone.
+    claim="${id:--} $take_over"
+    remote "list $claim" </dev/null || return 1
+    confirm "Remove this from $host?" || return 1
+    remote "stop $claim" </dev/null || return 1
+    output=$(remote "remove $claim" </dev/null) || return 1
+    printf '%s\n' "$output" | sed '/^omsubsys-try: done$/d'
+    [[ $output == *'omsubsys-try: done' ]] || { echo "$host did not say the removal finished." >&2; return 1; }
+}
+
+undo_mac() {
+    local names records take=0 left name
+    names=$(own_names | while IFS= read -r name; do
+        if [[ -e $trial/$name || -L $trial/$name ]] && ! through_link "$name"; then echo "$name"; fi
+    done)
+    records=$(record_names)
+    local preferences=$HOME/Library/Preferences/$app_identifier.plist
+    echo
+    echo "On this Mac, in $trial, the trial's:"
+    printf '%s\n' "$names" | sed '/^$/d; s/^/    /'
+    [[ ! -f $preferences ]] || echo "  and $preferences (the trial client's preferences)"
+    if [[ -n $records ]]; then
+        echo '  Logs and pictures:'
+        printf '%s\n' "$records" | sed 's/^/    /'
+    fi
+    local kept=
+    if [[ $mac_only == 1 ]]; then
+        kept=$'hosts\nid'
+        [[ ! -f $trial/hosts ]] || echo '  Kept, so that a later --undo can reach the hosts: hosts and id'
+    fi
+    left=$(others "$names
+$records
+$kept")
+    if [[ -n $left ]]; then
+        echo '  Not the trial'"'"'s, so it stays:'
+        printf '%s\n' "$left" | sed 's/^/    /'
+    fi
+    confirm "Remove the trial's files?" || die 'Nothing was removed from this Mac.'
+    if [[ -n $records ]]; then
+        if [[ $remove_logs == 1 ]] || { [[ $yes == 0 ]] && ask 'Delete the logs and pictures too?'; }; then take=1; fi
+    fi
+    local lsregister=/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister
+    local bundle
+    while IFS= read -r bundle; do
+        "$lsregister" -u "$bundle" >/dev/null 2>&1 || true
+    done < <(find "$trial/app" "$trial/home/Library" -type d -name '*.app' -prune ! -path '*[[:cntrl:]]*' 2>/dev/null)
+    [[ ! -f $preferences ]] || "${OMSUBSYS_TRY_DEFAULTS:-defaults}" delete "$app_identifier" || true
+    printf '%s\n' "$names" | sed '/^$/d' | remove_names
+    [[ $take == 0 ]] || printf '%s\n' "$records" | remove_names
+    own_folders | while IFS= read -r name; do
+        through_link "$name/x" || rmdir "$trial/$name" 2>/dev/null || true
+    done
+    if [[ $(ls -A "$trial") == "$marker" ]]; then
+        rm -f "$trial/$marker"
+        rmdir "$trial"
+        echo "Removed $trial."
+    else
+        echo "Removed the trial's files. $trial stays, with:"
+        (cd "$trial" && find . ! -name . ! -name "$marker" \( ! -type d -o -empty \) | sed 's|^\./|    |')
+    fi
+    echo 'If you kept a trial app in the Dock, drag its icon out; macOS keeps the placeholder.'
+}
+
+undo() {
+    local hosts left=() each here=0
+    [[ ! -f $trial/$marker ]] || here=1
+    [[ $here == 0 ]] || stop_client
+    # Every host it was put on: the Mac folder is what remembers them.
+    hosts=$({ printf '%s\n' "$host"; recorded_hosts; } | sed '/^$/d' | sort -u)
+    [[ $mac_only == 1 ]] && hosts=
+    for each in $hosts; do
+        valid_host "$each" || die "Not an SSH host name: $each"
+        host=$each
+        undo_host || left+=("$each")
+    done
+    if [[ $here == 0 ]]; then
+        echo "There is no trial on this Mac in $trial."
+        [[ ${#left[@]} == 0 ]] || exit 1
+        return
+    fi
+    if [[ ${#left[@]} != 0 ]]; then
+        die "The trial is still on: ${left[*]}. The Mac folder stays, so that --undo can try again. (--mac-only removes just the Mac side.)"
+    fi
+    undo_mac
+}
+
+# ---- main ----
+
+case $mode in
+    undo) undo ;;
+    check) ask_host; check_host ;;
+    wayland)
+        # It captures a window of the user's: which one is theirs to say.
+        [[ -t 0 ]] || die 'Run --wayland at a terminal: it asks which window to capture.'
+        ask_host
+        [[ -f $trial/$marker ]] || die 'Install the trial first: scripts/try-blood HOST'
+        make_trial_folder
+        new_logs
+        mkdir -p "$trial/pictures"
+        picture=$trial/pictures/wayland-$(date +%H%M%S).png
+        # Window titles are on the error stream, so only the output is logged.
+        python3 -I "$repo/scripts/try-wayland.py" "$picture" -- "${ssh_command[@]}" "$host" "$(host_script wayland)" |
+            tee "$logs/wayland.log"
+        echo "Picture (it shows that window's contents): $picture"
+        echo "Note: this check has been run against a mock compositor only, never a real Hyprland."
+        ;;
+    run)
+        ask_host
+        check_host
+        owner=$(value_of owner)
+        [[ -z $owner || $owner == "$(trial_id)" || -n $take_over ]] ||
+            die "Nothing was changed: a trial in another Mac folder is installed on $host. Undo it there, use that folder with --dir, or replace it with --take-over."
+        cat <<PLAN
+
+What this will do:
+  On this Mac:
+    build the client and the Linux programs, and run the client with its own
+    profile, Dock folder and settings, all in $trial.
+    Building also writes dist/ and blood/dist/ in this checkout and Docker
+    images and build cache; the client may write its preferences file
+    ($app_identifier) and SSH keeps a short-lived socket in ~/.ssh.
+    The installed omsubsys app is not touched.
+    Text you copy goes between the Mac and the trial's windows, through the
+    Mac's one clipboard, which the installed app uses too.
+  On $host, only inside ~/$host_dir:
+    upload the X11 agent, Wayland agent and server, and run them from there.
+    ~/.local/bin, the installed server and running applications are not touched.
+  Shared with the current setup, because they are the same applications:
+    applications you open run in your real session. Chromium and web apps use
+    the omsubsys browser profile under ~/.local/share/omarchy-launchpad, not
+    your everyday one; a custom Chromium entry or another default browser uses
+    its usual profile. The Mac window's close button only detaches; "Close
+    Remote Window" closes the real window. Opening or resizing a window can
+    float, resize or raise the real window under Hyprland.
+
+PLAN
+        confirm 'Go on?' || die 'Nothing was changed.'
+        make_trial_folder
+        new_logs
+        build_programs
+        build_app
+        { versions; echo; echo "host      $host"; printf '%s\n' "$facts"
+            for warning in ${warnings[@]+"${warnings[@]}"}; do echo "warning   $warning"; done
+        } >"$logs/report.txt"
+        echo
+        versions
+        echo
+        installed_before=$(remote fingerprint </dev/null)
+        install_host
+        [[ $(remote fingerprint </dev/null) == "$installed_before" ]] ||
+            die 'The installed programs on the host changed during the install. Please report this.'
+        echo "Installed on $host in ~/$host_dir. The installed programs there are unchanged."
+        if [[ $run == 1 ]]; then run_client; else echo "Not starting the client (--no-run)."; fi
+        ;;
+esac

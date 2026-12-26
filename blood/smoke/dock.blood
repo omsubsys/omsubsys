@@ -139,7 +139,7 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
     let .Ok(host) = try omcore.parse_host("omsubsys-fixture") else { return false }
     let other = omcore.App { id: "omsubsys-fixture.desktop", name: "Fixture & Editor" }
     let renamed = omcore.App { id: "omsubsys-fixture.desktop", name: "Renamed <Fixture>" }
-    let id = client.bundle_id(host, other)
+    let id = client.dock_identifier(executable, host, other)
     let bundle = "$root/$id.app"
     let resources = "$bundle/Contents/Resources"
     let viewer = "$bundle/Contents/MacOS/remote-viewer"

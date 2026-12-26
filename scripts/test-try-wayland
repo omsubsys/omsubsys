@@ -1,0 +1,73 @@
+#!/bin/bash
+# scripts/try-wayland.py against the pinned Wayland agent and the mock
+# compositor of its repository, in a container without a network. A real
+# Hyprland needs a Linux host with the vkms module, so this does not replace
+# trying it on one.
+#
+#   scripts/test-try-wayland [CHECKOUT]
+#
+# CHECKOUT is a wayland-bridge checkout to use instead of fetching the pin.
+# OMSUBSYS_BUILD_GATE names a program each docker build and run goes through.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+# shellcheck source=scripts/try-pins
+. scripts/try-pins
+work=$(mktemp -d)
+image=omsubsys-try-wayland-test
+trap 'rm -rf "$work"; docker rmi "$image" >/dev/null 2>&1 || true' EXIT
+
+source=${1:-}
+if [[ -z $source ]]; then
+    source=$work/wayland-bridge
+    git init -q "$source"
+    git -C "$source" fetch -q --depth 1 https://github.com/omsubsys/wayland-bridge.git "$wayland_bridge_rev"
+    git -C "$source" checkout -q FETCH_HEAD
+fi
+gate=(${OMSUBSYS_BUILD_GATE:+"$OMSUBSYS_BUILD_GATE"})
+${gate[@]+"${gate[@]}"} docker build -q -t "$image" -f "$source/scripts/Dockerfile.blood" "$source" >/dev/null
+
+cp scripts/try-wayland.py "$work/try-wayland.py"
+cat >"$work/drive.py" <<'PY'
+import struct, subprocess, sys, zlib
+sys.path.insert(0, "/work/scripts")
+from mock import Fixture, expected_rgba
+
+AGENT = "/usr/local/bin/wayland-bridge-agent"
+
+
+def tool(fixture, picture, choice, instance="test"):
+    command = ["/usr/bin/env", "XDG_RUNTIME_DIR=" + fixture.runtime, AGENT,
+               "--wayland-display", "wayland-test", "--instance", instance]
+    return subprocess.run([sys.executable, "-I", "/t/try-wayland.py", picture, "--", *command],
+                          input=choice, capture_output=True, text=True, timeout=60)
+
+
+def pixels(path):
+    data = open(path, "rb").read()
+    assert data.startswith(b"\x89PNG\r\n\x1a\n")
+    width, height = struct.unpack(">II", data[16:24])
+    start = data.index(b"IDAT")
+    length = struct.unpack(">I", data[start - 4:start])[0]
+    raw = zlib.decompress(data[start + 4:start + 4 + length])
+    row = width * 4 + 1
+    return width, height, b"".join(raw[y * row + 1:(y + 1) * row] for y in range(height))
+
+
+with Fixture(AGENT) as fixture:
+    done = tool(fixture, "/tmp/a.png", "1\n")
+    assert done.returncode == 0, done
+    assert "1 windows listed" in done.stdout and "Fixture Window" in done.stderr, done
+    assert "Fixture Window" not in done.stdout, "a title reached the logged output"
+    assert pixels("/tmp/a.png") == (96, 64, expected_rgba(96, 64))
+    assert not fixture.wayland.requests("zwp_virtual_keyboard_manager_v1"), "input was set up"
+    print("ok   the list and one frame arrive, and the picture holds its pixels")
+    done = tool(fixture, "/tmp/b.png", "7\n")
+    assert done.returncode != 0 and "no such window" in done.stderr, done
+    print("ok   a wrong number is refused")
+with Fixture(AGENT) as fixture:
+    done = tool(fixture, "/tmp/c.png", "1\n", instance="absent")
+    assert done.returncode != 0 and "could not list" in done.stderr, done
+    print("ok   an agent failure is reported")
+PY
+chmod -R a+rX "$work"
+${gate[@]+"${gate[@]}"} docker run --rm --network none -v "$work:/t:ro" "$image" python3 /t/drive.py

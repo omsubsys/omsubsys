@@ -1,0 +1,68 @@
+#!/bin/sh
+# Build the Linux programs the client runs on a host, from pinned commits:
+#   scripts/build-guest-binaries DIRECTORY [arm64|amd64]
+# writes DIRECTORY/x11-bridge-agent and DIRECTORY/omsubsys-server for that
+# architecture (by default Docker's own). The agent is built at the x11-bridge
+# commit the client pins and the server at .github/guest-server-rev, unless
+# OMSUBSYS_X11_BRIDGE_REV or OMSUBSYS_SERVER_REV names another commit.
+# OMSUBSYS_WAYLAND_BRIDGE_REV also builds DIRECTORY/wayland-bridge-agent.
+# OMSUBSYS_BRIDGE_REPOSITORY, OMSUBSYS_SERVER_REPOSITORY and
+# OMSUBSYS_WAYLAND_REPOSITORY name other places to fetch from.
+# OMSUBSYS_BUILD_GATE names a program each docker build is run through.
+set -eu
+cd "$(dirname "$0")/.."
+[ $# -eq 1 ] || [ $# -eq 2 ] || { echo 'Usage: scripts/build-guest-binaries DIRECTORY [arm64|amd64]' >&2; exit 2; }
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+arch=${2:-$(docker version --format '{{.Server.Arch}}')}
+case $arch in arm64|amd64) ;; *) echo "Unsupported architecture: $arch" >&2; exit 2 ;; esac
+
+bridge_rev=${OMSUBSYS_X11_BRIDGE_REV:-$(awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' blood/omcore/package.blood)}
+server_rev=${OMSUBSYS_SERVER_REV:-$(cat .github/guest-server-rev)}
+wayland_rev=${OMSUBSYS_WAYLAND_BRIDGE_REV:-}
+for rev in "$bridge_rev" "$server_rev" ${wayland_rev:+"$wayland_rev"}; do
+    printf '%s\n' "$rev" | grep -Eqx '[0-9a-f]{40}' || { echo "Not a full commit: $rev" >&2; exit 1; }
+done
+
+work=$(mktemp -d)
+container=
+cleanup() {
+    if [ -n "$container" ]; then docker rm -f "$container" >/dev/null; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+# name, repository, commit, package folder, entry, linker wrapper
+build() {
+    echo "Building $1 for $arch from $3..."
+    git init -q "$work/$1"
+    git -C "$work/$1" fetch -q --depth 1 "$2" "$3"
+    git -C "$work/$1" checkout -q FETCH_HEAD
+    image=omsubsys-guest-$1:$arch
+    set -- "$1" "$work/$1" --platform "linux/$arch" -q -t "$image" -f scripts/Dockerfile.guest-build \
+        --build-arg "PACKAGE_DIR=$4" --build-arg "ENTRY=$5" --build-arg "CC_WRAPPER=$6"
+    name=$1
+    context=$2
+    shift 2
+    if ! ${OMSUBSYS_BUILD_GATE:+"$OMSUBSYS_BUILD_GATE"} docker build "$@" "$context" >/dev/null; then
+        [ "$arch" = amd64 ] || exit 1
+        echo "Trying again with the compiler under qemu..."
+        ${OMSUBSYS_BUILD_GATE:+"$OMSUBSYS_BUILD_GATE"} docker build "$@" --build-arg BLOOD_USE_QEMU=1 "$context" >/dev/null
+    fi
+    # The image is from scratch: it needs a command to be created.
+    container=$(docker create --platform "linux/$arch" "$image" /none)
+    docker cp "$container:/program" "$out/$name"
+    docker rm "$container" >/dev/null
+    container=
+    docker rmi "$image" >/dev/null
+}
+
+build x11-bridge-agent "${OMSUBSYS_BRIDGE_REPOSITORY:-https://github.com/omsubsys/x11-bridge.git}" \
+    "$bridge_rev" blood/agent agent.main scripts/clang-static
+build omsubsys-server "${OMSUBSYS_SERVER_REPOSITORY:-https://github.com/omsubsys/server.git}" \
+    "$server_rev" . '' tests/clang-static
+if [ -n "$wayland_rev" ]; then
+    build wayland-bridge-agent "${OMSUBSYS_WAYLAND_REPOSITORY:-https://github.com/omsubsys/wayland-bridge.git}" \
+        "$wayland_rev" blood agent.main scripts/clang-static
+fi

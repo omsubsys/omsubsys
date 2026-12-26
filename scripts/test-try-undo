@@ -1,0 +1,165 @@
+#!/bin/bash
+# What scripts/try-blood --undo must never do, with a folder standing in for the
+# host: no Docker, no SSH and no window.
+#   scripts/test-try-undo
+# The quoted commands are run by eval.
+# shellcheck disable=SC2016,SC2034,SC2329
+set -euo pipefail
+cd "$(dirname "$0")/.."
+umask 077
+work=$(mktemp -d /tmp/omsubsys-undo.XXXXXXXX)
+work=$(cd "$work" && pwd -P)
+sleeper=
+cleanup() {
+    [[ -z $sleeper ]] || kill "$sleeper" 2>/dev/null || true
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+host=$work/host
+mkdir -p "$work/hostbin" "$work/mac-home"
+# Runs the last argument as the host's login shell would, with $host as home.
+cat >"$work/ssh" <<SSH
+#!/bin/sh
+for command; do :; done
+cd "$host" && HOME="$host" PATH="$work/hostbin:\$PATH" exec /bin/sh -c "\$command"
+SSH
+chmod +x "$work/ssh"
+
+failed=0
+check() { # description, command...
+    local what=$1
+    shift
+    if "$@" >"$work/check.out" 2>&1; then echo "ok   $what"; else
+        echo "FAIL $what"
+        sed 's/^/     /' "$work/check.out"
+        [[ ! -s $work/out ]] || sed 's/^/     | /' "$work/out"
+        failed=1
+    fi
+}
+says() { grep -qF -- "$1" "$work/out"; }
+try() {
+    env HOME="$work/mac-home" OMSUBSYS_TRY_SSH="$work/ssh" OMSUBSYS_FIXTURE_SSH_CONFIG='' \
+        OMSUBSYS_TRY_DEFAULTS=/usr/bin/true scripts/try-blood "$@" >"$work/out" 2>&1
+}
+
+# A Mac folder as an install leaves it, and a host with the installed setup and
+# the trial.
+new_trial() { # folder
+    mkdir -p "$1/logs/run" "$1/home"
+    : >"$1/.omsubsys-try-mac"
+    printf 'mine' >"$1/id"
+    printf 'fake\n' >"$1/hosts"
+    echo report >"$1/logs/run/report.txt"
+}
+new_host() {
+    rm -rf "$host"
+    mkdir -p "$host/.local/bin" "$host/.local/state/launchpad-server" "$host/.omsubsys-try/bin" \
+        "$host/.omsubsys-try/libexec"
+    echo released >"$host/.local/bin/x11-bridge-agent"
+    echo released >"$host/.local/bin/omsubsys-server"
+    echo released >"$host/.local/state/launchpad-server/server.lock"
+    echo mine >"$host/.omsubsys-try/.omsubsys-try-owner"
+    echo trial >"$host/.omsubsys-try/bin/x11-bridge-agent"
+    echo trial >"$host/.omsubsys-try/libexec/omsubsys-server"
+}
+installed_intact() {
+    [[ $(cat "$host/.local/bin/x11-bridge-agent" "$host/.local/bin/omsubsys-server" \
+        "$host/.local/state/launchpad-server/server.lock") == $'released\nreleased\nreleased' ]]
+}
+trial=$work/trial
+
+# Links inside the host folder lead into the installed setup.
+for linked in bin libexec incoming h h/.local; do
+    new_host
+    new_trial "$trial"
+    case $linked in
+        bin | libexec) rm -r "$host/.omsubsys-try/$linked" && ln -s "$host/.local/bin" "$host/.omsubsys-try/$linked" ;;
+        incoming)
+            ln -s "$host/.local" "$host/.omsubsys-try/incoming"
+            echo released >"$host/.local/checksums"
+            ;;
+        h)
+            mkdir -p "$host/other"
+            cp -R "$host/.local" "$host/other/.local"
+            ln -s "$host/other" "$host/.omsubsys-try/h"
+            ;;
+        h/.local)
+            mkdir -p "$host/.omsubsys-try/h"
+            ln -s "$host/.local" "$host/.omsubsys-try/h/.local"
+            ;;
+    esac
+    check "undo does not follow a linked $linked" eval '! try --undo --yes --dir "$trial" && installed_intact && says "./$linked" && [[ -d $trial ]]'
+    case $linked in
+        incoming) check 'nor remove through it' test -f "$host/.local/checksums" ;;
+        h) check 'nor remove through it' test -f "$host/other/.local/state/launchpad-server/server.lock" ;;
+    esac
+    check "an install refuses a linked $linked" eval '! env HOME="$host" sh scripts/try-host.sh install mine </dev/null >"$work/out" 2>&1 && says "is a link" && installed_intact'
+done
+
+# A link in the place of a program: a rename onto it would land in the folder.
+for linked in bin/x11-bridge-agent versions; do
+    new_host
+    rm -f "$host/.omsubsys-try/$linked"
+    ln -s "$host/.local/bin" "$host/.omsubsys-try/$linked"
+    check "an install refuses a linked $linked" eval '! env HOME="$host" sh scripts/try-host.sh install mine </dev/null >"$work/out" 2>&1 && says "is a link" && installed_intact'
+done
+
+# The server's HOME gains folders while it runs.
+new_host
+new_trial "$trial"
+mkdir -p "$host/.omsubsys-try/h/.cache/rosetta" "$host/.omsubsys-try/h/.config/app"
+check 'undo removes empty folders the server left in its HOME' eval 'try --undo --yes --remove-logs --dir "$trial" && [[ ! -e $host/.omsubsys-try ]] && installed_intact'
+new_host
+new_trial "$trial"
+mkdir -p "$host/.omsubsys-try/h/.cache"
+echo mine >"$host/.omsubsys-try/h/.cache/file"
+check 'and keeps a file found there' eval '! try --undo --yes --remove-logs --dir "$trial" && says "h/.cache/file" && [[ -f $host/.omsubsys-try/h/.cache/file && -f $trial/hosts ]]'
+rm -rf "$trial"
+
+# A name with a newline in it is two lines in a list.
+new_host
+new_trial "$trial"
+odd=$trial/logs/$'x\n..'
+mkdir -p "$odd"
+echo report >"$odd/report.txt"
+echo outside >"$work/report.txt"
+check 'a newline in a folder name removes nothing outside' eval 'try --undo --yes --remove-logs --dir "$trial" && [[ -f $work/report.txt && -f $odd/report.txt && ! -e $trial/logs/run ]]'
+check 'and the name is listed' says 'logs/x?../report.txt'
+rm -r "$odd"
+
+# A host that cannot decode the script has done nothing.
+for decoder in 'exit 1' 'exit 0'; do
+    new_host
+    new_trial "$trial"
+    printf '#!/bin/sh\n%s\n' "$decoder" >"$work/hostbin/base64"
+    chmod +x "$work/hostbin/base64"
+    check "a host whose base64 does nothing and says '$decoder' keeps the record" eval '! try --undo --yes --remove-logs --dir "$trial" && [[ -f $trial/hosts && -f $host/.omsubsys-try/bin/x11-bridge-agent ]]'
+    rm "$work/hostbin/base64"
+done
+check 'and the next undo removes both sides' eval 'try --undo --yes --remove-logs --dir "$trial" && [[ ! -e $host/.omsubsys-try && ! -e $trial ]] && installed_intact'
+
+# The Mac folder is gone: there is no id to pass.
+new_host
+echo another >"$host/.omsubsys-try/.omsubsys-try-owner"
+check 'another folder'"'"'s install is not removed unasked' eval '! try --undo fake --yes --dir "$work/gone" && [[ -d $host/.omsubsys-try ]]'
+check 'and is removed with --take-over and no Mac folder' eval 'try --undo fake --take-over --yes --dir "$work/gone" && [[ ! -e $host/.omsubsys-try ]] && installed_intact'
+
+# hosts and id are the trial's, also when they stay.
+new_trial "$trial"
+check '--mac-only keeps hosts and id as the trial'"'"'s' eval 'try --undo --mac-only --yes --remove-logs --dir "$trial" && [[ -f $trial/hosts && -f $trial/id ]] && ! says "Not the trial" && says "hosts and id"'
+
+# A folder whose name is not ASCII, and a Mac shell in the C locale.
+accented=$work/trial-é
+new_trial "$accented"
+mkdir -p "$accented/home/Library/Caches"
+cp /bin/sleep "$accented/home/Library/Caches/sleeper"
+codesign --force --sign - "$accented/home/Library/Caches/sleeper" 2>/dev/null
+"$accented/home/Library/Caches/sleeper" 120 &
+sleeper=$!
+sleep 1
+check 'the running program is found in the C locale' eval 'LC_ALL=C try --undo --mac-only --yes --dir "$accented" && says "sleeper ($sleeper)" && ! kill -0 "$sleeper"'
+
+[[ $failed == 0 ]] && echo 'try-undo: passed.'
+exit "$failed"

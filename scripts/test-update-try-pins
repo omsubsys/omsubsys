@@ -1,0 +1,54 @@
+#!/bin/bash
+# The refusals of scripts/update-try-pins, with a stand-in for `gh`. No network.
+# The functions are run through `check`.
+# shellcheck disable=SC2329
+set -euo pipefail
+cd "$(dirname "$0")/.."
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+good=1111111111111111111111111111111111111111
+side=2222222222222222222222222222222222222222
+red=3333333333333333333333333333333333333333
+running=4444444444444444444444444444444444444444
+unchecked=5555555555555555555555555555555555555555
+cat >"$work/gh" <<GH
+#!/bin/sh
+case "\$*" in
+    *compare/$side...main*) echo diverged ;;
+    *compare/*) echo ahead ;;
+    *$red/check-runs*) printf 'completed success build\ncompleted failure e2e\n' ;;
+    *$running/check-runs*) printf 'completed success build\nin_progress null e2e\n' ;;
+    *$unchecked/check-runs*) printf 'completed skipped build\n' ;;
+    *check-runs*) printf 'completed success build\ncompleted skipped release\n' ;;
+    *commits/*) commit=\${2##*/}; [ "\$commit" != main ] || commit=$good; echo "\$commit" ;;
+    *) exit 1 ;;
+esac
+GH
+chmod +x "$work/gh"
+failed=0
+update() {
+    cp scripts/try-pins "$work/pins"
+    OMSUBSYS_GH="$work/gh" OMSUBSYS_PINS_FILE="$work/pins" scripts/update-try-pins "$@" >"$work/out" 2>&1
+}
+check() { # description, command...
+    local what=$1
+    shift
+    if "$@"; then echo "ok   $what"; else echo "FAIL $what"; sed 's/^/     /' "$work/out"; failed=1; fi
+}
+refused() { # reason, arguments...
+    local reason=$1
+    shift
+    ! update "$@" && grep -q -- "$reason" "$work/out" && cmp -s scripts/try-pins "$work/pins"
+}
+moved() { update && [[ $(grep -c "=$good\$" "$work/pins") == 3 ]]; }
+one() { update x11="$good" && grep -qx "x11_bridge_rev=$good" "$work/pins" && [[ $(grep -c "=$good\$" "$work/pins") == 1 ]]; }
+
+check 'main heads with green checks are pinned' moved
+check 'one pin can move alone' one
+check 'a commit that is not on main is refused' refused 'not on main' x11=$side
+check 'a failed check is refused' refused 'not every check' server=$red
+check 'a check still running is refused' refused 'not every check' wayland=$running
+check 'a commit no check succeeded on is refused' refused 'no successful check' x11=$unchecked
+check 'one refusal writes nothing' refused 'not on main' x11=$good wayland=$side
+exit "$failed"

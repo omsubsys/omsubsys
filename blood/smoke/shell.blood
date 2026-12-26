@@ -252,6 +252,7 @@ fn shell_scenario(mut a: client.Application) -> bool needs { client.Client, Prob
         directory: "$path.instance"
         vm_ssh: a.paths.vm_ssh.clone()
         fixture_ssh_config: .None
+        host_dir: .None
     }
     let held: Option<client.InstanceLock> = try { client.acquire_instance(scratch)? } catch {
         std.sys.IoError { .. } => .None

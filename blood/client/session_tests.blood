@@ -251,7 +251,7 @@ test "a stopped connection ends at once" {
 test "the terminal script is private, connects strictly and is cleaned up on failure" {
     provide { std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
         let temp = std.r#test.TempDir.with_prefix("terminal")?.keep()
-        let paths = omcore.Paths { target: "/t/t.local", directory: "/t", vm_ssh: "/h/a b", fixture_ssh_config: .None }
+        let paths = omcore.Paths { target: "/t/t.local", directory: "/t", vm_ssh: "/h/a b", fixture_ssh_config: .None, host_dir: .None }
         let host = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
         assert open_terminal_with(paths, host, temp.clone(), ["/usr/bin/true"]) == ""
         let entries = std.sys.Fs.list(temp.clone())?
