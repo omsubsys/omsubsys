@@ -140,7 +140,7 @@ test "holding reports the window and notices the server going" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let target = GuestTarget { generation: "g", handle: "g-1", identity: .None }
         let server = "read h; echo '{\"ok\":{\"version\":1,\"generation\":\"g\",\"capabilities\":[\"snapshot\"]}}'; read s; echo '{\"ok\":{\"windows\":[{\"handle\":\"g-1\",\"title\":\"T\"}]}}'; sleep 0.3; echo gone >&2"
-        let (outcome, seen, elapsed) = run(["/bin/sh", "-c", server.clone()], .Hold { target: target.clone() })
+        let (outcome, seen, elapsed) = run(["/bin/sh", "-c", server.clone()], .Hold { target: target })
         let lost = failure(outcome)
         assert seen == 1
         assert lost.message.contains("closed the control connection") && lost.message.ends_with("gone")
@@ -240,6 +240,16 @@ test "the terminal script is private, connects strictly and is cleaned up on fai
         assert std.sys.Fs.list(temp.clone())?.len() == 0
         std.sys.Fs.remove(temp)?
     }
+}
+
+test "a long error fits an alert and keeps both ends" {
+    assert alert_detail("short") == "short"
+    let long: str = "first: "
+    for _ in 0..3000u64 { long.push("é") }
+    long.push(" the last line")
+    let shown = alert_detail(long)
+    assert shown.starts_with("first: ") && shown.ends_with(" the last line")
+    assert shown.len() < 1100
 }
 
 test "only a vm's own terminal entry opens Terminal" {

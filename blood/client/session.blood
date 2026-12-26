@@ -13,42 +13,10 @@ pub shareable extern service SessionWidgets {
     fn is_miniaturized(window: appkit.Obj) -> u8;
     @objc("deminiaturize:")
     fn deminiaturize(window: appkit.Obj, sender: u64);
-    @objc("initWithTitle:")
-    fn init_menu(menu: appkit.Obj, title: appkit.Obj) -> appkit.Obj;
-    @objc("addItem:")
-    fn add_item(menu: appkit.Obj, item: appkit.Obj);
-    @objc("addItemWithTitle:action:keyEquivalent:")
-    fn add_titled_item(menu: appkit.Obj, title: appkit.Obj, action: appkit.Sel, key: appkit.Obj) -> appkit.Obj;
-    @objc("setSubmenu:")
-    fn set_submenu(item: appkit.Obj, menu: appkit.Obj);
-    @objc("setTarget:")
-    fn set_menu_target(item: appkit.Obj, target: appkit.Obj);
-    @objc("setMainMenu:")
-    fn set_main_menu(app: appkit.Obj, menu: appkit.Obj);
+    @objc("menu")
+    fn item_menu(item: appkit.Obj) -> Option<appkit.Obj>;
     @objc("setWindowsMenu:")
     fn set_windows_menu(app: appkit.Obj, menu: appkit.Obj);
-    @objc("setMessageText:")
-    fn set_message_text(alert: appkit.Obj, text: appkit.Obj);
-    @objc("setHasVerticalScroller:")
-    fn set_scrolls(scroll: appkit.Obj, value: u8);
-    @objc("setBorderType:")
-    fn set_border(scroll: appkit.Obj, border: u64);
-    @objc("setDocumentView:")
-    fn set_document(scroll: appkit.Obj, view: appkit.Obj);
-    @objc("setString:")
-    fn set_text(view: appkit.Obj, text: appkit.Obj);
-    @objc("setEditable:")
-    fn set_text_editable(view: appkit.Obj, value: u8);
-    @objc("userFixedPitchFontOfSize:")
-    fn fixed_font(cls: appkit.Obj, size: f64) -> Option<appkit.Obj>;
-    @objc("setFont:")
-    fn set_font(view: appkit.Obj, font: appkit.Obj);
-    @objc("setVerticallyResizable:")
-    fn set_vertically_resizable(view: appkit.Obj, value: u8);
-    @objc("setAccessoryView:")
-    fn set_accessory(alert: appkit.Obj, view: appkit.Obj);
-    @objc("runModal")
-    fn run_modal(alert: appkit.Obj) -> i64;
 }
 
 /// Window ids from the watch thread.
@@ -513,8 +481,15 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
 {
     if take_outcome(g.closing) is .Some(outcome) {
         end_link(mut g.closing)
-        // A refused request leaves the viewer usable.
-        if outcome is .Failed(failure) { out.push(.Report { message: failure.message.clone() }) }
+        // A refused request leaves the viewer usable. While reconnecting it is
+        // only logged: an alert would hold up the attempts.
+        if outcome is .Failed(failure) {
+            if s.viewers.len() > 0 {
+                out.push(.Report { message: failure.message.clone() })
+            } else {
+                std.sys.Stdio.eprintln(failure.message)
+            }
+        }
     }
     if g.attaching.len() > 0 {
         let .Some(outcome) = take_outcome(g.attaching) else { return true }

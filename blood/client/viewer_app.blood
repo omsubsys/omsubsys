@@ -19,49 +19,33 @@ pub fn wants_terminal(entry: DockEntry) -> bool {
     entry.host is .LocalVm { .. } && !entry.guest_server && entry.app.id == VM_TERMINAL_ID
 }
 
-priv fn add_item(menu: appkit.Obj, title: str, action: str, key: str) -> appkit.Obj needs { appkit.Rt, SessionWidgets } {
-    let name = appkit.string(title)
-    let shortcut = appkit.string(key)
-    let item = SessionWidgets.add_titled_item(menu, name, appkit.selector(action), shortcut)
-    appkit.Rt.release(name)
-    appkit.Rt.release(shortcut)
-    item
-}
-
-priv fn submenu(bar: appkit.Obj, title: str) -> appkit.Obj needs { appkit.Rt, SessionWidgets } {
-    let item = appkit.Rt.new_object(appkit.class("NSMenuItem"))
-    let name = appkit.string(title)
-    let menu = SessionWidgets.init_menu(appkit.Rt.alloc(appkit.class("NSMenu")), name)
-    appkit.Rt.release(name)
-    SessionWidgets.set_submenu(item, menu)
-    SessionWidgets.add_item(bar, item)
-    appkit.Rt.release(item)
-    menu
+priv fn item(title: str, selector: str, key: str) -> appkit.MenuItem {
+    appkit.MenuItem { title: title.clone(), selector: selector.clone(), key: key.clone() }
 }
 
 /// The menu bar. Returns the close-remote item (nil unless `guest`) and Quit.
 /// Quit is an action of ours so the connections are ended properly.
 priv fn build_menu(name: str, delegate: appkit.Obj, guest: bool) -> (appkit.Obj, appkit.Obj)
-    needs { appkit.Rt, appkit.App, SessionWidgets }
+    needs { appkit.Ui, SessionWidgets }
 {
-    let bar = appkit.Rt.new_object(appkit.class("NSMenu"))
-    let application = submenu(bar, name)
-    let quit = add_item(application, "Quit $name", "bloodAction:", "q")
-    SessionWidgets.set_menu_target(quit, delegate)
-    let windows = submenu(bar, "Window")
-    let _ = add_item(windows, "Close Window", "performClose:", "w")
-    let _ = add_item(windows, "Minimize", "performMiniaturize:", "m")
+    let bar = appkit.menu_bar()
+    let quit = appkit.add_menu(bar, name, [item("Quit $name", "bloodAction:", "q")], .Some(delegate))
+    let entries: Vec<appkit.MenuItem> = [
+        item("Close Window", "performClose:", "w"), item("Minimize", "performMiniaturize:", "m")
+    ]
+    if guest { entries.push(item("Close Remote Window", "bloodAction:", "")) }
+    // The first two go up the responder chain to the key window.
+    let windows = appkit.add_menu(bar, "Window", entries.view_of(), .None)
     let close = appkit.nil()
     if guest {
-        close = add_item(windows, "Close Remote Window", "bloodAction:", "")
-        SessionWidgets.set_menu_target(close, delegate)
+        close = windows[2]
+        appkit.Dialogs.set_item_target(close, delegate)
     }
-    SessionWidgets.set_main_menu(appkit.application(), bar)
-    SessionWidgets.set_windows_menu(appkit.application(), windows)
-    appkit.Rt.release(application)
-    appkit.Rt.release(windows)
-    appkit.Rt.release(bar)
-    (close, quit)
+    appkit.show_menu_bar(bar)
+    if SessionWidgets.item_menu(windows[0]) is .Some(menu) {
+        SessionWidgets.set_windows_menu(appkit.application(), menu)
+    }
+    (close, quit[0])
 }
 
 /// Starts the entry's session and installs its menu.
@@ -116,43 +100,24 @@ pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Ui, appkit.Graphics } {
     session.drain_with({ move s => s.close() })
 }
 
-/// The alert for a failed viewer, not yet shown. A long error as ordinary text
-/// grows an alert past the screen and hides its buttons, so it scrolls.
-pub fn error_alert(error: str) -> appkit.Obj needs { appkit.Ui, SessionWidgets } {
-    let alert = appkit.Rt.new_object(appkit.class("NSAlert"))
-    let title = appkit.string("Remote application unavailable")
-    SessionWidgets.set_message_text(alert, title)
-    appkit.Rt.release(title)
-    let frame = appkit.Rect { x: 0.0, y: 0.0, width: 480.0, height: 200.0 }
-    let scroll = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSScrollView")), frame)
-    SessionWidgets.set_scrolls(scroll, 1)
-    // NSBezelBorder
-    SessionWidgets.set_border(scroll, 2)
-    let view = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTextView")), frame)
-    let text = appkit.string(error)
-    SessionWidgets.set_text(view, text)
-    appkit.Rt.release(text)
-    SessionWidgets.set_text_editable(view, 0)
-    if SessionWidgets.fixed_font(appkit.class("NSFont"), 11.0) is .Some(font) {
-        SessionWidgets.set_font(view, font)
-    }
-    SessionWidgets.set_vertically_resizable(view, 1)
-    // NSViewWidthSizable
-    appkit.Window.set_autoresizing(view, 2)
-    SessionWidgets.set_document(scroll, view)
-    SessionWidgets.set_accessory(alert, scroll)
-    appkit.Rt.release(view)
-    appkit.Rt.release(scroll)
-    alert
+priv const DETAIL_HEAD: u64 = 300
+priv const DETAIL_TAIL: u64 = 700
+
+/// The text for the alert. A long error grows an alert past the screen and
+/// hides its button, so the middle is left out; stderr has all of it.
+pub fn alert_detail(error: str) -> str {
+    if error.len() <= DETAIL_HEAD + DETAIL_TAIL { return error.clone() }
+    let head = error.floor_char_boundary(DETAIL_HEAD)
+    let tail = error.floor_char_boundary(error.len() - DETAIL_TAIL)
+    let start = error[0..head].clone()
+    let end = error[tail..error.len()].clone()
+    "$start\n…\n$end"
 }
 
-priv fn show_error(error: str) needs { appkit.Ui, SessionWidgets } {
-    appkit.pooled() {
-        appkit.App.activate(appkit.application(), 1)
-        let alert = error_alert(error)
-        let _ = SessionWidgets.run_modal(alert)
-        appkit.Rt.release(alert)
-    }
+/// Blocks until dismissed, so only a failure that ends the viewer, or the
+/// user's own request failing, gets here; never a reconnection attempt.
+priv fn show_error(error: str) needs { appkit.Ui } {
+    let _ = appkit.alert("Remote application unavailable", alert_detail(error), ["OK"])
 }
 
 /// Runs until the session's last window closes; returns the exit code.
