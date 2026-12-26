@@ -130,6 +130,8 @@ check() { # description, command...
 }
 says() { grep -q -- "$1" "$work/out"; }
 
+# A login shell may set itself up the first time, as fish does.
+/usr/bin/ssh -F "$work/config" -T try-fixture true
 before=$(home_state)
 unchanged() { [[ $(home_state) == "$before" ]] || { diff <(echo "$before") <(home_state); return 1; }; }
 
