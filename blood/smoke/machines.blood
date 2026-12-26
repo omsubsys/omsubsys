@@ -705,8 +705,13 @@ priv fn application_path(mut a: client.Application) -> u64 needs { client.Client
     }
     a.machines.present(mut Vec.new<client.Command>())
     a.step()
-    if name != "omsubsys-fixture" || client.MachineWidgets.row_count(c.table) != 1 {
-        std.sys.Stdio.eprintln("FAIL machines: the guest is the application's one machine (got $name)")
+    // Earlier scenarios select other machines, which stay saved.
+    let selected: str = match a.machines.selected() {
+        .Some(machine) => machine.name.clone()
+        .None => ""
+    }
+    if name != "omsubsys-fixture" || selected != name {
+        std.sys.Stdio.eprintln("FAIL machines: the guest is the current, selected machine (got $name, $selected)")
         return 1
     }
     press(mut a, c.details_button)
