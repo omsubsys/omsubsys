@@ -137,7 +137,7 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     let tracking = appkit.tracking()
     if tracking { v.release_keys() }
     // Only the key window is owed what is held; any other was told of none.
-    if v.watch.ended(tracking) && appkit.Window.is_key(v.window) != 0 {
+    if v.watch.ended(tracking) && v.frames != 0 && appkit.Window.is_key(v.window) != 0 {
         v.sync_modifiers(appkit.modifiers_now())
     }
     if v.delivery.overloaded {
