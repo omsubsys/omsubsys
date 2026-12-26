@@ -24,6 +24,9 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
+      - name: Install Blood
+        run: .github/scripts/install-blood
+
       - name: Check and test
         run: |
           make check

@@ -1,13 +1,13 @@
 #!/bin/sh
-# Build the Blood client and assemble its app bundle, with the same Resources
-# as scripts/build-macos plus the scripts the Rust client compiles into itself
-# (Blood cannot embed files).
+# Build the Blood client and assemble its app bundle. The scripts the client
+# needs ship in Resources, because Blood cannot embed files.
 #   scripts/build-blood              dist/omsubsys-blood.app, its own identifier
+#   scripts/build-blood --shipping   dist/omsubsys.app, the released app
 #   scripts/build-blood --resources APP
 #                                    add the Resources to a built bundle and
 #                                    sign it again (test and lab bundles)
-# The executable must not be called omsubsys before the switch: only that name
-# (and a Dock copy's) may start without OMSUBSYS_CONFIG and use the real profile.
+# Only an executable called omsubsys (or a Dock app's copy) may start without
+# OMSUBSYS_CONFIG and use the real profile, so development builds are not.
 # OMSUBSYS_LINUX_AGENTS names a directory of prebuilt Linux agents to bundle.
 set -eu
 cd "$(dirname "$0")/.."
@@ -46,12 +46,19 @@ sign() {
 
 case "$#:${1:-}" in
     0:) name=omsubsys-blood identifier=dev.omarchy.omsubsys.blood ;;
+    1:--shipping)
+        name=omsubsys
+        identifier=$(plutil -extract CFBundleIdentifier raw packaging/Info.plist)
+        grep -Eqx '[0-9a-f]{40}' .github/guest-server-rev || {
+            echo '.github/guest-server-rev does not name a commit of omsubsys/server.' >&2
+            exit 1
+        } ;;
     2:--resources)
         [ -d "$2/Contents/MacOS" ] || { echo "$2 is not an app bundle." >&2; exit 1; }
         add_resources "$2"
         sign "$2"
         exit ;;
-    *) echo 'Usage: scripts/build-blood [--resources APP]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/build-blood [--shipping | --resources APP]' >&2; exit 2 ;;
 esac
 
 . scripts/blood-env

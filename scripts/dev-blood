@@ -1,7 +1,6 @@
 #!/bin/bash
-# Rebuild and relaunch the Blood client when its sources change. Like
-# scripts/dev-macos: it also installs the Blood agent from ../x11-bridge on the
-# selected host, replacing the agent there.
+# Rebuild and relaunch the client when its sources change, and install the
+# agent from ../x11-bridge on the selected host, replacing the agent there.
 # OMSUBSYS_DEV_NO_AGENT=1 leaves the host alone.
 #
 # A development build never uses the installed app's profile. The target file is
@@ -57,7 +56,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 build() {
-    scripts/build-blood && { [[ -n ${OMSUBSYS_DEV_NO_AGENT-} ]] || scripts/install-blood-agent; }
+    scripts/build-blood && { [[ -n ${OMSUBSYS_DEV_NO_AGENT-} ]] || scripts/install-dev-agent; }
 }
 
 rebuild() {

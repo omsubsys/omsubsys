@@ -1,29 +1,3 @@
 #!/bin/sh
-set -eu
-cd "$(dirname "$0")/.."
-export MACOSX_DEPLOYMENT_TARGET=13.0
-cargo build --release --locked
-contents=dist/omsubsys.app/Contents
-mkdir -p "$contents/MacOS" "$contents/Resources"
-install -m 755 scripts/local-vm scripts/install-vm-runtime scripts/prepare-vm-disk \
-    scripts/vm-first-boot scripts/vm-first-boot-seed "$contents/Resources"
-if [ -n "${OMSUBSYS_LINUX_AGENTS:-}" ]; then
-    set -- x11-bridge-agent-aarch64 x11-bridge-agent-x86_64
-    for arch in aarch64 x86_64; do
-        server="omsubsys-server-$arch"
-        if [ -f "$OMSUBSYS_LINUX_AGENTS/$server" ]; then
-            (cd "$OMSUBSYS_LINUX_AGENTS" && shasum -a 256 -c "$server.sha256")
-            set -- "$@" "$server" "$server.sha256"
-        fi
-    done
-    COPYFILE_DISABLE=1 tar -C "$OMSUBSYS_LINUX_AGENTS" --no-xattrs \
-        -cf "$contents/Resources/linux-agents.tar" "$@"
-else
-    rm -f "$contents/Resources/linux-agents.tar"
-fi
-cp target/release/omsubsys dist/omsubsys.app/Contents/MacOS/omsubsys
-cp packaging/Info.plist dist/omsubsys.app/Contents/Info.plist
-version=$(awk -F ' *= *' '/^version *=/ { gsub(/^"|"$/, "", $2); print $2; exit }' Cargo.toml)
-plutil -replace CFBundleShortVersionString -string "$version" dist/omsubsys.app/Contents/Info.plist
-codesign --force --sign - dist/omsubsys.app
-echo "Built dist/omsubsys.app (local ad-hoc signature)."
+# Build the released app, dist/omsubsys.app.
+exec "$(dirname "$0")/build-blood" --shipping

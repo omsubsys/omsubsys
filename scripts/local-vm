@@ -6,6 +6,15 @@ cd "$script_dir/.."
 umask 077
 
 fail() { echo "$*" >&2; exit 1; }
+# The bundled client, or in a source checkout one built here.
+client() {
+    local binary="$script_dir/../MacOS/omsubsys"
+    if [[ ! -x $binary ]]; then
+        scripts/build-blood --shipping >&2
+        binary=dist/omsubsys.app/Contents/MacOS/omsubsys
+    fi
+    "$binary" "$@"
+}
 [[ $(uname -sm) == "Darwin arm64" && $(sw_vers -productVersion | cut -d. -f1) -ge 15 ]] ||
     fail "Try Omarchy needs Apple silicon and macOS 15 or newer."
 
@@ -30,7 +39,8 @@ fi
 port=$((10#$port))
 target="vm://$user:$port"
 if [[ $1 == status ]]; then
-    exec cargo run --quiet --locked -- --check-target "$target"
+    client --check-target "$target"
+    exit
 fi
 guest="$user@127.0.0.1"
 keys="$HOME/.ssh/seams-vm"
@@ -50,21 +60,13 @@ ssh_vm=(ssh "${opts[@]}" -i "$keys/client" -o StrictHostKeyChecking=yes -o Batch
 if [[ $1 == provision && -f $script_dir/linux-agents.tar ]]; then
     "$4" --install-agent "$target"
 else
-    # A source checkout builds the agent on the guest.
-    if [[ ! -f ../x11-bridge/Cargo.toml ]]; then
+    # A source checkout builds the agent in a Linux container and copies it over.
+    if [[ ! -f ../x11-bridge/blood/agent/main.blood ]]; then
         cd "$script_dir/../../../.."
     fi
-    [[ -f ../x11-bridge/Cargo.toml ]] ||
+    [[ -f scripts/install-dev-agent && -f ../x11-bridge/blood/agent/main.blood ]] ||
         fail "Use a release build with the bundled agent or build from a checkout next to x11-bridge."
-    "${ssh_vm[@]}" -t "$guest" 'cargo --version && command -v cc || sudo pacman -S --needed rust gcc'
-    COPYFILE_DISABLE=1 tar -C ../x11-bridge --no-xattrs --exclude=.DS_Store -cf - Cargo.toml Cargo.lock crates |
-        "${ssh_vm[@]}" "$guest" 'set -eu
-            build=$(mktemp -d); trap '\''rm -rf "$build"'\'' EXIT
-            cd "$build"; tar xf -; cargo build --release --locked -p x11-bridge-agent
-            mkdir -p ~/.local/bin
-            tmp=$(mktemp ~/.local/bin/.seams-agent.XXXXXX)
-            install -m755 target/release/x11-bridge-agent "$tmp"
-            mv "$tmp" ~/.local/bin/x11-bridge-agent'
+    bash scripts/install-dev-agent "$target"
 fi
 "${ssh_vm[@]}" -t "$guest" 'command -v xdpyinfo || sudo pacman -S --needed xorg-xdpyinfo'
 # Match Xwayland pixels to Hyprland's logical resize coordinates on Retina displays.
@@ -83,6 +85,6 @@ if [[ $1 == provision ]]; then
     "$4" --check-target "$target"
     echo 'Return to Manage Machines and click Connect.'
 else
-    cargo run --quiet --locked -- --select-target "$target"
+    client --select-target "$target"
     echo 'Open omsubsys or press Refresh.'
 fi

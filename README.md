@@ -41,17 +41,17 @@ In **Manage Machines**, **Remove** stops the selected VM and deletes its disk fi
 
 ## Build from source
 
-You need Rust 1.89 or later (via [rustup](https://rustup.rs)) and the Xcode command line tools.
+The macOS app is written in [Blood](https://github.com/anomalyco/blood) and needs macOS 14.4 or later. To build it you need an Apple silicon Mac, the Xcode command line tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). The checks also need Rust 1.89 or later (via [rustup](https://rustup.rs)) for the crates Windows uses.
 
 ```sh
 git clone https://github.com/omsubsys/omsubsys.git
 cd omsubsys
 make run     # build dist/omsubsys.app and open it
-make check   # rustfmt and clippy
+make check   # rustfmt, clippy, blood check and lint
 make test
 ```
 
-A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `scripts/test-native` builds the Blood agent from current x11-bridge `main`, or uses a static Linux binary named by `OMSUBSYS_TEST_BRIDGE_BINARY`. `make dev` still expects the removed Rust agent. `Cargo.toml` pins `x11-bridge-protocol` to a git revision, so to build against your local protocol changes add this to `.cargo/config.toml`:
+A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `scripts/test-native` builds the Blood agent from current x11-bridge `main`, or uses a static Linux binary named by `OMSUBSYS_TEST_BRIDGE_BINARY`. The client's protocol revision is pinned in `blood/omcore/package.blood`. `Cargo.toml` separately pins `x11-bridge-protocol` for the Rust crates, so to build those against your local protocol changes add this to `.cargo/config.toml`:
 
 ```toml
 [patch."https://github.com/omsubsys/x11-bridge.git"]

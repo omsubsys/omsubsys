@@ -45,10 +45,16 @@ jobs:
 
       - name: Read bridge revision
         id: bridge
-        # Cargo.lock pins the bridge protocol; build the agent from the same commit.
+        # The client's Blood packages pin the bridge protocol; build the agent from the same commit.
         run: |
-          rev=$(sed -n 's|^source = "git+https://github.com/omsubsys/x11-bridge.git?rev=.*#\(.*\)"$|\1|p' omsubsys/Cargo.lock)
-          test -n "$rev" || { echo "x11-bridge-protocol git source not found in Cargo.lock" >&2; exit 1; }
+          set -euo pipefail
+          pin() {
+            awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' "$1"
+          }
+          rev=$(pin omsubsys/blood/omcore/package.blood)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "No x11-bridge revision in blood/omcore/package.blood" >&2; exit 1; }
+          test "$(pin omsubsys/blood/client/package.blood)" = "$rev"
+          grep -qF "commit: \"$rev\"" omsubsys/blood/package.lock
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
       - name: Check out pinned x11-bridge
@@ -62,10 +68,18 @@ jobs:
         working-directory: x11-bridge
         env:
           AGENT_ARCH: ${{ matrix.arch }}
+        # x11-bridge's image tests the agent and checks that it is static.
         run: |
-          docker run --rm -v "$PWD:/work" -w /work rust:1-alpine \
-            sh -ec 'apk add --no-cache musl-dev && cargo build --release --locked -p x11-bridge-agent'
-          cp target/release/x11-bridge-agent "x11-bridge-agent-$AGENT_ARCH"
+          set -euo pipefail
+          case "$AGENT_ARCH" in
+            x86_64) docker_arch=amd64 ;;
+            aarch64) docker_arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          docker build --build-arg TARGETARCH="$docker_arch" -f scripts/Dockerfile.blood -t x11-bridge-blood .
+          container=$(docker create x11-bridge-blood)
+          docker cp "$container:/usr/local/bin/x11-bridge-agent" "x11-bridge-agent-$AGENT_ARCH"
+          docker rm "$container"
 
       - name: Read pinned guest server revision
         id: server
@@ -88,19 +102,33 @@ jobs:
         env:
           ARCH: ${{ matrix.arch }}
           SERVER_REVISION: ${{ steps.server.outputs.rev }}
+          BLOOD_TOOLCHAIN: local
+          BLOOD_CPU: generic
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SERVER_REVISION"
-          target="$ARCH-unknown-linux-musl"
-          rustup target add "$target"
-          cargo build --release --locked --target "$target"
+          case "$ARCH" in
+            x86_64) asset=x86_64; checksum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;;
+            aarch64) asset=arm64; checksum=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;;
+            *) exit 1 ;;
+          esac
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
+            "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-$asset.tar.gz"
+          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood"
+          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-16
           binary="omsubsys-server-$ARCH"
-          executable="target/$target/release/omsubsys-server"
-          # The current pin predates the executable rename.
-          if [[ ! -x "$executable" ]]; then
-            executable="target/$target/release/launchpad-server"
+          BLOOD_CC="$PWD/tests/clang-static" "$RUNNER_TEMP/blood/blood" build -o "$binary"
+          # A static executable has no interpreter and needs no libraries.
+          readelf -lW "$binary" > "$RUNNER_TEMP/program-headers"
+          readelf -dW "$binary" > "$RUNNER_TEMP/dynamic-section"
+          if grep -q INTERP "$RUNNER_TEMP/program-headers" || grep -q NEEDED "$RUNNER_TEMP/dynamic-section"; then
+            echo "$binary is not statically linked." >&2
+            exit 1
           fi
-          cp "$executable" "../x11-bridge/$binary"
+          cp "$binary" "../x11-bridge/$binary"
           cd ../x11-bridge
           "./$binary" --version
           sha256sum "$binary" > "$binary.sha256"
@@ -160,6 +188,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: omsubsys
+
+      - name: Install Blood
+        working-directory: omsubsys
+        run: .github/scripts/install-blood
 
       - name: Check and test
         working-directory: omsubsys
