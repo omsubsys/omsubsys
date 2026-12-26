@@ -527,7 +527,13 @@ pub fn load_machines(path: str) -> Vec<Machine> needs { std.sys.Fs } fails { Inv
     let existing = try { read_existing(path)? } catch {
         std.sys.IoError { kind, .. } => fail unreadable("$kind")
     }
-    let .Some(bytes) = existing else { return Vec.new() }
+    let .Some(bytes) = existing else {
+        // No file is a new profile; a link to no file is a lost one.
+        if (try std.sys.Fs.lstat(path)).is_ok() {
+            fail unreadable("The file is a link to a file that does not exist.")
+        }
+        return Vec.new()
+    }
     parse_bytes(bytes)?
 }
 
