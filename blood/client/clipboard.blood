@@ -16,16 +16,28 @@ pub fn ClipboardSync.offer(mut s: ClipboardSync) -> Option<str> needs { appkit.U
 }
 
 /// The guest copied `text`; it is written when the window loses focus.
-pub fn ClipboardSync.receive(mut s: ClipboardSync, move text: str) {
-    s.state.receive(move text)
+pub fn ClipboardSync.receive(mut s: ClipboardSync, move text: str) needs { appkit.Ui, appkit.Pasteboard } {
+    appkit.pooled() {
+        s.state.receive(text.clone(), appkit.Pasteboard.change_count(appkit.general_pasteboard()))
+    }
 }
 
 /// The window lost focus: write pending guest text to the Mac pasteboard.
 pub fn ClipboardSync.deliver(mut s: ClipboardSync) needs { appkit.Ui, appkit.Pasteboard } {
+    s.write_pending(true)
+}
+
+/// The viewer is ending, and `focused` says whether its window had focus.
+pub fn ClipboardSync.finish(mut s: ClipboardSync, focused: bool) needs { appkit.Ui, appkit.Pasteboard } {
+    s.write_pending(focused)
+}
+
+priv fn ClipboardSync.write_pending(mut s: ClipboardSync, focused: bool) needs { appkit.Ui, appkit.Pasteboard } {
     if s.state.remote.is_none() { return }
     appkit.pooled() {
         let board = appkit.general_pasteboard()
-        if s.state.take_remote(appkit.read_text(board)) is .Some(text) {
+        let count = appkit.Pasteboard.change_count(board)
+        if s.state.take_at_end(focused, count, appkit.read_text(board)) is .Some(text) {
             let _ = appkit.write_text(board, text)
             s.state.written(appkit.Pasteboard.change_count(board))
         }

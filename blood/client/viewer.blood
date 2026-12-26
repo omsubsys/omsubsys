@@ -37,6 +37,7 @@ pub linear struct Viewer {
     priv clipboard: ClipboardSync
     /// The last focus change it was told of.
     priv focused: bool
+    priv asked: u64
 }
 
 /// The Mac window of a viewer whose stream is gone.
@@ -48,6 +49,18 @@ pub struct Shell {
     /// A picture has been shown in it. Until then the user is still waiting for
     /// the window to appear, and it appears as a new one does.
     priv drew: bool
+    /// Monotonic time the user asked for the app.
+    priv asked: u64
+}
+
+/// How long after asking the user is still waiting for the window.
+priv const FOCUS_GRACE_NS: u64 = 10_000_000_000
+
+/// Whether a window that has never drawn takes the keyboard with its first
+/// picture. Later than this, with omsubsys no longer in front, the user has
+/// moved on, and what they are typing must not land in the guest.
+pub fn takes_focus(active: bool, since_asked_ns: u64) -> bool {
+    active || since_asked_ns <= FOCUS_GRACE_NS
 }
 
 /// Starts the stream and creates its window, which appears with the first frame.
@@ -90,7 +103,7 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 .None => {
                     let (window, view) = appkit.window("omsubsys", DEFAULT_WIDTH, DEFAULT_HEIGHT, delegate)
                     appkit.remember_frame(window, FRAME_NAME)
-                    (Shell { window: window, view: view, layer: appkit.frame_layer(view), drew: false }, false)
+                    (Shell { window: window, view: view, layer: appkit.frame_layer(view), drew: false, asked: std.sys.Clock.now() }, false)
                 }
             }
             // Only a window that has been on screen comes back without a fuss.
@@ -113,6 +126,7 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 activated: false
                 clipboard: ClipboardSync {}
                 focused: false
+                asked: shell.asked
             })
         }
         .Err(error) => {
@@ -173,7 +187,8 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     if !image.is_nil() {
         appkit.present(v.layer, image)
         if v.hidden {
-            if v.quiet {
+            let late = !v.activated && !takes_focus(appkit.App.is_active(appkit.application()) != 0, std.sys.Clock.now() - v.asked)
+            if v.quiet || late {
                 appkit.Window.order_front(v.window, 0)
             } else {
                 appkit.Window.show(v.window, 0)
@@ -307,7 +322,7 @@ pub fn Viewer.close(move v: Viewer) needs { appkit.Pasteboard, appkit.Ui, appkit
 
 /// `close`, but the window stays where it is, blank, for `open_viewer_in`.
 pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard } {
-    let Viewer { window, view, layer, updates, delivery, thread, frames, quiet, clipboard, focused, .. } = v
+    let Viewer { window, view, layer, updates, delivery, thread, frames, quiet, clipboard, focused, asked, .. } = v
     let sync = clipboard
     // A full queue drops this; the agent releases everything when SSH ends.
     delivery.input([.ReleaseAll])
@@ -320,11 +335,16 @@ pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics
     }
     // Text copied in the guest is written when the window loses focus, and this
     // one will not be told: a dropped connection must not lose it.
-    if focused { sync.deliver() }
+    sync.finish(focused)
     std.sync.Channel.release(move updates)
     appkit.present(layer, appkit.nil())
     // Still quiet with no frame: it was adopted from a viewer that had drawn.
-    Shell { window: window, view: view, layer: layer, drew: frames > 0 || quiet }
+    Shell { window: window, view: view, layer: layer, drew: frames > 0 || quiet, asked: asked }
+}
+
+/// The app was asked for at `at`, before this viewer could be made.
+pub fn Viewer.asked_at(mut v: Viewer, at: u64) {
+    v.asked = at
 }
 
 /// Whether its first picture will bring it, and the app, to the front.

@@ -180,6 +180,7 @@ priv const RETRY_NS: u64 = 1_000_000_000
 pub fn vm_is_starting(code: i32, stderr: str) -> bool {
     if code == 75 { return true }
     if code != 255 && code != -1 { return false }
+    if omcore.account_refused(stderr) { return false }
     for line in stderr.lines() {
         if line.trim().ends_with("Omarchy Xwayland is not ready.") || line.contains("Connection refused") ||
             line.contains("Connection timed out") || line.contains("Operation timed out") ||
@@ -199,11 +200,7 @@ priv const CUT_LIMIT: u32 = 3
 /// drops again just then leaves it empty.
 pub fn connection_cut(reply: FetchReply) -> bool {
     if reply.code == 0 && reply.broken.is_empty() { return false }
-    // Trying again cannot change these, and it would count against the account.
-    if reply.stderr.contains("Permission denied") || reply.stderr.contains("Host key verification failed") { return false }
-    if reply.code == 255 || reply.code == -1 { return true }
-    // The guest server's relay ended. A missing server says more after this.
-    reply.stderr.trim() == "Guest server closed the control connection."
+    omcore.connection_lost(reply.stderr, reply.code)
 }
 
 /// What an attempt came to.

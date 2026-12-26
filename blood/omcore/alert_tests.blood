@@ -30,3 +30,35 @@ test "giving up says which host, after how long and why" {
     assert alert_text(gave_up("box", 56, false, "ssh failed.\nNo route to host")) ==
         "Couldn't reconnect to box after about a minute. No route to host"
 }
+
+test "only a cut, a machine not listening and a timeout may be tried again" {
+    assert connection_lost("", 255) && connection_lost("", -1)
+    assert connection_lost(CONTROL_CLOSED, 1)
+    assert connection_lost("** WARNING: connection is not using a post-quantum key exchange algorithm.\n** The server may need to be upgraded.", 255)
+    assert connection_lost("$CONTROL_CLOSED\n** You may need to upgrade.", 0)
+    assert connection_lost("Connection closed by UNKNOWN port 65535", 255)
+    assert connection_lost("ssh: connect to host studio port 22: Connection refused", 255)
+    assert connection_lost("ssh: connect to host studio port 22: Operation timed out", 255)
+    assert connection_lost("Timed out.", -1)
+    assert !connection_lost("x11-bridge-agent: no display", 1)
+    assert !connection_lost("$CONTROL_CLOSED Install the guest server using Set up access.", 1)
+    assert !connection_lost("Bad configuration option: nonsense", 255)
+}
+
+test "a refused account or host is never tried again" {
+    for said in [
+        "bridge@studio: Permission denied (publickey).",
+        "Received disconnect from 10.0.0.2 port 22:2: Too many authentication failures\nDisconnected from 10.0.0.2 port 22",
+        "Received disconnect from 10.0.0.2: Too many authentication failures\nConnection closed by 10.0.0.2 port 22",
+        "Host key verification failed.",
+        "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nConnection closed by 10.0.0.2 port 22",
+        "ssh: Could not resolve hostname studio: nodename nor servname provided, or not known"
+    ] {
+        assert account_refused(said) && !connection_lost(said, 255)
+    }
+}
+
+test "an alert shows the refusal, not what SSH said after it" {
+    let text = "$CONTROL_CLOSED\nReceived disconnect from x port 22:2: Too many authentication failures\nDisconnected from x port 22"
+    assert alert_text(text).contains("Too many authentication failures")
+}

@@ -288,3 +288,9 @@ test "only a vm's own terminal entry opens Terminal" {
     assert !wants_terminal(DockEntry { host: .Ssh("s"), app: terminal.clone(), guest_server: false })
     assert !wants_terminal(DockEntry { host: vm, app: omcore.App { id: "x.desktop", name: "X" }, guest_server: false })
 }
+
+test "a window that never drew takes the keyboard only while the user waits for it" {
+    assert takes_focus(true, 600_000_000_000)
+    assert takes_focus(false, 10_000_000_000)
+    assert !takes_focus(false, 10_000_000_001)
+}

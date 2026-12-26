@@ -112,11 +112,11 @@ test "stream commands quote the server path and check the handle" {
 }
 
 priv fn fail_times(start: Retries, drew: bool, times: u32) -> (Retries, u64, u32) {
-    let retries = start
+    let retries = start.clone()
     let waited: u64 = 0
     let granted: u32 = 0
     for _ in 0..times {
-        let (next, pause) = after_failure(retries, drew, RECONNECT_ATTEMPTS)
+        let (next, pause) = after_failure(retries, 1_000_000_000, drew, RECONNECT_ATTEMPTS)
         retries = next
         if pause is .Some(seconds) {
             waited += seconds
@@ -139,14 +139,14 @@ test "attempts and drops are counted apart" {
     let drawn = observe_window(Retries { since: 0, drops: 0, attempts: 5 }, 1000, true, HEALTHY_NS)
     assert drawn.since == 1000 && drawn.attempts == 0
     // Two outages in a row, each spending attempts, leave one drop each.
-    let (first, pause) = after_failure(drawn, true, RECONNECT_ATTEMPTS)
+    let (first, pause) = after_failure(drawn, 1000, true, RECONNECT_ATTEMPTS)
     assert first.drops == 1 && first.attempts == 0 && pause == .Some(1)
     let (tried, _, granted) = fail_times(first, false, 4)
     assert granted == 4 && tried.drops == 1 && tried.attempts == 4
     // It took attempts to come back, so the connection was at fault.
     let back = observe_window(tried, 9000, true, HEALTHY_NS)
     assert back.attempts == 0 && back.drops == 0
-    let (second, again) = after_failure(back, true, RECONNECT_ATTEMPTS)
+    let (second, again) = after_failure(back, 2000, true, RECONNECT_ATTEMPTS)
     assert second.drops == 1 && again == .Some(1)
 }
 
@@ -156,11 +156,11 @@ test "short outages one after another never use up the window" {
     for _ in 0..50u64 {
         // Lost almost as soon as it drew, and one attempt finds no network.
         retries = observe_window(retries.clone(), now, true, HEALTHY_NS)
-        let (lost, first) = after_failure(retries, true, RECONNECT_ATTEMPTS)
-        let (missed, second) = after_failure(lost, false, RECONNECT_ATTEMPTS)
+        let (lost, first) = after_failure(retries, now, true, RECONNECT_ATTEMPTS)
+        let (missed, second) = after_failure(lost, now, false, RECONNECT_ATTEMPTS)
         assert first.is_some() && second == .Some(1)
         retries = missed
-        now += 5_000_000_000
+        now += 40_000_000_000
     }
 }
 
@@ -173,7 +173,7 @@ test "a crash straight after every attach is given up, more slowly each time" {
         // It draws, and dies at once; the next attach works first time.
         retries = observe_window(retries.clone(), now, true, HEALTHY_NS)
         retries = observe_window(retries.clone(), now + HEALTHY_NS - 1, true, HEALTHY_NS)
-        let (next, pause) = after_failure(retries, true, RECONNECT_ATTEMPTS)
+        let (next, pause) = after_failure(retries, now, true, RECONNECT_ATTEMPTS)
         retries = next
         let .Some(seconds) = pause else { break }
         assert seconds >= 1
@@ -200,6 +200,24 @@ test "drops are forgotten once the window has lasted" {
     let (ended, _, granted) = fail_times(flapping, true, 10)
     assert granted == DROP_LIMIT && ended.drops == 10
     assert HEALTHY_NS == 2_000_000_000 && DROP_LIMIT == 4
+}
+
+test "a tenth window lost within five minutes ends it, though each had drawn" {
+    let retries = Retries { since: 0, drops: 0, attempts: 0 }
+    let now: u64 = 1_000_000_000
+    let granted: u64 = 0
+    loop {
+        // Half a minute of working, well past healthy, and then gone.
+        retries = observe_window(retries.clone(), now, true, HEALTHY_NS)
+        retries = observe_window(retries.clone(), now + HEALTHY_NS, true, HEALTHY_NS)
+        let (next, pause) = after_failure(retries, now + HEALTHY_NS, true, RECONNECT_ATTEMPTS)
+        retries = next
+        if pause.is_none() { break }
+        granted += 1
+        now += 30_000_000_000
+        assert granted < LOSS_LIMIT
+    }
+    assert granted == LOSS_LIMIT - 1
 }
 
 test "a window that never attached, is stale or is another server's is not retried" {

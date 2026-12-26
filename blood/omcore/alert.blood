@@ -49,6 +49,46 @@ priv fn cut(text: str, limit: u64) -> str {
     "${text[0..end]}…"
 }
 
+/// Said when the guest server's control connection ends with nothing else.
+pub const CONTROL_CLOSED: str = "Guest server closed the control connection."
+
+priv fn refusal_line(line: str) -> bool {
+    line.contains("Permission denied") || line.contains("uthentication") ||
+        line.contains("Host key verification failed") || line.contains("IDENTIFICATION HAS CHANGED") ||
+        line.contains("Could not resolve hostname")
+}
+
+/// Whether SSH said that the account or the host is refused. Trying again cannot
+/// change that, and every try counts against the account, which can lock it.
+pub fn account_refused(text: str) -> bool {
+    for line in text.lines() {
+        if refusal_line(line) { return true }
+    }
+    false
+}
+
+/// Whether a command that ended with `code` lost its connection, was turned away
+/// by a machine that is not listening or ran out of time: what may be tried again.
+pub fn connection_lost(text: str, code: i32) -> bool {
+    if account_refused(text) { return false }
+    let quiet = true
+    let relay_ended = false
+    for line in text.lines() {
+        let line = line.trim()
+        if line.contains("Connection closed") || line.contains("Connection reset") || line.contains("closed by remote host") ||
+            line.contains("Broken pipe") || line.contains("Connection refused") || line.contains("timed out") ||
+            line.contains("Timed out") {
+            return true
+        }
+        // The guest server's line and SSH's warnings are often all there is.
+        let lead = line.starts_with(CONTROL_CLOSED)
+        if lead { relay_ended = true }
+        let rest: str = if lead { line[CONTROL_CLOSED.len()..line.len()].trim().clone() } else { line.clone() }
+        if !rest.is_empty() && !is_chatter(rest) { quiet = false }
+    }
+    quiet && (relay_ended || code == 255 || code == -1)
+}
+
 /// What an alert says of a failure: its first line, which tells what happened,
 /// and the last line after it that is not chatter, which tells why.
 pub fn alert_text(text: str) -> str {
@@ -59,7 +99,7 @@ pub fn alert_text(text: str) -> str {
         let line = line.trim()
         if line.is_empty() { continue }
         if is_chatter(line) { continue }
-        if first.is_empty() { first = line.clone() } else { last = line.clone() }
+        if first.is_empty() { first = line.clone() } else if !refusal_line(last) { last = line.clone() }
     }
     // Chatter is better than nothing.
     if first.is_empty() {

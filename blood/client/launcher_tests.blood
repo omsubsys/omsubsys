@@ -320,13 +320,17 @@ test "a machine changed between tries gets no further request" {
 
 test "only a cut connection is worth asking again" {
     assert lost("", 255)
+    // SSH killed before it could exit.
+    assert connection_cut(job_reply(JobResult { ok: false, stdout: "", error: "", exit: .None }))
     // The guest server's relay ended under the request.
     assert lost("Guest server closed the control connection.", 1)
     assert !lost("Guest server closed the control connection. Install the guest server using Set up access in omsubsys, or disable guest server mode.", 1)
-    assert !lost("bridge@host: Permission denied (publickey).", 255)
-    assert !lost("Host key verification failed.", 255)
+    assert !lost("Received disconnect from x: Too many authentication failures", 255)
+    assert !lost("ssh: Could not resolve hostname studio: nodename nor servname provided, or not known", 255)
     assert !lost("x11-bridge-agent: no display", 1)
     assert !connection_cut(job_reply(JobResult { ok: true, stdout: "broken", error: "", exit: .Some(0u8) }))
+    let refused = job_reply(JobResult { ok: false, stdout: "", error: "Too many authentication failures\nConnection closed by x", exit: .Some(255u8) })
+    assert read_attempt(true, refused) is .Failed
 }
 
 fn lost(error: str, code: u8) -> bool {
