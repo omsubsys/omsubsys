@@ -9,7 +9,10 @@ pub linear struct InstanceLock {
 
 /// `.None` when another launcher holds the lock; it has then been told to show
 /// its window.
-pub fn acquire_instance(paths: omcore.Paths) -> Option<InstanceLock> needs { appkit.Ui, std.sys.Fs } {
+pub fn acquire_instance(paths: omcore.Paths) -> Option<InstanceLock>
+    needs { appkit.Ui, std.sys.Fs }
+    fails { std.sys.IoError }
+{
     .Some(InstanceLock { held: false })
 }
 
