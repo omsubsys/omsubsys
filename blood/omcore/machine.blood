@@ -242,7 +242,8 @@ pub fn Machine.guest_password_file(m: Machine, root: str) -> Option<str> needs {
 
 /// Deletes the VM's disk and everything else in its workspace. Links inside it,
 /// such as the shared factory cache, are removed without being followed.
-pub fn Machine.remove_vm_storage(m: Machine, root: str) -> () needs { std.sys.Fs } fails { Invalid } {
+/// Refused while a runtime is using the disk.
+pub fn Machine.remove_vm_storage(m: Machine, root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
     if m.connection is .Remote { .. } { fail Invalid { message: "Select a VM first." } }
     let path = m.workspace_path(root)?
     if path.is_empty() { return }
@@ -251,9 +252,7 @@ pub fn Machine.remove_vm_storage(m: Machine, root: str) -> () needs { std.sys.Fs
             if !(stat.kind is .Dir) {
                 fail Invalid { message: "Could not remove the VM disk. Workspace is not a directory." }
             }
-            try { std.sys.Fs.remove_tree(path)? } catch {
-                std.sys.IoError { kind, .. } => fail Invalid { message: "Could not remove the VM disk. $kind" }
-            }
+            remove_stopped(path)?
         }
         .Err(e) => if !(e.kind is .NotFound) {
             fail Invalid { message: "Could not inspect the VM disk. ${e.kind}" }

@@ -28,8 +28,18 @@ priv fn vm_runtime_runs(root: str) -> str
     }
     let ready = run.ready
     let message = run.message.clone()
-    let failure = run.shutdown()
+    run.stop()
+    let exited = false
+    let limit = std.sys.Clock.now() + 10_000_000_000
+    while !exited && std.sys.Clock.now() < limit {
+        let (_, gone) = run.poll()
+        exited = gone
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let failure = run.failure()
+    run.detach()
     if !ready { return "the runtime did not report ready: $message" }
+    if !exited { return "the runtime did not exit after its pipe closed" }
     if !failure.is_empty() { return failure }
     if !std.sys.Fs.exists("$root/workspace/shutdown")? { return "the runtime was not asked to stop" }
     ""

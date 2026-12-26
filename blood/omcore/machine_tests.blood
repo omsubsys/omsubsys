@@ -244,7 +244,7 @@ test "a full disk or a refused rename keeps the old file and no scratch file" {
 }
 
 test "multiple machines keep their addresses and independent vm workspaces" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live, std.sys.SystemProcess } {
         let dir = scratch()?
         let first = parse_host("studio")?
         let second = parse_host("user@backup")?
@@ -348,7 +348,7 @@ priv fn storage_error(m: Machine, root: str) -> str needs { std.sys.Fs, std.sys.
     }
 }
 
-priv fn removal_error(m: Machine, root: str) -> str needs { std.sys.Fs } {
+priv fn removal_error(m: Machine, root: str) -> str needs { std.sys.Fs, std.sys.Process } {
     try {
         m.remove_vm_storage(root)?
         ""

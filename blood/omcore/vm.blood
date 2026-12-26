@@ -208,6 +208,44 @@ priv fn unlock(move fd: std.os.Fd) needs { std.sys.Fs } {
     let _ = try std.sys.Fs.close(move fd)
 }
 
+/// Held by a VM's runtime for as long as any of its processes lives.
+pub fn runtime_lock(workspace: str) -> str { "$workspace/.runtime.lock" }
+
+pub fn disk_image(workspace: str) -> str { "$workspace/shell/disk.img" }
+
+/// Whether a process has the disk open, which covers a runtime that takes no
+/// lock, such as the Rust client's. Not being able to tell counts as open.
+priv fn disk_is_open(disk: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if exists_link(disk).is_none() { return false }
+    let command = std.sys.command("/usr/sbin/lsof")
+    for arg in ["-w", "-t", "--"] { std.sys.arg(mut command, arg) }
+    std.sys.arg(mut command, disk)
+    command.stdout = .Capture
+    command.stderr = .Capture
+    match try std.sys.Process.run_status(command) {
+        .Ok(output) => !(output.status == (.Code { code: 1 }))
+        .Err(_) => true
+    }
+}
+
+/// Removes a VM workspace while holding its runtime lock, so no runtime can
+/// start on the disk meanwhile.
+pub fn remove_stopped(workspace: str) needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let opened = try { try_lock(runtime_lock(workspace))? } catch {
+        std.sys.IoError { kind, .. } => fail Invalid { message: "Could not remove the VM disk. $kind" }
+    }
+    let alive = "Could not remove the VM disk. The VM is still shutting down."
+    let .Some(lock) = opened else { fail Invalid { message: alive } }
+    let result = try {
+        if disk_is_open(disk_image(workspace)) { fail Invalid { message: alive } }
+        try { std.sys.Fs.remove_tree(workspace)? } catch {
+            std.sys.IoError { kind, .. } => fail Invalid { message: "Could not remove the VM disk. $kind" }
+        }
+    }
+    unlock(move lock)
+    if result is .Err(e) { fail e }
+}
+
 priv fn exists_link(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     (try std.sys.Fs.lstat(path)).ok()
 }
