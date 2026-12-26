@@ -27,6 +27,8 @@ pub shareable extern service MenuTicking {
 
     @c_symbol("blood_menu_tick")
     fn menu_tick_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
+    @c_symbol("blood_viewer_tick")
+    fn viewer_tick_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
 }
 
 pub linear struct MenuTicker {
@@ -45,18 +47,39 @@ pub fn new_menu_ticker() -> MenuTicker needs { Client } {
             0
         }
     }
-    let cls = appkit.subclass("BloodMenuTicker", "NSObject", [
-        appkit.Method { sel: "bloodMenuTick:", imp: MenuTicking.menu_tick_callback().raw(), types: "v@:@" }
-    ])
+    let method = appkit.Method { sel: "bloodMenuTick:", imp: MenuTicking.menu_tick_callback().raw(), types: "v@:@" }
+    let timer = tracking_timer("BloodMenuTicker", method, slot)
+    MenuTicker { slot: slot, timer: timer }
+}
+
+/// A timer that calls `method`, with `slot` as its `userInfo`, while AppKit
+/// tracks a menu or a live resize. The method is on a new class, `class_name`.
+pub fn tracking_timer(class_name: str, move method: appkit.Method, slot: u64) -> appkit.Obj needs { Client } {
+    let selector = method.sel.clone()
+    let cls = appkit.subclass(class_name, "NSObject", [method])
     let target = appkit.Rt.new_object(cls)
     let number = MenuTicking.box_number(appkit.class("NSNumber"), slot)
-    let timer = MenuTicking.menu_timer(appkit.class("NSTimer"), TICK_SECONDS, target, appkit.selector("bloodMenuTick:"), number, 1)
+    let timer = MenuTicking.menu_timer(appkit.class("NSTimer"), TICK_SECONDS, target, appkit.selector(selector), number, 1)
     let mode = appkit.string(TRACKING_MODE)
     MenuTicking.add_timer(MenuTicking.main_run_loop(appkit.class("NSRunLoop")), timer, mode)
     appkit.Rt.release(mode)
     // The timer retains its target.
     appkit.Rt.release(target)
-    MenuTicker { slot: slot, timer: timer }
+    timer
+}
+
+/// Runs the run loop as an open menu does, for `ns`. For tests.
+pub fn run_tracking(ns: u64) needs { Client } {
+    appkit.pooled() {
+        let run_loop = MenuTicking.main_run_loop(appkit.class("NSRunLoop"))
+        let mode = appkit.string(TRACKING_MODE)
+        let until = std.sys.Clock.now() + ns
+        while std.sys.Clock.now() < until {
+            let soon = appkit.App.date_after(appkit.class("NSDate"), 0.05)
+            let _ = MenuTicking.run_mode(run_loop, mode, soon)
+        }
+        appkit.Rt.release(mode)
+    }
 }
 
 /// Disposes of a box's content where nothing should be parked.
@@ -101,16 +124,7 @@ pub fn MenuTicker.step(t: MenuTicker, move a: Application) -> Application needs 
 /// needs an unlocked screen.
 pub fn MenuTicker.track(t: MenuTicker, move a: Application, ns: u64) -> Application needs { Client } {
     t.park(move a)
-    appkit.pooled() {
-        let run_loop = MenuTicking.main_run_loop(appkit.class("NSRunLoop"))
-        let mode = appkit.string(TRACKING_MODE)
-        let until = std.sys.Clock.now() + ns
-        while std.sys.Clock.now() < until {
-            let soon = appkit.App.date_after(appkit.class("NSDate"), 0.05)
-            let _ = MenuTicking.run_mode(run_loop, mode, soon)
-        }
-        appkit.Rt.release(mode)
-    }
+    run_tracking(ns)
     t.unpark()
 }
 
