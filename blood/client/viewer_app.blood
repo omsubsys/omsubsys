@@ -60,10 +60,9 @@ pub fn new_viewer_app(paths: omcore.Paths, delegate: appkit.Obj, move entry: Doc
     ViewerApp { session: session, paths: paths.clone(), delegate: delegate, close_item: close_item, quit_item: quit_item }
 }
 
-/// One turn of the loop. False when the process should end. `errors` receives
-/// what the user should see.
-pub fn ViewerApp.step(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Client } {
-    appkit.run_once(VIEWER_IDLE_SECONDS)
+/// One turn of the loop, less waiting for events. False when the process should
+/// end. `errors` receives what the user should see.
+pub fn ViewerApp.turn(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Client } {
     appkit.pooled() {
         if v.session.len() == 0 {
             errors.push("Cannot start SSH.")
@@ -94,6 +93,136 @@ pub fn ViewerApp.step(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Cl
         v.session.push_linear(session)
         keep
     }
+}
+
+/// `turn` after waiting for events, for callers with no ticker.
+pub fn ViewerApp.step(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Client } {
+    appkit.run_once(VIEWER_IDLE_SECONDS)
+    v.turn(mut errors)
+}
+
+/// The viewer, and what its turns have reported since the loop last looked.
+pub linear struct ViewerState {
+    pub app: ViewerApp
+    pub errors: Vec<str>
+    pub alive: bool
+}
+
+pub fn ViewerState.close(move s: ViewerState) needs { appkit.Ui, appkit.Graphics } {
+    let ViewerState { app, .. } = s
+    app.close()
+}
+
+pub fn viewer_state(move app: ViewerApp) -> ViewerState { ViewerState { app: app, errors: Vec.new<str>(), alive: true } }
+
+priv fn advance(move state: ViewerState) -> ViewerState needs { Client } {
+    let ViewerState { app, errors, alive } = state
+    if alive { alive = app.turn(mut errors) }
+    ViewerState { app: app, errors: errors, alive: alive }
+}
+
+/// `MenuTicker` for the Dock viewer: it keeps frames and input going while its
+/// menu is open or its window is being resized.
+pub linear struct ViewerTicker {
+    /// Holds the viewer while the main loop waits for events.
+    priv slot: u64
+    priv timer: appkit.Obj
+}
+
+pub fn new_viewer_ticker() -> ViewerTicker needs { Client } {
+    let slot: u64 = match std.hot.try_box_new(Option<ViewerState>.None) {
+        .Ok(id) => id
+        .Err(back) => {
+            discard_parked(move back)
+            0
+        }
+    }
+    let method = appkit.Method { sel: "bloodViewerTick:", imp: MenuTicking.viewer_tick_callback().raw(), types: "v@:@" }
+    let timer = tracking_timer("BloodViewerTicker", method, slot)
+    ViewerTicker { slot: slot, timer: timer }
+}
+
+/// Disposes of a viewer parked where nothing should be.
+priv fn discard_parked(move parked: Option<ViewerState>) needs { appkit.Ui, appkit.Graphics } {
+    match move parked {
+        .Some(state) => {
+            let ViewerState { app, .. } = state
+            app.close()
+        }
+        .None => {}
+    }
+}
+
+priv fn ViewerTicker.park(t: ViewerTicker, move state: ViewerState) needs { appkit.Ui, appkit.Graphics } {
+    discard_parked(std.hot.box_take<Option<ViewerState>>(t.slot))
+    std.hot.box_put(t.slot, Option<ViewerState>.Some(state))
+}
+
+priv fn ViewerTicker.unpark(t: ViewerTicker) -> ViewerState {
+    let parked: Option<ViewerState> = std.hot.box_take<Option<ViewerState>>(t.slot)
+    std.hot.box_put(t.slot, Option<ViewerState>.None)
+    // Only `park` fills the box, and the timer puts back what it takes.
+    match move parked {
+        .Some(state) => state
+        .None => missing_viewer()
+    }
+}
+
+priv fn missing_viewer() -> ViewerState {
+    assert false
+    missing_viewer()
+}
+
+/// One turn of the loop, with the timer able to take turns while AppKit is
+/// dispatching an event.
+pub fn ViewerTicker.step(t: ViewerTicker, move state: ViewerState) -> ViewerState needs { Client } {
+    t.park(move state)
+    appkit.run_once(VIEWER_IDLE_SECONDS)
+    advance(t.unpark())
+}
+
+/// Runs the run loop as an open menu does, for `ns`. For tests.
+pub fn ViewerTicker.track(t: ViewerTicker, move state: ViewerState, ns: u64) -> ViewerState needs { Client } {
+    t.park(move state)
+    run_tracking(ns)
+    t.unpark()
+}
+
+pub fn ViewerTicker.close(move t: ViewerTicker) needs { Client } {
+    let ViewerTicker { slot, timer } = t
+    MenuTicking.invalidate(timer)
+    discard_parked(std.hot.box_take<Option<ViewerState>>(slot))
+}
+
+@c_fn("blood_viewer_tick")
+pub fn viewer_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
+    provide { Services, std.sys.Host, std.sys.Threads.Live } {
+        appkit.pooled() {
+            let slot = MenuTicking.number_value(MenuTicking.user_info(timer))
+            // Absent while the main loop, or an outer tick, has it.
+            if std.hot.try_box_take<Option<ViewerState>>(slot) is .Some(parked) {
+                match move parked {
+                    .Some(state) => {
+                        let next = advance(state)
+                        // The process must not wait for the menu to be closed.
+                        if !next.alive {
+                            if MenuTicking.main_menu(appkit.application()) is .Some(bar) {
+                                MenuTicking.cancel_tracking(bar)
+                            }
+                        }
+                        std.hot.box_put(slot, Option<ViewerState>.Some(next))
+                    }
+                    .None => std.hot.box_put(slot, Option<ViewerState>.None)
+                }
+            }
+        }
+    }
+}
+
+/// An alert holds the loop until it is dismissed, so what is held in the guest
+/// is released before one is shown, as losing the focus to it does in Rust.
+pub fn ViewerApp.release_input(mut v: ViewerApp) needs { appkit.Ui } {
+    if v.session.len() > 0 { v.session[0].release_input() }
 }
 
 pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Ui, appkit.Graphics } {
@@ -164,22 +293,27 @@ pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Re
 
 priv fn view_until_done(move viewer: ViewerApp, mut alerts: Alerts) -> u8 needs { Client } {
     let failed: bool = false
-    loop {
-        let errors = Vec.new<str>()
-        let keep = viewer.step(mut errors)
+    let ticker = new_viewer_ticker()
+    let state = viewer_state(viewer)
+    let done = loop (current: ViewerState = state) {
+        let next = ticker.step(move current)
+        let ViewerState { app, errors, alive } = next
         for error in errors { std.sys.Stdio.eprintln(error) }
-        if !keep {
-            viewer.close()
+        if !alive {
             if !errors.is_empty() {
                 failed = true
                 show_error(mut alerts, std.text.join(errors, "\n"))
             }
-            break
+            break app
         }
         // With the guest server an error can leave the window usable.
-        if !errors.is_empty() && viewer.session.len() > 0 && viewer.session[0].is_guest() {
+        if !errors.is_empty() && app.session.len() > 0 && app.session[0].is_guest() {
+            app.release_input()
             show_error(mut alerts, std.text.join(errors, "\n"))
         }
+        continue(ViewerState { app: app, errors: Vec.new<str>(), alive: true })
     }
+    ticker.close()
+    done.close()
     if failed { 1 } else { 0 }
 }

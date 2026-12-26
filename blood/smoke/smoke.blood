@@ -45,6 +45,8 @@ shareable extern service Probe {
     fn perform(target: appkit.Obj, selector: appkit.Sel, sender: appkit.Obj);
     fn copy_data(provider: appkit.Obj) -> appkit.Obj = "CGDataProviderCopyData";
     fn data_bytes(data: appkit.Obj, move range: CfRange, @ptr mut out: [u8]) = "CFDataGetBytes";
+    @c_symbol("smoke_cancel_tracking")
+    fn cancel_tracking_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel) -> ()>;
     @objc("name")
     fn pasteboard_name(board: appkit.Obj) -> appkit.Obj;
     @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
@@ -210,9 +212,14 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Th
         std.sys.Stdio.eprintln("Refusing to start: $refusal Run scripts/test-blood e2e.")
         return 2u8
     }
-    provide { client.Services, Probe } {
+    provide { client.Services, Probe, ViewerProbe } {
         appkit.pooled() {
             let application = client.start(false)
+            // AppKit keeps window places in the real preferences, whatever HOME
+            // is. A name of the smoke's own, cleared before and after: a run
+            // that dies leaves one entry, which the next removes.
+            appkit.suffix_frames(" (smoke)")
+            appkit.forget_frame(client.FRAME_NAME)
             application.in_process = true
             let passed = pasteboard_is_private() && drive_window(mut application) && launcher_scenario(mut application) &&
                 shell_scenario(mut application) && viewer_scenario(mut application) &&
@@ -222,6 +229,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Th
             // Last: it needs the application itself, not a borrow of it.
             let (finished, ticked) = menu_tracking_scenario(move application)
             finished.shutdown()
+            // Whatever failed; every window is closed by now.
+            appkit.forget_frame(client.FRAME_NAME)
+            if appkit.remembers_frame(client.FRAME_NAME) {
+                std.sys.Stdio.eprintln("FAIL smoke: a window place stays in the real preferences")
+                passed = false
+            }
             if passed && ticked { 0u8 } else { 1u8 }
         }
     }

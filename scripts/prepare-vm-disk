@@ -17,6 +17,7 @@ fi
 # A caller that may cancel names the container and stops that one afterwards,
 # twice in case the daemon was still creating it.
 if [[ $# == 2 && $1 == --stop ]]; then
+    [[ $2 =~ ^omsubsys-seed-[0-9a-f]{32}$ ]] || fail 'not a seeding container of this client'
     docker --host "$endpoint" rm -f "$2" >/dev/null 2>&1 || true
     sleep 1
     docker --host "$endpoint" rm -f "$2" >/dev/null 2>&1 || true

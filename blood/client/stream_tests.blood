@@ -1,0 +1,659 @@
+/// The four tests of `window_stream.rs`, and what the single Blood stream
+/// thread has to get right that two Rust threads got for free.
+namespace client
+
+priv fn picture(width: u32, height: u32) -> Picture {
+    Picture { width: width, height: height, image: appkit.nil() }
+}
+
+priv fn next(controls: std.sync.Channel<Control>) -> Option<Control> {
+    match controls.try_recv() {
+        .Ok(control) => .Some(control.clone())
+        .Err(_) => .None
+    }
+}
+
+priv fn queue() -> (Delivery, std.sync.Channel<Control>) {
+    let controls = std.sync.Channel.new<Control>(1)
+    (new_delivery(controls.sink()), controls)
+}
+
+test "latest visibility update wins and discards stale motion" {
+    let update = Update {}
+    let _ = update.show(picture(1, 1))
+    let _ = update.hide()
+    assert update.hidden && update.frame.is_none()
+    update.clipboard = .Some("a")
+    update.clipboard = .Some("b")
+    assert update.clipboard == .Some("b")
+
+    let (delivery, controls) = queue()
+    delivery.frame_size = (1, 1)
+    delivery.motion(0, 0)
+    delivery.apply(update)
+    delivery.flush_motion()
+    assert next(controls) == .None
+
+    let _ = update.show(picture(1, 1))
+    let _ = update.show(picture(1, 1))
+    assert !update.hidden && update.frame.is_some()
+
+    delivery.frame_size = (2, 2)
+    delivery.motion(1, 1)
+    delivery.apply(update)
+    delivery.flush_motion()
+    assert delivery.frame_size == (1, 1)
+    assert next(controls) == .None
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+test "saturated motion retries the latest position without detaching" {
+    let (delivery, controls) = queue()
+    delivery.input([.ReleaseAll])
+    delivery.motion(1, 2)
+    delivery.flush_motion()
+    assert !delivery.overloaded
+    assert next(controls) == .Some(.Input([.ReleaseAll]))
+    delivery.flush_motion()
+    assert next(controls) == .Some(.Input([.Motion { x: 1, y: 2 }]))
+
+    delivery.input([.ReleaseAll])
+    delivery.motion(3, 4)
+    assert next(controls) == .Some(.Input([.ReleaseAll]))
+    delivery.flush_motion()
+    assert next(controls) == .Some(.Input([.Motion { x: 3, y: 4 }]))
+
+    delivery.motion(5, 6)
+    delivery.input([.Key { keysym: 97, pressed: true }])
+    assert next(controls) == .Some(.Input([.Motion { x: 5, y: 6 }, .Key { keysym: 97, pressed: true }]))
+    delivery.flush_motion()
+    assert next(controls) == .None
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+test "a live resize sends no sizes until it ends, then one" {
+    let (delivery, controls) = queue()
+    delivery.frame_size = (96, 64)
+    for i in 0..60u64 {
+        delivery.sync_viewport(((200 + i).to_f64(), 180.0), true, i * 16_000_000)
+    }
+    assert next(controls) == .None
+    delivery.sync_viewport((259.0, 180.0), false, 2_000_000_000)
+    assert next(controls) == .Some(.Resize { width: 259, height: 180 })
+    delivery.sync_viewport((259.0, 180.0), false, 3_000_000_000)
+    assert next(controls) == .None
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+test "saturated resize retries after the viewport settles again" {
+    let (delivery, controls) = queue()
+    delivery.frame_size = (96, 64)
+    delivery.input([.ReleaseAll])
+    let size: (f64, f64) = (320.0, 180.0)
+    delivery.sync_viewport(size, true, 0)
+    delivery.sync_viewport(size, false, 100_000_000)
+
+    assert next(controls) == .Some(.Input([.ReleaseAll]))
+    delivery.sync_viewport(size, false, 199_000_000)
+    assert next(controls) == .None
+    assert !delivery.overloaded
+    delivery.sync_viewport(size, false, 200_000_000)
+    assert next(controls) == .Some(.Resize { width: 320, height: 180 })
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+test "focus release clears motion and saturation ends the stream" {
+    let (delivery, controls) = queue()
+    delivery.motion(1, 2)
+    delivery.input([.ReleaseAll])
+    assert next(controls) == .Some(.Input([.ReleaseAll]))
+    delivery.flush_motion()
+    assert next(controls) == .None
+
+    delivery.input([.Key { keysym: 97, pressed: true }])
+    delivery.input([.ReleaseAll])
+    assert delivery.overloaded
+    delivery.close()
+    assert next(controls) == .Some(.Input([.Key { keysym: 97, pressed: true }]))
+    assert controls.is_closed()
+    std.sync.Channel.release(move controls)
+}
+
+test "the worker sends at most one motion per interval" {
+    let pacer = Pacer {}
+    let ready = Vec.new<Control>()
+    pacer.admit(.Input([.Motion { x: 1, y: 1 }]), mut ready)
+    pacer.admit(.Input([.Motion { x: 2, y: 2 }]), mut ready)
+    assert ready.len() == 0
+    pacer.due(100_000_000, mut ready)
+    assert ready.len() == 1 && ready[0] == .Input([.Motion { x: 2, y: 2 }])
+    ready.clear()
+
+    pacer.admit(.Input([.Motion { x: 3, y: 3 }]), mut ready)
+    pacer.due(101_000_000, mut ready)
+    assert ready.len() == 0
+    // Ordered input goes at once, behind the position it depends on.
+    pacer.admit(.Input([.Key { keysym: 97, pressed: true }]), mut ready)
+    assert ready.len() == 2 && ready[0] == .Input([.Motion { x: 3, y: 3 }])
+    ready.clear()
+    pacer.admit(.Input([.Motion { x: 4, y: 4 }]), mut ready)
+    pacer.admit(.Input([.ReleaseAll]), mut ready)
+    assert ready.len() == 1 && ready[0] == .Input([.ReleaseAll])
+}
+
+test "only the end of a long standard error is kept" {
+    let tail = std.bytes.Bytes.new()
+    for _ in 0..1000 { keep_tail(mut tail, std.bytes.of_str("noise noise noise\n").view_of()) }
+    keep_tail(mut tail, std.bytes.of_str("last words\n").view_of())
+    assert tail.len() == STREAM_STDERR_TAIL
+    assert std.sys.decode_utf8_lossy(tail.view_of().to_vec()).ends_with("noise\nlast words\n")
+}
+
+priv fn sh_argv(command: str) -> Vec<str> { ["/bin/sh", "-c", command.clone()] }
+
+priv struct Running {
+    pub failed: str = ""
+    pub destroyed: bool = false
+    pub titled: bool = false
+}
+
+priv fn spawn_stream(move args: StreamArgs) -> Option<std.sys.Thread<u8>>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
+{
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_stream) {
+        .Ok(thread) => .Some(thread)
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let StreamArgs { updates, controls, .. } = arg
+            std.sync.Sink.release(move updates)
+            std.sync.Channel.release(move controls)
+            .None
+        }
+    }
+}
+
+/// Takes updates until `done` or five seconds.
+priv fn watch(updates: std.sync.Channel<Update>, mut seen: Running, done: Running -> bool) needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while !done(seen) && std.sys.Clock.now() < deadline {
+        match updates.try_recv() {
+            .Ok(update) => {
+                if update.title.is_some() { seen.titled = true }
+                if update.destroyed { seen.destroyed = true }
+                if !update.failed.is_empty() { seen.failed = update.failed.clone() }
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+}
+
+test "a child that writes a lot to standard error does not stall, and its last line is reported" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let noisy = "yes 'Warning: something SSH says again and again' | head -n 100000 >&2; printf 'la\\001st\\177 wo\\302\\233rds\\n' >&2; exit 255"
+        let args = StreamArgs { argv: sh_argv(noisy), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            assert false
+            return
+        }
+        let seen = Running {}
+        watch(updates, mut seen) { s => !s.failed.is_empty() }
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+        assert seen.failed == "last words"
+    }
+}
+
+/// The agent's side of a stream, as bytes.
+priv fn recorded(move messages: Vec<(u64, protocol.Message)>) -> Vec<u8> fails { protocol.Error } {
+    let out = std.bytes.Bytes.new()
+    for item in move messages {
+        let window = item.0
+        let packet = protocol.Message.packet(item.1.clone(), 7, window)?
+        out.push_bytes(packet.bytes()?.view_of())
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn write_recording(head: str, tail: str) needs { std.sys.Fs } fails { std.sys.IoError, protocol.Error } {
+    std.sys.Fs.write(head, recorded([
+        (0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_CLIPBOARD })
+        (1, .Window { width: 1, height: 1, title: "deaf" })
+    ])?)?
+    std.sys.Fs.write(tail, recorded([(1, .Destroy)])?)?
+}
+
+/// A guest that offers the clipboard, never reads its input and, when
+/// `destroys`, ends the window later. Returns what was seen and how long the
+/// thread took to stop once the viewer closed.
+priv fn deaf_guest(destroys: bool) -> (Running, u64)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let dir = std.r#test.TempDir.with_prefix("viewer-stream")?
+    let head = "${dir.path()}/head"
+    let tail = "${dir.path()}/tail"
+    let written: Option<()> = try write_recording(head, tail)
+    assert written.is_some()
+    let command = if destroys {
+        "cat '$head'; sleep 0.5; cat '$tail'; sleep 20"
+    } else {
+        "cat '$head'; exec sleep 20"
+    }
+    let updates = std.sync.Channel.new<Update>(1)
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+    let sink = controls.sink()
+    let args = StreamArgs { argv: sh_argv(command), updates: updates.sink(), controls: controls }
+    let .Some(thread) = spawn_stream(move args) else {
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        return (Running {}, 0)
+    }
+    let seen = Running {}
+    watch(updates, mut seen) { s => s.titled }
+    // Far more than a pipe holds.
+    let text: str = ""
+    while text.len() < protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
+    let _ = sink.try_send(.Clipboard(text))
+    if destroys {
+        watch(updates, mut seen) { s => s.destroyed }
+    } else {
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    let started = std.sys.Clock.now()
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    let _ = std.sys.Thread.join(move thread)
+    let took = std.sys.Clock.now() - started
+    std.sync.Channel.release(move updates)
+    dir.close()?
+    (seen.clone(), took)
+}
+
+test "a write the guest is not taking does not stop what it sends" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let (seen, took) = deaf_guest(true)?
+        assert seen.titled
+        assert seen.destroyed
+        assert took < 2_000_000_000
+    }
+}
+
+test "closing does not wait for a guest that has stopped reading" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let (seen, took) = deaf_guest(false)?
+        assert seen.titled
+        assert took < 2_000_000_000
+    }
+}
+
+test "a single large frame after a quiet spell is shown without waiting for more" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        assert frame_delay()? < 1_000_000_000
+    }
+}
+
+priv fn write_still(head: str, tail: str) needs { std.sys.Fs } fails { std.sys.IoError, protocol.Error } {
+    std.sys.Fs.write(head, recorded([
+        (0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT })
+        (1, .Window { width: 960, height: 720, title: "still" })
+    ])?)?
+    // Width and height, little endian, then the pixels.
+    let payload = Vec.filled<u8>(8 + 960 * 720 * 4, 0)
+    payload[0] = 0xc0
+    payload[1] = 3
+    payload[4] = 0xd0
+    payload[5] = 2
+    let packet = protocol.Packet { kind: .Frame, generation: 7, window: 1, payload: payload }
+    std.sys.Fs.write(tail, packet.bytes()?)?
+}
+
+/// How long one 960 x 720 frame takes to arrive when nothing follows it.
+priv fn frame_delay() -> u64
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let dir = std.r#test.TempDir.with_prefix("viewer-frame")?
+    let head = "${dir.path()}/head"
+    let tail = "${dir.path()}/tail"
+    let written: Option<()> = try write_still(head, tail)
+    assert written.is_some()
+    let updates = std.sync.Channel.new<Update>(1)
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+    let sink = controls.sink()
+    let args = StreamArgs { argv: sh_argv("cat '$head'; sleep 0.3; cat '$tail'; exec sleep 20"), updates: updates.sink(), controls: controls }
+    let .Some(thread) = spawn_stream(move args) else {
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        return 5_000_000_000
+    }
+    let started = std.sys.Clock.now()
+    let shown: u64 = 5_000_000_000
+    while std.sys.Clock.now() - started < 4_000_000_000 {
+        if updates.try_recv() is .Ok(update) {
+            if update.frame is .Some(picture) {
+                shown = std.sys.Clock.now() - started
+                appkit.Graphics.image_release(picture.image)
+                break
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move updates)
+    dir.close()?
+    shown
+}
+
+/// Runs a stream against a guest that runs `script` with `$head` sent first and
+/// keeps what it reads in the file returned. `drive` queues controls.
+priv fn talk(script: str, early: Vec<Control>, motions: u32) -> (bool, Vec<u8>)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let dir = std.r#test.TempDir.with_prefix("viewer-talk")?
+    let head = "${dir.path()}/head"
+    let tail = "${dir.path()}/tail"
+    let got = "${dir.path()}/got"
+    let written: Option<()> = try write_recording(head, tail)
+    assert written.is_some()
+    let command = "head='$head'; got='$got'; : > \"$$got\"; $script"
+    let updates = std.sync.Channel.new<Update>(1)
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+    let sink = controls.sink()
+    let delivery = new_delivery(sink.share())
+    let args = StreamArgs { argv: sh_argv(command), updates: updates.sink(), controls: controls }
+    let .Some(thread) = spawn_stream(move args) else {
+        delivery.close()
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        return (false, Vec.new<u8>())
+    }
+    for control in early {
+        let _ = sink.try_send(control.clone())
+    }
+    for i in 0..motions {
+        delivery.motion(i, 0)
+        delivery.flush_motion()
+        std.sys.Clock.sleep(std.time.millis(3))
+    }
+    if motions > 0 { delivery.input([.Key { keysym: 97, pressed: true }]) }
+    let overloaded = delivery.overloaded
+    std.sys.Clock.sleep(std.time.millis(2000))
+    delivery.close()
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move updates)
+    let read: Option<Vec<u8>> = try std.sys.Fs.read(got)
+    dir.close()?
+    match move read {
+        .Some(bytes) => (overloaded, bytes)
+        .None => (overloaded, Vec.new<u8>())
+    }
+}
+
+/// What the viewer writes: its greeting, then `messages` for the window.
+priv fn sent(move messages: Vec<(u64, protocol.Message)>) -> Vec<u8> fails { protocol.Error } {
+    let all: Vec<(u64, protocol.Message)> = [(0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_CLIPBOARD })]
+    for item in move messages { all.push(item) }
+    recorded(move all)?
+}
+
+test "what is queued while connecting is sent after the greeting" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let early: Vec<Control> = [.Clipboard("copied on the Mac"), .Input([.ReleaseAll])]
+        let (_, got) = talk("sleep 0.5; cat \"$$head\"; cat > \"$$got\"", early, 0)?
+        assert got == sent([(1, .Clipboard("copied on the Mac")), (1, .Input(.ReleaseAll))])?
+    }
+}
+
+test "motion during a stalled link takes one place, and a key still follows it" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        // More than a pipe holds, so that nothing behind it can be written yet.
+        let text: str = ""
+        while text.len() < protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
+        let early: Vec<Control> = [.Clipboard(text.clone())]
+        let (overloaded, got) = talk("cat \"$$head\"; sleep 1.2; cat > \"$$got\"", early, 200)?
+        assert !overloaded
+        assert got == sent([
+            (1, .Clipboard(text))
+            (1, .Input(.Motion { x: 199, y: 0 }))
+            (1, .Input(.Key { keysym: 97, pressed: true }))
+        ])?
+    }
+}
+
+test "clipboard text over the limit is not queued" {
+    let (delivery, controls) = queue()
+    let text: str = ""
+    while text.len() <= protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
+    delivery.clipboard(text)
+    assert next(controls) == .None
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+priv fn shows_frame(updates: std.sync.Channel<Update>) -> bool needs { std.sys.Clock, appkit.Graphics } {
+    let deadline = std.sys.Clock.now() + 2_000_000_000
+    while std.sys.Clock.now() < deadline {
+        if updates.try_recv() is .Ok(update) {
+            if update.frame is .Some(picture) {
+                appkit.Graphics.image_release(picture.image)
+                return true
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+/// Once the guest has greeted, presses a key a millisecond, so that the worker
+/// can take each, until the queue overflows or 500 have gone.
+priv fn press_until_overloaded(updates: std.sync.Channel<Update>, mut delivery: Delivery) needs { std.sys.Clock } {
+    let seen = Running {}
+    watch(updates, mut seen) { s => s.titled }
+    for _ in 0..500 {
+        if delivery.overloaded { break }
+        delivery.input([.Key { keysym: 97, pressed: true }])
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Waits for `marker`, then long enough for the end of output to be read.
+priv fn await_closed_output(marker: str) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while !((try std.sys.Fs.exists(marker)).ok() ?? false) && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    std.sys.Clock.sleep(std.time.millis(100))
+}
+
+test "a frame followed by some other message is shown" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let pixels = Vec.filled<u8>(8 + 2 * 2 * 4, 0)
+        pixels[0] = 2
+        pixels[4] = 2
+        let frame = protocol.Packet { kind: .Frame, generation: 7, window: 1, payload: pixels }
+        let bytes = recorded([
+            (0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT })
+            (1, .Window { width: 2, height: 2, title: "one" })
+        ])?
+        for byte in frame.bytes()?.view_of() { bytes.push(byte) }
+        // Both arrive in one read. Its greeting is left off.
+        let after = recorded([(0, .Hello { capabilities: 0 }), (1, .Clipboard("after"))])?
+        let greeting = recorded([(0, .Hello { capabilities: 0 })])?.len()
+        for i in greeting..after.len() { bytes.push(after[i]) }
+        let dir = std.r#test.TempDir.with_prefix("viewer-after")?
+        let path = "${dir.path()}/recording"
+        let written: Option<()> = try { std.sys.Fs.write(path, bytes)? }
+        assert written.is_some()
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let args = StreamArgs { argv: sh_argv("cat '$path'; exec sleep 20"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            dir.close()?
+            assert false
+            return
+        }
+        let shown = shows_frame(updates)
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        assert shown
+    }
+}
+
+test "input behind a guest that has stopped reading fills the queue" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        // A greeting by hand, so that the worker has something to write to and
+        // a clipboard larger than the pipe ahead of everything else.
+        let hello = recorded([
+            (0, .Hello { capabilities: protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_CLIPBOARD })
+            (1, .Window { width: 2, height: 2, title: "deaf" })
+        ])?
+        let dir = std.r#test.TempDir.with_prefix("viewer-full")?
+        let path = "${dir.path()}/hello"
+        let written: Option<()> = try { std.sys.Fs.write(path, hello)? }
+        assert written.is_some()
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let delivery = new_delivery(sink.share())
+        let args = StreamArgs { argv: sh_argv("cat '$path'; exec sleep 20"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            delivery.close()
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            dir.close()?
+            assert false
+            return
+        }
+        let text: str = ""
+        while text.len() < protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
+        delivery.clipboard(text)
+        press_until_overloaded(updates, mut delivery)
+        let overloaded = delivery.overloaded
+        delivery.close()
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        assert overloaded
+    }
+}
+
+test "closing does not wait for an SSH that has closed its output and not exited" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let dir = std.r#test.TempDir.with_prefix("viewer-closed")?
+        let marker = "${dir.path()}/closed"
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let args = StreamArgs { argv: sh_argv("exec >&-; : > '$marker'; exec sleep 5"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            dir.close()?
+            assert false
+            return
+        }
+        await_closed_output(marker)
+        let started = std.sys.Clock.now()
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        let took = std.sys.Clock.now() - started
+        std.sync.Channel.release(move updates)
+        dir.close()?
+        assert took < 1_000_000_000
+    }
+}
+
+test "text with a NUL in it is read back whole" {
+    provide { appkit.Rt, appkit.Pasteboard } {
+        let got = appkit.pooled() {
+            let board = appkit.unique_pasteboard()
+            let wrote = appkit.write_text(board, "before\0after")
+            let got = appkit.read_text(board)
+            appkit.Pasteboard.release_globally(board)
+            (wrote, got)
+        }
+        assert got == (true, .Some("before\0after"))
+    }
+}
+
+/// Whether the stream reports a failure within `ns`.
+priv fn fails_within(updates: std.sync.Channel<Update>, ns: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < deadline {
+        if updates.try_recv() is .Ok(update) {
+            if !update.failed.is_empty() { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "a flood of standard error does not end an idle stream" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let args = StreamArgs { argv: sh_argv("yes 'Warning: SSH goes on and on' | head -c 536870912 >&2; exec sleep 5"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            assert false
+            return
+        }
+        let failed = fails_within(updates, 1_500_000_000)
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+        assert !failed
+    }
+}
+
+test "text that is not Unicode reads as empty" {
+    provide { appkit.Rt } {
+        let text = appkit.pooled() {
+            // Half a surrogate pair, as UTF-16 with the low byte first.
+            let half = appkit.Rt.cf_string(0, [0x00u8, 0xd8u8], 0x1400_0100, 0)
+            let text = appkit.to_str(half)
+            appkit.Rt.release(half)
+            text
+        }
+        assert text == ""
+    }
+}

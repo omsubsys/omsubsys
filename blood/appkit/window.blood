@@ -56,6 +56,20 @@ pub shareable extern service Window {
     fn close(window: Obj);
     @objc("center")
     fn center(window: Obj);
+    @objc("setFrameUsingName:")
+    fn set_frame_using(window: Obj, name: Obj) -> u8;
+    @objc("currentRunLoop")
+    fn current_run_loop(cls: Obj) -> Obj;
+    @objc("currentMode")
+    fn current_mode(run_loop: Obj) -> Option<Obj>;
+    @objc("standardUserDefaults")
+    fn standard_defaults(cls: Obj) -> Obj;
+    @objc("objectForKey:")
+    fn default_for(defaults: Obj, key: Obj) -> Option<Obj>;
+    @objc("removeFrameUsingName:")
+    fn remove_frame(cls: Obj, name: Obj);
+    @objc("setFrameAutosaveName:")
+    fn set_frame_autosave(window: Obj, name: Obj) -> u8;
     @objc("isVisible")
     fn is_visible(window: Obj) -> u8;
     @objc("isKeyWindow")
@@ -130,6 +144,60 @@ pub fn window(title: str, width: f64, height: f64, delegate: Obj) -> (Obj, Obj) 
     let _ = Window.make_first_responder(w, view)
     Window.center(w)
     (w, view)
+}
+
+/// Whether AppKit is tracking a menu or a live resize: what this is called from
+/// is then a timer, and key releases go elsewhere.
+pub fn tracking() -> bool needs { Rt, Window } {
+    pooled() {
+        let run_loop = Window.current_run_loop(class("NSRunLoop"))
+        match Window.current_mode(run_loop) {
+            .Some(mode) => to_str(mode) == "NSEventTrackingRunLoopMode"
+            .None => false
+        }
+    }
+}
+
+/// Has this process remember window places under names ending in `suffix`.
+/// They go to the user's real preferences whatever `HOME` is, so the smoke run
+/// keeps to names of its own and removes them with `forget_frame`.
+pub fn suffix_frames(suffix: str) needs { Rt } {
+    let value = string(suffix)
+    Rt.set_associated(class("NSApplication"), selector("bloodFrameSuffix"), value, 1)
+    Rt.release(value)
+}
+
+/// `name` as `remember_frame` saves it.
+priv fn saved_name(name: str) -> str needs { Rt } {
+    let suffix = to_str(associated(class("NSApplication"), "bloodFrameSuffix"))
+    "$name$suffix"
+}
+
+/// Whether a place is remembered under `name`.
+pub fn remembers_frame(name: str) -> bool needs { Rt, Window } {
+    pooled() {
+        let key = string("NSWindow Frame ${saved_name(name)}")
+        let defaults = Window.standard_defaults(class("NSUserDefaults"))
+        let found = Window.default_for(defaults, key).is_some()
+        Rt.release(key)
+        found
+    }
+}
+
+/// Removes the place remembered under `name`.
+pub fn forget_frame(name: str) needs { Rt, Window } {
+    let saved = string(saved_name(name))
+    Window.remove_frame(class("NSWindow"), saved)
+    Rt.release(saved)
+}
+
+/// Puts `window` where the last one of this `name` was, and keeps saving its
+/// place under it. A window with no saved place stays where it is.
+pub fn remember_frame(window: Obj, name: str) needs { Rt, Window } {
+    let saved = string(saved_name(name))
+    let _ = Window.set_frame_using(window, saved)
+    let _ = Window.set_frame_autosave(window, saved)
+    Rt.release(saved)
 }
 
 pub fn set_title(window: Obj, title: str) needs { Rt, Window } {

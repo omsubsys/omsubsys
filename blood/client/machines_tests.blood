@@ -21,6 +21,13 @@ test "accepts the guest usernames Linux does" {
     }
 }
 
+test "reads the reserved SSH ports, leaving out what is not one" {
+    let ports = reserved_ports("2222,2240,,x,70000,12a,0,65535")
+    assert ports.len() == 3
+    assert ports[0] == 2222 && ports[1] == 2240 && ports[2] == 65535
+    assert reserved_ports("").len() == 0
+}
+
 test "a guest password is one line of at most 256 bytes" {
     let exact: str = ""
     for _ in 0..256 { exact.push("x") }

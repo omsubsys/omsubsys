@@ -93,6 +93,8 @@ pub shareable extern service Callbacks {
     fn key_down() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
     @c_symbol("blood_ak_key_up")
     fn key_up() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_key_equivalent")
+    fn key_equivalent() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> u8>;
     @c_symbol("blood_ak_flags")
     fn flags() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
     @c_symbol("blood_ak_mouse_down")
@@ -165,6 +167,21 @@ pub fn key_down_imp(this: Obj, cmd: Sel, event: Obj) {
 @c_fn("blood_ak_key_up")
 pub fn key_up_imp(this: Obj, cmd: Sel, event: Obj) {
     provide { Rt, App } { push(KEY_UP, this, event) }
+}
+/// The Edit menu takes Command-C, V, X, A and Z before `keyDown:` is reached.
+/// A remote window needs them, so its view claims them here, ahead of the menu;
+/// text fields are other views and keep their editing commands. Every other
+/// shortcut is left to the menu.
+@c_fn("blood_ak_key_equivalent")
+pub fn key_equivalent_imp(this: Obj, cmd: Sel, event: Obj) -> u8 {
+    provide { Rt, App, Input } {
+        // Command without Control or Option.
+        if Input.modifier_flags(event) & 0x1c0000 != 0x100000 { return 0u8 }
+        let key = to_str(Input.characters(event, 0) ?? nil())
+        if !(key == "c" || key == "v" || key == "x" || key == "a" || key == "z") { return 0u8 }
+        push(KEY_DOWN, this, event)
+        1
+    }
 }
 @c_fn("blood_ak_flags")
 pub fn flags_imp(this: Obj, cmd: Sel, event: Obj) {
@@ -290,6 +307,7 @@ pub fn view_class() -> Obj needs { Rt, Callbacks } {
         method("acceptsFirstMouse:", Callbacks.yes1(), "B@:@")
         method("keyDown:", Callbacks.key_down(), "v@:@")
         method("keyUp:", Callbacks.key_up(), "v@:@")
+        method("performKeyEquivalent:", Callbacks.key_equivalent(), "B@:@")
         method("flagsChanged:", Callbacks.flags(), "v@:@")
         method("mouseDown:", Callbacks.mouse_down(), "v@:@")
         method("mouseUp:", Callbacks.mouse_up(), "v@:@")
