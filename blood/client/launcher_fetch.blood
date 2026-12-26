@@ -181,7 +181,7 @@ priv const RETRY_NS: u64 = 1_000_000_000
 pub fn vm_is_starting(code: i32, stderr: str) -> bool {
     if code == 75 { return true }
     if code != 255 && code != -1 { return false }
-    if omcore.account_refused(stderr) || stderr.contains("Could not resolve hostname") { return false }
+    if omcore.account_refused(stderr) || omcore.name_unknown(stderr) { return false }
     if code == 255 { return true }
     // SSH was stopped before it could exit.
     for line in stderr.lines() {
@@ -295,6 +295,8 @@ pub linear struct Catalogue {
     /// Attempts lost to a cut connection, and what the last of them said.
     priv cuts: u32
     priv cut_reason: str
+    /// A name that does not resolve was just typed: say so, do not ask again.
+    priv typed: bool
 }
 
 pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
@@ -325,6 +327,7 @@ pub fn catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>,
         asking: Vec.new_linear<GuestRequest>()
         cuts: 0
         cut_reason: ""
+        typed: false
     }
 }
 
@@ -385,7 +388,7 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
         return .None
     }
     let .Some(reply) = c.reply() else { return .None }
-    let cut = connection_cut(reply)
+    let cut = connection_cut(reply) && !(c.typed && omcore.name_unknown(reply.stderr))
     let outcome = read_attempt(c.clock.vm, reply)
     if outcome is .Retry {
         if !c.clock.waiting_for_vm {
@@ -406,6 +409,11 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
     }
     c.clock.done = true
     .Some(outcome)
+}
+
+/// For a machine whose name the user has just entered.
+pub fn Catalogue.answer_unknown_names(mut c: Catalogue) {
+    c.typed = true
 }
 
 /// Kills an attempt still running, without waiting for it. No other follows.

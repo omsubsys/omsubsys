@@ -63,7 +63,9 @@ priv fn no_apps(error: str) -> Option<CatalogueAnswer> {
 pub fn machine_catalogue_check(paths: omcore.Paths, host: omcore.Host) -> CatalogueCheck
     needs { std.sys.Clock, std.sys.Fs }
 {
-    CatalogueCheck { request: start_catalogue(paths, host) }
+    let request = start_catalogue(paths, host)
+    request.answer_unknown_names()
+    CatalogueCheck { request: request }
 }
 
 /// `.Some` once: the apps, or why they could not be read.
