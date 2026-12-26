@@ -31,7 +31,7 @@ pub enum Command {
 /// `extern service`, so adding a foreign call never edits a shared file.
 pub bundle Services = {
     appkit.Ui, appkit.Graphics, appkit.Pasteboard,
-    Widgets, StatusWidgets, MachineWidgets, UnlockWidgets, DockTools, SessionWidgets
+    Widgets, StatusWidgets, MenuTicking, MachineWidgets, UnlockWidgets, DockTools, SessionWidgets
 }
 
 /// Everything the main loop may do.

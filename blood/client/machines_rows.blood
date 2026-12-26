@@ -1,0 +1,133 @@
+/// The saved-machine table: its data source, selection colour and cells. Port
+/// of `src/machines/rows.rs`.
+namespace client
+
+pub const MACHINE_PANEL: u32 = 0x1d1f29
+pub const MACHINE_SELECTION: u32 = 0x272936
+pub const MACHINE_TEXT: u32 = 0xb5bfe2
+pub const MACHINE_MUTED: u32 = 0x969fc2
+pub const MACHINE_GREEN: u32 = 0x9dbb61
+pub const MACHINE_HEADING: u32 = 0xe4e9fb
+pub const MACHINE_RULE: u32 = 0x3a3f5b
+pub const MACHINE_BORDER: u32 = 0x3a3f5b
+
+priv const ROW_WIDTH: f64 = 464.0
+
+pub fn machine_color(rgb: u32) -> appkit.Obj needs { appkit.Rt, MachineWidgets } {
+    let red = ((rgb >> 16) & 255).to_f64() / 255.0
+    let green = ((rgb >> 8) & 255).to_f64() / 255.0
+    let blue = (rgb & 255).to_f64() / 255.0
+    MachineWidgets.srgb(appkit.class("NSColor"), red, green, blue, 1.0)
+}
+
+/// Iosevka when installed, else the system's monospaced font.
+pub fn machine_mono(size: f64) -> appkit.Obj needs { appkit.Rt, MachineWidgets } {
+    let name = appkit.string("Iosevka")
+    let font = MachineWidgets.named_font(appkit.class("NSFont"), name, size)
+    appkit.Rt.release(name)
+    font ?? MachineWidgets.mono_font(appkit.class("NSFont"), size, 0.0)
+}
+
+pub fn set_field(field: appkit.Obj, value: str) needs { appkit.Rt, MachineWidgets } {
+    let text = appkit.string(value)
+    MachineWidgets.set_text(field, text)
+    appkit.Rt.release(text)
+}
+
+pub fn set_tip(view: appkit.Obj, value: str) needs { appkit.Rt, MachineWidgets } {
+    let text = appkit.string(value)
+    MachineWidgets.set_tool_tip(view, text)
+    appkit.Rt.release(text)
+}
+
+pub fn field_text(field: appkit.Obj) -> str needs { appkit.Rt, MachineWidgets } {
+    appkit.to_str(MachineWidgets.text_of(field)).clone()
+}
+
+pub fn hidden(view: appkit.Obj) -> bool needs { MachineWidgets } {
+    MachineWidgets.is_hidden(view) != 0
+}
+
+pub fn enabled(control: appkit.Obj) -> bool needs { MachineWidgets } {
+    MachineWidgets.is_enabled(control) != 0
+}
+
+priv fn cell(machine: omcore.Machine, current: bool) -> appkit.Obj needs { appkit.Ui, MachineWidgets } {
+    let view = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSView")), appkit.Rect { x: 0.0, y: 0.0, width: ROW_WIDTH, height: 62.0 })
+    row_label(view, machine.name, appkit.Rect { x: 14.0, y: 33.0, width: 340.0, height: 20.0 }, 14.0, MACHINE_TEXT)
+    row_label(view, "${machine.kind()}  /  ${machine.address()}", appkit.Rect { x: 14.0, y: 10.0, width: 410.0, height: 18.0 }, 11.0, MACHINE_MUTED)
+    if current {
+        row_label(view, "Current", appkit.Rect { x: 376.0, y: 33.0, width: 70.0, height: 20.0 }, 12.0, MACHINE_GREEN)
+    }
+    view
+}
+
+priv fn row_label(cell: appkit.Obj, value: str, move frame: appkit.Rect, size: f64, tint: u32) needs { appkit.Ui, MachineWidgets } {
+    let text = appkit.string(value)
+    let label = MachineWidgets.plain_label(appkit.class("NSTextField"), text)
+    MachineWidgets.place(label, frame)
+    MachineWidgets.set_font(label, MachineWidgets.system_font(appkit.class("NSFont"), size))
+    MachineWidgets.set_text_color(label, machine_color(tint))
+    // NSLineBreakByTruncatingTail
+    MachineWidgets.set_line_break(label, 4)
+    MachineWidgets.set_tool_tip(label, text)
+    appkit.Window.add_subview(cell, label)
+    appkit.Rt.release(text)
+}
+
+/// Rebuilds the cells the table will ask for.
+pub fn rebuild_rows(source: appkit.Obj, saved: [omcore.Machine], active: Option<omcore.Host>) needs { appkit.Ui, MachineWidgets } {
+    let cells = appkit.Rt.new_object(appkit.class("NSMutableArray"))
+    for i in 0..saved.len() {
+        let current = match active {
+            .Some(host) => saved[i].matches(host)
+            .None => false
+        }
+        let view = cell(saved[i], current)
+        appkit.Rt.add_object(cells, view)
+        appkit.Rt.release(view)
+    }
+    appkit.Rt.set_associated(source, appkit.selector("bloodRows"), cells, 1)
+    appkit.Rt.release(cells)
+}
+
+@c_fn("blood_machines_cell")
+pub fn machine_cell_imp(this: appkit.Obj, cmd: appkit.Sel, table: appkit.Obj, column: appkit.Obj, row: i64) -> appkit.Obj {
+    provide { appkit.Rt } {
+        let rows = appkit.associated(this, "bloodRows")
+        if rows.is_nil() || row < 0 || row.to_u64() >= appkit.Rt.count(rows) {
+            appkit.nil()
+        } else {
+            appkit.Rt.object_at(rows, row.to_u64())
+        }
+    }
+}
+
+@c_fn("blood_machines_row_view")
+pub fn machine_row_view_imp(this: appkit.Obj, cmd: appkit.Sel, table: appkit.Obj, row: i64) -> appkit.Obj {
+    provide { appkit.Rt, appkit.Window, MachineWidgets } {
+        let zero = appkit.Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }
+        let view = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("BloodMachineRow")), zero)
+        MachineWidgets.autorelease(view)
+    }
+}
+
+@c_fn("blood_machines_draw_selection")
+pub fn machine_draw_selection_imp(this: appkit.Obj, cmd: appkit.Sel, move dirty: appkit.Rect) {
+    provide { appkit.Rt, MachineWidgets } {
+        MachineWidgets.set_fill(machine_color(MACHINE_SELECTION))
+        MachineWidgets.fill_rect(move dirty)
+    }
+}
+
+/// The data source class, registering the row view class with it.
+pub fn machine_table_class() -> appkit.Obj needs { appkit.Rt, appkit.Callbacks, MachineWidgets } {
+    let _ = appkit.subclass("BloodMachineRow", "NSTableRowView", [
+        appkit.Method { sel: "drawSelectionInRect:", imp: MachineWidgets.draw_callback().raw(), types: "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" }
+    ])
+    appkit.subclass("BloodMachineTable", "NSObject", [
+        appkit.Method { sel: "numberOfRowsInTableView:", imp: appkit.Callbacks.rows().raw(), types: "q@:@" }
+        appkit.Method { sel: "tableView:viewForTableColumn:row:", imp: MachineWidgets.cell_callback().raw(), types: "@@:@@q" }
+        appkit.Method { sel: "tableView:rowViewForRow:", imp: MachineWidgets.row_view_callback().raw(), types: "@@:@q" }
+    ])
+}

@@ -318,8 +318,8 @@ pub fn StatusMenu.handle(s: StatusMenu, event: appkit.Event, mut out: Vec<Comman
 
 /// A macOS notification saying a remote window is gone, for when the launcher
 /// that shows the reason is hidden. The texts are arguments, never script.
-pub fn lost_window_argv(app_name: str, message: str) -> Vec<str> {
-    let argv: Vec<str> = ["/usr/bin/osascript",
+pub fn lost_window_argv(program: str, app_name: str, message: str) -> Vec<str> {
+    let argv: Vec<str> = [program.clone(),
         "-e", "on run argv",
         "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
         "-e", "end run",

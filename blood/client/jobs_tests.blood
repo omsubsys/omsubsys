@@ -26,3 +26,44 @@ test "a failed job reports the last line of stderr" {
         }
     }
 }
+
+test "a job that runs out of time says so" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let plain = run_job(JobArgs { argv: ["/bin/sh", "-c", "exec sleep 5"], timeout_ns: 100_000_000, limit: 64 })
+        assert plain.error == "Timed out."
+        match move start_stoppable_job(["/bin/sh", "-c", "exec sleep 5"], 100_000_000, 64, 0) {
+            .Some(running) => assert running.take().error == "Timed out."
+            .None => assert false
+        }
+    }
+}
+
+test "a stoppable job reports like any other" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        match move start_stoppable_job(["/bin/sh", "-c", "echo out; echo last >&2; exit 3"], 5_000_000_000, 64, 0) {
+            .Some(running) => {
+                let result = running.take()
+                assert !result.ok && result.stdout == "out\n" && result.error == "last" && result.exit == .Some(3u8)
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "stopping a job does not wait for its command" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        // With its output still open, and with it closed.
+        for script in ["exec sleep 20", "exec 1>&- 2>&-; exec sleep 20"] {
+            let began = std.sys.Clock.now()
+            match move start_stoppable_job(["/bin/sh", "-c", script.clone()], 30_000_000_000, 64, 300_000_000) {
+                .Some(running) => {
+                    running.stop()
+                    let result = running.take()
+                    assert !result.ok && result.error == "Cancelled."
+                }
+                .None => assert false
+            }
+            assert std.sys.Clock.now() - began < 5_000_000_000
+        }
+    }
+}

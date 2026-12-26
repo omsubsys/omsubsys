@@ -69,9 +69,26 @@ test "only the real profile shares the Rust client's notification" {
 }
 
 test "a lost window's notification passes its texts as arguments, not script" {
-    let argv = lost_window_argv("Calc", "it said \"quit\"")
+    let argv = lost_window_argv("/usr/bin/osascript", "Calc", "it said \"quit\"")
     assert argv[0] == "/usr/bin/osascript"
     assert argv[argv.len() - 3] == "--"
     assert argv[argv.len() - 2] == "it said \"quit\""
     assert argv[argv.len() - 1] == "omsubsys: Calc"
+}
+
+test "closing does not wait for a probe in flight" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-probe")?.keep()
+        // A host that answers nothing.
+        let config = "$root/ssh_config"
+        let written = try std.sys.Fs.write_atomic(config, std.bytes.of_str("Host *\n    ProxyCommand /bin/sleep 6\n").view_of())
+        assert written.is_ok()
+        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .Some(config.clone()) }
+        let probing = new_reachability()
+        assert probing.tick(paths, .Ssh("silent")) is .Checking
+        let started = std.sys.Clock.now()
+        probing.close()
+        assert std.sys.Clock.now() - started < 1_500_000_000
+        std.sys.Fs.remove_tree(root)?
+    }
 }

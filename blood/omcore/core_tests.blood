@@ -36,7 +36,7 @@ test "vm ssh ignores user configuration and pins the local key" {
     assert argv.contains("/dev/null")
     assert argv.contains("2222")
     assert argv.contains("-oIdentitiesOnly=yes")
-    assert argv.contains("UserKnownHostsFile=/h/.ssh/seams-vm/known_hosts")
+    assert argv.contains("UserKnownHostsFile=\"/h/.ssh/seams-vm/known_hosts\"")
     assert !argv.contains("/w/config")
     assert argv[argv.len() - 1] == "true"
 }
@@ -80,4 +80,20 @@ test "maps characters and navigation to X keysyms" {
     assert keysym("\u{f705}") == .Some(0xffbfu32)
     assert keysym("ab") == .None
     assert keysym("") == .None
+}
+
+test "the lab transport replaces ssh and needs a scratch target" {
+    let paths = test_paths(.Some("transport:/l/transport.sh"))
+    assert lab_transport(paths) == .Some("/l/transport.sh")
+    let probe = ssh_argv(paths, .Ssh("studio"), .Probe, "")
+    assert probe[0] == "/bin/sh"
+    assert probe[3] == "studio"
+    assert probe[4] == "/l/transport.sh"
+    assert probe[5] == "true"
+    assert !probe.contains("/usr/bin/ssh")
+    let run = ssh_argv(paths, .Ssh("studio"), .Interactive, "list")
+    assert run[5] == "list"
+    assert lab_transport(test_paths(.Some("/w/config"))) == .None
+    // Without OMSUBSYS_CONFIG the override is ignored.
+    assert fixture("", .Some("/l/transport.sh"), .None) == .None
 }

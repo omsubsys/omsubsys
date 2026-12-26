@@ -85,17 +85,19 @@ pub fn control_exchange(move argv: Vec<str>, job: GuestJob, request_ns: u64, ove
     match move spawned {
         .Ok(child) => {
             let input = std.bytes.Bytes.new()
-            let worked = try { perform(mut child, mut input, job, limits, found, stop)? } catch {
+            // The end of what SSH has written to stderr so far.
+            let said = std.bytes.Bytes.new()
+            let worked = try { perform(mut child, mut input, mut said, job, limits, found, stop)? } catch {
                 ControlFailure { code, message, exit } => GuestOutcome.Failed(ControlFailure { code: code, message: message, exit: exit })
             }
-            finish(move child, move worked)
+            finish(move child, mut said, move worked)
         }
         .Err(e) => .Failed(ControlFailure { code: "", message: "Cannot start SSH: $e", exit: .None })
     }
 }
 
 /// Ends SSH and folds what it said into the outcome.
-priv fn finish(move child: std.sys.IoChild, move worked: GuestOutcome) -> GuestOutcome needs { std.sys.Process, std.sys.Clock } {
+priv fn finish(move child: std.sys.IoChild, mut said: std.bytes.Bytes, move worked: GuestOutcome) -> GuestOutcome needs { std.sys.Process, std.sys.Clock } {
     let failed = worked is .Failed(_)
     if worked is .Failed(failure) {
         if failure.code == "cancelled" {
@@ -111,17 +113,18 @@ priv fn finish(move child: std.sys.IoChild, move worked: GuestOutcome) -> GuestO
         .Ok(.Some(.Code { code })) => .Some(code)
         _ => .None
     }
-    let detail = stderr_tail(mut child)
+    let detail = stderr_tail(mut child, mut said)
     child.abort()
     match move worked {
         .Failed(failure) => {
-            let message = "${failure.message} $detail".trim().clone()
+            // The server's own words are in here too.
+            let message = printable("${failure.message} $detail").trim().clone()
             .Failed(ControlFailure { code: failure.code.clone(), message: message, exit: exit })
         }
         other => {
             if exit == .Some(0u8) { return other }
             let message: str = if !detail.is_empty() {
-                detail.clone()
+                printable(detail)
             } else {
                 "SSH transport ended. Check host access and agent installation."
             }
@@ -130,21 +133,44 @@ priv fn finish(move child: std.sys.IoChild, move worked: GuestOutcome) -> GuestO
     }
 }
 
-/// The end of what SSH wrote to stderr. A descendant can hold the pipe open, so
-/// this is bounded in time as well as size.
-priv fn stderr_tail(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } {
-    let until = std.sys.Clock.now() + 200_000_000
-    let tail = std.bytes.Bytes.new()
-    while std.sys.Clock.now() < until {
-        match try std.sys.IoChild.read_stderr_within(mut child, mut tail, 20_000_000) {
-            .Ok(n) => {
-                if n == 0 { break }
-            }
-            .Err(_) => break
-        }
-        if tail.len() > STDERR_TAIL { tail.consume(tail.len() - STDERR_TAIL) }
+/// Adds what SSH wrote to stderr within `ns` to `said`, keeping only the end.
+/// False when there was nothing to add.
+priv fn hear(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, ns: u64) -> bool needs { std.sys.Clock } {
+    let heard = match try std.sys.IoChild.read_stderr_within(mut child, mut said, ns) {
+        .Ok(n) => n > 0
+        .Err(_) => false
     }
-    std.sys.decode_utf8_lossy(tail.view_of().to_vec()).trim().clone()
+    if said.len() > STDERR_TAIL { said.consume(said.len() - STDERR_TAIL) }
+    heard
+}
+
+/// The end of what SSH wrote to stderr, once it has been told to stop. A
+/// descendant can hold the pipe open, so this is bounded in time as well as size.
+fn stderr_tail(mut child: std.sys.IoChild, mut said: std.bytes.Bytes) -> str needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 200_000_000
+    while std.sys.Clock.now() < until {
+        if !hear(mut child, mut said, 20_000_000) { break }
+    }
+    std.sys.decode_utf8_lossy(said.view_of().to_vec()).trim().clone()
+}
+
+/// `text` without control characters other than newlines and tabs, so that
+/// nothing from the guest can act on a terminal or hide in an alert.
+priv fn printable(text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let kept = Vec.new<u8>()
+    let i: u64 = 0
+    while i < bytes.view_of().len() {
+        let byte = bytes.view_of()[i]
+        // U+0080 to U+009F are C2 80 to C2 9F.
+        if byte == 0xc2 && i + 1 < bytes.view_of().len() && bytes.view_of()[i + 1] < 0xa0 {
+            i += 2
+            continue
+        }
+        if byte == '\n' || byte == '\t' || (byte >= 32 && byte != 127) { kept.push(byte) }
+        i += 1
+    }
+    std.sys.decode_utf8_lossy(kept)
 }
 
 priv fn broken(code: str, message: str) -> ControlFailure {
@@ -206,11 +232,11 @@ priv fn snapshot(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, limits:
     omcore.guest_snapshot(line.view_of())?
 }
 
-priv fn perform(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: GuestJob, limits: Limits, found: std.sync.Sink<GuestOutcome>, stop: std.sync.Channel<u8>) -> GuestOutcome
+priv fn perform(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, mut said: std.bytes.Bytes, job: GuestJob, limits: Limits, found: std.sync.Sink<GuestOutcome>, stop: std.sync.Channel<u8>) -> GuestOutcome
     needs { std.sys.Clock }
     fails { ControlFailure }
 {
-    try { speak(mut child, mut input, job, limits, found, stop)? } catch {
+    try { speak(mut child, mut input, mut said, job, limits, found, stop)? } catch {
         ControlFailure { code, message, exit } => fail ControlFailure { code: code, message: message, exit: exit }
         omcore.GuestFault { code, message } => {
             let fault = omcore.GuestFault { code: code, message: message }
@@ -219,7 +245,7 @@ priv fn perform(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: Gue
     }
 }
 
-priv fn speak(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: GuestJob, limits: Limits, found: std.sync.Sink<GuestOutcome>, stop: std.sync.Channel<u8>) -> GuestOutcome
+priv fn speak(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, mut said: std.bytes.Bytes, job: GuestJob, limits: Limits, found: std.sync.Sink<GuestOutcome>, stop: std.sync.Channel<u8>) -> GuestOutcome
     needs { std.sys.Clock }
     fails { ControlFailure, omcore.GuestFault }
 {
@@ -261,7 +287,7 @@ priv fn speak(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: Guest
             if hello.generation != target.generation { fail broken("restarted", omcore.RESTARTED) }
             loop {
                 let _ = snapshot(mut child, mut input, limits, stop)?
-                if pause(mut child, mut input, HOLD_INTERVAL_NS, stop)? { break }
+                if pause(mut child, mut input, mut said, HOLD_INTERVAL_NS, stop)? { break }
             }
             fail broken("cancelled", "Cancelled.")
         }
@@ -278,17 +304,18 @@ priv fn speak(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: Guest
 
 /// Waits between snapshots, noticing at once when the connection closes. True
 /// when told to stop.
-priv fn pause(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, ns: u64, stop: std.sync.Channel<u8>) -> bool
+priv fn pause(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, mut said: std.bytes.Bytes, ns: u64, stop: std.sync.Channel<u8>) -> bool
     needs { std.sys.Clock }
     fails { ControlFailure }
 {
     let until = std.sys.Clock.now() + ns
-    let noise = std.bytes.Bytes.new()
     while std.sys.Clock.now() < until {
         if stop.try_recv() == .Err(.Closed) { return true }
-        // SSH's warnings must not fill its pipe over a long session.
-        let _ = try std.sys.IoChild.read_stderr_within(mut child, mut noise, 1_000_000)
-        noise.clear()
+        // SSH's warnings must not fill its pipe over a long session, and its last
+        // words say why it ended. A flood gets a bounded share of each turn.
+        for _ in 0..16u64 {
+            if !hear(mut child, mut said, 1_000_000) { break }
+        }
         match try std.sys.IoChild.read_stdout_within(mut child, mut input, SLICE_NS) {
             .Ok(n) => {
                 if n == 0 { fail broken("", "Guest server closed the control connection.") }

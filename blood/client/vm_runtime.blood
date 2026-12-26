@@ -1,24 +1,228 @@
-/// A running local VM. Work package "vm": port `VmRun` of `src/vm_run.rs`.
+/// A running local VM. Port of `VmRun` of `src/vm_run.rs`.
+///
+/// Closing the runtime's stdin asks it to power its guest off, and this process
+/// ending does the same. Nothing here ever kills a runtime: a guest that is
+/// slow to shut down would lose data. So stopping only asks, `poll` reports the
+/// real exit, and a new run on the same disk waits for the previous one.
 namespace client
+
+/// Waits until no runtime holds the VM, then becomes the runtime. The lock is
+/// inherited by the runtime's whole process tree, so it is held for as long as
+/// any of it lives, with or without the app. A runtime the Rust client started
+/// takes no lock, so a process with the disk open counts as well. The wait ends
+/// when stdin closes.
+priv const GUARD: str = "use Fcntl qw(:flock);\n$$^F = 1023;\nmy ($$lock, $$disk) = (shift, shift);\nopen(my $$held, '>>', $$lock) or die \"run-qemu-gpu: Cannot lock the VM. $$!\\n\";\nmy $$waited;\nuntil (flock($$held, LOCK_EX | LOCK_NB) && !(-e $$disk && system('/usr/sbin/lsof', '-w', '-t', '--', $$disk) == 0)) {\n    print STDERR \"omsubsys-wait\\n\" unless $$waited++;\n    my $$in = '';\n    vec($$in, 0, 1) = 1;\n    if (select($$in, undef, undef, 0.5) > 0) { exit 0 unless sysread(STDIN, my $$byte, 1) }\n}\nprint STDERR \"omsubsys-start\\n\" if $$waited;\nexec(@ARGV) or die \"run-qemu-gpu: Cannot start the runtime. $$!\\n\";\n"
+
+/// A shutdown longer than this is reported as still going.
+priv const SLOW_SHUTDOWN_NS: u64 = 60_000_000_000
 
 pub linear struct VmRun {
     pub message: str
     pub ready: bool
+    /// `stop` was called; `poll` says when the runtime is gone.
+    pub stopping: bool
+    priv child: std.sys.IoChild
+    /// The runtime's stderr. A file, not a pipe: it must not break or fill up
+    /// when this process goes away first.
+    priv log: std.os.Fd
+    /// Output not yet ended by a newline.
+    priv partial: std.bytes.Bytes
+    priv failed: bool
+    priv exited: bool
+    priv failure: str
+    priv stopped_at: u64
 }
 
-/// `helper` is the installed runtime, `storage` the VM's private workspace.
+/// The bundled file `name`, or `source` in a checkout that holds this
+/// executable.
+pub fn bundled(name: str, source: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if resource(name) is .Some(path) { return .Some(path.clone()) }
+    let executable = (try std.sys.Process.self_path()).ok()?
+    let directory = omcore.directory_of(executable)
+    while !directory.is_empty() {
+        let candidate = "$directory/$source"
+        let found = if (try std.sys.Fs.stat(candidate)).ok() is .Some(stat) { stat.kind is .File } else { false }
+        if found { return .Some(candidate) }
+        directory = omcore.directory_of(directory)
+    }
+    .None
+}
+
+/// `helper` is the installed runtime, `storage` the VM's private workspace. If
+/// an earlier runtime of this VM is still shutting down, the run waits for it.
 pub fn start_vm(helper: str, name: str, storage: str, port: u16, specs: omcore.VmSpecs) -> VmRun
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
     fails { omcore.Invalid }
 {
-    fail omcore.Invalid { message: "Local VMs are not ported yet." }
+    let .Some(script) = bundled("run-headless.sh", "src/vm_run/run-headless.sh") else {
+        fail omcore.Invalid { message: "Could not find the run-headless.sh script." }
+    }
+    let argv = omcore.launch_argv(script, helper, name, storage, port, specs)
+    if storage.is_empty() {
+        // A VM from before workspaces: its disk is wherever the runtime keeps
+        // it, so lock by port in the runtime cache.
+        let cache = omcore.directory_of(omcore.directory_of(omcore.directory_of(omcore.directory_of(helper))))
+        return launch_vm(move argv, "$cache/.runtime-$port.lock", "", "$cache/runtime-$port.log")?
+    }
+    launch_vm(move argv, omcore.runtime_lock(storage), omcore.disk_image(storage), "$storage/runtime.log")?
 }
 
-/// (the status changed, the runtime exited)
-pub fn VmRun.poll(mut v: VmRun) -> (bool, bool) { (false, false) }
+/// `start_vm` with the command to run and the files that guard it.
+pub fn launch_vm(move argv: Vec<str>, lock: str, disk: str, log: str) -> VmRun
+    needs { std.sys.Process, std.sys.Fs }
+    fails { omcore.Invalid }
+{
+    let guarded: Vec<str> = ["/usr/bin/perl", "-e", GUARD, lock.clone(), disk.clone()]
+    for word in argv { guarded.push(word.clone()) }
+    let reader = try {
+        std.sys.Fs.write(log, Vec.new<u8>())?
+        std.sys.Fs.open(log, .Read)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail omcore.Invalid { message: "Could not start the Omarchy runtime. $log: $kind" }
+    }
+    let command = std.sys.argv_command(guarded)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    options.stderr = .File { path: log.clone(), append: true }
+    // Its own session: a signal to the app's terminal must not reach it.
+    options.detached = true
+    match try std.sys.spawn_io(command, options) {
+        .Ok(child) => VmRun {
+            message: "Starting Omarchy…"
+            ready: false
+            stopping: false
+            child: child
+            log: reader
+            partial: std.bytes.Bytes.new()
+            failed: false
+            exited: false
+            failure: ""
+            stopped_at: 0
+        }
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move reader)
+            fail omcore.Invalid { message: "Could not start the Omarchy runtime. ${e.kind}" }
+        }
+    }
+}
 
-/// Stops the VM and waits. Returns "" or why it could not be stopped.
-pub fn VmRun.shutdown(move v: VmRun) -> str needs { std.sys.Process, std.sys.Clock } {
-    let VmRun { .. } = v
-    ""
+priv fn line_changes(mut v: VmRun, line: str) -> bool {
+    if line.starts_with("run-qemu-gpu: ") {
+        v.failed = true
+        v.ready = false
+        v.message = line["run-qemu-gpu: ".len()..line.len()].clone()
+        return true
+    }
+    if v.failed || v.stopping { return false }
+    if line.starts_with("[qemu-gpu] Ready.") {
+        v.ready = true
+        v.message = "VM started."
+    } else if line == "omsubsys-wait" {
+        v.message = "Waiting for the VM to finish shutting down…"
+    } else if line == "omsubsys-start" {
+        v.message = "Starting Omarchy…"
+    } else {
+        return false
+    }
+    true
+}
+
+/// Takes the complete lines of `v.partial`; all of it once the runtime is gone.
+priv fn read_lines(mut v: VmRun, last: bool) -> bool needs { std.sys.Stdio } {
+    let changed = false
+    loop {
+        let size = v.partial.len()
+        let end: u64 = 0
+        while end < size && v.partial.byte(end) != '\n' { end += 1 }
+        if end == size && !(last && size > 0) { break }
+        let taken = Vec.new<u8>()
+        for i in 0..end { taken.push(v.partial.byte(i)) }
+        let rest = std.bytes.Bytes.new()
+        for i in std.num.min(end + 1, size)..size { rest.push_byte(v.partial.byte(i)) }
+        v.partial = rest
+        let line = std.sys.decode_utf8_lossy(taken)
+        std.sys.Stdio.eprintln(line)
+        if line_changes(mut v, line) { changed = true }
+    }
+    changed
+}
+
+/// What the runtime has logged since the last call, a bounded amount unless it
+/// is gone.
+priv fn read_log(mut v: VmRun, last: bool) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let changed = false
+    let rounds: u64 = 0
+    while last || rounds < 64 {
+        rounds += 1
+        let count = try std.sys.Fs.read_some(v.log, mut v.partial)
+        if (count.ok() ?? 0) == 0 { break }
+        if read_lines(mut v, false) { changed = true }
+    }
+    if last && read_lines(mut v, true) { changed = true }
+    changed
+}
+
+/// (the status changed, the runtime exited). It reports the exit only once the
+/// process is really gone, however long that takes.
+pub fn VmRun.poll(mut v: VmRun) -> (bool, bool) needs { std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    if v.exited { return (false, true) }
+    // Asked first, so that everything it wrote is read below.
+    let status = try v.child.try_wait()
+    let ended: Option<str> = match move status {
+        .Ok(exit) => match exit {
+            .Some(how) => .Some(match how {
+                .Code { code } => if code == 0 { "" } else { "exit status: $code" }
+                _ => "The runtime was killed."
+            })
+            .None => .None
+        }
+        .Err(e) => .Some("${e.kind}")
+    }
+    let changed = read_log(mut v, ended.is_some())
+    let .Some(how) = ended else {
+        let slow = "Omarchy is still shutting down…"
+        if v.stopping && !v.failed && v.message != slow && std.sys.Clock.now() - v.stopped_at >= SLOW_SHUTDOWN_NS {
+            v.message = slow
+            return (true, false)
+        }
+        return (changed, false)
+    }
+    v.exited = true
+    v.ready = false
+    if v.failed {
+        v.failure = v.message.clone()
+        return (true, true)
+    }
+    v.failure = how.clone()
+    v.message = if how.is_empty() { "VM stopped." } else { "Omarchy stopped unexpectedly. Try starting the VM again." }
+    (true, true)
+}
+
+/// Asks the VM to shut down and returns at once.
+pub fn VmRun.stop(mut v: VmRun) needs { std.sys.Process, std.sys.Clock } {
+    if v.stopping || v.exited { return }
+    v.child.close_stdin()
+    v.stopping = true
+    v.ready = false
+    v.stopped_at = std.sys.Clock.now()
+    v.message = "Shutting down Omarchy…"
+}
+
+/// Once `poll` reported the exit: "" if it stopped cleanly, else why not.
+pub fn VmRun.failure(v: VmRun) -> str { v.failure.clone() }
+
+/// Closes the runtime's stdin and lets go of it without waiting or killing: for
+/// quitting, and for a run that already ended.
+pub fn VmRun.detach(move v: VmRun) needs { std.sys.Process, std.sys.Fs } {
+    let VmRun { child, log, .. } = v
+    std.sys.Fs.close_quiet(move log)
+    child.close_stdin()
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(failed) => {
+            // Only Windows can refuse; waiting is still better than killing.
+            let std.sys.IoDetachError { child, .. } = failed
+            let _ = try child.wait()
+        }
+    }
 }

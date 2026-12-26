@@ -1,8 +1,11 @@
-/// Saved machine profiles, stored as JSON beside the selected target. Work
-/// package "machines": port `crates/omsubsys-core/src/machine.rs`. The file
-/// format must stay readable by both clients: `[{"name":..,"kind":"remote",
-/// "destination":..}]` or `kind: "vm"` with workspace, user, port, unattended
-/// and specs.
+/// Saved machine profiles, stored as JSON beside the selected target. Port of
+/// `crates/omsubsys-core/src/machine.rs`. The Rust client reads and writes the
+/// same file, so users can go back: the output here is byte for byte what
+/// `serde_json::to_vec_pretty` writes, plus any fields this client does not
+/// know, which the Rust client ignores.
+///
+/// This file holds the user's real machines. A file that cannot be read in full
+/// is never written over, and every write is staged and renamed.
 namespace omcore
 
 @derive(Copy, Eq)
@@ -19,10 +22,20 @@ pub enum MachineConnection {
     Vm { workspace: str, user: str, port: u16, unattended: bool, specs: VmSpecs }
 }
 
+/// A member of a saved object this client does not know: kept as it was read.
+@derive(Eq)
+pub struct Member {
+    pub key: str
+    /// The value's JSON text.
+    pub json: str
+}
+
 @derive(Eq)
 pub struct Machine {
     pub name: str
     pub connection: MachineConnection
+    pub extra: Vec<Member> = Vec.new()
+    pub extra_specs: Vec<Member> = Vec.new()
 }
 
 /// What this Mac can give a VM.
@@ -33,19 +46,607 @@ pub struct HostSpecs {
     pub free_disk_gib: u32
 }
 
-pub fn load_machines(path: str) -> Vec<Machine> needs { std.sys.Fs } fails { Invalid } {
-    fail Invalid { message: "Saved machines are not ported yet." }
+/// (min, suggested, max) of one resource.
+@derive(Copy, Eq)
+pub struct SpecRange {
+    pub min: u32
+    pub suggested: u32
+    pub max: u32
 }
 
+priv fn range(min: u32, max: u32, suggested: u32) -> SpecRange {
+    let top = std.num.max(max, min)
+    SpecRange { min: min, suggested: std.num.clamp(suggested, min, top), max: top }
+}
+
+priv fn half_capped(value: u32, cap: u32) -> u32 {
+    std.num.min(value / 2, cap)
+}
+
+/// Ranges for CPUs, memory GiB and disk GiB.
+pub fn HostSpecs.ranges(h: HostSpecs) -> Vec<SpecRange> {
+    [
+        range(std.num.min(4, h.cpus), h.cpus, h.cpus / 2)
+        // Leave 4 GiB for macOS.
+        range(2, if h.memory_gib > 4 { h.memory_gib - 4 } else { 0 }, half_capped(h.memory_gib, 16))
+        range(32, std.num.min(h.free_disk_gib, 8192), half_capped(h.free_disk_gib, 128))
+    ]
+}
+
+/// `KEY=VALUE` pairs passed to the runtime on every start.
+pub fn VmSpecs.environment(s: VmSpecs) -> Vec<str> {
+    let out = Vec.new<str>()
+    if s.cpus is .Some(cpus) { out.push("OMARCHY_QEMU_GPU_CPUS=$cpus") }
+    if s.memory_gib is .Some(gib) { out.push("OMARCHY_QEMU_GPU_MEMORY_MIB=${gib.to_u64() * 1024}") }
+    if s.disk_gib is .Some(gib) { out.push("OMARCHY_QEMU_GPU_DISK_GIB=$gib") }
+    out
+}
+
+pub fn Machine.from_host(host: Host) -> Machine {
+    match host {
+        .Ssh(destination) => Machine {
+            name: destination.clone()
+            connection: .Remote { destination: destination.clone() }
+        }
+        .LocalVm { user, port, .. } => Machine {
+            name: "Omarchy VM ($port)"
+            connection: .Vm { workspace: "", user: user.clone(), port: port, unattended: false, specs: VmSpecs {} }
+        }
+    }
+}
+
+pub fn Machine.host(m: Machine) -> Host fails { Invalid } {
+    match m.connection {
+        .Remote { destination } => parse_host(destination)?
+        .Vm { user, port, .. } => vm_host(user, port)?
+    }
+}
+
+/// Whether the selected target names this profile.
+pub fn Machine.matches(m: Machine, host: Host) -> bool {
+    match m.connection {
+        .Remote { destination } => match host {
+            .Ssh(current) => destination == current
+            _ => false
+        }
+        .Vm { port, .. } => match host {
+            .LocalVm { port: active, .. } => port == active
+            _ => false
+        }
+    }
+}
+
+pub fn Machine.kind(m: Machine) -> str {
+    match m.connection {
+        .Remote { .. } => "Remote"
+        .Vm { .. } => "VM"
+    }
+}
+
+/// Stable identity of the profile, independent of the address it resolves to.
+pub fn Machine.identity_id(m: Machine) -> str {
+    match m.connection {
+        .Remote { destination } => "ssh:$destination"
+        .Vm { workspace, port, .. } => if workspace.is_empty() { "vm:local:$port" } else { "vm:$workspace" }
+    }
+}
+
+pub fn Machine.address(m: Machine) -> str {
+    match m.connection {
+        .Remote { destination } => destination.clone()
+        .Vm { user, port, .. } => if user.is_empty() { "127.0.0.1:$port" } else { "$user@127.0.0.1:$port" }
+    }
+}
+
+pub fn vm_host(user: str, port: u16) -> Host fails { Invalid } {
+    let name = user.trim().clone()
+    let start_ok = !name.is_empty() && is_guest_start(name.byte(0))
+    if !start_ok { fail Invalid { message: "Enter your Omarchy guest username." } }
+    try { parse_host("vm://$name:$port")? } catch {
+        Invalid { .. } => fail Invalid { message: "Enter a valid Omarchy guest username." }
+    }
+}
+
+priv fn is_guest_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+}
+
+pub fn valid_vm_workspace(workspace: str) -> bool {
+    if workspace.len() != 32 { return false }
+    for i in 0..workspace.len() {
+        let b = workspace.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) { return false }
+    }
+    true
+}
+
+/// 32 random hex digits: workspace ids, staging names and generated passwords.
+pub fn token() -> str needs { std.sys.Random } fails { Invalid } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => fail Invalid { message: "Cannot read random bytes." }
+    }
+    let digits = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32)
+    for i in 0..bytes.len() {
+        out.push_byte(digits.byte((bytes[i] >> 4).to_u64()))
+        out.push_byte(digits.byte((bytes[i] & 15).to_u64()))
+    }
+    out.to_str() ?? ""
+}
+
+/// The profile's managed workspace under `root`; "" for a VM without one.
+priv fn Machine.workspace_path(m: Machine, root: str) -> str fails { Invalid } {
+    match m.connection {
+        .Remote { .. } => ""
+        .Vm { workspace, .. } => {
+            if workspace.is_empty() { return "" }
+            if !valid_vm_workspace(workspace) { fail Invalid { message: "Invalid VM workspace ID." } }
+            "$root/$workspace"
+        }
+    }
+}
+
+/// The VM's private workspace, created on first use. "" for a VM this client
+/// did not create.
+pub fn Machine.vm_storage(m: Machine, root: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Invalid } {
+    let port = match m.connection {
+        .Remote { .. } => fail Invalid { message: "Select a VM first." }
+        .Vm { port, .. } => port
+    }
+    let path = m.workspace_path(root)?
+    if path.is_empty() { return "" }
+    try { initialize_workspace(root, path, port)? } catch {
+        std.sys.IoError { kind, .. } => fail Invalid { message: "Could not prepare the VM workspace. $kind" }
+        Invalid { message } => fail Invalid { message: "Could not prepare the VM workspace. $message" }
+    }
+    path
+}
+
+priv fn initialize_workspace(root: str, path: str, port: u16) -> () needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(existing) => {
+            if existing.kind is .Dir { return }
+            fail Invalid { message: "VM workspace is not a directory" }
+        }
+        .Err(e) => if !(e.kind is .NotFound) { fail std.sys.io(e.kind, path) }
+    }
+    std.sys.Fs.make_dir_all(root)?
+    let staging = "$root/.initialize-${token()?}"
+    std.sys.Fs.create_dir_mode(staging, 0o700)?
+    errdefer remove_quietly(staging)
+    // Try Omarchy 1.4.1 loads forwarding from its private workspace file.
+    // Its full launcher discards port-forwarding environment overrides.
+    let settings = "{\"schemaVersion\":1,\"settings\":{\"networkPreferences\":{\"preferences\":{\"bridgedSSH\":false,\"interface\":\"\",\"mode\":\"nat\",\"wifiCompatibility\":false},\"version\":1},\"portForwardingPreferences\":{\"mappings\":[{\"guestPort\":22,\"hostPort\":$port,\"protocol\":\"tcp\"}],\"schemaVersion\":1}}}"
+    write_private("$staging/settings.json", std.bytes.of_str(settings).view_of())?
+    write_private("$staging/.omarchy-qemu-storage", std.bytes.of_str("omarchy-qemu-storage-root-v1\n").view_of())?
+    std.sys.Fs.rename(staging, path)?
+}
+
+/// Best-effort removal of a staging directory this client made.
+pub fn remove_quietly(path: str) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+/// The generated guest password's file, if it exists and only its owner can
+/// read it.
+pub fn Machine.guest_password_file(m: Machine, root: str) -> Option<str> needs { std.sys.Fs } {
+    let workspace = try { m.workspace_path(root)? } catch {
+        Invalid { .. } => return .None
+    }
+    if workspace.is_empty() { return .None }
+    let path = "$workspace/shell/guest-password"
+    let .Ok(stat) = try std.sys.Fs.lstat(path) else { return .None }
+    if !(stat.kind is .File) || (stat.mode.to_u32() & 0o077) != 0 { return .None }
+    .Some(path)
+}
+
+/// Deletes the VM's disk and everything else in its workspace. Links inside it,
+/// such as the shared factory cache, are removed without being followed.
+/// Refused while a runtime is using the disk.
+pub fn Machine.remove_vm_storage(m: Machine, root: str) -> () needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    if m.connection is .Remote { .. } { fail Invalid { message: "Select a VM first." } }
+    let path = m.workspace_path(root)?
+    if path.is_empty() { return }
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => {
+            if !(stat.kind is .Dir) {
+                fail Invalid { message: "Could not remove the VM disk. Workspace is not a directory." }
+            }
+            remove_stopped(path)?
+        }
+        .Err(e) => if !(e.kind is .NotFound) {
+            fail Invalid { message: "Could not inspect the VM disk. ${e.kind}" }
+        }
+    }
+}
+
+// Reading.
+
+priv fn unreadable_profile(why: str) -> Invalid {
+    Invalid { message: "Could not read saved machines. $why" }
+}
+
+/// Parses the whole file, rejecting whatever the Rust client rejects.
+pub fn parse_machines(text: str) -> Vec<Machine> fails { Invalid } {
+    let doc = try {
+        std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })?
+    } catch {
+        std.json.Bad { at, expected, .. } => fail unreadable_profile("Expected $expected at byte $at.")
+    }
+    let root = doc.root()
+    if !root.is_array() { fail unreadable_profile("Expected a list of machines.") }
+    let machines = Vec.new<Machine>()
+    let items = root.elems()
+    loop {
+        let .Some(item) = items.next(root) else { break }
+        machines.push(parse_machine(item)?)
+    }
+    machines
+}
+
+priv struct Object {
+    pub keys: Vec<str>
+    pub values: Vec<str>
+}
+
+/// The members of an object, in order, with each value's JSON text.
+priv fn members(node: std.json.DocNode) -> Object fails { Invalid } {
+    if !node.is_object() { fail unreadable_profile("Expected an object.") }
+    let out = Object { keys: Vec.new<str>(), values: Vec.new<str>() }
+    let fields = node.fields()
+    loop {
+        let .Some(field) = fields.next(node) else { break }
+        out.keys.push(field.key_str())
+        let raw = std.text.from_utf8_slice(field.value.raw_bytes()) catch {
+            _ => fail unreadable_profile("Invalid text.")
+        }
+        out.values.push(raw)
+    }
+    out
+}
+
+/// The one value of a known field: `.None` when absent, a failure when repeated.
+priv fn known(object: Object, key: str) -> Option<str> fails { Invalid } {
+    let found: Option<str> = .None
+    for i in 0..object.keys.len() {
+        if object.keys[i] == key {
+            if found.is_some() { fail unreadable_profile("Duplicate field $key.") }
+            found = .Some(object.values[i].clone())
+        }
+    }
+    found
+}
+
+priv fn required(object: Object, key: str) -> str fails { Invalid } {
+    let .Some(value) = known(object, key)? else { fail unreadable_profile("Missing field $key.") }
+    value
+}
+
+priv fn unknown(object: Object, names: [str]) -> Vec<Member> {
+    let out = Vec.new<Member>()
+    for i in 0..object.keys.len() {
+        let is_known = false
+        for name in names {
+            if object.keys[i] == name { is_known = true }
+        }
+        if !is_known { out.push(Member { key: object.keys[i].clone(), json: object.values[i].clone() }) }
+    }
+    out
+}
+
+priv fn text_value(json: str, key: str) -> str fails { Invalid } {
+    try { std.json.decode<str>(json)? } catch {
+        std.json.Bad { .. } => fail unreadable_profile("Field $key must be text.")
+    }
+}
+
+/// A whole number written as digits only, as serde accepts for `u16` and `u32`.
+priv fn number_value(json: str, key: str, max: u64) -> u64 fails { Invalid } {
+    for i in 0..json.len() {
+        let b = json.byte(i)
+        if b < '0' || b > '9' { fail unreadable_profile("Field $key must be a whole number.") }
+    }
+    let n = std.num.parse_u64(json) catch {
+        _ => fail unreadable_profile("Field $key is out of range.")
+    }
+    if n > max { fail unreadable_profile("Field $key is out of range.") }
+    n
+}
+
+priv fn spec_value(object: Object, key: str) -> Option<u32> fails { Invalid } {
+    let .Some(json) = known(object, key)? else { return .None }
+    if json == "null" { return .None }
+    .Some(number_value(json, key, 4294967295)?.to_u32())
+}
+
+priv fn parse_machine(node: std.json.DocNode) -> Machine fails { Invalid } {
+    let object = members(node)?
+    let name = text_value(required(object, "name")?, "name")?
+    let kind = text_value(required(object, "kind")?, "kind")?
+    if kind == "remote" {
+        let destination = text_value(required(object, "destination")?, "destination")?
+        return Machine {
+            name: name
+            connection: .Remote { destination: destination }
+            extra: unknown(object, ["name", "kind", "destination"])
+        }
+    }
+    if kind != "vm" { fail unreadable_profile("Unknown machine kind $kind.") }
+    let workspace: str = ""
+    if known(object, "workspace")? is .Some(json) {
+        if json != "null" {
+            workspace = text_value(json, "workspace")?
+            // No client writes "", and it could not be told from none on writing.
+            if workspace.is_empty() { fail unreadable_profile("Field workspace is empty.") }
+        }
+    }
+    let user = text_value(required(object, "user")?, "user")?
+    let port = number_value(required(object, "port")?, "port", 65535)?.to_u16()
+    let unattended = false
+    if known(object, "unattended")? is .Some(json) {
+        if json != "true" && json != "false" { fail unreadable_profile("Field unattended must be true or false.") }
+        unattended = json == "true"
+    }
+    let specs = VmSpecs {}
+    let extra_specs = Vec.new<Member>()
+    if known(object, "specs")? is .Some(json) {
+        let doc = try { std.json.Doc.parse(json)? } catch {
+            std.json.Bad { .. } => fail unreadable_profile("Invalid specs.")
+        }
+        let inner = members(doc.root())?
+        specs = VmSpecs {
+            cpus: spec_value(inner, "cpus")?
+            memory_gib: spec_value(inner, "memory_gib")?
+            disk_gib: spec_value(inner, "disk_gib")?
+        }
+        extra_specs = unknown(inner, ["cpus", "memory_gib", "disk_gib"])
+    }
+    Machine {
+        name: name
+        connection: .Vm { workspace: workspace, user: user, port: port, unattended: unattended, specs: specs }
+        extra: unknown(object, ["name", "kind", "workspace", "user", "port", "unattended", "specs"])
+        extra_specs: extra_specs
+    }
+}
+
+// Writing.
+
+/// Appends a JSON string escaped exactly as `serde_json` escapes it.
+priv fn push_json_string(mut out: std.bytes.Bytes, text: str) {
+    let digits = "0123456789abcdef"
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == 8 { out.push_str("\\b") }
+        else if b == 9 { out.push_str("\\t") }
+        else if b == 10 { out.push_str("\\n") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b == 13 { out.push_str("\\r") }
+        else if b < 32 {
+            out.push_str("\\u00")
+            out.push_byte(digits.byte((b >> 4).to_u64()))
+            out.push_byte(digits.byte((b & 15).to_u64()))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+}
+
+/// One object being written, at `indent` spaces.
+priv fn push_key(mut out: std.bytes.Bytes, mut first: bool, indent: u64, key: str) {
+    if !first { out.push_byte(',') }
+    first = false
+    out.push_byte('\n')
+    for _ in 0..indent { out.push_byte(' ') }
+    push_json_string(mut out, key)
+    out.push_str(": ")
+}
+
+priv fn push_text(mut out: std.bytes.Bytes, mut first: bool, indent: u64, key: str, value: str) {
+    push_key(mut out, mut first, indent, key)
+    push_json_string(mut out, value)
+}
+
+priv fn push_raw(mut out: std.bytes.Bytes, mut first: bool, indent: u64, key: str, json: str) {
+    push_key(mut out, mut first, indent, key)
+    out.push_str(json)
+}
+
+priv fn push_specs(mut out: std.bytes.Bytes, specs: VmSpecs, extra: Vec<Member>) {
+    let first = true
+    out.push_byte('{')
+    if specs.cpus is .Some(n) { push_raw(mut out, mut first, 6, "cpus", "$n") }
+    if specs.memory_gib is .Some(n) { push_raw(mut out, mut first, 6, "memory_gib", "$n") }
+    if specs.disk_gib is .Some(n) { push_raw(mut out, mut first, 6, "disk_gib", "$n") }
+    for member in extra { push_raw(mut out, mut first, 6, member.key, member.json) }
+    if !first { out.push_str("\n    ") }
+    out.push_byte('}')
+}
+
+priv fn push_machine(mut out: std.bytes.Bytes, m: Machine) {
+    let first = true
+    out.push_str("\n  {")
+    push_text(mut out, mut first, 4, "name", m.name)
+    match m.connection {
+        .Remote { destination } => {
+            push_text(mut out, mut first, 4, "kind", "remote")
+            push_text(mut out, mut first, 4, "destination", destination)
+        }
+        .Vm { workspace, user, port, unattended, specs } => {
+            push_text(mut out, mut first, 4, "kind", "vm")
+            if workspace.is_empty() {
+                push_raw(mut out, mut first, 4, "workspace", "null")
+            } else {
+                push_text(mut out, mut first, 4, "workspace", workspace)
+            }
+            push_text(mut out, mut first, 4, "user", user)
+            push_raw(mut out, mut first, 4, "port", "$port")
+            push_raw(mut out, mut first, 4, "unattended", "$unattended")
+            push_key(mut out, mut first, 4, "specs")
+            push_specs(mut out, specs, m.extra_specs)
+        }
+    }
+    for member in m.extra { push_raw(mut out, mut first, 4, member.key, member.json) }
+    out.push_str("\n  }")
+}
+
+pub fn encode_machines(machines: [Machine]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('[')
+    for i in 0..machines.len() {
+        if i > 0 { out.push_byte(',') }
+        push_machine(mut out, machines[i])
+    }
+    if machines.len() > 0 { out.push_byte('\n') }
+    out.push_byte(']')
+    out
+}
+
+// Files.
+
+/// The file's bytes; `.None` when there is none.
+priv fn read_existing(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(std.sys.Fs.read(path)?) } catch {
+        std.sys.IoError { kind, path: at } => {
+            if !(kind is .NotFound) { fail std.sys.io(kind, at) }
+            .None
+        }
+    }
+}
+
+priv fn parse_bytes(bytes: Vec<u8>) -> Vec<Machine> fails { Invalid } {
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch {
+        _ => fail unreadable_profile("The file is not UTF-8 text.")
+    }
+    parse_machines(text)?
+}
+
+/// A missing file is an empty list; anything unreadable is a failure.
+pub fn load_machines(path: str) -> Vec<Machine> needs { std.sys.Fs } fails { Invalid } {
+    let existing = try { read_existing(path)? } catch {
+        std.sys.IoError { kind, .. } => fail unreadable_profile("$kind")
+    }
+    let .Some(bytes) = existing else {
+        // No file is a new profile; a link to no file is a lost one.
+        if (try std.sys.Fs.lstat(path)).is_ok() {
+            fail unreadable_profile("The file is a link to a file that does not exist.")
+        }
+        return Vec.new()
+    }
+    parse_bytes(bytes)?
+}
+
+/// Replaces the list. A file that no longer parses (edited or damaged since it
+/// was loaded) is left alone.
 pub fn save_machines(path: str, machines: [Machine]) needs { std.sys.Fs } fails { Invalid } {
-    fail Invalid { message: "Saved machines are not ported yet." }
+    let _ = load_machines(path)?
+    let contents = encode_machines(machines)
+    try { write_private(path, contents.view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail Invalid { message: "Could not save machines. $kind" }
+    }
+}
+
+/// Atomically and durably replaces `path`. A new file is readable by its owner
+/// only; an existing one keeps its permissions, and a symbolic link keeps
+/// pointing at the file that is replaced. On any failure the old contents stay.
+pub fn write_private(path: str, bytes: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let target: str = path.clone()
+    let mode: u32 = 0o600
+    match try std.sys.Fs.lstat(path) {
+        .Ok(found) => {
+            let stat = found
+            if found.kind is .Symlink {
+                // A link to nothing fails here rather than being replaced.
+                target = std.sys.Fs.resolve(path)?
+                stat = std.sys.Fs.lstat(target)?
+            }
+            mode = stat.mode.to_u32() & 0o777
+        }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail std.sys.io(e.kind, path) }
+            if parent_of(path) is .Some(parent) { std.sys.Fs.make_dir_all(parent)? }
+        }
+    }
+    let file = std.sys.AtomicFile.create(target, mode)?
+    match try std.sys.AtomicFile.write_all(file, bytes) {
+        .Ok(_) => {}
+        .Err(e) => {
+            std.sys.AtomicFile.abort(move file)
+            fail std.sys.io(e.kind, path)
+        }
+    }
+    match try std.sys.AtomicFile.commit_durable_staged(move file, .Stable) {
+        .Ok(_) => {}
+        .Err(e) => match e {
+            .Sync { error } => fail std.sys.io(error.kind, path)
+            .Close { error } => fail std.sys.io(error.kind, path)
+            .Rename { error } => fail std.sys.io(error.kind, path)
+            // The new file is in place; only the directory flush failed.
+            .SyncDir { .. } => {}
+        }
+    }
+}
+
+priv fn parent_of(path: str) -> Option<str> {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { end = i }
+    }
+    if end == 0 { .None } else { .Some(path[0..end].clone()) }
+}
+
+// New VMs.
+
+priv fn valid_name(name: str) -> bool {
+    let count: u64 = 0
+    for c in name.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return false }
+        count += 1
+    }
+    count >= 1 && count <= 80
+}
+
+priv fn port_taken(saved: [Machine], port: u16) -> bool {
+    for i in 0..saved.len() {
+        match saved[i].connection {
+            .Vm { port: other, .. } => if other == port { return true }
+            .Remote { .. } => {}
+        }
+    }
+    false
+}
+
+priv fn can_bind(port: u16) -> bool needs { std.sys.Net } {
+    match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) {
+        .Ok(fd) => {
+            std.sys.Net.close_quiet(move fd)
+            true
+        }
+        .Err(_) => false
+    }
 }
 
 /// A new unattended VM profile on a free port from 2222. `ports_in_use` are
-/// ports of VMs now running; `workspace` is 32 random hex digits.
+/// ports of VMs now running; `workspace` is 32 random hex digits. The runtime
+/// binds the port when it starts, so this does not reserve it.
 pub fn create_vm(name: str, specs: VmSpecs, saved: [Machine], ports_in_use: [u16], workspace: str) -> Machine
     needs { std.sys.Net }
     fails { Invalid }
 {
-    fail Invalid { message: "VM creation is not ported yet." }
+    let trimmed = name.trim().clone()
+    if !valid_name(trimmed) { fail Invalid { message: "Enter a VM name of 1 to 80 characters." } }
+    for port: u64 in 2222..65536 {
+        let candidate = port.to_u16()
+        let running = false
+        for other in ports_in_use {
+            if other == candidate { running = true }
+        }
+        if running || port_taken(saved, candidate) || !can_bind(candidate) { continue }
+        return Machine {
+            name: trimmed
+            connection: .Vm { workspace: workspace.clone(), user: "", port: candidate, unattended: true, specs: specs }
+        }
+    }
+    fail Invalid { message: "No free SSH port for a new VM." }
 }
