@@ -1,0 +1,492 @@
+/// The local VM runtime: preparing, starting, polling and first-time setup.
+/// Port of `src/machines/vm.rs`.
+namespace client
+
+/// The signed runtime being installed, and the VMs waiting for it.
+pub linear struct RuntimePreparation {
+    pub worker: std.sys.Thread<PreparedRuntime>
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    pub queued: Vec<QueuedVm>
+}
+
+pub struct QueuedVm {
+    pub port: u16
+    pub machine: omcore.Machine
+}
+
+priv struct PreparedRuntime {
+    pub helper: str
+    /// "" on success.
+    pub error: str
+}
+
+priv linear struct RuntimeArgs {
+    pub tools: omcore.VmTools
+    pub cache: str
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn prepare_runtime(move args: RuntimeArgs) -> PreparedRuntime needs { std.sys.Fs, std.sys.Process } {
+    let RuntimeArgs { tools, cache, cancel } = args
+    let helper: str = ""
+    let error: str = try {
+        if tools.install_runtime.is_empty() { fail omcore.Invalid { message: "Could not find the install-vm-runtime script." } }
+        helper = omcore.install_vm_runtime(tools, cache, cancel)?
+        ""
+    } catch {
+        omcore.Invalid { message } => message.clone()
+    }
+    std.sync.Shared.release_atomic(move cancel)
+    PreparedRuntime { helper: helper, error: error }
+}
+
+pub fn RuntimePreparation.close(move r: RuntimePreparation) {
+    let RuntimePreparation { worker, cancel, .. } = r
+    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+    let _ = std.sys.Thread.join(move worker)
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+/// Apple silicon and macOS 15 or newer.
+pub fn vm_supported() -> bool needs { std.sys.Process } {
+    let command = std.sys.argv_command(["/bin/sh", "-c", "/usr/bin/uname -m; /usr/bin/sw_vers -productVersion"])
+    command.stdout = .Capture
+    std.sys.timeout(mut command, 10_000_000_000)
+    let .Ok(output) = try std.sys.run_bytes(command, 4096) else { return false }
+    supported_system(std.sys.decode_utf8_lossy(output.stdout.clone()))
+}
+
+/// `uname -m` and `sw_vers -productVersion`, one per line.
+pub fn supported_system(report: str) -> bool {
+    let lines = report.trim().split("\n")
+    if lines.len() != 2 { return false }
+    let version = (lines.get_cloned(1) ?? "").split(".").get_cloned(0) ?? ""
+    (lines.get_cloned(0) ?? "") == "arm64" && (std.num.parse_u64(version) ?? 0) >= 15
+}
+
+pub fn Machines.queued(m: Machines, port: u16) -> bool {
+    for i in 0..m.runtime.len() {
+        for j in 0..m.runtime[i].queued.len() {
+            if m.runtime[i].queued[j].port == port { return true }
+        }
+    }
+    false
+}
+
+pub fn Machines.unqueue(mut m: Machines, port: u16) {
+    if m.runtime.len() == 0 { return }
+    let preparation = m.runtime.pop_linear() catch { std.NotFound { .. } => return }
+    preparation.queued.retain({ queued => queued.port != port })
+    m.runtime.push_linear(preparation)
+}
+
+pub fn Machines.selected_vm_port(m: Machines) -> Option<u16> needs { MachineWidgets } {
+    if m.editing != .Nothing { return .None }
+    match m.selected() {
+        .Some(machine) => match machine.connection {
+            .Vm { port, .. } => .Some(port)
+            .Remote { .. } => .None
+        }
+        .None => .None
+    }
+}
+
+/// `.None` for a remote machine.
+pub fn Machines.vm_state(m: Machines, machine: omcore.Machine) -> Option<VmState> {
+    let .Vm { workspace, port, .. } = machine.connection else { return .None }
+    if workspace.is_empty() { return .Some(.External) }
+    for i in 0..m.vms.len() {
+        if m.vms[i].port != port { continue }
+        if m.vms[i].run.stopping { return .Some(.ShuttingDown) }
+        if m.vms[i].run.ready { return .Some(.Running) }
+    }
+    let preparing = m.pending.len() > 0 && m.pending[0].stage == .PreparingVm && match m.pending[0].host.clone() {
+        .LocalVm { port: pending, .. } => pending == port
+        .Ssh(_) => false
+    }
+    .Some(if m.running(port) || m.queued(port) || preparing { .Starting } else { .Stopped })
+}
+
+/// A VM this client did not create needs its SSH access set up by hand once.
+pub fn Machines.setup_needed(m: Machines, machine: omcore.Machine) -> bool {
+    match machine.connection {
+        .Vm { unattended, port, user, .. } => !unattended && !m.verified_as(port, user)
+        .Remote { .. } => false
+    }
+}
+
+pub fn Machines.specs_of(m: Machines, host: omcore.Host) -> omcore.VmSpecs {
+    for i in 0..m.saved.len() {
+        if m.saved[i].matches(host) {
+            return match m.saved[i].connection {
+                .Vm { specs, .. } => specs
+                .Remote { .. } => omcore.VmSpecs {}
+            }
+        }
+    }
+    omcore.VmSpecs {}
+}
+
+/// Starts the runtime and keeps it. Returns "" or why it did not start. A port
+/// whose runtime has not exited gets no second one.
+pub fn Machines.run_vm(mut m: Machines, helper: str, name: str, storage: str, port: u16, specs: omcore.VmSpecs) -> str
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
+{
+    if m.running(port) { return "The VM is still shutting down." }
+    match try start_vm(helper, name, storage, port, specs) {
+        .Ok(run) => {
+            m.vms.push_linear(VmEntry { port: port, run: run })
+            ""
+        }
+        .Err(e) => e.message.clone()
+    }
+}
+
+/// Tells the VM on `port` to shut down, without waiting. True when this process
+/// runs one; it stays listed until `poll_vms` sees it exit.
+pub fn Machines.stop_vm(mut m: Machines, port: u16) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let found = false
+    let kept = Vec.new_linear<VmEntry>()
+    while m.vms.len() > 0 {
+        let entry = m.vms.pop_linear() catch { std.NotFound { .. } => break }
+        if entry.port == port {
+            found = true
+            entry.run.stop()
+        }
+        kept.push_linear(entry)
+    }
+    while kept.len() > 0 {
+        m.vms.push_linear(kept.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    kept.drain_with({ move v =>
+        let VmEntry { run, .. } = v
+        run.detach()
+    })
+    found
+}
+
+pub fn Machines.prepare_new_vm(mut m: Machines, move machine: omcore.Machine, move password: Vec<u8>) needs { Client } {
+    if !can_install_agent() {
+        omcore.wipe(mut password)
+        m.error("Automatic setup needs the bundled bridge agent or an x11-bridge source checkout.")
+        return
+    }
+    let workspace: str = ""
+    let found: Option<omcore.Host> = .None
+    let error: str = try {
+        workspace = machine.vm_storage("${m.vm_data}/VMs")?
+        if workspace.is_empty() { fail omcore.Invalid { message: "Automatic setup requires a new VM workspace." } }
+        found = .Some(machine.host()?)
+        ""
+    } catch {
+        omcore.Invalid { message } => message.clone()
+    }
+    let .Some(host) = found else {
+        omcore.wipe(mut password)
+        m.error(error)
+        return
+    }
+    let .LocalVm { user, port, .. } = host else {
+        omcore.wipe(mut password)
+        m.error("Automatic setup is only available for VMs.")
+        return
+    }
+    let request = VmRequest {
+        data: m.vm_data.clone()
+        keys: m.paths.vm_ssh.clone()
+        workspace: workspace
+        name: machine.name.clone()
+        user: user.clone()
+        port: port
+    }
+    let missing: str = if m.tools.prepare_disk.is_empty() {
+        "Could not find the prepare-vm-disk script."
+    } else if m.tools.install_runtime.is_empty() {
+        "Could not find the install-vm-runtime script."
+    } else {
+        ""
+    }
+    let provision = start_provision(m.tools.clone(), move request, move password, missing)
+    let pending = new_pending(host.clone(), .PreparingVm, std.sys.Clock.now())
+    pending.provision.push_linear(provision)
+    m.pending.push_linear(pending)
+    m.message("Preparing the Omarchy disk and guest account…")
+    m.update_controls()
+}
+
+/// "Start VM".
+pub fn Machines.open_selected_vm(mut m: Machines) needs { Client } {
+    if m.busy() || m.confirming || !m.supported { return }
+    let .Some(machine) = m.selected() else { return }
+    let .Vm { port, .. } = machine.connection else { return }
+    if m.vm_state(machine) != .Some(.Stopped) || m.running(port) { return }
+    if !m.details { m.show_selected_details() }
+    let workspace: str = ""
+    let error: str = try {
+        workspace = machine.vm_storage("${m.vm_data}/VMs")?
+        ""
+    } catch {
+        omcore.Invalid { message } => message.clone()
+    }
+    if !error.is_empty() {
+        m.message(error)
+        return
+    }
+    if workspace.is_empty() {
+        m.message("Start the external VM, then click Connect.")
+        return
+    }
+    let has_disk = match try std.sys.Fs.stat("$workspace/shell/disk.img") {
+        .Ok(stat) => stat.kind is .File
+        .Err(_) => false
+    }
+    if !has_disk {
+        // Setup never finished: provision it again, with a generated password.
+        let (host, problem) = m.selected_host()
+        if host.is_none() {
+            m.message(problem)
+        } else if m.selected() is .Some(fresh) {
+            m.prepare_new_vm(fresh, Vec.new<u8>())
+        }
+        return
+    }
+    let queued = QueuedVm { port: port, machine: machine.clone() }
+    if m.runtime.len() > 0 {
+        let preparation = m.runtime.pop_linear() catch { std.NotFound { .. } => return }
+        preparation.queued.push(queued)
+        m.runtime.push_linear(preparation)
+    } else {
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        let args = RuntimeArgs { tools: m.tools.clone(), cache: "${m.vm_data}/Runtime", cancel: std.sync.Shared.share(cancel) }
+        match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, prepare_runtime) {
+            .Ok(worker) => {
+                let waiting = Vec.new<QueuedVm>()
+                waiting.push(queued)
+                m.runtime.push_linear(RuntimePreparation { worker: worker, cancel: cancel, queued: waiting })
+            }
+            .Err(failed) => {
+                let std.sys.Thread.SpawnError { arg, .. } = failed
+                let RuntimeArgs { cancel: shared, .. } = arg
+                std.sync.Shared.release_atomic(move shared)
+                std.sync.Shared.release_atomic(move cancel)
+                m.error("Could not prepare the Omarchy runtime. Click Start VM to retry.")
+                return
+            }
+        }
+    }
+    m.message("Preparing the Omarchy runtime…")
+    m.update_controls()
+}
+
+pub fn Machines.poll_runtime(mut m: Machines) needs { Client } {
+    if m.runtime.len() == 0 || !m.runtime[0].worker.is_finished() { return }
+    let preparation = m.runtime.pop_linear() catch { std.NotFound { .. } => return }
+    let RuntimePreparation { worker, cancel, queued } = preparation
+    let prepared = std.sys.Thread.join(move worker)
+    std.sync.Shared.release_atomic(move cancel)
+    let selected = m.selected_vm_port()
+    if !prepared.error.is_empty() {
+        if selected is .Some(port) {
+            if queued.any({ one => one.port == port }) {
+                m.error("${prepared.error} Click Start VM to retry.")
+                m.update_controls()
+            }
+        }
+        return
+    }
+    for i in 0..queued.len() {
+        let port = queued[i].port
+        let machine = queued[i].machine.clone()
+        let specs = match machine.connection {
+            .Vm { specs, .. } => specs
+            .Remote { .. } => omcore.VmSpecs {}
+        }
+        let storage: str = ""
+        let error: str = try {
+            storage = machine.vm_storage("${m.vm_data}/VMs")?
+            if storage.is_empty() { fail omcore.Invalid { message: "Missing VM workspace." } }
+            ""
+        } catch {
+            omcore.Invalid { message } => message.clone()
+        }
+        if error.is_empty() { error = m.run_vm(prepared.helper, machine.name, storage, port, specs) }
+        let shown = selected == .Some(port)
+        if error.is_empty() {
+            if shown && m.vm_message(port) is .Some(message) { m.message(message) }
+        } else if shown {
+            m.error("$error Click Start VM to retry.")
+        } else {
+            std.sys.Stdio.eprintln(error)
+        }
+    }
+    m.update_controls()
+}
+
+pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client } {
+    let active = m.selected_vm_port()
+    let waiting: Option<u16> = if m.busy() && m.pending[0].stage == .WaitingForDesktop {
+        match m.pending[0].host.clone() {
+            .LocalVm { port, .. } => .Some(port)
+            .Ssh(_) => .None
+        }
+    } else {
+        .None
+    }
+    let message: str = ""
+    let setup_failed = false
+    let removals = Vec.new<u16>()
+    let failures = Vec.new<str>()
+    let kept = Vec.new_linear<VmEntry>()
+    while m.vms.len() > 0 {
+        let entry = m.vms.pop_linear() catch { std.NotFound { .. } => break }
+        let port = entry.port
+        let (changed, exited) = entry.run.poll()
+        if waiting == .Some(port) && exited {
+            setup_failed = true
+            message = entry.run.message.clone()
+        } else if (changed || exited) && active == .Some(port) && waiting != .Some(port) {
+            message = entry.run.message.clone()
+        }
+        if exited {
+            let VmEntry { run, .. } = entry
+            if m.removing.contains(port) {
+                removals.push(port)
+                failures.push(run.failure())
+            }
+            run.detach()
+        } else {
+            kept.push_linear(entry)
+        }
+    }
+    while kept.len() > 0 {
+        m.vms.push_linear(kept.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    kept.drain_with({ move v =>
+        let VmEntry { run, .. } = v
+        run.detach()
+    })
+    if setup_failed {
+        let pending = m.pending.pop_linear() catch { std.NotFound { .. } => return }
+        pending.close()
+        m.update_controls()
+    }
+    if !message.is_empty() {
+        if !m.busy() {
+            if setup_failed {
+                m.error("$message Click Start VM to retry.")
+            } else {
+                m.message(message)
+            }
+        }
+        m.update_controls()
+    }
+    for i in 0..removals.len() {
+        if m.finish_removal(removals[i], failures[i]) { out.push(.Deselected) }
+    }
+}
+
+/// "Set up access…": a Terminal script that asks for the guest password.
+pub fn Machines.setup_selected_vm(mut m: Machines) needs { Client } {
+    if m.busy() || m.confirming { return }
+    let (found, problem) = m.selected_host()
+    let error: str = problem.clone()
+    if found is .Some(host) {
+        error = match host {
+            .LocalVm { user, port, .. } => open_vm_setup(user, port, m.opener.view_of())
+            .Ssh(_) => "Select a VM first."
+        }
+    }
+    if error.is_empty() {
+        m.message("Finish setup in Terminal, then return and click Connect.")
+    } else {
+        m.message(error)
+    }
+}
+
+/// The script Terminal runs: it removes itself, then runs `local-vm provision`.
+/// Terminal does not inherit this process's environment, so `environment`
+/// ("NAME=value") is exported first.
+pub fn vm_setup_script(script: str, user: str, port: u16, app: str, environment: [str]) -> str {
+    let text: str = "#!/bin/bash\nrm -f -- \"$$0\"\nrmdir -- \"$$(dirname -- \"$$0\")\"\n"
+    for entry in environment {
+        text.push("export")
+        omcore.push_shell_arg(mut text, entry.clone())
+        text.push("\n")
+    }
+    text.push("/bin/bash")
+    omcore.push_shell_arg(mut text, script)
+    text.push(" provision")
+    omcore.push_shell_arg(mut text, user)
+    text.push(" $port")
+    omcore.push_shell_arg(mut text, app)
+    text.push("\nresult=$$?\nif [ \"$$result\" -ne 0 ]; then read -r -p 'Setup failed. Press Return to close. '; fi\nexit \"$$result\"\n")
+    text
+}
+
+/// What decides which profile and keys the setup script writes.
+priv fn setup_environment() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    for name in ["HOME", "OMSUBSYS_CONFIG", "OMSUBSYS_PASTEBOARD"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+/// Returns "" or why the setup could not be opened. `opener` gets the script.
+priv fn open_vm_setup(user: str, port: u16, opener: [str]) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env }
+{
+    let app: str = match try std.sys.Process.self_path() {
+        .Ok(path) => path.clone()
+        .Err(_) => return "Could not find the VM setup script."
+    }
+    let .Some(script) = bundled("local-vm", "scripts/local-vm") else { return "Could not find the VM setup script." }
+    let name: str = match try omcore.token() {
+        .Ok(token) => token.clone()
+        .Err(e) => return e.message.clone()
+    }
+    let directory = std.path.join(temporary_directory(), "omarchy-launchpad-$name")
+    try { std.sys.Fs.create_dir_mode(directory, 0o700)? } catch {
+        std.sys.IoError { kind, .. } => return "$kind"
+    }
+    let command_file = std.path.join(directory, "Set up Omarchy.command")
+    let failure: str = try {
+        let environment = setup_environment()
+        write_executable(command_file, vm_setup_script(script, user, port, app, environment.view_of()))?
+        ""
+    } catch {
+        std.sys.IoError { kind, .. } => "$kind"
+    }
+    if failure.is_empty() {
+        let argv = Vec.new<str>()
+        for part in opener { argv.push(part.clone()) }
+        argv.push(command_file.clone())
+        let command = std.sys.argv_command(argv)
+        std.sys.timeout(mut command, 10_000_000_000)
+        failure = match try std.sys.run_bytes(command, 4096) {
+            .Ok(output) => {
+                if output.status == (.Code { code: 0 }) && !output.timed_out {
+                    ""
+                } else {
+                    std.sys.decode_utf8_lossy(output.stderr.clone()).trim().clone()
+                }
+            }
+            .Err(e) => "$e"
+        }
+        if !failure.is_empty() && failure.trim().is_empty() { failure = "Could not open Terminal." }
+    }
+    if !failure.is_empty() {
+        let _ = try std.sys.Fs.remove(command_file)
+        let _ = try std.sys.Fs.remove_tree(directory)
+    }
+    failure
+}
+
+priv fn write_executable(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    // 0700, set before the script is in the file.
+    let mode = try std.sys.set_file_mode(fd, 0o700)
+    std.sys.Fs.close_quiet(move fd)
+    mode?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}

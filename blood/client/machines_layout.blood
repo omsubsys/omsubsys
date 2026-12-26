@@ -1,0 +1,370 @@
+/// Which controls show, where, and what they say. Port of
+/// `src/machines/layout.rs`.
+namespace client
+
+priv fn at(x: f64, y: f64, width: f64, height: f64) -> appkit.Rect {
+    appkit.Rect { x: x, y: y, width: width, height: height }
+}
+
+priv fn show(view: appkit.Obj, visible: bool) needs { MachineWidgets } {
+    MachineWidgets.set_hidden(view, if visible { 0u8 } else { 1u8 })
+}
+
+priv fn allow(control: appkit.Obj, on: bool) needs { MachineWidgets } {
+    MachineWidgets.set_enabled(control, if on { 1u8 } else { 0u8 })
+}
+
+priv fn title(button: appkit.Obj, text: str) needs { appkit.Rt, MachineWidgets } {
+    let value = appkit.string(text)
+    MachineWidgets.set_label(button, value)
+    appkit.Rt.release(value)
+}
+
+priv fn key(button: appkit.Obj, value: str) needs { appkit.Rt, MachineWidgets } {
+    let text = appkit.string(value)
+    MachineWidgets.set_key(button, text)
+    appkit.Rt.release(text)
+}
+
+priv fn return_key(button: appkit.Obj, active: bool) needs { appkit.Rt, MachineWidgets } {
+    key(button, if active { "\r" } else { "" })
+}
+
+priv fn Machines.layout_screen(mut m: Machines, detail: bool, creating: bool, vm: bool, busy: bool) needs { Client } {
+    let c = m.controls
+    let editing = m.editing != .Nothing
+    let advanced = creating && m.editing_options
+    let rows = MachineWidgets.row_count(c.table)
+    let empty = !detail && rows == 0
+    let list_height = std.num.clamp(rows.to_f64() * 64.0, 80.0, 232.0)
+    let height: f64 = if empty { 356.0 }
+        else if !detail { 256.0 + list_height }
+        else if busy { 330.0 }
+        else if advanced { 540.0 }
+        else if creating { 364.0 }
+        else if editing { 330.0 }
+        else { 400.0 }
+    if content_height(m.window) != height {
+        appkit.Window.set_content_size(m.window, appkit.Size { width: 520.0, height: height })
+    }
+    MachineWidgets.place(c.close, at(464.0, height - 47.0, 28.0, 28.0))
+    MachineWidgets.place(c.title, at(28.0, height - 86.0, 456.0, 36.0))
+    MachineWidgets.set_line_break(c.title, 4)
+    title(c.back, if rows == 0 { "‹ Setup" } else { "‹ Machines" })
+    MachineWidgets.place(c.back, at(20.0, height - 46.0, 92.0, 28.0))
+    MachineWidgets.place(c.subtitle, at(28.0, height - 126.0, 464.0, 34.0))
+    let subtitle: str = match m.editing {
+        .Remote => "Connect over SSH to open apps from an Omarchy machine you already use."
+        .Vm => "Start Docker Desktop before creating your VM. omsubsys will set up Omarchy and open your apps when it’s ready."
+        .Nothing => if detail {
+            match m.selected() {
+                .Some(machine) => "${machine.kind()}  /  ${machine.address()}"
+                .None => ""
+            }
+        } else if empty {
+            "Choose where your Linux apps will run."
+        } else {
+            "Select a machine to open its apps or manage its settings."
+        }
+    }
+    set_field(c.subtitle, subtitle)
+    let local_text: str = if m.supported {
+        "Create an Omarchy VM with settings sized for your Mac."
+    } else {
+        "Requires Apple silicon and macOS 15 or newer."
+    }
+    option(c.local_box, c.local_heading, c.local_text, 149.0, empty, "On this Mac", local_text)
+    option(c.ssh_box, c.ssh_heading, c.ssh_text, 65.0, empty, "Over SSH", "Use an Omarchy machine you already have access to.")
+    MachineWidgets.place(c.scroll, at(28.0, 84.0, 464.0, list_height))
+    show(c.scroll, !(detail || empty))
+    title(c.add_remote, if empty { "Use SSH…" } else { "+ Add remote" })
+    MachineWidgets.set_bordered(c.add_remote, if empty { 1u8 } else { 0u8 })
+    MachineWidgets.place(c.add_remote, if empty { at(318.0, 85.0, 158.0, 34.0) } else { at(24.0, height - 164.0, 216.0, 32.0) })
+    title(c.create_vm, if empty { "Set up Omarchy" } else { "+ Create VM" })
+    MachineWidgets.place(c.create_vm, if empty { at(318.0, 169.0, 158.0, 34.0) } else { at(260.0, height - 164.0, 232.0, 32.0) })
+    MachineWidgets.set_bordered(c.create_vm, if empty { 1u8 } else { 0u8 })
+    if empty {
+        MachineWidgets.clear_tint(c.create_vm, 0)
+    } else {
+        MachineWidgets.set_tint(c.create_vm, machine_color(MACHINE_GREEN))
+    }
+    MachineWidgets.place(c.footer_rule, at(28.0, 69.0, 464.0, 1.0))
+    let feedback = if busy && detail { at(28.0, 80.0, 464.0, 62.0) }
+        else if m.confirming { at(28.0, 178.0, 464.0, 72.0) }
+        else if empty { at(28.0, 20.0, 464.0, 42.0) }
+        else if editing { at(28.0, 74.0, 464.0, 40.0) }
+        else if detail { at(28.0, 78.0, 464.0, 62.0) }
+        else { at(28.0, 59.0, 464.0, 22.0) }
+    MachineWidgets.place(c.feedback, feedback)
+    show(c.footer_rule, detail)
+    show(c.operation_title, busy && detail)
+    MachineWidgets.place(c.operation_title, at(28.0, 175.0, 464.0, 24.0))
+    MachineWidgets.place(c.progress, if detail { at(28.0, 151.0, 464.0, 14.0) } else { at(28.0, 76.0, 464.0, 8.0) })
+    MachineWidgets.place(c.vm_status, if busy { at(28.0, 28.0, 464.0, 36.0) } else { at(28.0, 222.0, 464.0, 45.0) })
+    m.layout_fields(vm)
+    m.layout_actions()
+}
+
+priv fn option(box: appkit.Obj, heading: appkit.Obj, text: appkit.Obj, y: f64, visible: bool, name: str, description: str)
+    needs { appkit.Rt, MachineWidgets }
+{
+    show(box, visible)
+    MachineWidgets.place(box, at(28.0, y, 464.0, 74.0))
+    show(heading, visible)
+    MachineWidgets.place(heading, at(44.0, y + 46.0, 254.0, 20.0))
+    set_field(heading, name)
+    show(text, visible)
+    MachineWidgets.place(text, at(44.0, y + 8.0, 254.0, 34.0))
+    set_field(text, description)
+}
+
+/// The window has no title bar, so its frame is its content.
+priv fn content_height(window: appkit.Obj) -> f64 needs { appkit.Window } {
+    match appkit.Window.content_view(window) {
+        .Some(view) => appkit.Window.bounds(view).height
+        .None => 0.0
+    }
+}
+
+priv fn Machines.layout_fields(mut m: Machines, vm: bool) needs { Client } {
+    let c = m.controls
+    let editing = m.editing != .Nothing
+    let creating = m.editing == .Vm
+    let advanced = creating && m.editing_options
+    let input_y: f64 = if advanced { 322.0 } else if editing { 148.0 } else { 173.0 }
+    MachineWidgets.place(c.input, at(28.0, input_y, if hidden(c.setup_vm) { 464.0 } else { 300.0 }, 28.0))
+    MachineWidgets.place(c.guest_user, at(28.0, 255.0, 220.0, 28.0))
+    MachineWidgets.place(c.guest_password, at(272.0, 255.0, 220.0, 28.0))
+    for i in 0..3 {
+        let x = 28.0 + i.to_f64() * 160.0
+        MachineWidgets.place(c.specs[i], at(x, 203.0, 144.0, 24.0))
+        MachineWidgets.place(c.spec_values[i], at(x, 180.0, 144.0, 18.0))
+    }
+    let input_title: str = match m.editing {
+        .Vm => "VM name"
+        .Remote => "SSH destination"
+        .Nothing => "Guest username"
+    }
+    field_label(c.input_label, c.input, input_title, at(28.0, input_y + 32.0, 464.0, 18.0))
+    field_label(c.user_label, c.guest_user, "Guest username", at(28.0, 287.0, 220.0, 18.0))
+    field_label(c.password_label, c.guest_password, "Guest password (optional)", at(272.0, 287.0, 220.0, 18.0))
+    show(c.vm_identity, creating && !advanced)
+    MachineWidgets.place(c.vm_identity, at(28.0, 211.0, 464.0, 24.0))
+    if creating && !advanced {
+        set_field(c.vm_identity, "${field_text(c.input)}  /  Guest: ${field_text(c.guest_user)}")
+    }
+    show(c.vm_summary, creating && !advanced)
+    MachineWidgets.place(c.vm_summary, at(28.0, 185.0, 464.0, 24.0))
+    show(c.vm_options, creating)
+    title(c.vm_options, if advanced { "Hide settings" } else { "Customize settings…" })
+    MachineWidgets.place(c.vm_options, at(20.0, 20.0, 164.0, 34.0))
+    MachineWidgets.place(c.hint, if advanced { at(28.0, 132.0, 464.0, 37.0) }
+        else if creating { at(28.0, 134.0, 464.0, 39.0) }
+        else if editing { at(28.0, 116.0, 464.0, 29.0) }
+        else if vm { at(28.0, 140.0, 464.0, 33.0) }
+        else { at(28.0, 232.0, 464.0, 48.0) })
+}
+
+priv fn field_label(label: appkit.Obj, field: appkit.Obj, text: str, move frame: appkit.Rect) needs { appkit.Rt, MachineWidgets } {
+    show(label, !hidden(field))
+    MachineWidgets.place(label, frame)
+    set_field(label, text)
+}
+
+priv fn Machines.layout_actions(mut m: Machines) needs { Client } {
+    let c = m.controls
+    let detail = m.details || m.editing != .Nothing
+    let primary = at(306.0, 20.0, 186.0, 34.0)
+    MachineWidgets.place(c.open_vm, if detail { primary } else { at(260.0, 20.0, 232.0, 36.0) })
+    MachineWidgets.place(c.setup_vm, at(340.0, 169.0, 152.0, 34.0))
+    MachineWidgets.place(c.install, at(138.0, 20.0, 154.0, 34.0))
+    MachineWidgets.place(c.cancel, primary)
+    MachineWidgets.place(c.details_button, at(28.0, 20.0, 216.0, 36.0))
+    title(c.remove, if m.confirming { "Confirm remove" } else { "Remove…" })
+    MachineWidgets.place(c.remove, at(28.0, 20.0, 104.0, 34.0))
+    MachineWidgets.set_tint(c.remove, if m.confirming { MachineWidgets.system_red(appkit.class("NSColor")) } else { machine_color(MACHINE_MUTED) })
+    MachineWidgets.place(c.connect, if detail { primary } else { at(260.0, 20.0, 232.0, 36.0) })
+    MachineWidgets.place(c.save, primary)
+}
+
+pub fn Machines.update_controls(mut m: Machines) needs { Client } {
+    let c = m.controls
+    let idle = !m.busy()
+    let selected = m.selected()
+    let editing = m.editing != .Nothing
+    let showing = m.details || editing
+    let rows = MachineWidgets.row_count(c.table)
+    let onboarding = !showing && rows == 0
+    let heading: str = match m.editing {
+        .Vm => "Create an Omarchy VM"
+        .Remote => "Add a remote machine"
+        .Nothing => if showing {
+            match selected.clone() {
+                .Some(machine) => machine.name.clone()
+                .None => "Machine settings"
+            }
+        } else if onboarding {
+            "Set up omsubsys"
+        } else {
+            "Your machines"
+        }
+    }
+    set_field(c.title, heading)
+    show(c.title, true)
+    show(c.back, showing)
+    allow(c.back, idle)
+    key(c.back, if showing { "\x1b" } else { "" })
+    show(c.add_remote, !showing)
+    show(c.create_vm, !showing)
+    let creating = m.editing == .Vm
+    let vm_state: Option<VmState> = match selected.clone() {
+        .Some(machine) => if editing { .None } else { m.vm_state(machine) }
+        .None => .None
+    }
+    let vm = vm_state.is_some()
+    let remote = selected.is_some() && !vm
+    let usable = idle && !m.confirming
+    let shutting_down = vm_state == .Some(.ShuttingDown)
+    let busy = !m.confirming && (!idle || vm_state == .Some(.Starting) || shutting_down)
+    let advanced = creating && m.editing_options
+    show(c.remove, !(!showing || editing || selected.is_none() || busy))
+    let setup_needed = match selected.clone() {
+        .Some(machine) => m.setup_needed(machine)
+        .None => false
+    }
+    let start_primary = vm_state == .Some(.Stopped) || vm_state == .Some(.Starting) || shutting_down
+    show(c.details_button, !(showing || selected.is_none()))
+    allow(c.details_button, idle)
+    let can_add = idle && m.load_error.is_empty()
+    allow(c.add_remote, can_add)
+    allow(c.create_vm, can_add && m.supported)
+    return_key(c.create_vm, onboarding && can_add && m.supported)
+    return_key(c.add_remote, onboarding && can_add && !m.supported)
+    show(c.input, !(!showing || busy || (!editing && !vm) || m.confirming || (creating && !advanced)))
+    allow(c.input, usable)
+    show(c.guest_user, advanced)
+    show(c.guest_password, advanced)
+    for i in 0..3 {
+        show(c.specs[i], advanced)
+        allow(c.specs[i], idle)
+        show(c.spec_values[i], advanced)
+    }
+    allow(c.table, idle && !editing)
+    show(c.save, editing)
+    return_key(c.save, editing && idle)
+    show(c.cancel, m.confirming)
+    return_key(c.cancel, m.confirming)
+    allow(c.save, idle)
+    allow(c.guest_user, idle)
+    allow(c.guest_password, idle)
+    show(c.open_vm, start_primary && !m.confirming)
+    let can_start = usable && vm_state == .Some(.Stopped) && m.supported
+    allow(c.open_vm, can_start)
+    title(c.open_vm, if shutting_down {
+        "Shutting down…"
+    } else if vm_state == .Some(.Starting) {
+        "Starting VM…"
+    } else {
+        "Start VM"
+    })
+    return_key(c.open_vm, can_start)
+    let show_setup = showing && !editing && !busy && !m.confirming
+    show(c.setup_vm, show_setup && setup_needed && !start_primary)
+    allow(c.setup_vm, usable && m.supported)
+    let installable = can_install_agent()
+    show(c.install, show_setup && remote && installable)
+    allow(c.install, usable)
+    let show_connect = !editing && selected.is_some() && !start_primary && !m.confirming && (!showing || !busy)
+    let retry = match m.selected_vm_port() {
+        .Some(port) => m.needs_repair(port)
+        .None => false
+    }
+    title(c.connect, if retry { "Retry agent setup" } else { "Connect" })
+    show(c.connect, show_connect)
+    allow(c.connect, show_connect && usable)
+    return_key(c.connect, show_connect && usable)
+    allow(c.remove, idle && !editing && selected.is_some() && m.load_error.is_empty())
+
+    show(c.vm_status, !(!showing || editing || !vm || m.confirming))
+    if vm_state is .Some(state) {
+        let name: str = match state {
+            .External => "Managed externally"
+            .Stopped => "Stopped"
+            .Starting => "Starting"
+            .Running => "Running"
+            .ShuttingDown => "Shutting down"
+        }
+        let access: str = match selected.clone() {
+            .Some(machine) => match machine.connection {
+                .Vm { port, user, unattended, .. } => if m.verified_as(port, user) {
+                    "Verified this session"
+                } else if unattended {
+                    "Automatic setup"
+                } else {
+                    "Unverified"
+                }
+                .Remote { .. } => "Unverified"
+            }
+            .None => "Unverified"
+        }
+        set_field(c.vm_status, "VM status: $name\nAccess: $access")
+    }
+    if busy == hidden(c.progress) {
+        show(c.progress, busy)
+        if busy {
+            MachineWidgets.start_animation(c.progress, 0)
+        } else {
+            MachineWidgets.stop_animation(c.progress, 0)
+        }
+    }
+    set_field(c.operation_title, if shutting_down && idle { "Shutting down your VM" } else { m.phase() })
+
+    let hint: str = match m.editing {
+        .Remote => "Use an SSH alias (such as studio) or user@host. First confirm key-based login in Terminal."
+        .Vm => if advanced {
+            "Leave the password blank to generate one for sign-in and sudo."
+        } else {
+            "omsubsys will generate a guest password. You can set your own in Customize settings."
+        }
+        .Nothing => if start_primary && !m.supported {
+            "Starting a local VM requires Apple silicon and macOS 15 or newer."
+        } else if vm_state == .Some(.External) && setup_needed {
+            "Start the VM in its own app. If SSH access is missing, sign in to Omarchy and choose Set up access."
+        } else if vm_state == .Some(.External) {
+            "Start the VM in its own app before connecting."
+        } else if vm_state == .Some(.Stopped) {
+            "Start this VM before connecting."
+        } else if vm_state == .Some(.Starting) || shutting_down {
+            ""
+        } else if setup_needed {
+            "If SSH access is missing, sign in to Omarchy and choose Set up access."
+        } else if vm {
+            ""
+        } else if remote && installable {
+            "If this machine needs the omsubsys bridge, choose Install agent."
+        } else if remote {
+            "The omsubsys bridge agent must already be installed on this machine."
+        } else {
+            "Add an SSH machine or create an Omarchy VM."
+        }
+    }
+    let hint: str = hint.clone()
+    let new_account = match selected {
+        .Some(machine) => match machine.connection {
+            .Vm { user, .. } => user.is_empty()
+            .Remote { .. } => false
+        }
+        .None => false
+    }
+    if !editing && !busy && m.supported && new_account {
+        let username = mac_guest_username()
+        if !username.is_empty() { hint.push(" Suggested guest username: $username.") }
+        if mac_keyboard_layout() is .Some(layout) { hint.push(" Mac layout: $layout.") }
+    }
+    show(c.hint, !(!showing || busy || m.confirming))
+    m.layout_screen(showing, creating, vm, busy)
+    set_field(c.hint, hint)
+    set_tip(c.hint, hint)
+    title(c.save, if creating { "Create and start VM" } else { "Save Machine" })
+    MachineWidgets.recalculate_key_loop(m.window)
+}

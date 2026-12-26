@@ -16,7 +16,29 @@ priv const BLUE: u32 = 0x0000ff
 }
 
 shareable extern service Probe {
+    @objc("isKindOfClass:")
+    fn is_kind(object: appkit.Obj, cls: appkit.Obj) -> u8;
+    @objc("performClick:")
+    fn click(control: appkit.Obj, sender: u64);
+    @objc("defaultManager")
+    fn file_manager(cls: appkit.Obj) -> appkit.Obj;
+    @objc("displayNameAtPath:")
+    fn display_name(manager: appkit.Obj, path: appkit.Obj) -> appkit.Obj;
     fn image_provider(image: appkit.Obj) -> appkit.Obj = "CGImageGetDataProvider";
+    @objc("orderedWindows")
+    fn ordered_windows(app: appkit.Obj) -> appkit.Obj;
+    @objc("keyWindow")
+    fn key_window(app: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("isKeyWindow")
+    fn is_key(window: appkit.Obj) -> u8;
+    @objc("isActive")
+    fn is_active(app: appkit.Obj) -> u8;
+    @objc("deactivate")
+    fn deactivate(app: appkit.Obj);
+    @objc("setFrameOrigin:")
+    fn set_origin(window: appkit.Obj, move at: appkit.Point);
+    @objc("title")
+    fn window_title(window: appkit.Obj) -> appkit.Obj;
     @objc("respondsToSelector:")
     fn responds(target: appkit.Obj, selector: appkit.Sel) -> u8;
     @objc("performSelector:withObject:")

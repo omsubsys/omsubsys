@@ -1,0 +1,17 @@
+#!/bin/sh
+# Check the committed fixtures against the Rust profile code, or regenerate them
+# with `check --write`. Needs cargo and the repository's locked dependencies.
+set -eu
+here=$(cd "$(dirname "$0")" && pwd)
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$work/target} \
+    cargo run -q --manifest-path "$here/Cargo.toml" -- "$work/out" "$here/written_by_blood.json"
+if [ "${1:-}" = --write ]; then
+    cp "$work/out/machines.json" "$work/out/empty.json" "$work/out/cases.tsv" "$here/"
+else
+    for file in machines.json empty.json cases.tsv; do
+        cmp "$work/out/$file" "$here/$file"
+    done
+    echo 'ok: the fixtures match the Rust client, and it reads the Blood file'
+fi

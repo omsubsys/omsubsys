@@ -146,6 +146,24 @@ test "holding notices the server going" {
     }
 }
 
+test "what SSH said while holding is kept, bounded and printable" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let target = GuestTarget { generation: "g", handle: "g-1" }
+        let hello = "read h; echo '{\"ok\":{\"version\":1,\"generation\":\"g\",\"capabilities\":[\"snapshot\"]}}'; "
+        let window = "read s; echo '{\"ok\":{\"windows\":[{\"handle\":\"g-1\",\"title\":\"T\"}]}}'; "
+        // Far more than a pipe holds, then escape, bell and a C1 control, all
+        // read while the connection is still open.
+        let noise = "head -c 1000000 /dev/zero | tr '\\000' x >&2; printf '\\033[31m\\007\\302\\233gone\\n' >&2; sleep 0.2"
+        let (outcome, _) = script("$hello$window$noise", .Hold { target: target })
+        let lost = failure(outcome)
+        assert lost.message.contains("closed the control connection") && lost.message.ends_with("gone")
+        assert lost.message.len() < 4200
+        for c in lost.message.chars() {
+            assert c >= 32 && (c < 127 || c >= 160) || c == '\n'
+        }
+    }
+}
+
 test "missing, incompatible and broken servers are reported" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let (missing, _) = script("echo 'Install the guest server using Set up access in omsubsys, or disable guest server mode.' >&2; exit 1", .Catalogue)
@@ -243,7 +261,7 @@ test "the terminal script is private, connects strictly and is cleaned up on fai
         assert std.sys.Fs.stat(path)?.mode.to_u32() & 0x1ff == 0x1c0
         let script = std.sys.Fs.read_text(path)?
         assert script.starts_with("#!/bin/sh\n/bin/rm -f -- \"$$0\"\nexec /usr/bin/ssh '-F' '/dev/null'")
-        assert script.contains("'UserKnownHostsFile=/h/a b/known_hosts'")
+        assert script.contains("'UserKnownHostsFile=\"/h/a b/known_hosts\"'")
         assert script.ends_with("'-tt' '-x' '-oBatchMode=yes' '-oStrictHostKeyChecking=yes' '--' '127.0.0.1'\n")
         std.sys.Fs.remove(path)?
         assert open_terminal_with(paths, host, temp.clone(), ["/usr/bin/false"]).starts_with("Could not open Terminal.")

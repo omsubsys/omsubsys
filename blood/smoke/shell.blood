@@ -95,9 +95,14 @@ priv fn refresh_and_install(mut a: client.Application) -> bool needs { client.Cl
     if !expect(a, unset && title == "Set Up omsubsys…", "Refresh of an unusable target closes the launcher and says why") { return false }
 
     a.launcher.hide()
+    a.machines.dismiss()
     a.open_first_window()
     settle(mut a)
     if !expect(a, !a.launcher.is_visible(), "with no machine selected the launcher stays closed") { return false }
+    let title = client.field_text(a.machines.controls.title)
+    let manager = appkit.Window.is_visible(a.machines.window) != 0 && !title.is_empty()
+    if !expect(a, manager, "with no machine selected Manage Machines opens") { return false }
+    a.machines.dismiss()
 
     a.error = ""
     select_target(mut a, "omsubsys-fixture")
