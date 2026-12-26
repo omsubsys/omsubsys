@@ -1,0 +1,63 @@
+#!/usr/bin/env python3
+"""Run the Blood client as omsubsys Lab: disposable state, simulated SSH and launches.
+
+fresh       no machine selected
+catalogue   the simulated host `studio` selected
+vm-connect  the same, plus a simulated VM at vm://omarchy:2222 (see vm-state)
+test        the end-to-end checks against a Docker guest (scripts/test-blood e2e)
+"""
+import argparse
+import os
+from pathlib import Path
+import plistlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+NAME = "omsubsys Lab"
+
+parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+parser.add_argument("mode", choices=["fresh", "catalogue", "test", "vm-connect"])
+args = parser.parse_args()
+if sys.platform != "darwin":
+    parser.error("requires a logged-in macOS desktop")
+os.chdir(Path(__file__).resolve().parents[1])
+if args.mode == "test":
+    os.execv("scripts/test-blood", ["scripts/test-blood", "e2e"])
+subprocess.run(["scripts/build-blood"], check=True)
+
+with tempfile.TemporaryDirectory(prefix="launchpad-") as tmp:
+    root = Path(tmp)
+    config = root / "target.local"
+    (root / "apps.tsv").write_text("calc.desktop\tCalculator\ncode.desktop\tCode Editor\nfiles.desktop\tFiles\n")
+    (root / "vm-state").write_text("ready\n")
+    shutil.copy2("tests/native/transport.sh", root / "transport.sh")
+    if args.mode != "fresh":
+        config.write_text("studio\n")
+
+    bundle = root / f"{NAME}.app"
+    shutil.copytree("dist/omsubsys-blood.app", bundle)
+    contents = bundle / "Contents"
+    app = contents / "MacOS" / NAME
+    (contents / "MacOS/omsubsys-blood").rename(app)
+    info = plistlib.loads((contents / "Info.plist").read_bytes())
+    info.update(CFBundleExecutable=NAME, CFBundleName=NAME, CFBundleDisplayName=NAME,
+                CFBundleIdentifier="dev.omarchy.omsubsys.lab")
+    del info["LSUIElement"]
+    (contents / "Info.plist").write_bytes(plistlib.dumps(info))
+    # No VM can be created and no agent installed from the lab.
+    for script in ["local-vm", "install-vm-runtime", "prepare-vm-disk", "vm-first-boot",
+                   "vm-first-boot-seed", "run-headless.sh"]:
+        (contents / "Resources" / script).write_text(
+            "#!/bin/sh\necho 'Disabled in omsubsys Lab.' >&2\nexit 1\n")
+    subprocess.run(["codesign", "--force", "--sign", "-", bundle], check=True)
+
+    # A dead proxy stops any download the client might start.
+    env = dict(HOME=tmp, TMPDIR=tmp, PATH="/usr/bin:/bin:/usr/sbin:/sbin",
+               http_proxy="http://127.0.0.1:9", https_proxy="http://127.0.0.1:9",
+               OMSUBSYS_CONFIG=str(config),
+               OMSUBSYS_FIXTURE_TRANSPORT=str(root / "transport.sh"),
+               OMSUBSYS_DEV_RELOAD_FILE=str(root / "quit"))
+    print(f"{NAME} | {args.mode} | {root}", flush=True)
+    subprocess.run([app], env=env, check=True)
