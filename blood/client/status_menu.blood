@@ -1,0 +1,24 @@
+/// The menu bar item. Work package "shell": port `status_menu` and
+/// `build_menu` of `src/ui.rs`, and the show-manager notification.
+namespace client
+
+pub shareable extern service StatusWidgets {
+    @objc("systemStatusBar")
+    fn status_bar(cls: appkit.Obj) -> appkit.Obj;
+}
+
+@derive(Copy)
+pub struct StatusMenu {
+    /// False until ported: closing the launcher then ends the app.
+    pub installed: bool = false
+}
+
+pub fn new_status_menu(delegate: appkit.Obj) -> StatusMenu needs { appkit.Ui, StatusWidgets } {
+    StatusMenu {}
+}
+
+/// `machine` is "" when none is selected.
+pub fn StatusMenu.update(mut s: StatusMenu, machine: str, connection: omcore.Connection) needs { appkit.Ui, StatusWidgets } {}
+
+/// Menu choices arrive as events and leave as commands.
+pub fn StatusMenu.handle(s: StatusMenu, event: appkit.Event, mut out: Vec<Command>) needs { appkit.Ui, StatusWidgets } {}

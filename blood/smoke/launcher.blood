@@ -1,0 +1,6 @@
+/// Work package "launcher": search, keyboard selection, icons, refresh.
+namespace smoke
+
+fn launcher_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    true
+}

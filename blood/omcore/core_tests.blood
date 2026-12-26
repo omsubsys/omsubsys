@@ -62,9 +62,9 @@ test "catalogue preserves names and rejects broken records" {
 }
 
 test "desktop ids remain one remote argument" {
-    let command = agent_command(false, ["launch", "token", "a' b$$(false).desktop"])
+    let command = agent_command(false, "", ["launch", "token", "a' b$$(false).desktop"])
     assert command.ends_with(" --desktop 'launch' 'token' 'a'\\'' b$$(false).desktop'")
-    assert agent_command(true, ["list"]).contains("Omarchy Xwayland is not ready.")
+    assert agent_command(true, "", ["list"]).contains("Omarchy Xwayland is not ready.")
 }
 
 test "window ids are non-zero 32 bit numbers" {

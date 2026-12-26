@@ -1,0 +1,6 @@
+/// Work package "unlock": lock detection and password entry against a stub gliff.
+namespace smoke
+
+fn unlock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    true
+}

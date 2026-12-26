@@ -1,0 +1,51 @@
+/// Saved machine profiles, stored as JSON beside the selected target. Work
+/// package "machines": port `crates/omsubsys-core/src/machine.rs`. The file
+/// format must stay readable by both clients: `[{"name":..,"kind":"remote",
+/// "destination":..}]` or `kind: "vm"` with workspace, user, port, unattended
+/// and specs.
+namespace omcore
+
+@derive(Copy, Eq)
+pub struct VmSpecs {
+    pub cpus: Option<u32> = Option.None
+    pub memory_gib: Option<u32> = Option.None
+    pub disk_gib: Option<u32> = Option.None
+}
+
+/// `workspace` is "" for a VM this client did not create.
+@derive(Eq)
+pub enum MachineConnection {
+    Remote { destination: str }
+    Vm { workspace: str, user: str, port: u16, unattended: bool, specs: VmSpecs }
+}
+
+@derive(Eq)
+pub struct Machine {
+    pub name: str
+    pub connection: MachineConnection
+}
+
+/// What this Mac can give a VM.
+@derive(Copy, Eq)
+pub struct HostSpecs {
+    pub cpus: u32
+    pub memory_gib: u32
+    pub free_disk_gib: u32
+}
+
+pub fn load_machines(path: str) -> Vec<Machine> needs { std.sys.Fs } fails { Invalid } {
+    fail Invalid { message: "Saved machines are not ported yet." }
+}
+
+pub fn save_machines(path: str, machines: [Machine]) needs { std.sys.Fs } fails { Invalid } {
+    fail Invalid { message: "Saved machines are not ported yet." }
+}
+
+/// A new unattended VM profile on a free port from 2222. `ports_in_use` are
+/// ports of VMs now running; `workspace` is 32 random hex digits.
+pub fn create_vm(name: str, specs: VmSpecs, saved: [Machine], ports_in_use: [u16], workspace: str) -> Machine
+    needs { std.sys.Net }
+    fails { Invalid }
+{
+    fail Invalid { message: "VM creation is not ported yet." }
+}

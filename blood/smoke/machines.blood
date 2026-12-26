@@ -1,0 +1,6 @@
+/// Work package "machines": add, connect, remove, saved profiles.
+namespace smoke
+
+fn machines_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    true
+}

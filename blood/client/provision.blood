@@ -1,0 +1,37 @@
+/// Prepares a private, unbooted VM disk and pins its SSH identity. Work
+/// package "vm": port `src/vm_run/provision.rs` and the runtime install and
+/// factory image halves of `src/vm_run.rs`.
+namespace client
+
+pub struct Provisioned {
+    /// "" on success.
+    pub error: str
+    pub helper: str
+    pub workspace: str
+    pub name: str
+}
+
+pub linear struct Provision {
+    priv done: bool
+}
+
+/// `data` is the VM data directory. `password` is wiped when setup ends.
+pub fn prepare_vm(data: str, workspace: str, name: str, user: str, port: u16, move password: Vec<u8>) -> Provision
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
+{
+    Provision { done: false }
+}
+
+/// The next setup step to show, if any.
+pub fn Provision.progress(mut p: Provision) -> Option<str> { .None }
+
+/// `.Some` once, when setup finished.
+pub fn Provision.result(mut p: Provision) -> Option<Provisioned> {
+    if p.done { return .None }
+    p.done = true
+    .Some(Provisioned { error: "VM setup is not ported yet.", helper: "", workspace: "", name: "" })
+}
+
+pub fn Provision.close(move p: Provision) {
+    let Provision { .. } = p
+}

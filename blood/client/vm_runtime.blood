@@ -1,0 +1,24 @@
+/// A running local VM. Work package "vm": port `VmRun` of `src/vm_run.rs`.
+namespace client
+
+pub linear struct VmRun {
+    pub message: str
+    pub ready: bool
+}
+
+/// `helper` is the installed runtime, `storage` the VM's private workspace.
+pub fn start_vm(helper: str, name: str, storage: str, port: u16, specs: omcore.VmSpecs) -> VmRun
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
+    fails { omcore.Invalid }
+{
+    fail omcore.Invalid { message: "Local VMs are not ported yet." }
+}
+
+/// (the status changed, the runtime exited)
+pub fn VmRun.poll(mut v: VmRun) -> (bool, bool) { (false, false) }
+
+/// Stops the VM and waits. Returns "" or why it could not be stopped.
+pub fn VmRun.shutdown(move v: VmRun) -> str needs { std.sys.Process, std.sys.Clock } {
+    let VmRun { .. } = v
+    ""
+}

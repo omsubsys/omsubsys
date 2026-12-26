@@ -1,0 +1,14 @@
+/// Files shipped in the app bundle: the guest scripts, the Linux agents and
+/// the VM runtime scripts.
+namespace client
+
+/// `Contents/Resources/NAME` beside the running executable, if it exists.
+pub fn resource(name: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let executable = (try std.sys.Process.self_path()).ok()?
+    let end: u64 = 0
+    for i in 0..executable.len() {
+        if executable.byte(i) == '/' { end = i }
+    }
+    let path = "${executable[0..end]}/../Resources/$name"
+    if (try std.sys.Fs.exists(path)).ok() ?? false { .Some(path) } else { .None }
+}

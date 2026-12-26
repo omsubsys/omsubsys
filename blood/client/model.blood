@@ -6,17 +6,35 @@ namespace client
 pub enum Command {
     /// Open (or bring forward) a remote application.
     Launch { app: omcore.App }
-    /// The machine manager chose a machine; save it and load its catalogue.
-    SelectHost { host: omcore.Host }
-    /// Reload the catalogue of the current machine.
+    /// A machine answered with its catalogue: select it, save it and show it.
+    Connected { host: omcore.Host, apps: Vec<omcore.App> }
+    /// The selected machine was removed.
+    Deselected
+    /// Reload the current machine and its catalogue.
     Refresh
     ShowLauncher
     ShowManager
     /// Ask for the guest's disk or login password.
     Unlock
+    /// Lock the guest's screen.
+    Lock
     /// Open a terminal on the current machine.
     Terminal
     /// Show an error to the user.
     Report { message: str }
     Quit
+}
+
+/// The AppKit and system services of every module. Each module owns its own
+/// `extern service`, so adding a foreign call never edits a shared file.
+pub bundle Services = {
+    appkit.Ui, appkit.Graphics, appkit.Pasteboard,
+    Widgets, StatusWidgets, MachineWidgets, UnlockWidgets, DockTools
+}
+
+/// Everything the main loop may do.
+pub bundle Client = {
+    Services,
+    std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Env, std.sys.Fs,
+    std.sys.Stdio, std.sys.Random, std.sys.Net
 }

@@ -1,0 +1,33 @@
+/// Dock applications: one signed bundle per remote app, whose executable is
+/// this client under the name `remote-viewer`. Work package "dock": port
+/// `src/dock_apps.rs`.
+namespace client
+
+pub shareable extern service DockTools {
+    @objc("setApplicationIconImage:")
+    fn set_application_icon(app: appkit.Obj, image: appkit.Obj);
+}
+
+pub struct DockEntry {
+    pub host: omcore.Host
+    pub app: omcore.App
+    pub guest_server: bool
+}
+
+pub enum DockLaunch {
+    Opened
+    /// Not running from a bundle that can be copied: open the windows here.
+    Unavailable
+    Failed(str)
+}
+
+/// The entry this process was started to show, `.None` for the launcher.
+pub fn dock_entry() -> Option<Result<DockEntry, str>> needs { std.sys.Process, std.sys.Fs } {
+    .None
+}
+
+pub fn open_in_dock(paths: omcore.Paths, host: omcore.Host, app: omcore.App) -> DockLaunch
+    needs { appkit.Ui, DockTools, std.sys.Process, std.sys.Fs, std.sys.Random }
+{
+    .Unavailable
+}

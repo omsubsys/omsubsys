@@ -1,0 +1,18 @@
+/// One launcher per user. Work package "shell": port `src/instance.rs` (a
+/// lock on `<directory>/instance.lock`, mode 0600, never unlinked) and
+/// `activate_existing` of `src/ui.rs`.
+namespace client
+
+pub linear struct InstanceLock {
+    priv held: bool
+}
+
+/// `.None` when another launcher holds the lock; it has then been told to show
+/// its window.
+pub fn acquire_instance(paths: omcore.Paths) -> Option<InstanceLock> needs { appkit.Ui, std.sys.Fs } {
+    .Some(InstanceLock { held: false })
+}
+
+pub fn InstanceLock.release(move l: InstanceLock) {
+    let InstanceLock { .. } = l
+}

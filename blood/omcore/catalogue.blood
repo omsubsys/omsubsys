@@ -42,10 +42,10 @@ pub fn parse_catalogue(data: str) -> Vec<App> fails { Invalid } {
     apps
 }
 
-/// The shell command that runs `x11-bridge-agent ARGS...` on a static SSH host.
-/// VM hosts also need `remote/vm_apps.py` for `open` and `attach-app`: that is
-/// the VM work package's addition (`vm` is true for `vm://` destinations).
-pub fn agent_command(vm: bool, args: [str]) -> str {
+/// The shell command that runs `x11-bridge-agent ARGS...`. `vm` is true for
+/// `vm://` destinations, whose `open` and `attach-app` run through `helper`
+/// (the text of `remote/vm_apps.py`); work package "sessions" adds that.
+pub fn agent_command(vm: bool, helper: str, args: [str]) -> str {
     let remote: str = if vm {
         "agent=\"$$HOME/.local/bin/x11-bridge-agent\"\n[ -x \"$$agent\" ] || { echo 'Use Set up access in Manage Machines to install the bridge agent.' >&2; exit 1; }\n"
     } else {

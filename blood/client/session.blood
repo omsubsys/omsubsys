@@ -112,7 +112,7 @@ priv fn hex(bytes: [u8]) -> str {
 
 priv fn agent_argv(paths: omcore.Paths, host: omcore.Host, args: [str]) -> Vec<str> {
     let vm = host is .LocalVm { .. }
-    omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, args))
+    omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", args))
 }
 
 /// Starts `open` for `app`. Work package "sessions" adds guest-server mode, the
@@ -206,6 +206,13 @@ priv fn closed(window: appkit.Obj, events: [appkit.Event]) -> bool {
         }
     }
     false
+}
+
+/// Brings an existing window forward (the Dock icon was clicked).
+pub fn Session.reopen(s: Session) needs { appkit.Ui } {
+    if s.viewers.len() > 0 {
+        appkit.Window.show(s.viewers[s.viewers.len() - 1].window, 0)
+    }
 }
 
 /// Closes every window and ends the watch.

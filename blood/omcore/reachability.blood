@@ -1,0 +1,9 @@
+/// Whether the selected machine answers. Owned by work package "shell".
+namespace omcore
+
+@derive(Copy, Eq)
+pub enum Connection {
+    Checking
+    Online
+    Offline
+}

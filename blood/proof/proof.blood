@@ -199,6 +199,15 @@ fn check_drawing(mut report: Report, delegate: appkit.Obj) needs { appkit.Ui, ap
     let cleared = appkit.Graphics.contents(layer).is_none()
     check(mut report, "a nil frame clears the layer", cleared, "$cleared")?
     appkit.App.clear_delegate(window, 0)
+    let _ = appkit.drain()
+    appkit.post(window, "search changed")
+    let posted: str = ""
+    for event in appkit.drain() {
+        if event is .Named { sender, name } {
+            if sender == window { posted = name.clone() }
+        }
+    }
+    check(mut report, "a module's own callback can post an event", posted == "search changed", posted)?
     appkit.Window.close(window)
     let _ = appkit.drain()
 }

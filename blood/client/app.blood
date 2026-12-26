@@ -1,11 +1,7 @@
-/// The application: owns every module, runs the main loop, and routes
-/// `Command`s between them. Integration work only; modules live in their files.
+/// The application: owns every module, runs the main loop and routes
+/// `Command`s between them. Port of the `Controller` in `src/ui.rs`.
+/// Integration owner only; modules live in their own files.
 namespace client
-
-pub bundle Client = {
-    appkit.Ui, appkit.Graphics, appkit.Pasteboard, Widgets,
-    std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random
-}
 
 /// How long the loop sleeps when nothing wakes it; bounds resize settling.
 priv const IDLE_SECONDS: f64 = 0.05
@@ -14,71 +10,191 @@ pub linear struct Application {
     pub paths: omcore.Paths
     pub delegate: appkit.Obj
     pub launcher: Launcher
+    pub status_menu: StatusMenu
+    pub machines: Machines
+    pub reachability: Reachability
+    pub lock_prompt: LockPrompt
     pub sessions: Vec<Session>
     pub host: Option<omcore.Host>
+    /// Open windows in this process even when a Dock app could be made.
+    pub in_process: bool
     /// The last error shown; tests read it.
     pub error: str
     pub quit: bool
+    priv connection: omcore.Connection
+    /// Show the launcher once it can be shown.
+    priv show_pending: bool
 }
 
 /// Launches AppKit, shows the launcher and loads the selected machine.
-pub fn start(regular: bool) -> Application needs { appkit.Ui, Widgets, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads } {
+pub fn start(regular: bool) -> Application needs { Client } {
     let delegate = appkit.launch(regular)
     let paths = omcore.paths()
     let app = Application {
         paths: paths
         delegate: delegate
         launcher: new_launcher(delegate)
+        status_menu: new_status_menu(delegate)
+        machines: new_machines(omcore.paths(), delegate)
+        reachability: new_reachability()
+        lock_prompt: new_lock_prompt()
         sessions: Vec.new_linear<Session>()
         host: .None
+        in_process: false
         error: ""
         quit: false
+        connection: .Checking
+        show_pending: false
     }
-    app.launcher.present()
     match try omcore.load_host(app.paths.target) {
-        .Ok(host) => {
-            app.launcher.load_apps(app.paths, host)
-            app.host = .Some(host.clone())
-        }
-        // Machine management takes over here once it is ported.
+        .Ok(host) => app.configure(.Some(host.clone()))
         .Err(e) => app.launcher.set_status(e.message)
     }
+    app.launcher.present()
     app
 }
 
-fn Application.run_command(mut a: Application, move command: Command) needs { Client } {
-    match move command {
-        .Launch { app } => {
-            let .Some(host) = a.host.clone() else { return }
-            if start_session(a.paths, move host, move app) is .Some(session) {
-                a.sessions.push_linear(session)
-            } else {
-                a.report("Cannot start SSH.")
-            }
+/// Makes `host` the selected machine.
+priv fn Application.configure(mut a: Application, move host: Option<omcore.Host>) needs { Client } {
+    a.machines.set_current(host.clone())
+    a.reachability.close_and_reset()
+    a.connection = .Checking
+    a.host = host
+    a.update_status_menu()
+}
+
+priv fn Application.update_status_menu(mut a: Application) needs { Client } {
+    let name = match a.host.clone() {
+        .Some(host) => a.machines.display_name(host) ?? host.name()
+        .None => ""
+    }
+    a.status_menu.update(name, a.connection)
+}
+
+/// Follows the probe: reload on coming online, clear on going offline.
+priv fn Application.watch_connection(mut a: Application) needs { Client } {
+    let .Some(host) = a.host.clone() else { return }
+    let now = a.reachability.tick(a.paths, host)
+    if now == a.connection { return }
+    a.connection = now
+    a.update_status_menu()
+    a.launcher.set_install_available(now == .Online)
+    match now {
+        .Online => a.launcher.load_apps(a.paths, host)
+        .Offline => {
+            a.lock_prompt.dismiss()
+            a.launcher.clear("Omarchy is offline.")
+            a.launcher.hide()
         }
-        .SelectHost { host } => {
+        .Checking => {}
+    }
+}
+
+priv fn Application.can_show_launcher(a: Application) -> bool {
+    a.connection == .Online && !a.launcher.waiting_for_vm()
+}
+
+priv fn Application.show_launcher(mut a: Application, mut out: Vec<Command>) needs { Client } {
+    if a.host.is_none() {
+        a.machines.present(mut out)
+    } else if a.can_show_launcher() {
+        a.lock_prompt.dismiss()
+        a.show_pending = false
+        a.launcher.present()
+    } else {
+        a.show_pending = true
+    }
+}
+
+priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Client } {
+    let .Some(host) = a.host.clone() else { return }
+    if a.connection != .Online { return }
+    if !a.in_process {
+        match open_in_dock(a.paths, host, app) {
+            .Opened => {
+                a.launcher.set_status("Opened ${app.name} viewer.")
+                return
+            }
+            .Failed(message) => {
+                a.report(message.clone())
+                return
+            }
+            .Unavailable => {}
+        }
+    }
+    if start_session(a.paths, host.clone(), move app) is .Some(session) {
+        a.sessions.push_linear(session)
+    } else {
+        a.report("Cannot start SSH.")
+    }
+}
+
+priv fn Application.run_command(mut a: Application, move command: Command, mut next: Vec<Command>) needs { Client } {
+    match move command {
+        .Launch { app } => a.launch(move app)
+        .Connected { host, apps } => {
             try { omcore.save_host(a.paths.target, host)? } catch {
                 std.sys.IoError { .. } => a.report("Cannot save the selected machine.")
             }
-            a.launcher.load_apps(a.paths, host)
-            a.host = .Some(host.clone())
+            a.configure(.Some(host.clone()))
+            a.reachability.confirm()
+            a.connection = .Online
+            a.update_status_menu()
+            a.launcher.set_install_available(true)
+            a.launcher.set_apps(apps.clone())
+            a.machines.dismiss()
+            a.show_pending = true
+        }
+        .Deselected => {
+            a.lock_prompt.dismiss()
+            a.show_pending = false
+            a.configure(.None)
+            a.launcher.clear("No machine selected.")
         }
         .Refresh => {
             if a.host.clone() is .Some(host) { a.launcher.load_apps(a.paths, host) }
         }
-        .ShowLauncher => a.launcher.present()
-        .ShowManager => a.report("Manage Machines is not ported yet.")
-        .Unlock => a.report("Unlock is not ported yet.")
-        .Terminal => a.report("Terminal is not ported yet.")
+        .ShowLauncher => a.show_launcher(mut next)
+        .ShowManager => a.machines.present(mut next)
+        .Unlock => {
+            if a.connection == .Online { a.lock_prompt.request(mut next) }
+        }
+        .Lock => match a.host.clone() {
+            .Some(host) => a.lock_prompt.lock(a.paths, host, mut next)
+            .None => a.report("Configure an Omarchy host first.")
+        }
+        .Terminal => {
+            if a.host.clone() is .Some(host) {
+                let failure = open_terminal(a.paths, host)
+                if !failure.is_empty() { a.report(failure) }
+            }
+        }
         .Report { message } => a.report(message)
         .Quit => a.quit = true
     }
 }
 
-priv fn Application.report(mut a: Application, message: str) needs { appkit.Ui, Widgets, std.sys.Stdio } {
+priv fn Application.report(mut a: Application, message: str) needs { Client } {
     std.sys.Stdio.eprintln("omsubsys: $message")
     a.launcher.set_status(message)
     a.error = message.clone()
+}
+
+priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mut out: Vec<Command>) needs { Client } {
+    // Popping twice keeps the order.
+    let held = Vec.new_linear<Session>()
+    while a.sessions.len() > 0 {
+        held.push_linear(a.sessions.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    while held.len() > 0 {
+        let session = held.pop_linear() catch { std.NotFound { .. } => break }
+        if session.tick(a.paths, a.delegate, events, mut out) {
+            a.sessions.push_linear(session)
+        } else {
+            session.close()
+        }
+    }
+    held.drain_with({ move s => s.close() })
 }
 
 /// One turn of the main loop: wait, dispatch AppKit events, apply what the
@@ -90,40 +206,53 @@ pub fn Application.step(mut a: Application) needs { Client } {
         let commands = Vec.new<Command>()
         for event in events {
             a.launcher.handle(event, mut commands)
+            a.status_menu.handle(event, mut commands)
+            a.machines.handle(event, mut commands)
+            a.lock_prompt.handle(event, mut commands)
             match event {
                 .Reopen => commands.push(.ShowLauncher)
-                // Until the status menu is ported, closing the launcher with no
-                // remote window left ends the app.
+                // Without a status menu there is no way back to the launcher.
                 .WindowClosed { window } => {
-                    if window == a.launcher.window && a.sessions.len() == 0 { commands.push(.Quit) }
+                    if !a.status_menu.installed && window == a.launcher.window && a.sessions.len() == 0 {
+                        commands.push(.Quit)
+                    }
                 }
                 _ => {}
             }
         }
+        a.machines.tick(mut commands)
+        a.watch_connection()
         a.launcher.tick(mut commands)
-        // Popping twice keeps the order.
-        let held = Vec.new_linear<Session>()
-        while a.sessions.len() > 0 {
-            held.push_linear(a.sessions.pop_linear() catch { std.NotFound { .. } => break })
-        }
-        while held.len() > 0 {
-            let session = held.pop_linear() catch { std.NotFound { .. } => break }
-            if session.tick(a.paths, a.delegate, events.view_of(), mut commands) {
-                a.sessions.push_linear(session)
-            } else {
-                session.close()
-            }
-        }
-        held.drain_with({ move s => s.close() })
+        let online: Option<omcore.Host> = if a.connection == .Online { a.host.clone() } else { .None }
+        a.lock_prompt.tick(a.paths, online, mut commands)
+        a.tick_sessions(events.view_of(), mut commands)
+        // A command may lead to another, at most once.
+        let next = Vec.new<Command>()
         for command in commands {
-            a.run_command(command.clone())
+            a.run_command(command.clone(), mut next)
+        }
+        let last = Vec.new<Command>()
+        for command in next {
+            a.run_command(command.clone(), mut last)
+        }
+        if a.lock_prompt.is_visible() {
+            if a.launcher.is_visible() {
+                a.show_pending = true
+                a.launcher.hide()
+            }
+        } else if a.show_pending && a.can_show_launcher() {
+            a.show_pending = false
+            a.launcher.present()
         }
     }
 }
 
 /// Ends every session before the process exits.
-pub fn Application.shutdown(move a: Application) needs { appkit.Ui, appkit.Graphics } {
-    let Application { launcher, sessions, .. } = a
+pub fn Application.shutdown(move a: Application) needs { Client } {
+    let Application { launcher, machines, reachability, lock_prompt, sessions, .. } = a
     sessions.drain_with({ move s => s.close() })
+    lock_prompt.close()
+    machines.close()
+    reachability.close()
     launcher.close()
 }

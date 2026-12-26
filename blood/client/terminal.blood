@@ -1,0 +1,8 @@
+/// A Terminal.app window on the machine. Work package "sessions": port
+/// `open_vm_terminal` of `src/viewer_app.rs`.
+namespace client
+
+/// Returns "" or why the terminal could not be opened.
+pub fn open_terminal(paths: omcore.Paths, host: omcore.Host) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
+    "Terminal is not ported yet."
+}

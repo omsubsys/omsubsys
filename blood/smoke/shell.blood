@@ -1,0 +1,6 @@
+/// Work package "shell": offline and back, status menu, command line actions.
+namespace smoke
+
+fn shell_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    true
+}

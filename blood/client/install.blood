@@ -1,0 +1,16 @@
+/// Installs the bridge agent (and guest server) on a machine over SSH. Work
+/// package "vm": port `install_linux_bundle` of
+/// `crates/omsubsys-core/src/remote.rs` with `remote/install-linux.sh`, and
+/// `install_agent` of `src/remote.rs`.
+namespace client
+
+pub fn can_install_agent() -> bool needs { std.sys.Process, std.sys.Fs } {
+    resource("linux-agents.tar").is_some()
+}
+
+/// Poll the job like any other; its `error` explains a failure.
+pub fn install_agent(paths: omcore.Paths, host: omcore.Host) -> Option<Job>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
+{
+    .None
+}

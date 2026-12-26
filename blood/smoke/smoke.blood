@@ -15,7 +15,7 @@ priv const BLUE: u32 = 0x0000ff
     pub length: i64
 }
 
-priv shareable extern service Probe {
+shareable extern service Probe {
     fn image_provider(image: appkit.Obj) -> appkit.Obj = "CGImageGetDataProvider";
     fn copy_data(provider: appkit.Obj) -> appkit.Obj = "CGDataProviderCopyData";
     fn data_bytes(data: appkit.Obj, move range: CfRange, @ptr mut out: [u8]) = "CFDataGetBytes";
@@ -45,7 +45,7 @@ priv fn color(view: appkit.Obj) -> u32 needs { appkit.Ui, appkit.Graphics, Probe
     (pixel[0].to_u32() << 16) | (pixel[1].to_u32() << 8) | pixel[2].to_u32()
 }
 
-priv fn find(a: client.Application, title: str) -> Option<Seen> needs { appkit.Ui, appkit.Graphics, Probe } {
+fn find(a: client.Application, title: str) -> Option<Seen> needs { appkit.Ui, appkit.Graphics, Probe } {
     for i in 0..a.sessions.len() {
         for j in 0..a.sessions[i].viewers.len() {
             if a.sessions[i].viewers[j].title == title && a.sessions[i].viewers[j].frames > 0 {
@@ -63,16 +63,16 @@ priv fn find(a: client.Application, title: str) -> Option<Seen> needs { appkit.U
     .None
 }
 
-priv fn step_passed(name: str) needs { std.sys.Stdio } {
+fn step_passed(name: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("ok   $name")
 }
 
-priv fn failed(a: client.Application, name: str) needs { std.sys.Stdio } {
+fn failed(a: client.Application, name: str) needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("FAIL $name (status: ${a.launcher.message}; last error: ${a.error}; apps: ${a.launcher.apps.len()})")
 }
 
 /// Steps the application until the window `title` shows `want`.
-priv fn wait_for(mut a: client.Application, title: str, want: u32) -> Option<Seen> needs { client.Client, Probe } {
+fn wait_for(mut a: client.Application, title: str, want: u32) -> Option<Seen> needs { client.Client, Probe } {
     let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
     while std.sys.Clock.now() < deadline && a.error.is_empty() {
         a.step()
@@ -83,7 +83,7 @@ priv fn wait_for(mut a: client.Application, title: str, want: u32) -> Option<See
     .None
 }
 
-priv fn drive(mut a: client.Application) -> bool needs { client.Client, Probe } {
+fn drive_window(mut a: client.Application) -> bool needs { client.Client, Probe } {
     let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
     let index: u64 = 0
     let listed = false
@@ -158,11 +158,16 @@ priv fn drive(mut a: client.Application) -> bool needs { client.Client, Probe } 
     true
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    provide { appkit.Ui, appkit.Graphics, appkit.Pasteboard, client.Widgets, Probe } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net } {
+    provide { client.Services, Probe } {
         appkit.pooled() {
             let application = client.start(false)
-            let passed = drive(mut application)
+            application.in_process = true
+            let passed = drive_window(mut application) && launcher_scenario(mut application) &&
+                shell_scenario(mut application) && viewer_scenario(mut application) &&
+                sessions_scenario(mut application) && machines_scenario(mut application) &&
+                vm_scenario(mut application) && unlock_scenario(mut application) &&
+                dock_scenario(mut application)
             application.shutdown()
             if passed { 0u8 } else { 1u8 }
         }

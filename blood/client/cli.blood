@@ -1,0 +1,15 @@
+/// `--check-target`, `--select-target` and `--install-agent`. Work package
+/// "shell": port `check_target` of `src/main.rs`.
+namespace client
+
+/// `.Some(exit code)` when `args` (without the program name) named a command
+/// line action, `.None` to start the app.
+pub fn run_cli(args: [str]) -> Option<u8> needs { Client } {
+    if args.len() == 0 { return .None }
+    let action = args[0]
+    if action != "--check-target" && action != "--select-target" && action != "--install-agent" {
+        return .None
+    }
+    std.sys.Stdio.eprintln("$action is not ported yet.")
+    .Some(1u8)
+}

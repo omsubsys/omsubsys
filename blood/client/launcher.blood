@@ -167,7 +167,7 @@ pub fn Launcher.load_apps(mut l: Launcher, paths: omcore.Paths, host: omcore.Hos
         l.retired.push_linear(l.job.pop_linear() catch { std.NotFound { .. } => break })
     }
     let vm = host is .LocalVm { .. }
-    let argv = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, ["list"]))
+    let argv = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", ["list"]))
     if start_job(move argv, CATALOGUE_TIMEOUT_NS, omcore.CATALOGUE_LIMIT) is .Some(job) {
         l.job.push_linear(job)
     } else {
@@ -217,6 +217,28 @@ pub fn Launcher.tick(mut l: Launcher, mut out: Vec<Command>) needs { appkit.Ui, 
         }
         .Err(e) => out.push(.Report { message: e.message.clone() })
     }
+}
+
+// The rest of the launcher's interface. Work package "launcher" fills these in.
+
+/// Empties the list and says why.
+pub fn Launcher.clear(mut l: Launcher, status: str) needs { appkit.Ui, Widgets } {
+    l.set_apps(Vec.new<omcore.App>())
+    l.set_status(status)
+}
+
+/// Shows or hides the button that installs more apps in a local VM.
+pub fn Launcher.set_install_available(mut l: Launcher, available: bool) needs { appkit.Ui, Widgets } {}
+
+/// True while a VM's first catalogue is still being retried.
+pub fn Launcher.waiting_for_vm(l: Launcher) -> bool { false }
+
+pub fn Launcher.hide(l: Launcher) needs { appkit.Ui } {
+    appkit.Window.hide(l.window, 0)
+}
+
+pub fn Launcher.is_visible(l: Launcher) -> bool needs { appkit.Ui } {
+    appkit.Window.is_visible(l.window) != 0
 }
 
 /// Waits for background commands and releases the window.

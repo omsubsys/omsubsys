@@ -1,0 +1,6 @@
+/// Work package "viewer": clipboard both ways, resize, close, pointer burst.
+namespace smoke
+
+fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    true
+}

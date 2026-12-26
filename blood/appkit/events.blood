@@ -37,6 +37,8 @@ pub enum Event {
     WindowKey { window: Obj, key: bool }
     Launched
     Reopen
+    /// Posted by a module's own AppKit subclass with `post`.
+    Named { sender: Obj, name: str }
 }
 
 const KEY_DOWN: u64 = 1
@@ -52,6 +54,7 @@ const WINDOW_GAINED_KEY: u64 = 10
 const WINDOW_LOST_KEY: u64 = 11
 const LAUNCHED: u64 = 12
 const REOPEN: u64 = 13
+const NAMED: u64 = 14
 
 pub shareable extern service Input {
     @objc("keyCode")
@@ -131,6 +134,15 @@ priv fn push(kind: u64, source: Obj, event: Obj) needs { Rt, App } {
     if !event.is_nil() { Rt.add_object(entry, event) }
     Rt.add_object(queue(), entry)
     Rt.release(entry)
+}
+
+/// Queues `Event.Named`. For callbacks this package does not declare: register a
+/// class with `subclass` and post from its `@c_fn`. `sender` must not be nil.
+/// Main thread only.
+pub fn post(sender: Obj, name: str) needs { Rt, App } {
+    let text = string(name)
+    push(NAMED, sender, text)
+    Rt.release(text)
 }
 
 @c_fn("blood_ak_key_down")
@@ -305,6 +317,8 @@ priv fn decode(entry: Obj) -> Option<Event> needs { Rt, Input } {
         .Some(.Launched)
     } else if kind == REOPEN {
         .Some(.Reopen)
+    } else if kind == NAMED {
+        .Some(.Named { sender: source, name: to_str(event) })
     } else {
         .None
     }

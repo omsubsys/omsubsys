@@ -1,13 +1,24 @@
 namespace client
 
-pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
-    provide { appkit.Ui, appkit.Graphics, appkit.Pasteboard, Widgets } {
+pub fn main() -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net } {
+    provide { Services } {
         appkit.pooled() {
+            // `args` starts after the program name.
+            let args = std.os.args()
+            if run_cli(args.view_of()) is .Some(code) { return code }
+            if dock_entry() is .Some(entry) { return run_viewer(entry.clone()) }
+            let paths = omcore.paths()
+            let .Some(lock) = acquire_instance(paths) else {
+                std.sys.Stdio.eprintln("omsubsys is already running.")
+                return 0u8
+            }
             let application = start(false)
             while !application.quit {
                 application.step()
             }
             application.shutdown()
+            lock.release()
+            0u8
         }
     }
 }

@@ -18,6 +18,6 @@ Package {
     ]
     ffi: Ffi {
         symbols: ["*"]
-        macos: Link { frameworks: ["AppKit", "Foundation", "CoreGraphics", "QuartzCore"] }
+        macos: Link { frameworks: ["AppKit", "Foundation", "CoreGraphics", "QuartzCore", "Carbon"] }
     }
 }

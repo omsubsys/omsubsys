@@ -1,0 +1,33 @@
+/// Probes the selected machine every five seconds. Work package "shell": port
+/// `Reachability` of `crates/omsubsys-core/src/transport.rs`, using a `Job`
+/// with `omcore.ssh_argv(.., .Probe, "")` and a three second timeout.
+namespace client
+
+pub linear struct Reachability {
+    pub state: omcore.Connection
+}
+
+/// Until ported every machine counts as online.
+pub fn new_reachability() -> Reachability {
+    Reachability { state: .Online }
+}
+
+pub fn Reachability.tick(mut r: Reachability, paths: omcore.Paths, host: omcore.Host) -> omcore.Connection
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    r.state
+}
+
+/// Forget the last machine's result before probing another.
+pub fn Reachability.close_and_reset(mut r: Reachability) {
+    r.state = .Online
+}
+
+/// A catalogue just arrived: online without waiting for a probe.
+pub fn Reachability.confirm(mut r: Reachability) {
+    r.state = .Online
+}
+
+pub fn Reachability.close(move r: Reachability) {
+    let Reachability { .. } = r
+}

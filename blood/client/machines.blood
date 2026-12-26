@@ -1,0 +1,41 @@
+/// Manage Machines. Work package "machines": port `src/machines.rs`,
+/// `src/machines/*.rs` and `src/machine_store.rs`. It may add files named
+/// `machines_*.blood`.
+namespace client
+
+pub shareable extern service MachineWidgets {
+    @objc("makeKeyAndOrderFront:")
+    fn make_key(window: appkit.Obj, sender: u64);
+}
+
+pub linear struct Machines {
+    priv delegate: appkit.Obj
+}
+
+pub fn new_machines(paths: omcore.Paths, delegate: appkit.Obj) -> Machines needs { Client } {
+    Machines { delegate: delegate }
+}
+
+pub fn Machines.present(mut m: Machines, mut out: Vec<Command>) needs { Client } {
+    out.push(.Report { message: "Manage Machines is not ported yet." })
+}
+
+pub fn Machines.dismiss(mut m: Machines) needs { Client } {}
+
+/// The launcher's machine changed; `.None` after removal.
+pub fn Machines.set_current(mut m: Machines, host: Option<omcore.Host>) needs { Client } {}
+
+/// The saved profile's name, if it has one.
+pub fn Machines.display_name(m: Machines, host: omcore.Host) -> Option<str> { .None }
+
+pub fn Machines.guest_password_file(m: Machines, host: omcore.Host) -> Option<str> needs { Client } { .None }
+
+pub fn Machines.handle(mut m: Machines, event: appkit.Event, mut out: Vec<Command>) needs { Client } {}
+
+/// Polls connection checks and VMs; a finished connection emits `Connected`.
+pub fn Machines.tick(mut m: Machines, mut out: Vec<Command>) needs { Client } {}
+
+/// Stops owned VMs and closes the window.
+pub fn Machines.close(move m: Machines) needs { Client } {
+    let Machines { .. } = m
+}

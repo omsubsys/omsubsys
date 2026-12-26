@@ -1,0 +1,42 @@
+/// Prompts for the guest's own lock screen. Work package "unlock": port
+/// `src/unlock.rs` and `src/unlock/gliff.rs`. The gliff wire protocol belongs
+/// in `omcore/gliff.blood`.
+namespace client
+
+pub shareable extern service UnlockWidgets {
+    @objc("setStringValue:")
+    fn set_secret(field: appkit.Obj, value: appkit.Obj);
+}
+
+pub linear struct LockPrompt {
+    priv requested: bool
+}
+
+pub fn new_lock_prompt() -> LockPrompt {
+    LockPrompt { requested: false }
+}
+
+/// The user asked to unlock.
+pub fn LockPrompt.request(mut l: LockPrompt, mut out: Vec<Command>) {
+    out.push(.Report { message: "Unlock is not ported yet." })
+}
+
+/// Recheck after the app is reopened. True if the prompt is already showing.
+pub fn LockPrompt.resume(mut l: LockPrompt) -> bool needs { Client } { false }
+
+pub fn LockPrompt.is_visible(l: LockPrompt) -> bool needs { Client } { false }
+
+pub fn LockPrompt.dismiss(mut l: LockPrompt) needs { Client } {}
+
+pub fn LockPrompt.lock(mut l: LockPrompt, paths: omcore.Paths, host: omcore.Host, mut out: Vec<Command>) needs { Client } {
+    out.push(.Report { message: "Lock is not ported yet." })
+}
+
+pub fn LockPrompt.handle(mut l: LockPrompt, event: appkit.Event, mut out: Vec<Command>) needs { Client } {}
+
+/// `host` is the selected machine while it is online.
+pub fn LockPrompt.tick(mut l: LockPrompt, paths: omcore.Paths, host: Option<omcore.Host>, mut out: Vec<Command>) needs { Client } {}
+
+pub fn LockPrompt.close(move l: LockPrompt) needs { Client } {
+    let LockPrompt { .. } = l
+}

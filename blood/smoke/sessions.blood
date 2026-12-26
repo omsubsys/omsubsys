@@ -1,0 +1,6 @@
+/// Work package "sessions": dialogs, reconnect after an outage, guest server mode.
+namespace smoke
+
+fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    true
+}

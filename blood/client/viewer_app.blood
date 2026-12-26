@@ -1,0 +1,9 @@
+/// The process behind one Dock app: one session and its menu. Work package
+/// "sessions": port `run`, `build_menu` and `alert` of `src/viewer_app.rs`.
+namespace client
+
+/// Runs until the session's last window closes; returns the exit code.
+pub fn run_viewer(move entry: Result<DockEntry, str>) -> u8 needs { Client } {
+    std.sys.Stdio.eprintln("The Dock viewer is not ported yet.")
+    1u8
+}
