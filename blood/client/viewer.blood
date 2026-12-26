@@ -25,14 +25,49 @@ pub linear struct Viewer {
     /// Frames received: what tests observe.
     pub frames: u64
     priv hidden: bool
+    /// The window was already there: showing it must not take focus.
+    priv quiet: bool
     priv modifiers: u64
     priv viewport: appkit.Size
     priv resize_since: u64
     priv clipboard: ClipboardSync
 }
 
+/// The Mac window of a viewer whose stream is gone.
+@derive(Copy)
+pub struct Shell {
+    pub window: appkit.Obj
+    pub view: appkit.Obj
+    priv layer: appkit.Obj
+}
+
 /// Starts the stream and creates its window, which appears with the first frame.
 pub fn open_viewer(move argv: Vec<str>, delegate: appkit.Obj) -> Option<Viewer>
+    needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads }
+{
+    start_viewer(move argv, .None, delegate)
+}
+
+/// Starts a stream in a window kept by `Viewer.detach`. It is not ordered,
+/// focused or moved, so whoever was typing elsewhere carries on.
+pub fn open_viewer_in(move argv: Vec<str>, shell: Shell, delegate: appkit.Obj) -> Option<Viewer>
+    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, SessionWidgets }
+{
+    // A minimised window is not "visible", and must not be ordered in.
+    let shown = appkit.Window.is_visible(shell.window) != 0 || SessionWidgets.is_miniaturized(shell.window) != 0
+    match move start_viewer(move argv, .Some((shell, shown)), delegate) {
+        .Some(viewer) => {
+            // It will not be told that it is key, having been so all along.
+            if appkit.Window.is_key(viewer.window) != 0 {
+                viewer.handle(.WindowKey { window: viewer.window, key: true })
+            }
+            .Some(viewer)
+        }
+        .None => .None
+    }
+}
+
+priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate: appkit.Obj) -> Option<Viewer>
     needs { appkit.Ui, appkit.Graphics, std.sys.Process, std.sys.Threads }
 {
     let updates = std.sync.Channel.new<Update>(0)
@@ -41,11 +76,18 @@ pub fn open_viewer(move argv: Vec<str>, delegate: appkit.Obj) -> Option<Viewer>
     let args = StreamArgs { argv: argv, updates: updates.sink(), controls: controls }
     match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_stream) {
         .Ok(thread) => {
-            let (window, view) = appkit.window("omsubsys", DEFAULT_WIDTH, DEFAULT_HEIGHT, delegate)
+            let quiet = kept.is_some()
+            let (shell, shown) = match kept {
+                .Some(found) => found
+                .None => {
+                    let (window, view) = appkit.window("omsubsys", DEFAULT_WIDTH, DEFAULT_HEIGHT, delegate)
+                    (Shell { window: window, view: view, layer: appkit.frame_layer(view) }, false)
+                }
+            }
             .Some(Viewer {
-                window: window
-                view: view
-                layer: appkit.frame_layer(view)
+                window: shell.window
+                view: shell.view
+                layer: shell.layer
                 updates: updates
                 controls: sink
                 thread: thread
@@ -53,7 +95,8 @@ pub fn open_viewer(move argv: Vec<str>, delegate: appkit.Obj) -> Option<Viewer>
                 frame_height: 0
                 title: ""
                 frames: 0
-                hidden: true
+                hidden: !shown
+                quiet: quiet
                 modifiers: 0
                 viewport: appkit.Size { width: 0.0, height: 0.0 }
                 resize_since: 0
@@ -115,10 +158,15 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
     if !image.is_nil() {
         appkit.present(v.layer, image)
         if v.hidden {
-            appkit.Window.show(v.window, 0)
-            appkit.App.activate(appkit.application(), 1)
+            if v.quiet {
+                appkit.Window.order_front(v.window, 0)
+            } else {
+                appkit.Window.show(v.window, 0)
+                appkit.App.activate(appkit.application(), 1)
+            }
             v.hidden = false
         }
+        v.quiet = false
     }
     v.sync_viewport()
     alive
@@ -162,6 +210,14 @@ priv fn Viewer.sync_modifiers(mut v: Viewer, now: u64) {
 
 /// Handles an event for this window or its view; others are ignored.
 pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appkit.Pasteboard } {
+    // Before the first frame there is nothing to aim at, and input queued now
+    // would reach the guest later.
+    if v.frames == 0 {
+        match event {
+            .WindowKey { .. } => {}
+            _ => return
+        }
+    }
     match event {
         .Key { view, chars, mods, pressed, .. } => {
             if view != v.view { return }
@@ -218,6 +274,14 @@ priv fn Viewer.release_inputs(mut v: Viewer) {
 
 /// Releases held input, ends the SSH connection and closes the window.
 pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
+    let shell = v.detach()
+    appkit.Window.hide(shell.window, 0)
+    appkit.App.clear_delegate(shell.window, 0)
+    appkit.Window.close(shell.window)
+}
+
+/// `close`, but the window stays where it is, blank, for `open_viewer_in`.
+pub fn Viewer.detach(move v: Viewer) -> Shell needs { appkit.Ui, appkit.Graphics } {
     let Viewer { window, view, layer, updates, controls, thread, .. } = v
     let _ = controls.send(.Input([.ReleaseAll]))
     std.sync.Sink.close(controls)
@@ -228,7 +292,6 @@ pub fn Viewer.close(move v: Viewer) needs { appkit.Ui, appkit.Graphics } {
         if update is .Frame { image, .. } { appkit.Graphics.image_release(image) }
     }
     std.sync.Channel.release(move updates)
-    appkit.Window.hide(window, 0)
-    appkit.App.clear_delegate(window, 0)
-    appkit.Window.close(window)
+    appkit.present(layer, appkit.nil())
+    Shell { window: window, view: view, layer: layer }
 }
