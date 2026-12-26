@@ -1,0 +1,98 @@
+namespace client
+
+fn reply(code: i32, stdout: str, stderr: str, broken: str) -> FetchReply {
+    FetchReply { code: code, stdout: std.bytes.of_str(stdout), stderr: stderr.clone(), broken: broken.clone() }
+}
+
+fn failure(vm: bool, move answer: FetchReply) -> str {
+    match read_attempt(vm, answer) {
+        .Failed(message) => message.clone()
+        .Retry => "retry"
+        .Ready(apps) => "ready ${apps.len()}"
+    }
+}
+
+test "catalogue_timeout_is_reported_once" {
+    let clock = catalogue_clock(true, 0)
+    clock.waiting_for_vm = true
+    assert clock.expired(59_000_000_000) == .None
+    let message = clock.expired(60_000_000_000) ?? ""
+    assert message.contains("Timed out waiting for Omarchy's SSH service")
+    assert clock.expired(61_000_000_000) == .None
+    let plain = catalogue_clock(false, 0)
+    assert plain.expired(29_000_000_000) == .None
+    assert plain.expired(30_000_000_000) == .Some("Timed out reading desktop apps.")
+    assert plain.expired(30_000_000_000) == .None
+}
+
+test "only a starting VM is retried" {
+    assert vm_is_starting(75, "anything")
+    assert vm_is_starting(255, "stderr: Omarchy Xwayland is not ready.")
+    assert vm_is_starting(-1, "ssh: Connection refused")
+    assert vm_is_starting(255, "Connection reset by peer")
+    assert !vm_is_starting(255, "Permission denied (publickey).")
+    assert !vm_is_starting(1, "Omarchy Xwayland is not ready.")
+    assert failure(true, reply(255, "", "ssh: Connection refused", "")) == "retry"
+    assert failure(false, reply(255, "", "ssh: Connection refused", "")) == "ssh: Connection refused"
+}
+
+test "an attempt answers with the catalogue or why not" {
+    assert failure(false, reply(0, "a\tA\nb\tB\n", "", "")) == "ready 2"
+    assert failure(false, reply(0, "broken", "", "")) == "Invalid desktop catalogue. Update the Linux agent."
+    assert failure(false, reply(1, "a\tA\n", "no agent", "")) == "no agent"
+    assert failure(false, reply(-1, "", "", "The reply was too large.")) == "The reply was too large."
+    assert failure(false, reply(3, "", "", "")).contains("exit code 3")
+}
+
+test "a VM catalogue asks SSH for untranslated messages" {
+    let paths = omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None }
+    let vm = catalogue_argv(paths, .LocalVm { target: "vm://u:2222", user: "u", port: 2222 })
+    assert vm[0] == "/usr/bin/env"
+    assert vm[1] == "LC_ALL=C"
+    assert catalogue_argv(paths, .Ssh("studio"))[0] == "/usr/bin/ssh"
+}
+
+fn fetch(move argv: Vec<str>, move input: str, limit: u64, timeout_ns: u64) -> FetchReply
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    match move start_fetch(argv, std.bytes.of_str(input), limit, timeout_ns) {
+        .Some(running) => running.take()
+        .None => FetchReply { code: -2, stdout: Vec.new<u8>(), stderr: "", broken: "no thread" }
+    }
+}
+
+test "a fetch sends input and keeps binary output, stderr and the exit code" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let got = fetch(["/bin/sh", "-c", "cat; printf '\\377\\000'; echo '  why ' >&2; exit 75"], "ids", 1024, 5_000_000_000)
+        assert got.code == 75
+        assert got.broken == ""
+        assert got.stderr == "why"
+        assert got.stdout.len() == 5
+        assert got.stdout[3] == 255
+        assert got.stdout[4] == 0
+    }
+}
+
+test "a fetch is bounded in size and time" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let large = fetch(["/usr/bin/yes"], "", 4096, 5_000_000_000)
+        assert large.broken == "The reply was too large."
+        assert large.code == -1
+        let slow = fetch(["/bin/sleep", "20"], "", 16, 200_000_000)
+        assert slow.broken == "Timed out."
+    }
+}
+
+test "a cancelled fetch ends without waiting for its command" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        match move start_fetch(["/bin/sleep", "20"], Vec.new<u8>(), 16, 30_000_000_000) {
+            .Some(running) => {
+                running.cancel()
+                assert running.take().broken == "Cancelled."
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}

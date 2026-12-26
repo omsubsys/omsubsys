@@ -1,149 +1,144 @@
-/// The application catalogue window. Work package "launcher" ports the rest of
-/// `src/launcher.rs`: search, keyboard navigation, icons, styling, VM retry
-/// and status. The `pub` signatures are fixed.
+/// The application catalogue window. Port of `src/launcher.rs`. Owned by work package "launcher": the
+/// view is in `launcher_view.blood`, the SSH replies in `launcher_fetch.blood`.
 namespace client
 
-priv const WIDTH: f64 = 376.0
-priv const HEIGHT: f64 = 556.0
-priv const INSET: f64 = 24.0
-priv const CATALOGUE_TIMEOUT_NS: u64 = 30_000_000_000
-
-pub extern service Widgets {
-    @objc("setDocumentView:")
-    fn set_document_view(scroll: appkit.Obj, view: appkit.Obj);
-    @objc("setHasVerticalScroller:")
-    fn set_has_vertical_scroller(scroll: appkit.Obj, value: u8);
-    @objc("initWithIdentifier:")
-    fn init_column(column: appkit.Obj, identifier: appkit.Obj) -> appkit.Obj;
-    @objc("addTableColumn:")
-    fn add_column(table: appkit.Obj, column: appkit.Obj);
-    @objc("setWidth:")
-    fn set_width(column: appkit.Obj, width: f64);
-    @objc("setEditable:")
-    fn set_editable(column: appkit.Obj, value: u8);
-    @objc("setHeaderView:")
-    fn set_header_view(table: appkit.Obj, view: u64);
-    @objc("setDataSource:")
-    fn set_data_source(table: appkit.Obj, source: appkit.Obj);
-    @objc("setTarget:")
-    fn set_target(control: appkit.Obj, target: appkit.Obj);
-    @objc("setAction:")
-    fn set_action(control: appkit.Obj, action: appkit.Sel);
-    @objc("setDoubleAction:")
-    fn set_double_action(table: appkit.Obj, action: appkit.Sel);
-    @objc("reloadData")
-    fn reload_data(table: appkit.Obj);
-    @objc("selectedRow")
-    fn selected_row(table: appkit.Obj) -> i64;
-    @objc("indexSetWithIndex:")
-    fn index_set(cls: appkit.Obj, index: u64) -> appkit.Obj;
-    @objc("selectRowIndexes:byExtendingSelection:")
-    fn select_rows(table: appkit.Obj, rows: appkit.Obj, extending: u8);
-    @objc("setTitle:")
-    fn set_title(button: appkit.Obj, title: appkit.Obj);
-    @objc("setKeyEquivalent:")
-    fn set_key_equivalent(button: appkit.Obj, key: appkit.Obj);
-    @objc("setBezelStyle:")
-    fn set_bezel_style(button: appkit.Obj, style: u64);
-    @objc("performClick:")
-    fn perform_click(button: appkit.Obj, sender: u64);
-    @objc("labelWithString:")
-    fn label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
-    @objc("setFrame:")
-    fn set_frame(view: appkit.Obj, move frame: appkit.Rect);
-    @objc("setStringValue:")
-    fn set_string_value(field: appkit.Obj, value: appkit.Obj);
-}
+priv const ICONS_NS: u64 = 3_000_000_000
 
 pub linear struct Launcher {
     pub window: appkit.Obj
     pub table: appkit.Obj
     pub open_button: appkit.Obj
-    priv status: appkit.Obj
+    pub views: LauncherViews
     /// What the status line says.
     pub message: str
-    priv rows: appkit.Obj
-    priv delegate: appkit.Obj
+    /// The whole catalogue; the table lists what matches the search.
     pub apps: Vec<omcore.App>
-    priv job: Vec<Job>
-    priv retired: Vec<Job>
+    pub shown: Vec<omcore.App>
+    priv query: str
+    priv paths: Option<omcore.Paths>
+    priv host: Option<omcore.Host>
+    priv catalogue: Vec<Catalogue>
+    priv retired: Vec<Catalogue>
+    priv icons_wanted: bool
+    priv icon_fetch: Vec<Fetch>
+    priv retired_icons: Vec<Fetch>
+    priv icon_files: Map<str, Vec<u8>>
 }
 
 pub fn new_launcher(delegate: appkit.Obj) -> Launcher needs { appkit.Ui, Widgets } {
-    let (window, _) = appkit.window("omsubsys", WIDTH, HEIGHT, delegate)
-    let content = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSView")), appkit.Rect { x: 0.0, y: 0.0, width: WIDTH, height: HEIGHT })
-    appkit.Window.set_content_view(window, content)
-    let list = appkit.Rect { x: INSET, y: 64.0, width: WIDTH - 2.0 * INSET, height: HEIGHT - 120.0 }
-    let scroll = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSScrollView")), list)
-    let table = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTableView")), list)
-    let identifier = appkit.string("name")
-    let column = Widgets.init_column(appkit.Rt.alloc(appkit.class("NSTableColumn")), identifier)
-    appkit.Rt.release(identifier)
-    Widgets.set_width(column, list.width - 8.0)
-    Widgets.set_editable(column, 0)
-    Widgets.add_column(table, column)
-    Widgets.set_header_view(table, 0)
-    let rows = appkit.Rt.new_object(appkit.class("NSMutableArray"))
-    appkit.Rt.set_associated(delegate, appkit.selector("bloodRows"), rows, 1)
-    appkit.Rt.release(rows)
-    Widgets.set_data_source(table, delegate)
-    Widgets.set_target(table, delegate)
-    Widgets.set_double_action(table, appkit.selector("bloodAction:"))
-    Widgets.set_document_view(scroll, table)
-    Widgets.set_has_vertical_scroller(scroll, 1)
-    appkit.Window.add_subview(content, scroll)
-    let button = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSButton")), appkit.Rect { x: WIDTH - INSET - 100.0, y: 16.0, width: 100.0, height: 32.0 })
-    let title = appkit.string("Open")
-    let enter = appkit.string("\r")
-    Widgets.set_title(button, title)
-    Widgets.set_key_equivalent(button, enter)
-    Widgets.set_bezel_style(button, 1)
-    Widgets.set_target(button, delegate)
-    Widgets.set_action(button, appkit.selector("bloodAction:"))
-    appkit.Window.add_subview(content, button)
-    let empty = appkit.string("")
-    let status = Widgets.label(appkit.class("NSTextField"), empty)
-    Widgets.set_frame(status, appkit.Rect { x: INSET, y: HEIGHT - 44.0, width: WIDTH - 2.0 * INSET, height: 20.0 })
-    appkit.Window.add_subview(content, status)
-    appkit.Rt.release(title)
-    appkit.Rt.release(enter)
-    appkit.Rt.release(empty)
+    let views = build_launcher(delegate)
     Launcher {
-        window: window
-        table: table
-        open_button: button
-        status: status
+        window: views.window
+        table: views.table
+        open_button: views.open
+        views: views
         message: ""
-        rows: rows
-        delegate: delegate
         apps: Vec.new<omcore.App>()
-        job: Vec.new_linear<Job>()
-        retired: Vec.new_linear<Job>()
+        shown: Vec.new<omcore.App>()
+        query: ""
+        paths: .None
+        host: .None
+        catalogue: Vec.new_linear<Catalogue>()
+        retired: Vec.new_linear<Catalogue>()
+        icons_wanted: false
+        icon_fetch: Vec.new_linear<Fetch>()
+        retired_icons: Vec.new_linear<Fetch>()
+        icon_files: Map.new<str, Vec<u8>>()
     }
+}
+
+/// The selected machine changed. `name` is what the header shows.
+pub fn Launcher.set_machine(mut l: Launcher, paths: omcore.Paths, host: Option<omcore.Host>, name: str) needs { appkit.Ui, Widgets } {
+    let before: str = match l.host.clone() {
+        .Some(old) => old.name()
+        .None => ""
+    }
+    let after: str = match host.clone() {
+        .Some(new) => new.name()
+        .None => ""
+    }
+    if before != after {
+        set_text(l.views.search, "")
+    }
+    let vm = match host.clone() {
+        .Some(new) => new is .LocalVm { .. }
+        .None => false
+    }
+    l.paths = .Some(paths.clone())
+    l.host = host.clone()
+    Widgets.set_hidden(l.views.install, if vm { 0 } else { 1 })
+    l.set_install_available(false)
+    set_text(l.views.host, name)
+    set_tool_tip(l.views.host, name)
 }
 
 pub fn Launcher.set_status(mut l: Launcher, text: str) needs { appkit.Ui, Widgets } {
     l.message = text.clone()
-    let value = appkit.string(text)
-    Widgets.set_string_value(l.status, value)
-    appkit.Rt.release(value)
+    set_text(l.views.status, text)
+    set_tool_tip(l.views.status, text)
 }
 
-/// Replaces the list and selects the first application.
-pub fn Launcher.set_apps(mut l: Launcher, move apps: Vec<omcore.App>) needs { appkit.Ui, Widgets } {
-    appkit.Rt.remove_all(l.rows)
-    for app in apps {
+/// Lists what matches the search and selects the first.
+priv fn Launcher.filter(mut l: Launcher) needs { appkit.Ui, Widgets } {
+    l.query = appkit.to_str(Widgets.string_value(l.views.search))
+    let found = omcore.matching_apps(l.apps.view_of(), l.query)
+    l.shown = found.apps.clone()
+    appkit.Rt.remove_all(l.views.rows)
+    for app in l.shown {
+        let entry = appkit.Rt.new_object(appkit.class("NSMutableArray"))
+        let id = appkit.string(app.id)
         let name = appkit.string(app.name)
-        appkit.Rt.add_object(l.rows, name)
+        appkit.Rt.add_object(entry, id)
+        appkit.Rt.add_object(entry, name)
+        appkit.Rt.add_object(l.views.rows, entry)
+        appkit.Rt.release(id)
         appkit.Rt.release(name)
+        appkit.Rt.release(entry)
     }
-    l.apps = apps
     Widgets.reload_data(l.table)
     l.select(0)
+    Widgets.set_enabled(l.open_button, if l.shown.len() > 0 { 1 } else { 0 })
+    l.set_status(found.message)
+}
+
+/// Filters if the search text changed since the list was built.
+priv fn Launcher.sync_search(mut l: Launcher) needs { appkit.Ui, Widgets } {
+    if l.apps.len() > 0 && l.query != appkit.to_str(Widgets.string_value(l.views.search)) { l.filter() }
+}
+
+priv fn Launcher.stop_icons(mut l: Launcher) {
+    l.icons_wanted = false
+    while l.icon_fetch.len() > 0 {
+        let fetch = l.icon_fetch.pop_linear() catch { std.NotFound { .. } => break }
+        fetch.cancel()
+        l.retired_icons.push_linear(fetch)
+    }
+}
+
+priv fn Launcher.stop_catalogue(mut l: Launcher) {
+    while l.catalogue.len() > 0 {
+        let catalogue = l.catalogue.pop_linear() catch { std.NotFound { .. } => break }
+        catalogue.cancel()
+        l.retired.push_linear(catalogue)
+    }
+}
+
+priv fn Launcher.replace_apps(mut l: Launcher, move apps: Vec<omcore.App>) needs { appkit.Ui, Widgets } {
+    l.stop_icons()
+    appkit.Rt.remove_all(l.views.icons)
+    l.icon_files = Map.new<str, Vec<u8>>()
+    l.apps = apps
+    l.icons_wanted = l.apps.len() > 0 && l.host.is_some()
+    l.filter()
+}
+
+/// Replaces the list, then fetches its icons.
+pub fn Launcher.set_apps(mut l: Launcher, move apps: Vec<omcore.App>) needs { appkit.Ui, Widgets } {
+    l.replace_apps(move apps)
 }
 
 pub fn Launcher.select(l: Launcher, index: u64) needs { appkit.Ui, Widgets } {
-    if index < l.apps.len() {
+    if index < l.shown.len() {
         Widgets.select_rows(l.table, Widgets.index_set(appkit.class("NSIndexSet"), index), 0)
     }
 }
@@ -151,87 +146,193 @@ pub fn Launcher.select(l: Launcher, index: u64) needs { appkit.Ui, Widgets } {
 pub fn Launcher.selection(l: Launcher) -> Option<omcore.App> needs { Widgets } {
     let row = Widgets.selected_row(l.table)
     if row < 0 { return .None }
-    l.apps.get_cloned(row.to_u64())
+    l.shown.get_cloned(row.to_u64())
 }
 
-pub fn Launcher.present(l: Launcher) needs { appkit.Ui } {
-    appkit.Window.show(l.window, 0)
-    appkit.App.activate(appkit.application(), 1)
-    let _ = appkit.Window.make_first_responder(l.window, l.table)
+priv fn Launcher.move_selection(mut l: Launcher, down: bool) needs { appkit.Ui, Widgets } {
+    let count = l.shown.len().to_i64()
+    if count == 0 { return }
+    let row = Widgets.selected_row(l.table) + if down { 1i64 } else { -1i64 }
+    let next = if row < 0 { 0i64 } else if row >= count { count - 1 } else { row }
+    l.select(next.to_u64())
+    Widgets.scroll_to_row(l.table, next)
 }
 
-/// Asks the host for its catalogue, dropping any request still running.
-pub fn Launcher.load_apps(mut l: Launcher, paths: omcore.Paths, host: omcore.Host) needs { appkit.Ui, Widgets, std.sys.Process, std.sys.Threads } {
-    l.set_status("Loading apps…")
-    while l.job.len() > 0 {
-        l.retired.push_linear(l.job.pop_linear() catch { std.NotFound { .. } => break })
-    }
-    let vm = host is .LocalVm { .. }
-    let argv = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", ["list"]))
-    if start_job(move argv, CATALOGUE_TIMEOUT_NS, omcore.CATALOGUE_LIMIT) is .Some(job) {
-        l.job.push_linear(job)
-    } else {
-        l.set_status("Cannot start SSH.")
-    }
+/// The PNG the host sent for an application, for its Dock icon.
+pub fn Launcher.icon(l: Launcher, id: str) -> Option<Vec<u8>> {
+    l.icon_files.lookup(id)
 }
 
-pub fn Launcher.handle(l: Launcher, event: appkit.Event, mut out: Vec<Command>) needs { Widgets } {
-    if event is .Action { sender } {
-        if sender == l.open_button || sender == l.table {
-            if l.selection() is .Some(app) { out.push(.Launch { app: app }) }
+/// Shows fetched icons without moving the selection.
+pub fn Launcher.apply_icons(mut l: Launcher, icons: [omcore.Icon]) needs { appkit.Ui, appkit.Graphics, Widgets } {
+    for icon in icons {
+        let .Some(data) = appkit.Graphics.cf_data(0, icon.png.view_of()) else { continue }
+        if Widgets.image_with_data(appkit.Rt.alloc(appkit.class("NSImage")), data) is .Some(image) {
+            let id = appkit.string(icon.id)
+            Widgets.put(l.views.icons, image, id)
+            appkit.Rt.release(id)
+            appkit.Rt.release(image)
+            l.icon_files.insert(icon.id.clone(), icon.png.clone())
         }
+        appkit.Rt.release(data)
+    }
+    let count = l.shown.len()
+    if count > 0 {
+        let rows = Widgets.index_range(appkit.class("NSIndexSet"), NsRange { location: 0, length: count })
+        Widgets.reload_rows(l.table, rows, Widgets.index_set(appkit.class("NSIndexSet"), 0))
     }
 }
 
-pub fn Launcher.tick(mut l: Launcher, mut out: Vec<Command>) needs { appkit.Ui, Widgets } {
-    let running = Vec.new_linear<Job>()
+priv fn Launcher.start_icons(mut l: Launcher) needs { Client } {
+    l.icons_wanted = false
+    let .Some(host) = l.host.clone() else { return }
+    let .Some(paths) = l.paths.clone() else { return }
+    let .Some(path) = resource("icons.py") else { return }
+    let script: str = std.sys.Fs.read_text(path) ?? ""
+    if script.is_empty() { return }
+    let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
+    omcore.push_shell_arg(mut remote, script)
+    let ids = Vec.new<str>()
+    for app in l.apps { ids.push(app.id.clone()) }
+    let input = std.bytes.of_str(std.text.join(ids, "\n"))
+    let argv = omcore.ssh_argv(paths, host, .Interactive, remote)
+    if start_fetch(move argv, move input, omcore.ICONS_LIMIT, ICONS_NS) is .Some(fetch) {
+        l.icon_fetch.push_linear(fetch)
+    }
+}
+
+/// Icons are a decoration: any failure leaves the placeholders.
+priv fn Launcher.poll_icons(mut l: Launcher) needs { Client } {
+    if l.icons_wanted { l.start_icons() }
+    if l.icon_fetch.len() == 0 || !l.icon_fetch[0].done() { return }
+    let fetch = l.icon_fetch.pop_linear() catch { std.NotFound { .. } => return }
+    let reply = fetch.take()
+    if reply.code != 0 || !reply.broken.is_empty() { return }
+    if (try omcore.parse_icons(reply.stdout.view_of())) is .Ok(icons) {
+        if icons.len() > 0 { l.apply_icons(icons.view_of()) }
+    }
+}
+
+priv fn Launcher.collect_retired(mut l: Launcher) needs { Client } {
+    let running = Vec.new_linear<Catalogue>()
     while l.retired.len() > 0 {
-        let job = l.retired.pop_linear() catch { std.NotFound { .. } => break }
-        if job.done() {
-            let _ = job.take()
-        } else {
-            running.push_linear(job)
-        }
+        let catalogue = l.retired.pop_linear() catch { std.NotFound { .. } => break }
+        if catalogue.idle() { catalogue.close() } else { running.push_linear(catalogue) }
     }
     while running.len() > 0 {
         l.retired.push_linear(running.pop_linear() catch { std.NotFound { .. } => break })
     }
-    running.drain_with({ move j =>
-        let _ = j.take()
-    })
-    if l.job.len() == 0 { return }
-    let job = l.job.pop_linear() catch { std.NotFound { .. } => return }
-    if !job.done() {
-        l.job.push_linear(job)
-        return
-    }
-    let result = job.take()
-    if !result.ok {
-        out.push(.Report { message: result.error.clone() })
-        return
-    }
-    match try omcore.parse_catalogue(result.stdout) {
-        .Ok(apps) => {
-            l.set_status("${apps.len()} apps")
-            l.set_apps(apps.clone())
+    running.drain_with({ move c => c.close() })
+    let fetching = Vec.new_linear<Fetch>()
+    while l.retired_icons.len() > 0 {
+        let fetch = l.retired_icons.pop_linear() catch { std.NotFound { .. } => break }
+        if fetch.done() {
+            let _ = fetch.take()
+        } else {
+            fetching.push_linear(fetch)
         }
-        .Err(e) => out.push(.Report { message: e.message.clone() })
+    }
+    while fetching.len() > 0 {
+        l.retired_icons.push_linear(fetching.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    fetching.drain_with({ move f =>
+        let _ = f.take()
+    })
+}
+
+pub fn Launcher.present(l: Launcher) needs { appkit.Ui, Widgets } {
+    // Focusing the field again selects its text, so a launcher already being
+    // typed in is left alone.
+    let typing = l.is_visible() && Widgets.current_editor(l.views.search).is_some()
+    appkit.Window.show(l.window, 0)
+    if !typing {
+        let _ = appkit.Window.make_first_responder(l.window, l.views.search)
+    }
+    appkit.App.activate(appkit.application(), 1)
+}
+
+/// Asks the host for its catalogue, dropping any request still running.
+pub fn Launcher.load_apps(mut l: Launcher, paths: omcore.Paths, host: omcore.Host)
+    needs { appkit.Ui, Widgets, std.sys.Clock }
+{
+    l.stop_catalogue()
+    l.paths = .Some(paths.clone())
+    l.host = .Some(host.clone())
+    l.set_status("Reading installed apps…")
+    l.catalogue.push_linear(start_catalogue(paths, host))
+}
+
+priv fn Launcher.choose(mut l: Launcher, mut out: Vec<Command>) needs { appkit.Ui, Widgets } {
+    l.sync_search()
+    if l.selection() is .Some(app) { out.push(.Launch { app: app }) }
+}
+
+pub fn Launcher.handle(mut l: Launcher, event: appkit.Event, mut out: Vec<Command>) needs { appkit.Ui, Widgets } {
+    match event {
+        .Action { sender } => {
+            if sender == l.open_button || sender == l.table {
+                l.choose(mut out)
+            } else if sender == l.views.refresh {
+                out.push(.Refresh)
+            } else if sender == l.views.machines {
+                out.push(.ShowManager)
+            } else if sender == l.views.lock {
+                out.push(.Lock)
+            } else if sender == l.views.install {
+                out.push(.InstallApps)
+            }
+        }
+        .Named { sender, name } => {
+            if sender != l.views.search { return }
+            if name == "launcher.return" {
+                l.choose(mut out)
+            } else {
+                l.sync_search()
+                l.move_selection(name == "launcher.down")
+            }
+        }
+        _ => {}
     }
 }
 
-// The rest of the launcher's interface. Work package "launcher" fills these in.
+pub fn Launcher.tick(mut l: Launcher, mut out: Vec<Command>) needs { Client } {
+    l.collect_retired()
+    if l.catalogue.len() > 0 {
+        let catalogue = l.catalogue.pop_linear() catch { std.NotFound { .. } => return }
+        match catalogue.poll() {
+            .None => l.catalogue.push_linear(catalogue)
+            .Some(outcome) => {
+                l.retired.push_linear(catalogue)
+                match move outcome {
+                    .Ready(apps) => l.replace_apps(apps.clone())
+                    .Failed(message) => out.push(.Report { message: message.clone() })
+                    .Retry => {}
+                }
+            }
+        }
+    }
+    l.poll_icons()
+    l.sync_search()
+}
 
 /// Empties the list and says why.
 pub fn Launcher.clear(mut l: Launcher, status: str) needs { appkit.Ui, Widgets } {
-    l.set_apps(Vec.new<omcore.App>())
+    l.stop_catalogue()
+    l.replace_apps(Vec.new<omcore.App>())
     l.set_status(status)
 }
 
-/// Shows or hides the button that installs more apps in a local VM.
-pub fn Launcher.set_install_available(mut l: Launcher, available: bool) needs { appkit.Ui, Widgets } {}
+/// Enables the button that installs more apps in a local VM; other machines
+/// have none.
+pub fn Launcher.set_install_available(mut l: Launcher, available: bool) needs { appkit.Ui, Widgets } {
+    let shown = Widgets.is_hidden(l.views.install) == 0
+    Widgets.set_enabled(l.views.install, if available && shown { 1 } else { 0 })
+}
 
 /// True while a VM's first catalogue is still being retried.
-pub fn Launcher.waiting_for_vm(l: Launcher) -> bool { false }
+pub fn Launcher.waiting_for_vm(l: Launcher) -> bool {
+    l.catalogue.len() > 0 && l.catalogue[0].clock.vm && !l.catalogue[0].clock.done
+}
 
 pub fn Launcher.hide(l: Launcher) needs { appkit.Ui } {
     appkit.Window.hide(l.window, 0)
@@ -241,14 +342,24 @@ pub fn Launcher.is_visible(l: Launcher) -> bool needs { appkit.Ui } {
     appkit.Window.is_visible(l.window) != 0
 }
 
-/// Waits for background commands and releases the window.
-pub fn Launcher.close(move l: Launcher) needs { appkit.Ui } {
-    let Launcher { window, job, retired, .. } = l
+/// Ends background commands and releases the window.
+pub fn Launcher.close(move l: Launcher) needs { appkit.Ui, Widgets } {
+    let Launcher { window, views, catalogue, retired, icon_fetch, retired_icons, .. } = l
     appkit.Window.hide(window, 0)
-    job.drain_with({ move j =>
-        let _ = j.take()
+    appkit.App.clear_delegate(views.table, 0)
+    appkit.App.clear_delegate(views.search, 0)
+    Widgets.clear_data_source(views.table, 0)
+    appkit.Rt.release(views.list)
+    appkit.Rt.release(views.editing)
+    appkit.Rt.release(views.rows)
+    appkit.Rt.release(views.icons)
+    catalogue.drain_with({ move c => c.close() })
+    retired.drain_with({ move c => c.close() })
+    icon_fetch.drain_with({ move f =>
+        f.cancel()
+        let _ = f.take()
     })
-    retired.drain_with({ move j =>
-        let _ = j.take()
+    retired_icons.drain_with({ move f =>
+        let _ = f.take()
     })
 }
