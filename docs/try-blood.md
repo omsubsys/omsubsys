@@ -16,7 +16,31 @@ programs, several minutes the first time) and the Blood toolchain
 | `scripts/try-blood --check HOST` | Looks at the host and prints versions and warnings. Changes nothing. |
 | `scripts/try-blood HOST` | Says what it will change, asks, installs the trial and runs the client. |
 | `scripts/try-blood --wayland HOST` | Lists Wayland windows and saves a picture of one. Sends no input. |
-| `scripts/try-blood --undo` | Stops the trial client, lists what the trial installed, asks, and removes it. Logs and pictures stay unless you say yes, and anything it did not make stays. |
+| `scripts/try-blood --undo` | Stops the trial client, lists what the trial installed, asks, and removes it. |
+
+Options:
+
+- `--dir DIR` uses another Mac folder. Give it to `--undo` too.
+- `--yes` does not ask. With `--undo` it keeps the logs and pictures.
+- `--no-run` installs without starting the client.
+- `--take-over` is for a host that a trial in another Mac folder installed to,
+  for example one that was deleted by hand: it replaces that install, or with
+  `--undo HOST` removes it.
+- With `--undo`: `--remove-logs` deletes the logs and pictures without asking,
+  and `--mac-only` removes the Mac side and leaves the hosts for later.
+
+## What undo removes
+
+- Logs and pictures stay unless you say yes or give `--remove-logs`.
+- On the host, anything it does not know in `~/.omsubsys-try`, or a link put in
+  place of one of its folders, stays and is listed. The trial is then not fully
+  removed, and the Mac folder stays too: move the thing away and run `--undo`
+  again.
+- On the Mac, anything it does not know in the trial folder stays and is listed.
+  But some folders belong to the trial whole, and files you add to them go with
+  them: the app (`app/omsubsys-blood.app`), `home/.ssh/seams-vm`, and under
+  `home/Library`: `Application Support/omarchy-launchpad`, `Caches`,
+  `HTTPStorages`, `Preferences` and `Saved Application State`.
 
 ## What it keeps apart
 
@@ -30,7 +54,9 @@ programs, several minutes the first time) and the Blood toolchain
 
 ## What is shared
 
-- **The Mac clipboard**, by design, once clipboard exchange is in (see below).
+- **The Mac clipboard**, by design: there is one, and the installed app uses it
+  too. A trial window gets the Mac's text when you switch to it, and what you
+  copied in it reaches the Mac when you switch away.
 - **Your desktop session.** Applications opened in the trial are real ones. The
   Mac window's close button only detaches; "Close Remote Window" closes the real
   window. Opening or resizing a window in the trial can float, resize or raise
@@ -43,8 +69,8 @@ programs, several minutes the first time) and the Blood toolchain
 
 ## What the trial cannot check
 
-- **Clipboard exchange, for now.** It is not in this build yet; it arrives with
-  the viewer changes. Skip step 7 until this line is gone.
+- **Clipboard contents other than plain text**, such as pictures and files.
+  They are not exchanged.
 - **Installing agents from the app.** "Set up access" and the command line
   install write to `~/.local/bin`, so the trial refuses them on your hosts.
 - **Local VM setup.** Use `scripts/trial-vm`, which keeps a VM in a folder of
@@ -73,7 +99,7 @@ if you cannot make it happen.
 | --- | --- | --- | --- |
 | 5 | Click into a covered window and an unfocused one; click near the right edge and just above the Dock, once with a notification showing on the host and once without | Each click lands where the pointer is. | Where you clicked, where it landed, whether a notification was up. |
 | 6 | Drag to select text, scroll with the trackpad both ways; if you have one, use an application that locks the pointer | Selection follows the pointer; scrolling is smooth and the right way; a locked pointer stays usable and comes back. | Application and what the pointer did. |
-| 7 | **[Not in this build yet]** Copy on the Mac and paste in a remote window, then copy there and paste in a Mac application. Include several lines and non-ASCII text | The text arrives unchanged both ways. | Direction and what arrived; not any private text. |
+| 7 | Copy on the Mac, switch to a remote window and paste; copy there, switch to a Mac application and paste. Include several lines and non-ASCII text. Do it again after a window has reconnected (step 17 or 19) | The text arrives unchanged both ways, also after the reconnect. | Direction and what arrived; not any private text. |
 
 ### Windows and picture
 
@@ -125,6 +151,7 @@ on a built agent and follow what `scripts/trial-vm` prints.
 Each run has a folder under `~/omsubsys-try/logs/`: `report.txt` (versions, host
 facts, warnings), the build logs and `client.log`. Attach the folder, with the
 step number and what you saw. It holds no passwords, typed text, pictures or
-window titles; it does name the host. Copy it before `--undo`, which removes it.
+window titles; it does name the host. `--undo` keeps the folder unless you say
+otherwise.
 Pictures from `--wayland` are in `~/omsubsys-try/pictures` and show window
 contents.

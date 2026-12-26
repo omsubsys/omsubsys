@@ -12,6 +12,28 @@ h/.local/state/launchpad-server/control.sock h/.local/state/launchpad-server/ser
 folders="incoming bin libexec h/.local/state/launchpad-server h/.local/state h/.local h"
 
 die() { echo "$*" >&2; exit 1; }
+# The last line of an action that changed something. Without it the Mac does not
+# take the action as done.
+finished() { echo 'omsubsys-try: done'; }
+
+# True if a folder on the way to NAME is a link: it could lead anywhere, such as
+# to ~/.local/bin, so nothing is written or removed through it.
+through_link() {
+    rest=$1 path=$root
+    while :; do
+        case $rest in */*) ;; *) return 1 ;; esac
+        path=$path/${rest%%/*}
+        rest=${rest#*/}
+        [ ! -L "$path" ] || return 0
+    done
+}
+
+# An install writes through all of these, so none of them may be a link.
+no_links() {
+    for name in .omsubsys-try-owner incoming incoming/bin incoming/libexec incoming/h $folders; do
+        [ ! -L "$root/$name" ] || die "$root/$name is a link; nothing was installed."
+    done
+}
 
 # An empty folder holds nothing to lose: an install stopped before its marker.
 ours() {
@@ -32,8 +54,12 @@ claimed_by() { # id, "take-over" or nothing
 
 # A half-finished upload holds only the trial's names and the checksums.
 clean_incoming() {
-    for name in $files checksums; do rm -f "$root/incoming/$name"; done
-    for name in incoming/bin incoming/libexec incoming/h incoming; do rmdir "$root/$name" 2>/dev/null || true; done
+    for name in $files checksums; do
+        through_link "incoming/$name" || rm -f "$root/incoming/$name"
+    done
+    for name in incoming/bin incoming/libexec incoming/h incoming; do
+        through_link "$name" || rmdir "$root/$name" 2>/dev/null || true
+    done
 }
 
 # The processes running a program from the trial folder.
@@ -100,6 +126,7 @@ fingerprint)
 install)
     # The files come as a tar on standard input.
     claimed_by "$@"
+    no_links
     mkdir -p "$root"
     chmod 700 "$root"
     # First, so that undo recognises whatever an interrupted install leaves.
@@ -119,6 +146,7 @@ install)
     done
     clean_incoming
     cat "$root/versions"
+    finished
     ;;
 stop)
     claimed_by "$@"
@@ -141,11 +169,11 @@ list)
     ;;
 remove)
     claimed_by "$@"
-    [ -e "$root" ] || exit 0
+    [ -e "$root" ] || { finished; exit 0; }
     [ -z "$(trial_processes)" ] || die 'Trial programs are still running; nothing was removed.'
     clean_incoming
-    for name in $files; do rm -f "$root/$name"; done
-    for name in $folders; do rmdir "$root/$name" 2>/dev/null || true; done
+    for name in $files; do through_link "$name" || rm -f "$root/$name"; done
+    for name in $folders; do through_link "$name" || rmdir "$root/$name" 2>/dev/null || true; done
     left=$(cd "$root" && find . ! -name . ! -name .omsubsys-try-owner)
     if [ -n "$left" ]; then
         echo "These are not the trial's, so $root stays:" >&2
@@ -155,6 +183,7 @@ remove)
     rm -f "$marker"
     rmdir "$root"
     echo "Removed $root."
+    finished
     ;;
 wayland)
     ours

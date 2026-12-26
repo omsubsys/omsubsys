@@ -14,8 +14,8 @@
 # a trial in another folder put on the host). With --undo: --mac-only (leave
 # hosts alone), --remove-logs (delete logs and pictures without asking).
 # For tests: OMSUBSYS_TRY_BINARIES names a folder of ready Linux programs,
-# OMSUBSYS_TRY_APP a ready app bundle and OMSUBSYS_FIXTURE_SSH_CONFIG an SSH
-# configuration for a disposable host.
+# OMSUBSYS_TRY_APP a ready app bundle, OMSUBSYS_FIXTURE_SSH_CONFIG an SSH
+# configuration for a disposable host and OMSUBSYS_TRY_SSH a stand-in for ssh.
 set -euo pipefail
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 # shellcheck source=scripts/trial-common
@@ -64,16 +64,17 @@ ask() {
 confirm() { [[ $yes == 1 ]] || ask "$1"; }
 
 # The same strictness as the client: known hosts and keys only.
-ssh_command=(/usr/bin/ssh)
+ssh_command=("${OMSUBSYS_TRY_SSH:-/usr/bin/ssh}")
 [[ -z ${OMSUBSYS_FIXTURE_SSH_CONFIG:-} ]] || ssh_command+=(-F "$OMSUBSYS_FIXTURE_SSH_CONFIG")
 ssh_command+=(-T -x -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=8
     -oServerAliveInterval=10 -oServerAliveCountMax=3 -oControlMaster=no -oControlPath=none --)
 
 # The shell command that runs one action of try-host.sh. The script travels as
 # base64, so the login shell on the host, whichever it is, has nothing to read
-# in it, and standard input stays free for the upload.
+# in it, and standard input stays free for the upload. It is decoded before it
+# is run: a host that cannot decode it must not look like one that did the work.
 host_script() {
-    printf "sh -c 'eval \"\$(printf %%s %s | base64 -d)\"' try-host %s" \
+    printf "sh -c 'try_script=\$(printf %%s %s | base64 -d) || exit 125; eval \"\$try_script\"' try-host %s" \
         "$(base64 <"$repo/scripts/try-host.sh" | tr -d '\n')" "$1"
 }
 remote() { "${ssh_command[@]}" "$host" "$(host_script "$1")"; }
@@ -228,13 +229,16 @@ stage_names() {
 record_names() {
     (cd "$trial" && for name in logs/*/report.txt logs/*/build-host.log logs/*/build-client.log \
         logs/*/client.log logs/*/wayland.log pictures/wayland-*.png; do
-        if [[ -f $name ]]; then echo "$name"; fi
+        if [[ -f $name ]] && plain "$name"; then echo "$name"; fi
     done)
 }
+# The lists of names are one per line, so a name with a control character, which
+# could be read as two, is never put on one: it stays, and is listed.
+plain() { [[ $1 != *[[:cntrl:]]* ]]; }
 own_folders() { # deepest first
     printf '%s\n' stage/bin stage/libexec stage host-programs/amd64 host-programs/arm64 host-programs app \
         'home/Library/Application Support' home/Library home/.ssh home
-    (cd "$trial" && for name in logs/*/; do if [[ -d $name ]]; then echo "${name%/}"; fi; done)
+    (cd "$trial" && for name in logs/*/; do if [[ -d $name ]] && plain "$name"; then echo "${name%/}"; fi; done)
     printf '%s\n' logs pictures
 }
 
@@ -259,13 +263,19 @@ remove_names() {
 
 # What is in the folder and not on the list in $1 (newline separated).
 others() {
-    local listed=$1 entry name covered
-    (cd "$trial" && find . ! -name . \( ! -type d -o -empty \) | sed 's|^\./||') | while IFS= read -r entry; do
+    local listed=$1 folders entry name covered
+    folders=$(own_folders)
+    (cd "$trial" && find . ! -name . \( ! -type d -o -empty \) -print0) | while IFS= read -r -d '' entry; do
+        entry=${entry#./}
+        # An empty one of the trial's own folders goes with the rest.
+        if plain "$entry" && [[ -d $trial/$entry && ! -L $trial/$entry ]] && grep -qxF -- "$entry" <<<"$folders"; then
+            continue
+        fi
         covered=0
         while IFS= read -r name; do
             [[ $entry == "$name" || $entry == "$name"/* ]] && covered=1 && break
         done <<<"$listed"
-        [[ $covered == 1 || $entry == "$marker" ]] || echo "$entry"
+        [[ $covered == 1 || $entry == "$marker" ]] || printf '%s\n' "${entry//[[:cntrl:]]/?}"
     done
 }
 
@@ -312,10 +322,11 @@ WRAPPER
     (cd "$stage" && shasum -a 256 versions bin/* libexec/* >checksums)
     # Recorded before the upload, so --undo knows the host if this is interrupted.
     grep -qxF "$host" "$trial/hosts" 2>/dev/null || printf '%s\n' "$host" >>"$trial/hosts"
-    local claim
+    local claim output
     claim="$(trial_id) $take_over"
     remote "stop $claim" </dev/null
-    COPYFILE_DISABLE=1 tar -C "$stage" --no-xattrs -cf - versions checksums bin libexec | remote "install $claim" >/dev/null ||
+    output=$(COPYFILE_DISABLE=1 tar -C "$stage" --no-xattrs -cf - versions checksums bin libexec | remote "install $claim") &&
+        [[ $output == *'omsubsys-try: done' ]] ||
         die "The install on $host did not finish. Run this again, or scripts/try-blood --undo --dir $trial."
     stage_names | remove_names
     rmdir "$stage/bin" "$stage/libexec" "$stage" 2>/dev/null || true
@@ -351,7 +362,8 @@ new_logs() {
 # "PID NAME" for each process whose program is a file inside the trial folder.
 # The program's own path decides, never what a command line mentions.
 trial_processes() {
-    { /usr/sbin/lsof -nP -a -d txt -Fpn 2>/dev/null || true; } | awk -v root="$trial/" '
+    # In the C locale lsof escapes a path that is not ASCII.
+    { LC_ALL=en_US.UTF-8 /usr/sbin/lsof -nP -a -d txt -Fpn 2>/dev/null || true; } | awk -v root="$trial/" '
         BEGIN { root = tolower(root) }
         /^p/ { pid = substr($0, 2); first = 1; next }
         /^n/ && first {
@@ -381,11 +393,16 @@ stop_client() {
 undo_host() {
     echo
     echo "On $host:"
-    local claim
-    claim="$(trial_id) $take_over"
+    local id claim output
+    id=$(trial_id)
+    # A placeholder keeps the arguments in their places when the folder is gone.
+    claim="${id:--} $take_over"
     remote "list $claim" </dev/null || return 1
     confirm "Remove this from $host?" || return 1
-    remote "stop $claim" </dev/null && remote "remove $claim" </dev/null
+    remote "stop $claim" </dev/null || return 1
+    output=$(remote "remove $claim" </dev/null) || return 1
+    printf '%s\n' "$output" | sed '/^omsubsys-try: done$/d'
+    [[ $output == *'omsubsys-try: done' ]] || { echo "$host did not say the removal finished." >&2; return 1; }
 }
 
 undo_mac() {
@@ -403,8 +420,14 @@ undo_mac() {
         echo '  Logs and pictures:'
         printf '%s\n' "$records" | sed 's/^/    /'
     fi
+    local kept=
+    if [[ $mac_only == 1 ]]; then
+        kept=$'hosts\nid'
+        [[ ! -f $trial/hosts ]] || echo '  Kept, so that a later --undo can reach the hosts: hosts and id'
+    fi
     left=$(others "$names
-$records")
+$records
+$kept")
     if [[ -n $left ]]; then
         echo '  Not the trial'"'"'s, so it stays:'
         printf '%s\n' "$left" | sed 's/^/    /'
@@ -417,7 +440,7 @@ $records")
     local bundle
     while IFS= read -r bundle; do
         "$lsregister" -u "$bundle" >/dev/null 2>&1 || true
-    done < <(find "$trial/app" "$trial/home/Library" -type d -name '*.app' -prune 2>/dev/null)
+    done < <(find "$trial/app" "$trial/home/Library" -type d -name '*.app' -prune ! -path '*[[:cntrl:]]*' 2>/dev/null)
     [[ ! -f $preferences ]] || "${OMSUBSYS_TRY_DEFAULTS:-defaults}" delete "$app_identifier" || true
     printf '%s\n' "$names" | sed '/^$/d' | remove_names
     [[ $take == 0 ]] || printf '%s\n' "$records" | remove_names
@@ -494,8 +517,8 @@ What this will do:
     images and build cache; the client may write its preferences file
     ($app_identifier) and SSH keeps a short-lived socket in ~/.ssh.
     The installed omsubsys app is not touched.
-    Clipboard exchange is not in this build yet. Once it is, the trial shares
-    the Mac's one clipboard with the installed app.
+    Text you copy goes between the Mac and the trial's windows, through the
+    Mac's one clipboard, which the installed app uses too.
   On $host, only inside ~/$host_dir:
     upload the X11 agent, Wayland agent and server, and run them from there.
     ~/.local/bin, the installed server and running applications are not touched.

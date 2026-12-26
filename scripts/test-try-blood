@@ -18,6 +18,8 @@ cd "$(dirname "$0")/.."
 [[ $# == 1 && -x $1/omsubsys-server ]] || { echo 'Usage: scripts/test-try-blood PROGRAMS' >&2; exit 2; }
 programs=$(cd "$1" && pwd)
 image=${OMSUBSYS_TEST_IMAGE:-omsubsys-try}-fixture
+# What undo must never do, without a host, first: it takes seconds.
+scripts/test-try-undo
 umask 077
 work=$(mktemp -d /tmp/omsubsys-try.XXXXXXXX)
 work=$(cd "$work" && pwd -P)
