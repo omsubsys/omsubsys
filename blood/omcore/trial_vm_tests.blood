@@ -57,3 +57,48 @@ test "the VM trial refuses a folder or setup that could touch real data" {
         remove_quietly(root)
     }
 }
+
+priv fn stub(path: str, body: str) needs { std.sys.Fs, std.sys.Process } {
+    let _ = try std.sys.write_text(path, "#!/bin/sh\n$body\n")
+    let command = std.sys.argv_command(["/bin/chmod", "755", path.clone()])
+    let _ = try std.sys.Process.run_status(command)
+}
+
+/// The whole script, over stubs for the compiler, the bundle and the Mac's
+/// tools, up to the client it starts.
+test "the VM trial starts the client with settings a development build accepts" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let made = "$base/omsubsys-test-${token()?}"
+        std.sys.Fs.create_dir_mode(made, 0o700)?
+        let root = std.sys.Fs.resolve(made)?
+        for dir in ["home", "bin", "repo/scripts", "repo/blood"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+        for name in ["trial-vm", "trial-common"] {
+            std.sys.write_text("$root/repo/scripts/$name", std.sys.Fs.read_text("../scripts/$name")?)?
+        }
+        std.sys.Fs.write("$root/repo/scripts/blood-env", std.bytes.of_str("BLOOD=true\n"))?
+        stub("$root/repo/scripts/bundle-blood", "mkdir -p \"$$2/Contents/MacOS\" \"$$2/Contents/Resources\"\ncp '$root/client' \"$$2/Contents/MacOS/$$3\"")
+        stub("$root/client", "echo \"$$0\"\necho \"$$OMSUBSYS_CONFIG\"\necho \"$$HOME\"\n[ ! -f \"$$HOME/.omsubsys-test-home\" ] || echo marked")
+        stub("$root/bin/docker", "[ \"$$1\" != context ] || echo unix:///nowhere.sock")
+        stub("$root/bin/uname", "[ \"$$1\" = -s ] && echo Darwin || echo arm64")
+        stub("$root/bin/sw_vers", "echo 15.0")
+        stub("$root/bin/codesign", "exit 0")
+        let elf: Vec<u8> = [0x7f, 'E', 'L', 'F', 2, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0xb7, 0]
+        std.sys.Fs.write("$root/agent", elf)?
+
+        let command = std.sys.command("/bin/bash")
+        for arg in ["$root/repo/scripts/trial-vm", "$root/agent", "$root/trial"] { std.sys.arg(mut command, arg.clone()) }
+        command.env = .Some(["HOME=$root/home", "PATH=$root/bin:/usr/bin:/bin"])
+        command.stdout = .Capture
+        command.stderr = .Capture
+        let output = std.sys.Process.run_status(command)?
+        let lines = Vec.new<str>()
+        for line in output.stdout.trim().lines() { lines.push(line.clone()) }
+        assert lines.len() >= 4
+        let n = lines.len()
+        assert lines[n - 1] == "marked"
+        assert lines[n - 2] == "$root/trial/home"
+        assert start_refusal(lines[n - 4].clone(), false, lines[n - 3].clone(), lines[n - 2].clone(), true) == ""
+        remove_quietly(root)
+    }
+}
