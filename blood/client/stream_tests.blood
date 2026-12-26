@@ -610,3 +610,50 @@ test "text with a NUL in it is read back whole" {
         assert got == (true, .Some("before\0after"))
     }
 }
+
+/// Whether the stream reports a failure within `ns`.
+priv fn fails_within(updates: std.sync.Channel<Update>, ns: u64) -> bool needs { std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < deadline {
+        if updates.try_recv() is .Ok(update) {
+            if !update.failed.is_empty() { return true }
+        }
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    false
+}
+
+test "a flood of standard error does not end an idle stream" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        let updates = std.sync.Channel.new<Update>(1)
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sink = controls.sink()
+        let args = StreamArgs { argv: sh_argv("yes 'Warning: SSH goes on and on' | head -c 536870912 >&2; exec sleep 5"), updates: updates.sink(), controls: controls }
+        let .Some(thread) = spawn_stream(move args) else {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            assert false
+            return
+        }
+        let failed = fails_within(updates, 1_500_000_000)
+        std.sync.Sink.close(sink)
+        std.sync.Sink.release(move sink)
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+        assert !failed
+    }
+}
+
+test "text that is not Unicode reads as empty" {
+    provide { appkit.Rt } {
+        let text = appkit.pooled() {
+            // Half a surrogate pair, as UTF-16 with the low byte first.
+            let half = appkit.Rt.cf_string(0, [0x00u8, 0xd8u8], 0x1400_0100, 0)
+            let text = appkit.to_str(half)
+            appkit.Rt.release(half)
+            text
+        }
+        assert text == ""
+    }
+}

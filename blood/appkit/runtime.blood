@@ -39,7 +39,7 @@ pub shareable extern service Rt {
     @objc("init")
     fn init(o: Obj) -> Obj;
     @objc("dataUsingEncoding:")
-    fn data_using(o: Obj, encoding: u64) -> Obj;
+    fn data_using(o: Obj, encoding: u64) -> Option<Obj>;
     @objc("length")
     fn data_length(data: Obj) -> u64;
     @objc("getBytes:length:")
@@ -94,7 +94,8 @@ pub fn to_str(o: Obj) -> str needs { Rt } {
     // By length: a C string would end at the first NUL.
     pooled() {
         // NSUTF8StringEncoding
-        let data = Rt.data_using(o, 4)
+        // No data for text that is not Unicode, such as half a surrogate pair.
+        let .Some(data) = Rt.data_using(o, 4) else { return "" }
         let bytes = Vec.filled<u8>(Rt.data_length(data), 0)
         let size = bytes.len()
         Rt.data_bytes(data, mut bytes, size)

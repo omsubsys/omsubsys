@@ -631,14 +631,14 @@ priv fn closed(window: appkit.Obj, events: [appkit.Event]) -> bool {
     false
 }
 
-/// Brings an existing window forward (the Dock icon was clicked, or the app was
-/// launched again): the newest visible one, else the newest minimized one. A
-/// window the guest has hidden stays hidden.
 /// Releases what is held in any of the session's windows.
 pub fn Session.release_input(mut s: Session) needs { appkit.Ui } {
     for i in 0..s.viewers.len() { s.viewers[i].release_inputs() }
 }
 
+/// Brings an existing window forward (the Dock icon was clicked, or the app was
+/// launched again): the newest visible one, else the newest minimized one. A
+/// window the guest has hidden stays hidden.
 pub fn Session.reopen(s: Session) needs { appkit.Ui, SessionWidgets } {
     if s.reconnecting_window() is .Some(window) {
         if SessionWidgets.is_miniaturized(window) != 0 { SessionWidgets.deminiaturize(window, 0) }

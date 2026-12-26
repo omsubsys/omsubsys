@@ -269,7 +269,7 @@ priv fn Outbox.flush(mut o: Outbox, mut child: std.sys.IoChild) fails { std.sys.
 priv const READ_SLICE_NS: u64 = 5_000_000
 /// Shorter while input is waiting for SSH to take it.
 priv const BUSY_SLICE_NS: u64 = 1_000_000
-priv const STDERR_TURNS: u64 = 64
+priv const STDERR_PERIOD_NS: u64 = 2_000_000
 priv const EXIT_SLICE_NS: u64 = 10_000_000
 /// How long a closing stream may take to deliver its last release.
 priv const FAREWELL_NS: u64 = 200_000_000
@@ -464,20 +464,25 @@ priv fn exchange(mut child: std.sys.IoChild, updates: std.sync.Sink<Update>, con
     let outbox = Outbox { bytes: std.bytes.Bytes.new() }
     let chunk = std.bytes.Bytes.new()
     let waiting = Vec.new<Control>()
-    let turns: u64 = 0
+    let idle: bool = true
+    let drained: u64 = 0
     loop {
         if controls.is_closed() {
             farewell(mut child, wire, mut outbox, waiting, controls)?
             return true
         }
-        drain_controls(mut child, wire, mut pacer, mut outbox, mut waiting, controls, std.sys.Clock.now())?
+        let now = std.sys.Clock.now()
+        drain_controls(mut child, wire, mut pacer, mut outbox, mut waiting, controls, now)?
         // A turn is one read of a few KiB, and polling standard error on each
-        // cost a third of a large frame's time. `IoChild` empties the pipe itself
-        // while it reads, and `close` hands back what was not taken.
-        if turns % STDERR_TURNS == 0 { drain_stderr(mut child, mut chunk, mut errors)? }
-        turns += 1
+        // cost a third of a large frame's time. It cannot wait long either:
+        // `IoChild` keeps what SSH writes there only up to a limit.
+        if idle || now - drained >= STDERR_PERIOD_NS {
+            drain_stderr(mut child, mut chunk, mut errors)?
+            drained = now
+        }
         let slice = if outbox.backlog() > 0 { BUSY_SLICE_NS } else { READ_SLICE_NS }
         let got = try child.read_stdout_within(mut input, slice)
+        idle = !got.is_ok()
         match got {
             .Ok(n) => {
                 if n == 0 { return false }
