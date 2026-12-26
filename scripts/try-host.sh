@@ -28,9 +28,10 @@ through_link() {
     done
 }
 
-# An install writes through all of these, so none of them may be a link.
+# An install writes through all of these, so none of them may be a link: a rename
+# onto a link to a folder puts the file into that folder.
 no_links() {
-    for name in .omsubsys-try-owner incoming incoming/bin incoming/libexec incoming/h $folders; do
+    for name in .omsubsys-try-owner incoming incoming/bin incoming/libexec incoming/h $folders $files; do
         [ ! -L "$root/$name" ] || die "$root/$name is a link; nothing was installed."
     done
 }
@@ -140,8 +141,9 @@ install)
     for name in $files; do
         if [ -f "$root/incoming/$name" ]; then
             chmod 700 "$root/incoming/$name"
-            # A rename: a program that is running keeps its old file.
-            mv -f "$root/incoming/$name" "$root/$name"
+            # A rename: a program that is running keeps its old file. -T: never
+            # into a folder, also not one that a link in this place leads to.
+            mv -fT "$root/incoming/$name" "$root/$name"
         fi
     done
     clean_incoming

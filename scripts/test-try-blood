@@ -11,6 +11,8 @@
 # OMSUBSYS_TEST_SHELL=fish gives the host's user that login shell, and
 # OMSUBSYS_TEST_PLATFORM=linux/amd64 (with PROGRAMS built for it) emulates an
 # x86-64 host; either runs only looking, installing and undoing.
+# A check that needs a window to take focus is skipped while the screen is
+# locked, and the run exits 3; OMSUBSYS_ALLOW_SKIP=1 accepts an incomplete run.
 # The quoted commands are run by eval or by the shell on the host.
 # shellcheck disable=SC2016,SC2034,SC2088,SC2329
 set -euo pipefail
@@ -38,6 +40,12 @@ if [[ -n ${OMSUBSYS_TEST_SHELL:-} ]]; then
         "$image" "$OMSUBSYS_TEST_SHELL" "$OMSUBSYS_TEST_SHELL" |
         docker build ${platform[@]+"${platform[@]}"} -q -t "$image-shell" - >/dev/null
     image=$image-shell
+fi
+if [[ -n ${OMSUBSYS_TEST_APP:-} ]]; then
+    # To set and read the clipboard of the session on the host.
+    printf 'FROM %s\nRUN apt-get update && apt-get install -y --no-install-recommends xclip\n' "$image" |
+        docker build ${platform[@]+"${platform[@]}"} -q -t "$image-clipboard" - >/dev/null
+    image=$image-clipboard
 fi
 ssh-keygen -q -t ed25519 -N '' -f "$work/client"
 container=$(docker run ${platform[@]+"${platform[@]}"} -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image" 2400)
@@ -119,7 +127,7 @@ home_state() {
     on_host 'cd ~ && find . -path ./.omsubsys-try -prune -o -path ./.ssh -prune -o -path ./.cache -empty -prune -o -print | sort &&
         find . -path ./.omsubsys-try -prune -o -path ./.ssh -prune -o -type f -exec sha256sum {} + | sort'
 }
-failed=0
+failed=0 skipped=0
 check() { # description, command...
     local what=$1
     shift
@@ -219,6 +227,97 @@ if [[ -n ${OMSUBSYS_TEST_APP:-} ]]; then
     check 'the client installs nothing on the host' eval '! client "$executable" --install-agent try-fixture >"$work/out" 2>&1 && unchanged'
     check 'a window of the client runs through the trial server' viewer_reaches_the_trial_server
     check 'and the installed setup is still unchanged' unchanged
+fi
+# A private Mac pasteboard of this run: `pasteboard read|write TEXT|release`.
+board=dev.omarchy.omsubsys.try-test.$$
+pasteboard() {
+    osascript -l JavaScript -e 'ObjC.import("AppKit")
+        function run(a) {
+            const board = $.NSPasteboard.pasteboardWithName(a[0]), kind = "public.utf8-plain-text"
+            if (a[1] === "write") { board.clearContents; board.setStringForType($(a[2]), kind) }
+            if (a[1] === "release") board.releaseGlobally
+            return a[1] === "read" ? ObjC.unwrap(board.stringForType(kind)) || "" : ""
+        }' "$board" "$@"
+}
+# The clipboard of the X display the trial agent runs the window's application on.
+guest_clipboard() { # in|out, with the text on standard input or output
+    docker exec -i -u bridge -e HOME=/home/bridge "$container" sh -c 'agent=$(pgrep -f "[.]omsubsys-try/bin/x11-bridge-agent --display" | head -1)
+        export $(tr "\0" "\n" </proc/$agent/environ | grep -E "^XAUTHORITY=")
+        display=$(tr "\0" "\n" </proc/$agent/cmdline | grep -A1 -x -- --display | tail -1)
+        if [ '"$1"' = in ]; then xclip -display "$display" -selection clipboard -i >/dev/null 2>&1
+        else timeout 3 xclip -display "$display" -selection clipboard -o; fi'
+}
+within() { # seconds, command...
+    local tries=$1
+    shift
+    until "$@"; do
+        tries=$((tries - 1))
+        [[ $tries -gt 0 ]] || return 1
+        sleep 1
+    done
+}
+# A window takes focus only on an unlocked screen, and focus is what moves the
+# Mac's text to the host and the host's text to the Mac.
+screen_locked() { [[ $(/usr/sbin/ioreg -n Root -d1) == *'CGSSessionScreenIsLocked"=Yes'* ]]; }
+# Text each way through a window of the trial, then a search for it in every
+# file and log of the two sides. With the screen locked only the host's text is
+# set and searched for.
+clipboard_both_ways_and_not_logged() {
+    local viewer=$work/viewer.app pid found=0 mark=$RANDOM$RANDOM$RANDOM
+    local from_mac="mac-$mark copied é✓" from_host="host-$mark copied é✓"
+    local locked=0
+    ! screen_locked || locked=1
+    pasteboard write "$from_mac"
+    OMSUBSYS_PASTEBOARD=$board env HOME="$trial/home" OMSUBSYS_CONFIG="$trial/target.local" \
+        OMSUBSYS_HOST_DIR=.omsubsys-try OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" \
+        "$viewer/Contents/MacOS/remote-viewer" >"$work/clipboard.log" 2>&1 &
+    pid=$!
+    if [[ $locked == 0 ]]; then
+        within 30 eval '[[ $(guest_clipboard out </dev/null 2>/dev/null) == "$from_mac" ]]' ||
+            { echo 'The Mac text did not reach the host.'; found=1; }
+    else
+        within 30 on_host 'pgrep -f "[.]omsubsys-try/bin/x11-bridge-agent --display" >/dev/null' || found=1
+        sleep 3
+    fi
+    printf '%s' "$from_host" | guest_clipboard in
+    sleep 3
+    [[ $(guest_clipboard out </dev/null) == "$from_host" ]] || { echo 'The host clipboard was not set.'; found=1; }
+    if [[ $locked == 0 ]]; then
+        # The window loses focus, which is when the Mac gets the text.
+        open -a Finder
+        within 15 eval '[[ $(pasteboard read) == "$from_host" ]]' ||
+            { echo 'The host text did not reach the Mac.'; found=1; }
+    else
+        [[ $(pasteboard read) == "$from_mac" ]] || { echo 'The private pasteboard does not hold what was written.'; found=1; }
+    fi
+    kill "$pid" 2>/dev/null || true
+    wait "$pid" || true
+    pasteboard release
+    if grep -rl -a -e "mac-$mark" -e "host-$mark" "$work/clipboard.log" "$trial"; then
+        echo 'The text is in these files on the Mac.'
+        found=1
+    fi
+    if /usr/bin/log show --last 3m --info --debug --predicate 'process == "remote-viewer"' 2>/dev/null |
+        grep -a -e "mac-$mark" -e "host-$mark"; then
+        echo 'The text is in the Mac system log.'
+        found=1
+    fi
+    if docker exec "$container" sh -c "grep -rl -a -e mac-$mark -e host-$mark /home /tmp /var/log /run 2>/dev/null"; then
+        echo 'The text is in these files on the host.'
+        found=1
+    fi
+    cat "$work/clipboard.log"
+    on_host 'pkill -f "^/usr/local/bin/omsubsys-fixture$"' || true
+    return "$found"
+}
+if [[ -n ${OMSUBSYS_TEST_APP:-} ]]; then
+    if screen_locked; then
+        check 'text set on the host is in no log (screen locked)' clipboard_both_ways_and_not_logged
+        echo 'SKIP clipboard text goes both ways: the screen is locked'
+        skipped=1
+    else
+        check 'clipboard text goes both ways and into no log' clipboard_both_ways_and_not_logged
+    fi
 fi
 # Over SSH, as the client runs it; the connection stays open for a while.
 host_server() { sleep "$1" | /usr/bin/ssh -F "$work/config" -T try-fixture '"$HOME/.omsubsys-try/bin/omsubsys-server" connect'; }
@@ -326,5 +425,10 @@ check 'the installed setup is unchanged after all of it' unchanged
 on_host 'mkdir ~/.omsubsys-try && echo other >~/.omsubsys-try/file'
 check 'a folder the trial did not make is not used' eval '! try --yes --no-run try-fixture >"$work/out" 2>&1 && says "did not make it"'
 check 'or changed' on_host 'test "$(cat ~/.omsubsys-try/file)" = other && test "$(ls -A ~/.omsubsys-try)" = file'
-[[ $failed == 0 ]] && echo 'try-blood: all checks passed.'
-exit "$failed"
+[[ $failed == 0 ]] || exit 1
+if [[ $skipped == 1 ]]; then
+    echo 'try-blood: INCOMPLETE, what ran passed. Unlock the screen and run it again.'
+    [[ ${OMSUBSYS_ALLOW_SKIP:-} == 1 ]] || exit 3
+    exit 0
+fi
+echo 'try-blood: all checks passed.'

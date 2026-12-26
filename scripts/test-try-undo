@@ -98,6 +98,14 @@ for linked in bin libexec incoming h h/.local; do
     check "an install refuses a linked $linked" eval '! env HOME="$host" sh scripts/try-host.sh install mine </dev/null >"$work/out" 2>&1 && says "is a link" && installed_intact'
 done
 
+# A link in the place of a program: a rename onto it would land in the folder.
+for linked in bin/x11-bridge-agent versions; do
+    new_host
+    rm -f "$host/.omsubsys-try/$linked"
+    ln -s "$host/.local/bin" "$host/.omsubsys-try/$linked"
+    check "an install refuses a linked $linked" eval '! env HOME="$host" sh scripts/try-host.sh install mine </dev/null >"$work/out" 2>&1 && says "is a link" && installed_intact'
+done
+
 # A name with a newline in it is two lines in a list.
 new_host
 new_trial "$trial"

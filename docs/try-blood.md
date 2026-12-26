@@ -113,7 +113,7 @@ if you cannot make it happen.
 | --- | --- | --- | --- |
 | 5 | Click into a covered window and an unfocused one; click near the right edge and just above the Dock, once with a notification showing on the host and once without | Each click lands where the pointer is. | Where you clicked, where it landed, whether a notification was up. |
 | 6 | Drag to select text, scroll with the trackpad both ways; if you have one, use an application that locks the pointer | Selection follows the pointer; scrolling is smooth and the right way; a locked pointer stays usable and comes back. | Application and what the pointer did. |
-| 7 | Copy on the Mac, switch to a remote window and paste; copy there, switch to a Mac application and paste. Include several lines and non-ASCII text. Do it again after a window has reconnected (step 17 or 19) | The text arrives unchanged both ways, also after the reconnect. | Direction and what arrived; not any private text. |
+| 7 | Text copied on the Mac, including a password from a password manager, goes to the host when you switch to a trial window, the same as in the installed app. Copy on the Mac, switch to a remote window and paste; copy there, switch to a Mac application and paste. Include several lines and non-ASCII text. Do it again after a window has reconnected (step 17 or 19) | The text arrives unchanged both ways, also after the reconnect. | Direction and what arrived; not any private text. |
 
 ### Windows and picture
 
