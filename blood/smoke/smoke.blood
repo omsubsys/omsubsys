@@ -16,6 +16,10 @@ priv const BLUE: u32 = 0x0000ff
 }
 
 shareable extern service Probe {
+    @objc("isKindOfClass:")
+    fn is_kind(object: appkit.Obj, cls: appkit.Obj) -> u8;
+    @objc("performClick:")
+    fn click(control: appkit.Obj, sender: u64);
     @objc("defaultManager")
     fn file_manager(cls: appkit.Obj) -> appkit.Obj;
     @objc("displayNameAtPath:")
