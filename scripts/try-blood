@@ -121,6 +121,7 @@ check_host() {
         warnings+=('A trial in another Mac folder is installed on this host.')
     case $shell in
         '' | sh | bash | zsh | dash) ;;
+        fish) warnings+=("The login shell is fish. Neither the installed client nor this one can connect with it: both send POSIX shell commands.") ;;
         *) warnings+=("The login shell is $shell. The client, like the installed one, sends POSIX shell commands, which it may not understand.") ;;
     esac
     [[ -n $xwayland ]] || warnings+=('XWayland was not found, so X11 applications cannot be shown.')

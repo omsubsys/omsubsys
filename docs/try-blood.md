@@ -6,7 +6,8 @@ machine while the installed setup stays as it is.
     scripts/try-blood HOST
 
 `HOST` is the SSH name you already use. It has to work without a password or a
-new host key (`ssh HOST true`). The pinned commits of the Linux programs are in
+new host key (`ssh HOST true`), and your login shell there has to read POSIX
+shell commands: with fish neither the installed client nor this one connects. The pinned commits of the Linux programs are in
 `scripts/try-pins`. The Mac needs Docker (to build the Linux
 programs, several minutes the first time) and the Blood toolchain
 (`scripts/blood-env` says where).
@@ -77,6 +78,19 @@ Options:
   its own; its first lines say how.
 - **Starting from a pinned Dock icon.** A Dock app pinned from the trial does not
   start by itself: open applications from the trial's launcher.
+
+## Known faults in this build
+
+Fixes for these are written but not yet merged here, or are on their way. Note
+them only if you see something worse than described.
+
+- If the network drops again just as the launcher is reading the application
+  list, the list can stay empty until you press Refresh.
+- Text copied in a remote window is lost if the connection drops before you
+  switch away from that window.
+- A Dock application whose session ends while its menu is open stays until the
+  menu is closed.
+- A large window that animates, such as a video at 4K, can be slow to draw.
 
 ## Checklist
 
