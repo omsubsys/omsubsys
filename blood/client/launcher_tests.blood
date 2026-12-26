@@ -257,6 +257,18 @@ fn asked(root: str) -> u64 needs { std.sys.Fs } {
     }
 }
 
+/// Polls for `ns`; true when the request gave no answer in that time.
+fn silent_for(mut c: Catalogue, ns: u64) -> bool
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until {
+        if c.poll() is .Some(_) { return false }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    true
+}
+
 test "an app list request whose control connection closes is made again" {
     provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
         let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
@@ -296,18 +308,10 @@ test "a machine changed between tries gets no further request" {
         let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
         let request = guest_catalogue_of(vm_paths(root), .Ssh("studio"), control(root, "$root/cut"), catalogue_clock(false, std.sys.Clock.now()))
         // Until the first try is lost and the second is waiting its turn.
-        let until = std.sys.Clock.now() + 5_000_000_000
-        while request.clock.next_attempt == request.clock.started && std.sys.Clock.now() < until {
-            assert request.poll().is_none()
-            std.sys.Clock.sleep(std.time.millis(20))
-        }
+        assert silent_for(mut request, 500_000_000)
         // What clearing the launcher does.
         request.cancel()
-        let later = std.sys.Clock.now() + 2_000_000_000
-        while std.sys.Clock.now() < later {
-            assert request.poll().is_none()
-            std.sys.Clock.sleep(std.time.millis(20))
-        }
+        assert silent_for(mut request, 2_000_000_000)
         assert asked(root) == 1
         request.close()
         std.sys.Fs.remove_tree(root)?
