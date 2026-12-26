@@ -1,0 +1,74 @@
+/// The application catalogue and the guest commands of the direct agent. Port
+/// of `crates/omsubsys-core/src/remote.rs`.
+namespace omcore
+
+@derive(Eq)
+pub struct App {
+    pub id: str
+    pub name: str
+}
+
+pub const CATALOGUE_LIMIT: u64 = 1048576
+
+priv const VM_XWAYLAND_CHECK: str = "extensions=$$(timeout 5s systemd-run --user --pipe --wait --quiet xdpyinfo -queryExtensions) || {\n    echo 'Omarchy Xwayland is not ready.' >&2\n    exit 75\n}\nfor ext in Composite DAMAGE X-Resource XTEST; do\n    printf '%s\\n' \"$$extensions\" | grep -qw \"$$ext\" || { echo \"Missing Xwayland extension: $$ext\" >&2; exit 1; }\ndone\n"
+
+priv fn has_control(s: str) -> bool {
+    for c in s.chars() {
+        if c < 32 || (c >= 127 && c < 160) { return true }
+    }
+    false
+}
+
+priv fn valid_field(s: str) -> bool {
+    !s.is_empty() && s.len() <= 4096 && !has_control(s)
+}
+
+/// Parses `id<TAB>name` lines, as `x11-bridge-agent list` prints them.
+pub fn parse_catalogue(data: str) -> Vec<App> fails { Invalid } {
+    if data.len() > CATALOGUE_LIMIT { fail Invalid { message: "Application catalogue exceeds 1 MiB." } }
+    let apps = Vec.new<App>()
+    for line in data.lines() {
+        let fields = line.split("\t")
+        if fields.len() < 2 {
+            fail Invalid { message: "Invalid desktop catalogue. Update the Linux agent." }
+        }
+        let id = fields.get_cloned(0) ?? ""
+        let name = fields.get_cloned(1) ?? ""
+        if fields.len() != 2 || !valid_field(id) || !valid_field(name) {
+            fail Invalid { message: "Invalid desktop entry." }
+        }
+        apps.push(App { id: id, name: name })
+    }
+    apps
+}
+
+/// The shell command that runs `x11-bridge-agent ARGS...` on a static SSH host.
+/// VM hosts also need `remote/vm_apps.py` for `open` and `attach-app`: that is
+/// the VM work package's addition (`vm` is true for `vm://` destinations).
+pub fn agent_command(vm: bool, args: [str]) -> str {
+    let remote: str = if vm {
+        "agent=\"$$HOME/.local/bin/x11-bridge-agent\"\n[ -x \"$$agent\" ] || { echo 'Use Set up access in Manage Machines to install the bridge agent.' >&2; exit 1; }\n"
+    } else {
+        "agent=\"$$HOME/.local/bin/x11-bridge-agent\"; [ -x \"$$agent\" ] || agent=$$(command -v x11-bridge-agent)\n[ -x \"$$agent\" ] || { echo 'Install the current x11-bridge-agent in ~/.local/bin on Linux.' >&2; exit 1; }\n"
+    }
+    if vm && args.len() == 1 && args[0] == "list" { remote.push(VM_XWAYLAND_CHECK) }
+    remote.push("exec \"$$agent\" --desktop")
+    for arg in args { push_shell_arg(mut remote, arg) }
+    remote
+}
+
+/// A window id line printed by `open`.
+pub fn parse_window_id(line: str) -> u32 fails { Invalid } {
+    let id = std.num.parse_u64(line) ?? 0
+    if id == 0 || id > 4294967295 { fail Invalid { message: "Invalid X11 window ID from agent." } }
+    id.to_u32()
+}
+
+/// The last non-empty line of an SSH error, for the status text.
+pub fn last_line(text: str) -> str {
+    let found: str = ""
+    for line in text.lines() {
+        if !line.trim().is_empty() { found = line.trim().clone() }
+    }
+    found
+}

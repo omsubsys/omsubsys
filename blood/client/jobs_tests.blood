@@ -1,0 +1,28 @@
+namespace client
+
+test "a job returns what its command prints" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live } {
+        let job = start_job(["/bin/echo", "hello"], 5_000_000_000, 1024)
+        match move job {
+            .Some(running) => {
+                let result = running.take()
+                assert result.ok
+                assert result.stdout == "hello\n"
+            }
+            .None => assert false
+        }
+    }
+}
+
+test "a failed job reports the last line of stderr" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live } {
+        match move start_job(["/bin/sh", "-c", "echo first >&2; echo last >&2; exit 3"], 5_000_000_000, 1024) {
+            .Some(running) => {
+                let result = running.take()
+                assert !result.ok
+                assert result.error == "last"
+            }
+            .None => assert false
+        }
+    }
+}

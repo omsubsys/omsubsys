@@ -1,0 +1,12 @@
+Lock {
+  deps: [
+    LockedDep {
+      name: "protocol"
+      url: "https://github.com/omsubsys/x11-bridge.git"
+      version: "0.1.0"
+      commit: "6229fa988dc863e9382152a9c159dced6c82fef0"
+      hash: "blake3:9a7cbbc3afe3c7eda6e7cd039cb5d5a04e4565ae610cc370cbe7b885a688414f"
+      path: "blood/protocol"
+    }
+  ]
+}

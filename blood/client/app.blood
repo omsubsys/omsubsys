@@ -1,0 +1,129 @@
+/// The application: owns every module, runs the main loop, and routes
+/// `Command`s between them. Integration work only; modules live in their files.
+namespace client
+
+pub bundle Client = {
+    appkit.Ui, appkit.Graphics, appkit.Pasteboard, Widgets,
+    std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random
+}
+
+/// How long the loop sleeps when nothing wakes it; bounds resize settling.
+priv const IDLE_SECONDS: f64 = 0.05
+
+pub linear struct Application {
+    pub paths: omcore.Paths
+    pub delegate: appkit.Obj
+    pub launcher: Launcher
+    pub sessions: Vec<Session>
+    pub host: Option<omcore.Host>
+    /// The last error shown; tests read it.
+    pub error: str
+    pub quit: bool
+}
+
+/// Launches AppKit, shows the launcher and loads the selected machine.
+pub fn start(regular: bool) -> Application needs { appkit.Ui, Widgets, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads } {
+    let delegate = appkit.launch(regular)
+    let paths = omcore.paths()
+    let app = Application {
+        paths: paths
+        delegate: delegate
+        launcher: new_launcher(delegate)
+        sessions: Vec.new_linear<Session>()
+        host: .None
+        error: ""
+        quit: false
+    }
+    app.launcher.present()
+    match try omcore.load_host(app.paths.target) {
+        .Ok(host) => {
+            app.launcher.load_apps(app.paths, host)
+            app.host = .Some(host.clone())
+        }
+        // Machine management takes over here once it is ported.
+        .Err(e) => app.launcher.set_status(e.message)
+    }
+    app
+}
+
+fn Application.run_command(mut a: Application, move command: Command) needs { Client } {
+    match move command {
+        .Launch { app } => {
+            let .Some(host) = a.host.clone() else { return }
+            if start_session(a.paths, move host, move app) is .Some(session) {
+                a.sessions.push_linear(session)
+            } else {
+                a.report("Cannot start SSH.")
+            }
+        }
+        .SelectHost { host } => {
+            try { omcore.save_host(a.paths.target, host)? } catch {
+                std.sys.IoError { .. } => a.report("Cannot save the selected machine.")
+            }
+            a.launcher.load_apps(a.paths, host)
+            a.host = .Some(host.clone())
+        }
+        .Refresh => {
+            if a.host.clone() is .Some(host) { a.launcher.load_apps(a.paths, host) }
+        }
+        .ShowLauncher => a.launcher.present()
+        .ShowManager => a.report("Manage Machines is not ported yet.")
+        .Unlock => a.report("Unlock is not ported yet.")
+        .Terminal => a.report("Terminal is not ported yet.")
+        .Report { message } => a.report(message)
+        .Quit => a.quit = true
+    }
+}
+
+priv fn Application.report(mut a: Application, message: str) needs { appkit.Ui, Widgets, std.sys.Stdio } {
+    std.sys.Stdio.eprintln("omsubsys: $message")
+    a.launcher.set_status(message)
+    a.error = message.clone()
+}
+
+/// One turn of the main loop: wait, dispatch AppKit events, apply what the
+/// background threads reported.
+pub fn Application.step(mut a: Application) needs { Client } {
+    appkit.run_once(IDLE_SECONDS)
+    appkit.pooled() {
+        let events = appkit.drain()
+        let commands = Vec.new<Command>()
+        for event in events {
+            a.launcher.handle(event, mut commands)
+            match event {
+                .Reopen => commands.push(.ShowLauncher)
+                // Until the status menu is ported, closing the launcher with no
+                // remote window left ends the app.
+                .WindowClosed { window } => {
+                    if window == a.launcher.window && a.sessions.len() == 0 { commands.push(.Quit) }
+                }
+                _ => {}
+            }
+        }
+        a.launcher.tick(mut commands)
+        // Popping twice keeps the order.
+        let held = Vec.new_linear<Session>()
+        while a.sessions.len() > 0 {
+            held.push_linear(a.sessions.pop_linear() catch { std.NotFound { .. } => break })
+        }
+        while held.len() > 0 {
+            let session = held.pop_linear() catch { std.NotFound { .. } => break }
+            if session.tick(a.paths, a.delegate, events.view_of(), mut commands) {
+                a.sessions.push_linear(session)
+            } else {
+                session.close()
+            }
+        }
+        held.drain_with({ move s => s.close() })
+        for command in commands {
+            a.run_command(command.clone())
+        }
+    }
+}
+
+/// Ends every session before the process exits.
+pub fn Application.shutdown(move a: Application) needs { appkit.Ui, appkit.Graphics } {
+    let Application { launcher, sessions, .. } = a
+    sessions.drain_with({ move s => s.close() })
+    launcher.close()
+}

@@ -1,0 +1,16 @@
+/// The end-to-end slice against a disposable Linux guest, driven in process.
+/// Run it with `scripts/test-blood`.
+Package {
+    name: "smoke"
+    version: "0.1.0"
+    entry: "smoke.main"
+    deps: [
+        Dep { name: "appkit", allow_ffi: true }
+        Dep { name: "client", allow_ffi: true }
+        Dep { name: "omcore" }
+    ]
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "Foundation", "CoreGraphics"] }
+    }
+}

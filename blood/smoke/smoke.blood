@@ -1,0 +1,170 @@
+/// Lists apps, opens the fixture's window and drives it with AppKit events:
+/// the frame is read back from the window's layer at every step.
+namespace smoke
+
+priv const APP_ID: str = "omsubsys-fixture.desktop"
+priv const STEP_TIMEOUT_NS: u64 = 40_000_000_000
+priv const RED: u32 = 0xff0000
+priv const YELLOW: u32 = 0xffff00
+priv const GREEN: u32 = 0x00ff00
+priv const BLUE: u32 = 0x0000ff
+
+@derive(Copy)
+@repr(C) pub struct CfRange {
+    pub location: i64
+    pub length: i64
+}
+
+priv shareable extern service Probe {
+    fn image_provider(image: appkit.Obj) -> appkit.Obj = "CGImageGetDataProvider";
+    fn copy_data(provider: appkit.Obj) -> appkit.Obj = "CGDataProviderCopyData";
+    fn data_bytes(data: appkit.Obj, move range: CfRange, @ptr mut out: [u8]) = "CFDataGetBytes";
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key_event(cls: appkit.Obj, kind: u64, move at: appkit.Point, mods: u64, time: f64, window: i64, context: u64, chars: appkit.Obj, plain: appkit.Obj, repeat: u8, code: u16) -> appkit.Obj;
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse_event(cls: appkit.Obj, kind: u64, move at: appkit.Point, mods: u64, time: f64, window: i64, context: u64, number: i64, clicks: i64, pressure: f32) -> appkit.Obj;
+}
+
+/// What the test can see of one remote window.
+@derive(Copy)
+struct Seen {
+    pub window: appkit.Obj
+    pub view: appkit.Obj
+    pub width: u32
+    pub height: u32
+    pub color: u32
+}
+
+/// The first pixel of the frame a view's layer shows, as 0xRRGGBB.
+priv fn color(view: appkit.Obj) -> u32 needs { appkit.Ui, appkit.Graphics, Probe } {
+    let .Some(image) = appkit.Graphics.contents(appkit.Graphics.layer(view) ?? return 0) else { return 0 }
+    let data = Probe.copy_data(Probe.image_provider(image))
+    let pixel = Vec.filled<u8>(4, 0)
+    Probe.data_bytes(data, CfRange { location: 0, length: 4 }, mut pixel)
+    appkit.Rt.release(data)
+    (pixel[0].to_u32() << 16) | (pixel[1].to_u32() << 8) | pixel[2].to_u32()
+}
+
+priv fn find(a: client.Application, title: str) -> Option<Seen> needs { appkit.Ui, appkit.Graphics, Probe } {
+    for i in 0..a.sessions.len() {
+        for j in 0..a.sessions[i].viewers.len() {
+            if a.sessions[i].viewers[j].title == title && a.sessions[i].viewers[j].frames > 0 {
+                let view = a.sessions[i].viewers[j].view
+                return .Some(Seen {
+                    window: a.sessions[i].viewers[j].window
+                    view: view
+                    width: a.sessions[i].viewers[j].frame_width
+                    height: a.sessions[i].viewers[j].frame_height
+                    color: color(view)
+                })
+            }
+        }
+    }
+    .None
+}
+
+priv fn step_passed(name: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("ok   $name")
+}
+
+priv fn failed(a: client.Application, name: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("FAIL $name (status: ${a.launcher.message}; last error: ${a.error}; apps: ${a.launcher.apps.len()})")
+}
+
+/// Steps the application until the window `title` shows `want`.
+priv fn wait_for(mut a: client.Application, title: str, want: u32) -> Option<Seen> needs { client.Client, Probe } {
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    while std.sys.Clock.now() < deadline && a.error.is_empty() {
+        a.step()
+        if find(a, title) is .Some(seen) {
+            if seen.color == want { return .Some(seen) }
+        }
+    }
+    .None
+}
+
+priv fn drive(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    let index: u64 = 0
+    let listed = false
+    while !listed && std.sys.Clock.now() < deadline && a.error.is_empty() {
+        a.step()
+        for i in 0..a.launcher.apps.len() {
+            if a.launcher.apps[i].id == APP_ID {
+                index = i
+                listed = true
+            }
+        }
+    }
+    if !listed {
+        failed(a, "catalogue lists the fixture")
+        return false
+    }
+    step_passed("catalogue lists the fixture (${a.launcher.apps.len()} apps)")
+    a.launcher.select(index)
+    client.Widgets.perform_click(a.launcher.open_button, 0)
+    let .Some(first) = wait_for(mut a, "omsubsys fixture", RED) else {
+        failed(a, "the remote window shows its pixels")
+        return false
+    }
+    step_passed("the remote window shows its pixels (${first.width} x ${first.height})")
+
+    // The viewport resize reaches the guest once it has settled.
+    let resized: Option<Seen> = .None
+    let until = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    while resized.is_none() && std.sys.Clock.now() < until && a.error.is_empty() {
+        a.step()
+        if find(a, "omsubsys fixture") is .Some(seen) {
+            let bounds = appkit.Window.bounds(seen.view)
+            if seen.width == bounds.width.to_u32() && seen.height == bounds.height.to_u32() && seen.width > 300 {
+                resized = .Some(seen)
+            }
+        }
+    }
+    let .Some(window) = resized else {
+        failed(a, "the guest window follows the Mac window size")
+        return false
+    }
+    step_passed("the guest window follows the Mac window size (${window.width} x ${window.height})")
+
+    let number = appkit.Window.number(window.window)
+    let events = appkit.class("NSEvent")
+    // Window coordinates start bottom left; the fixture expects (275, 140).
+    let at = appkit.Point { x: 275.0, y: window.height.to_f64() - 140.0 }
+    // LeftMouseDown, LeftMouseUp
+    appkit.App.send_event(window.window, Probe.mouse_event(events, 1, at, 0, 0.0, number, 0, 0, 1, 1.0))
+    appkit.App.send_event(window.window, Probe.mouse_event(events, 2, at, 0, 0.0, number, 0, 1, 1, 0.0))
+    if wait_for(mut a, "omsubsys fixture", YELLOW).is_none() {
+        failed(a, "a click lands on the mapped guest pixel")
+        return false
+    }
+    step_passed("a click lands on the mapped guest pixel")
+
+    let key = appkit.string("a")
+    // KeyDown, KeyUp
+    appkit.App.send_event(window.window, Probe.key_event(events, 10, at, 0, 0.0, number, 0, key, key, 0, 0))
+    appkit.App.send_event(window.window, Probe.key_event(events, 11, at, 0, 0.0, number, 0, key, key, 0, 0))
+    appkit.Rt.release(key)
+    if wait_for(mut a, "omsubsys fixture", GREEN).is_none() {
+        failed(a, "a key press reaches the guest")
+        return false
+    }
+    step_passed("a key press reaches the guest")
+    if wait_for(mut a, "omsubsys dialog", BLUE).is_none() {
+        failed(a, "the dialog opens in its own window")
+        return false
+    }
+    step_passed("the dialog opens in its own window")
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    provide { appkit.Ui, appkit.Graphics, appkit.Pasteboard, client.Widgets, Probe } {
+        appkit.pooled() {
+            let application = client.start(false)
+            let passed = drive(mut application)
+            application.shutdown()
+            if passed { 0u8 } else { 1u8 }
+        }
+    }
+}

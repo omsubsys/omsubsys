@@ -1,0 +1,243 @@
+/// One window's SSH connection, on its own thread. Port of
+/// `crates/omsubsys-core/src/window_stream.rs`, speaking the bridge protocol
+/// through the shared `protocol` package.
+///
+/// Frames bypass `protocol.Session` so that pixels are copied once, from the
+/// read buffer into the `CGImage`; headers and messages are still validated by
+/// the protocol package.
+namespace client
+
+/// From the worker to the main thread.
+pub enum Update {
+    Title(str)
+    /// `image` is a +1 `CGImage` the receiver must present or release.
+    Frame { width: u32, height: u32, image: appkit.Obj }
+    Hidden
+    Destroyed
+    /// Plain text an X11 client copied.
+    Clipboard(str)
+    /// The connection ended; the message is for the user.
+    Failed(str)
+}
+
+/// From the main thread to the worker. Closing the channel ends the stream.
+pub enum Control {
+    Input(Vec<protocol.Input>)
+    Resize { width: u32, height: u32 }
+    Clipboard(str)
+}
+
+pub struct StreamArgs {
+    pub argv: Vec<str>
+    pub updates: std.sync.Sink<Update>
+    pub controls: std.sync.Channel<Control>
+}
+
+@derive(Copy)
+priv struct Wire {
+    pub greeted: bool = false
+    pub generation: u64 = 0
+    pub capabilities: u32 = 0
+    pub width: u32 = 0
+    pub height: u32 = 0
+    pub ended: bool = false
+}
+
+priv const READ_SLICE_NS: u64 = 5_000_000
+
+pub fn run_stream(move args: StreamArgs) -> u8 needs { std.sys.Process, appkit.Rt, appkit.App, appkit.Graphics } {
+    let StreamArgs { argv, updates, controls } = args
+    let failure = try { stream_child(move argv, updates, controls)? } catch {
+        std.sys.IoError { kind, path } => "Cannot reach the host: ${std.sys.IoError { kind: kind, path: path }}"
+        protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
+            "The bridge agent sent an invalid stream. Update the Linux agent."
+    }
+    if !failure.is_empty() {
+        let _ = updates.send(.Failed(failure))
+        appkit.wake()
+    }
+    std.sync.Sink.release(move updates)
+    std.sync.Channel.close(controls)
+    std.sync.Channel.release(move controls)
+    0
+}
+
+/// Returns "" for a clean end, else why the connection failed.
+priv fn stream_child(move argv: Vec<str>, updates: std.sync.Sink<Update>, controls: std.sync.Channel<Control>) -> str
+    needs { std.sys.Process, appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let ended = try { exchange(mut child, updates, controls)? } catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+        protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked => {
+            child.abort()
+            fail protocol.Error.Invalid
+        }
+    }
+    if ended {
+        child.abort()
+        return ""
+    }
+    // The connection dropped: SSH's last words explain why.
+    let output = child.close()?
+    let detail = omcore.last_line(output.stderr)
+    if detail.is_empty() { "Window connection closed. Check SSH access to the host." } else { detail }
+}
+
+/// True when the stream ended on purpose, false when the child's output did.
+priv fn exchange(mut child: std.sys.IoChild, updates: std.sync.Sink<Update>, controls: std.sync.Channel<Control>) -> bool
+    needs { appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let wire = Wire {}
+    let input = std.bytes.Bytes.new()
+    loop {
+        loop {
+            let next = controls.try_recv()
+            match move next {
+                .Ok(control) => send_control(mut child, wire, control.clone())?
+                .Err(.Closed) => return true
+                .Err(.Empty) => break
+            }
+        }
+        let got = try child.read_stdout_within(mut input, READ_SLICE_NS)
+        match got {
+            .Ok(n) => {
+                if n == 0 { return false }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut { continue }
+                fail e
+            }
+        }
+        if receive(mut child, mut wire, mut input, updates)? { appkit.wake() }
+        if wire.ended { return true }
+    }
+}
+
+priv fn send(mut child: std.sys.IoChild, move message: protocol.Message, generation: u64, window: u64)
+    fails { std.sys.IoError, protocol.Error }
+{
+    let packet = message.packet(generation, window)?
+    let bytes = packet.bytes()?
+    child.write_all(bytes.view_of())?
+}
+
+priv fn send_control(mut child: std.sys.IoChild, wire: Wire, move control: Control) fails { std.sys.IoError, protocol.Error } {
+    if !wire.greeted { return }
+    match move control {
+        .Input(batch) => {
+            for event in batch {
+                send(mut child, .Input(event), wire.generation, 1)?
+            }
+        }
+        .Resize { width, height } => {
+            if wire.capabilities & protocol.CAP_RESIZE != 0 {
+                send(mut child, .Resize { width: width, height: height }, wire.generation, 1)?
+            }
+        }
+        .Clipboard(text) => {
+            if wire.capabilities & protocol.CAP_CLIPBOARD != 0 {
+                send(mut child, .Clipboard(text), wire.generation, 1)?
+            }
+        }
+    }
+}
+
+/// Handles every whole packet in `input`. True when something was sent to the
+/// main thread. Of several buffered frames only the last becomes an image.
+priv fn receive(mut child: std.sys.IoChild, mut wire: Wire, mut input: std.bytes.Bytes, updates: std.sync.Sink<Update>) -> bool
+    needs { appkit.Rt, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let posted: bool = false
+    loop {
+        if wire.ended || input.len() < protocol.HEADER_LEN { break }
+        let .Some(header) = protocol.decode(input.view_of()[0..32], protocol.MAX_PAYLOAD) else {
+            fail protocol.Error.Invalid
+        }
+        let total = protocol.HEADER_LEN + header.size.to_u64()
+        if input.len() < total { break }
+        let .Some(kind) = protocol.Kind.from_wire(header.kind) else { fail protocol.Error.Invalid }
+        let payload = input.view_of()[32..total]
+        if !wire.greeted {
+            greet(mut child, mut wire, header, kind, payload)?
+        } else if header.generation != wire.generation || header.window != 1 {
+            fail protocol.Error.Invalid
+        } else if kind is .Frame {
+            if !another_frame(input.view_of()[total..], header) {
+                post_frame(wire, payload, updates)?
+                posted = true
+            }
+        } else {
+            let packet = protocol.Packet { kind: kind, generation: header.generation, window: header.window, payload: payload.to_vec() }
+            dispatch(mut wire, protocol.Message.decode(packet)?, updates)?
+            posted = true
+        }
+        input.consume(total)
+    }
+    posted
+}
+
+/// Whether a whole frame follows, making the one before it stale.
+priv fn another_frame(rest: [u8], current: protocol.Header) -> bool {
+    if rest.len() < protocol.HEADER_LEN { return false }
+    match protocol.decode(rest[0..32], protocol.MAX_PAYLOAD) {
+        .Some(next) => next.kind == current.kind && protocol.HEADER_LEN + next.size.to_u64() <= rest.len()
+        .None => false
+    }
+}
+
+priv fn greet(mut child: std.sys.IoChild, mut wire: Wire, header: protocol.Header, kind: protocol.Kind, payload: [u8])
+    fails { std.sys.IoError, protocol.Error }
+{
+    if !(kind is .Hello) || header.window != 0 || payload.len() != 4 { fail protocol.Error.Invalid }
+    let offered = payload.load_u32_le(0)
+    let required = protocol.CAP_CAPTURE | protocol.CAP_INPUT
+    if offered & required != required { fail protocol.Error.Invalid }
+    wire.greeted = true
+    wire.generation = header.generation
+    wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD))
+    send(mut child, .Hello { capabilities: wire.capabilities }, header.generation, 0)?
+}
+
+priv fn post_frame(wire: Wire, payload: [u8], updates: std.sync.Sink<Update>)
+    needs { appkit.Rt, appkit.Graphics }
+    fails { protocol.Error }
+{
+    if payload.len() < 8 { fail protocol.Error.Invalid }
+    let width = payload.load_u32_le(0)
+    let height = payload.load_u32_le(4)
+    if width != wire.width || height != wire.height { fail protocol.Error.Invalid }
+    let image = appkit.image(width, height, payload[8..])
+    if image.is_nil() { fail protocol.Error.Invalid }
+    let _ = updates.send(.Frame { width: width, height: height, image: image })
+}
+
+priv fn dispatch(mut wire: Wire, move message: protocol.Message, updates: std.sync.Sink<Update>) fails { protocol.Error } {
+    match move message {
+        .Window { width, height, title } => {
+            wire.width = width
+            wire.height = height
+            let _ = updates.send(.Title(title))
+        }
+        .Pause => {
+            wire.width = 0
+            wire.height = 0
+            let _ = updates.send(.Hidden)
+        }
+        .Destroy => {
+            wire.ended = true
+            let _ = updates.send(.Destroyed)
+        }
+        .Clipboard(text) => {
+            if wire.capabilities & protocol.CAP_CLIPBOARD == 0 { fail protocol.Error.Invalid }
+            let _ = updates.send(.Clipboard(text))
+        }
+        _ => fail protocol.Error.Invalid
+    }
+}

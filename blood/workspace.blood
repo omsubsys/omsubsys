@@ -1,4 +1,4 @@
 Workspace {
-    members: ["appkit", "proof"]
+    members: ["appkit", "omcore", "client", "smoke", "proof"]
     toolchain: "0.0.23"
 }

@@ -2,9 +2,12 @@
 # macOS AppKit -> system SSH -> disposable Linux desktop entry and Xvfb.
 # The Linux agent is OMSUBSYS_TEST_BRIDGE_BINARY, a static binary for Docker's
 # architecture, or else is built from the Blood sources in ../x11-bridge.
+# OMSUBSYS_TEST_RUNNER replaces the Rust test binary with another client, run
+# against the same guest. OMSUBSYS_TEST_IMAGE names this run's Docker tags.
 set -eu
 cd "$(dirname "$0")/.."
 umask 077
+image=${OMSUBSYS_TEST_IMAGE:-omsubsys-native}
 if [ -z "${OMSUBSYS_TEST_BRIDGE_BINARY:-}" ] &&
     ! { [ -f ../x11-bridge/scripts/Dockerfile.blood ] && [ -f ../x11-bridge/blood/agent/main.blood ]; }; then
     echo 'No Blood agent in ../x11-bridge. Check out current x11-bridge main there (the revision' >&2
@@ -26,14 +29,14 @@ trap 'exit 1' INT TERM
 agent=${OMSUBSYS_TEST_BRIDGE_BINARY:-}
 if [ -z "$agent" ]; then
     echo 'Building the Blood agent from ../x11-bridge...'
-    docker build -q -t omsubsys-native-agent -f ../x11-bridge/scripts/Dockerfile.blood ../x11-bridge >/dev/null
-    builder=$(docker create omsubsys-native-agent)
+    docker build -q -t "$image-agent" -f ../x11-bridge/scripts/Dockerfile.blood ../x11-bridge >/dev/null
+    builder=$(docker create "$image-agent")
     agent="$work/x11-bridge-agent"
     docker cp "$builder:/usr/local/bin/x11-bridge-agent" "$agent"
 fi
-docker build -q -t omsubsys-native-fixture tests/native >/dev/null
+docker build -q -t "$image-fixture" tests/native >/dev/null
 ssh-keygen -q -t ed25519 -N '' -f "$work/client"
-container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep omsubsys-native-fixture 900)
+container=$(docker run -d --rm -p 127.0.0.1::2222 --entrypoint sleep "$image-fixture" 900)
 docker cp "$work/client.pub" "$container:/tmp/test-client.pub"
 docker cp tests/native/fixture.c "$container:/tmp/fixture.c"
 docker cp "$agent" "$container:/tmp/x11-bridge-agent"
@@ -87,7 +90,11 @@ if [ -n "${OMSUBSYS_TEST_GUEST_BINARY:-}" ]; then
     touch "$work/target.guest-server"
 fi
 printf '%s\n' omsubsys-fixture > "$work/target.local"
-OMSUBSYS_CONFIG="$work/target.local" \
-OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config" \
-OMSUBSYS_FIXTURE_OUTAGE="$work/offline" \
+export OMSUBSYS_CONFIG="$work/target.local"
+export OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config"
+export OMSUBSYS_FIXTURE_OUTAGE="$work/offline"
+if [ -n "${OMSUBSYS_TEST_RUNNER:-}" ]; then
+    "$OMSUBSYS_TEST_RUNNER"
+else
     cargo test --test native --locked
+fi

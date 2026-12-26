@@ -1,0 +1,60 @@
+/// Background SSH commands. Port of `Task` in
+/// `crates/omsubsys-core/src/transport.rs`. A job cannot be interrupted: give
+/// every command a timeout, and drop a stale job into `Retired`.
+namespace client
+
+pub struct JobResult {
+    pub ok: bool
+    pub stdout: str
+    /// The last line of stderr, or why the command could not run.
+    pub error: str
+}
+
+pub linear struct Job {
+    priv thread: std.sys.Thread<JobResult>
+}
+
+pub struct JobArgs {
+    pub argv: Vec<str>
+    pub timeout_ns: u64
+    pub limit: u64
+}
+
+pub fn run_job(move args: JobArgs) -> JobResult needs { std.sys.Process } {
+    let JobArgs { argv, timeout_ns, limit } = args
+    let command = std.sys.argv_command(argv)
+    // `argv_command` drops stdout; a job is run for it.
+    command.stdout = .Capture
+    std.sys.timeout(mut command, timeout_ns)
+    let ran = try std.sys.run_bytes(command, limit)
+    match move ran {
+        .Ok(output) => {
+            let ok = output.status == .Code { code: 0 } && !output.timed_out && !output.truncated
+            let error: str = if output.timed_out {
+                "Timed out."
+            } else if output.truncated {
+                "The reply was too large."
+            } else {
+                omcore.last_line(std.sys.decode_utf8_lossy(output.stderr.clone()))
+            }
+            JobResult { ok: ok, stdout: std.sys.decode_utf8_lossy(output.stdout.clone()), error: error }
+        }
+        .Err(e) => JobResult { ok: false, stdout: "", error: "$e" }
+    }
+}
+
+pub fn start_job(move argv: Vec<str>, timeout_ns: u64, limit: u64) -> Option<Job> needs { std.sys.Process, std.sys.Threads } {
+    let args = JobArgs { argv: argv, timeout_ns: timeout_ns, limit: limit }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_job) {
+        .Ok(thread) => .Some(Job { thread: thread })
+        .Err(_) => .None
+    }
+}
+
+pub fn Job.done(j: Job) -> bool { j.thread.is_finished() }
+
+/// Blocks until the command ends.
+pub fn Job.take(move j: Job) -> JobResult {
+    let Job { thread } = j
+    std.sys.Thread.join(move thread)
+}

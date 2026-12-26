@@ -1,0 +1,13 @@
+namespace client
+
+pub fn main() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random } {
+    provide { appkit.Ui, appkit.Graphics, appkit.Pasteboard, Widgets } {
+        appkit.pooled() {
+            let application = start(false)
+            while !application.quit {
+                application.step()
+            }
+            application.shutdown()
+        }
+    }
+}

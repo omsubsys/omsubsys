@@ -1,0 +1,18 @@
+/// Plain-text clipboard exchange for one window. Work package "clipboard":
+/// port `crates/omsubsys-core/src/clipboard.rs` (and its tests) and the two
+/// pasteboard functions of `src/viewer.rs`. The signatures are fixed.
+namespace client
+
+@derive(Copy)
+pub struct ClipboardSync {}
+
+/// The window gained focus: the local text to send to the guest, if it changed.
+pub fn ClipboardSync.offer(mut s: ClipboardSync) -> Option<str> needs { appkit.Ui, appkit.Pasteboard } {
+    .None
+}
+
+/// The guest copied `text`; it is written when the window loses focus.
+pub fn ClipboardSync.receive(mut s: ClipboardSync, move text: str) {}
+
+/// The window lost focus: write pending guest text to the Mac pasteboard.
+pub fn ClipboardSync.deliver(mut s: ClipboardSync) needs { appkit.Ui, appkit.Pasteboard } {}

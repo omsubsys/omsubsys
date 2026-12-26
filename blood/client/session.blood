@@ -1,0 +1,219 @@
+/// One launched application: the guest's `open` watch and the windows it
+/// reports. Port of `Session` in `src/viewer_app.rs`.
+namespace client
+
+/// Window ids from the watch thread.
+pub enum Watched {
+    Window(u32)
+    /// `open` ended; the message is "" for a clean end.
+    Done(str)
+}
+
+pub struct WatchArgs {
+    pub argv: Vec<str>
+    pub found: std.sync.Sink<Watched>
+    /// Closed by the main thread to end the watch.
+    pub stop: std.sync.Channel<u8>
+}
+
+priv const WINDOW_LIMIT: u64 = 32
+
+pub fn run_watch(move args: WatchArgs) -> u8 needs { std.sys.Process, appkit.Rt, appkit.App } {
+    let WatchArgs { argv, found, stop } = args
+    let message = try { watch_child(move argv, found, stop)? } catch {
+        std.sys.IoError { kind, path } => "Cannot reach the host: ${std.sys.IoError { kind: kind, path: path }}"
+        omcore.Invalid { message } => message
+    }
+    let _ = found.send(.Done(message))
+    appkit.wake()
+    std.sync.Sink.release(move found)
+    std.sync.Channel.close(stop)
+    std.sync.Channel.release(move stop)
+    0
+}
+
+priv fn watch_child(move argv: Vec<str>, found: std.sync.Sink<Watched>, stop: std.sync.Channel<u8>) -> str
+    needs { std.sys.Process, appkit.Rt, appkit.App }
+    fails { std.sys.IoError, omcore.Invalid }
+{
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let stopped = try { read_ids(mut child, found, stop)? } catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+        omcore.Invalid { message } => {
+            child.abort()
+            fail omcore.Invalid { message: message }
+        }
+    }
+    if stopped {
+        child.abort()
+        return ""
+    }
+    let output = child.close()?
+    if output.status == (.Code { code: 0 }) { "" } else { omcore.last_line(output.stderr) }
+}
+
+/// True when told to stop, false at the child's end of output.
+priv fn read_ids(mut child: std.sys.IoChild, found: std.sync.Sink<Watched>, stop: std.sync.Channel<u8>) -> bool
+    needs { appkit.Rt, appkit.App }
+    fails { std.sys.IoError, omcore.Invalid }
+{
+    let input = std.bytes.Bytes.new()
+    loop {
+        if stop.try_recv() == .Err(.Closed) { return true }
+        match try child.read_stdout_within(mut input, 50_000_000) {
+            .Ok(n) => {
+                if n == 0 { return false }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut { continue }
+                fail e
+            }
+        }
+        loop {
+            let end: u64 = 0
+            while end < input.len() && input.view_of()[end] != '\n' { end += 1 }
+            if end == input.len() { break }
+            if end > 15 { fail omcore.Invalid { message: "Invalid X11 window ID from agent." } }
+            let line = std.text.from_utf8_slice(input.view_of()[0..end]) ?? ""
+            let _ = found.send(.Window(omcore.parse_window_id(line)?))
+            appkit.wake()
+            input.consume(end + 1)
+        }
+        if input.len() > 15 { fail omcore.Invalid { message: "Invalid X11 window ID from agent." } }
+    }
+}
+
+pub linear struct Session {
+    pub app: omcore.App
+    priv host: omcore.Host
+    priv token: str
+    priv found: std.sync.Channel<Watched>
+    priv stop: std.sync.Sink<u8>
+    priv thread: std.sys.Thread<u8>
+    pub viewers: Vec<Viewer>
+    priv opened: bool
+    priv watching: bool
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 15).to_u64()
+        out.push(digits[hi..hi + 1])
+        out.push(digits[lo..lo + 1])
+    }
+    out
+}
+
+priv fn agent_argv(paths: omcore.Paths, host: omcore.Host, args: [str]) -> Vec<str> {
+    let vm = host is .LocalVm { .. }
+    omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, args))
+}
+
+/// Starts `open` for `app`. Work package "sessions" adds guest-server mode, the
+/// VM desktop wrapper's host display size and reconnection.
+pub fn start_session(paths: omcore.Paths, move host: omcore.Host, move app: omcore.App) -> Option<Session>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Random, appkit.Rt, appkit.App }
+{
+    let token = hex((try std.sys.Random.bytes(16)).ok() ?? Vec.new<u8>())
+    if token.len() != 32 { return .None }
+    let argv = agent_argv(paths, host, ["open", token.clone(), app.id.clone()])
+    let found = std.sync.Channel.new<Watched>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let args = WatchArgs { argv: argv, found: found.sink(), stop: stop }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_watch) {
+        .Ok(thread) => .Some(Session {
+            app: app
+            host: host
+            token: token
+            found: found
+            stop: stopper
+            thread: thread
+            viewers: Vec.new_linear<Viewer>()
+            opened: false
+            watching: true
+        })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let WatchArgs { found: sender, stop: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move stopper)
+            std.sync.Channel.release(move found)
+            .None
+        }
+    }
+}
+
+/// Attaches new windows and updates the open ones. False once the application
+/// has no window left and none can appear; then call `close`.
+pub fn Session.tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, events: [appkit.Event], mut out: Vec<Command>) -> bool
+    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    loop {
+        let .Ok(found) = s.found.try_recv() else { break }
+        match move found {
+            .Window(id) => {
+                if s.viewers.len() >= WINDOW_LIMIT {
+                    out.push(.Report { message: "Window limit reached for this launch." })
+                    continue
+                }
+                let argv = agent_argv(paths, s.host, ["attach-app", s.token.clone(), "$id", s.app.id.clone()])
+                if open_viewer(move argv, delegate) is .Some(viewer) {
+                    s.viewers.push_linear(viewer)
+                    s.opened = true
+                } else {
+                    out.push(.Report { message: "Cannot open another window." })
+                }
+            }
+            .Done(message) => {
+                s.watching = false
+                if !message.is_empty() {
+                    out.push(.Report { message: message })
+                } else if !s.opened {
+                    out.push(.Report { message: "No capturable windows opened for ${s.app.name}." })
+                }
+            }
+        }
+    }
+    let held = Vec.new_linear<Viewer>()
+    while s.viewers.len() > 0 {
+        held.push_linear(s.viewers.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    while held.len() > 0 {
+        let viewer = held.pop_linear() catch { std.NotFound { .. } => break }
+        for event in events { viewer.handle(event) }
+        if viewer.tick(mut out) && !closed(viewer.window, events) {
+            s.viewers.push_linear(viewer)
+        } else {
+            viewer.close()
+        }
+    }
+    held.drain_with({ move v => v.close() })
+    s.viewers.len() > 0 || (!s.opened && s.watching)
+}
+
+priv fn closed(window: appkit.Obj, events: [appkit.Event]) -> bool {
+    for event in events {
+        if event is .WindowClosed { window: w } {
+            if w == window { return true }
+        }
+    }
+    false
+}
+
+/// Closes every window and ends the watch.
+pub fn Session.close(move s: Session) needs { appkit.Ui, appkit.Graphics } {
+    let Session { found, stop, thread, viewers, .. } = s
+    std.sync.Sink.close(stop)
+    std.sync.Sink.release(move stop)
+    viewers.drain_with({ move v => v.close() })
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move found)
+}

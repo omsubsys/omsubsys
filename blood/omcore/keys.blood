@@ -1,0 +1,37 @@
+/// Character to X11 keysym. Port of `crates/omsubsys-core/src/keys.rs`.
+namespace omcore
+
+pub fn keysym(s: str) -> Option<u32> {
+    let c: u32 = 0
+    let count: u64 = 0
+    for ch in s.chars() {
+        c = ch + 0
+        count += 1
+    }
+    if count != 1 { return .None }
+    let mapped: u32 = match c {
+        8 | 127 => 0xff08
+        9 => 0xff09
+        3 | 13 => 0xff0d
+        27 => 0xff1b
+        0xf700 => 0xff52
+        0xf701 => 0xff54
+        0xf702 => 0xff51
+        0xf703 => 0xff53
+        0xf728 => 0xffff
+        0xf729 => 0xff50
+        0xf72b => 0xff57
+        0xf72c => 0xff55
+        0xf72d => 0xff56
+        _ => 0
+    }
+    if mapped != 0 {
+        .Some(mapped)
+    } else if c >= 0xf704 && c <= 0xf70f {
+        .Some(0xffbe + (c - 0xf704))
+    } else if (c >= 32 && c <= 126) || (c >= 160 && c <= 255) {
+        .Some(c)
+    } else {
+        .None
+    }
+}

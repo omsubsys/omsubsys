@@ -1,0 +1,23 @@
+/// The Blood macOS client. `docs/blood-client-port.md` says which work package
+/// owns which file.
+Package {
+    name: "client"
+    version: "0.1.0"
+    entry: "client.main"
+    deps: [
+        Dep { name: "appkit", allow_ffi: true }
+        Dep { name: "omcore" }
+        Dep {
+            name: "protocol"
+            source: .Git {
+                url: "https://github.com/omsubsys/x11-bridge.git"
+                rev: "6229fa988dc863e9382152a9c159dced6c82fef0"
+                path: "blood/protocol"
+            }
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "Foundation", "CoreGraphics", "QuartzCore"] }
+    }
+}

@@ -1,0 +1,232 @@
+/// The application catalogue window. Work package "launcher" ports the rest of
+/// `src/launcher.rs`: search, keyboard navigation, icons, styling, VM retry
+/// and status. The `pub` signatures are fixed.
+namespace client
+
+priv const WIDTH: f64 = 376.0
+priv const HEIGHT: f64 = 556.0
+priv const INSET: f64 = 24.0
+priv const CATALOGUE_TIMEOUT_NS: u64 = 30_000_000_000
+
+pub extern service Widgets {
+    @objc("setDocumentView:")
+    fn set_document_view(scroll: appkit.Obj, view: appkit.Obj);
+    @objc("setHasVerticalScroller:")
+    fn set_has_vertical_scroller(scroll: appkit.Obj, value: u8);
+    @objc("initWithIdentifier:")
+    fn init_column(column: appkit.Obj, identifier: appkit.Obj) -> appkit.Obj;
+    @objc("addTableColumn:")
+    fn add_column(table: appkit.Obj, column: appkit.Obj);
+    @objc("setWidth:")
+    fn set_width(column: appkit.Obj, width: f64);
+    @objc("setEditable:")
+    fn set_editable(column: appkit.Obj, value: u8);
+    @objc("setHeaderView:")
+    fn set_header_view(table: appkit.Obj, view: u64);
+    @objc("setDataSource:")
+    fn set_data_source(table: appkit.Obj, source: appkit.Obj);
+    @objc("setTarget:")
+    fn set_target(control: appkit.Obj, target: appkit.Obj);
+    @objc("setAction:")
+    fn set_action(control: appkit.Obj, action: appkit.Sel);
+    @objc("setDoubleAction:")
+    fn set_double_action(table: appkit.Obj, action: appkit.Sel);
+    @objc("reloadData")
+    fn reload_data(table: appkit.Obj);
+    @objc("selectedRow")
+    fn selected_row(table: appkit.Obj) -> i64;
+    @objc("indexSetWithIndex:")
+    fn index_set(cls: appkit.Obj, index: u64) -> appkit.Obj;
+    @objc("selectRowIndexes:byExtendingSelection:")
+    fn select_rows(table: appkit.Obj, rows: appkit.Obj, extending: u8);
+    @objc("setTitle:")
+    fn set_title(button: appkit.Obj, title: appkit.Obj);
+    @objc("setKeyEquivalent:")
+    fn set_key_equivalent(button: appkit.Obj, key: appkit.Obj);
+    @objc("setBezelStyle:")
+    fn set_bezel_style(button: appkit.Obj, style: u64);
+    @objc("performClick:")
+    fn perform_click(button: appkit.Obj, sender: u64);
+    @objc("labelWithString:")
+    fn label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("setFrame:")
+    fn set_frame(view: appkit.Obj, move frame: appkit.Rect);
+    @objc("setStringValue:")
+    fn set_string_value(field: appkit.Obj, value: appkit.Obj);
+}
+
+pub linear struct Launcher {
+    pub window: appkit.Obj
+    pub table: appkit.Obj
+    pub open_button: appkit.Obj
+    priv status: appkit.Obj
+    /// What the status line says.
+    pub message: str
+    priv rows: appkit.Obj
+    priv delegate: appkit.Obj
+    pub apps: Vec<omcore.App>
+    priv job: Vec<Job>
+    priv retired: Vec<Job>
+}
+
+pub fn new_launcher(delegate: appkit.Obj) -> Launcher needs { appkit.Ui, Widgets } {
+    let (window, _) = appkit.window("omsubsys", WIDTH, HEIGHT, delegate)
+    let content = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSView")), appkit.Rect { x: 0.0, y: 0.0, width: WIDTH, height: HEIGHT })
+    appkit.Window.set_content_view(window, content)
+    let list = appkit.Rect { x: INSET, y: 64.0, width: WIDTH - 2.0 * INSET, height: HEIGHT - 120.0 }
+    let scroll = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSScrollView")), list)
+    let table = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTableView")), list)
+    let identifier = appkit.string("name")
+    let column = Widgets.init_column(appkit.Rt.alloc(appkit.class("NSTableColumn")), identifier)
+    appkit.Rt.release(identifier)
+    Widgets.set_width(column, list.width - 8.0)
+    Widgets.set_editable(column, 0)
+    Widgets.add_column(table, column)
+    Widgets.set_header_view(table, 0)
+    let rows = appkit.Rt.new_object(appkit.class("NSMutableArray"))
+    appkit.Rt.set_associated(delegate, appkit.selector("bloodRows"), rows, 1)
+    appkit.Rt.release(rows)
+    Widgets.set_data_source(table, delegate)
+    Widgets.set_target(table, delegate)
+    Widgets.set_double_action(table, appkit.selector("bloodAction:"))
+    Widgets.set_document_view(scroll, table)
+    Widgets.set_has_vertical_scroller(scroll, 1)
+    appkit.Window.add_subview(content, scroll)
+    let button = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSButton")), appkit.Rect { x: WIDTH - INSET - 100.0, y: 16.0, width: 100.0, height: 32.0 })
+    let title = appkit.string("Open")
+    let enter = appkit.string("\r")
+    Widgets.set_title(button, title)
+    Widgets.set_key_equivalent(button, enter)
+    Widgets.set_bezel_style(button, 1)
+    Widgets.set_target(button, delegate)
+    Widgets.set_action(button, appkit.selector("bloodAction:"))
+    appkit.Window.add_subview(content, button)
+    let empty = appkit.string("")
+    let status = Widgets.label(appkit.class("NSTextField"), empty)
+    Widgets.set_frame(status, appkit.Rect { x: INSET, y: HEIGHT - 44.0, width: WIDTH - 2.0 * INSET, height: 20.0 })
+    appkit.Window.add_subview(content, status)
+    appkit.Rt.release(title)
+    appkit.Rt.release(enter)
+    appkit.Rt.release(empty)
+    Launcher {
+        window: window
+        table: table
+        open_button: button
+        status: status
+        message: ""
+        rows: rows
+        delegate: delegate
+        apps: Vec.new<omcore.App>()
+        job: Vec.new_linear<Job>()
+        retired: Vec.new_linear<Job>()
+    }
+}
+
+pub fn Launcher.set_status(mut l: Launcher, text: str) needs { appkit.Ui, Widgets } {
+    l.message = text.clone()
+    let value = appkit.string(text)
+    Widgets.set_string_value(l.status, value)
+    appkit.Rt.release(value)
+}
+
+/// Replaces the list and selects the first application.
+pub fn Launcher.set_apps(mut l: Launcher, move apps: Vec<omcore.App>) needs { appkit.Ui, Widgets } {
+    appkit.Rt.remove_all(l.rows)
+    for app in apps {
+        let name = appkit.string(app.name)
+        appkit.Rt.add_object(l.rows, name)
+        appkit.Rt.release(name)
+    }
+    l.apps = apps
+    Widgets.reload_data(l.table)
+    l.select(0)
+}
+
+pub fn Launcher.select(l: Launcher, index: u64) needs { appkit.Ui, Widgets } {
+    if index < l.apps.len() {
+        Widgets.select_rows(l.table, Widgets.index_set(appkit.class("NSIndexSet"), index), 0)
+    }
+}
+
+pub fn Launcher.selection(l: Launcher) -> Option<omcore.App> needs { Widgets } {
+    let row = Widgets.selected_row(l.table)
+    if row < 0 { return .None }
+    l.apps.get_cloned(row.to_u64())
+}
+
+pub fn Launcher.present(l: Launcher) needs { appkit.Ui } {
+    appkit.Window.show(l.window, 0)
+    appkit.App.activate(appkit.application(), 1)
+    let _ = appkit.Window.make_first_responder(l.window, l.table)
+}
+
+/// Asks the host for its catalogue, dropping any request still running.
+pub fn Launcher.load_apps(mut l: Launcher, paths: omcore.Paths, host: omcore.Host) needs { appkit.Ui, Widgets, std.sys.Process, std.sys.Threads } {
+    l.set_status("Loading apps…")
+    while l.job.len() > 0 {
+        l.retired.push_linear(l.job.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    let vm = host is .LocalVm { .. }
+    let argv = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, ["list"]))
+    if start_job(move argv, CATALOGUE_TIMEOUT_NS, omcore.CATALOGUE_LIMIT) is .Some(job) {
+        l.job.push_linear(job)
+    } else {
+        l.set_status("Cannot start SSH.")
+    }
+}
+
+pub fn Launcher.handle(l: Launcher, event: appkit.Event, mut out: Vec<Command>) needs { Widgets } {
+    if event is .Action { sender } {
+        if sender == l.open_button || sender == l.table {
+            if l.selection() is .Some(app) { out.push(.Launch { app: app }) }
+        }
+    }
+}
+
+pub fn Launcher.tick(mut l: Launcher, mut out: Vec<Command>) needs { appkit.Ui, Widgets } {
+    let running = Vec.new_linear<Job>()
+    while l.retired.len() > 0 {
+        let job = l.retired.pop_linear() catch { std.NotFound { .. } => break }
+        if job.done() {
+            let _ = job.take()
+        } else {
+            running.push_linear(job)
+        }
+    }
+    while running.len() > 0 {
+        l.retired.push_linear(running.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    running.drain_with({ move j =>
+        let _ = j.take()
+    })
+    if l.job.len() == 0 { return }
+    let job = l.job.pop_linear() catch { std.NotFound { .. } => return }
+    if !job.done() {
+        l.job.push_linear(job)
+        return
+    }
+    let result = job.take()
+    if !result.ok {
+        out.push(.Report { message: result.error.clone() })
+        return
+    }
+    match try omcore.parse_catalogue(result.stdout) {
+        .Ok(apps) => {
+            l.set_status("${apps.len()} apps")
+            l.set_apps(apps.clone())
+        }
+        .Err(e) => out.push(.Report { message: e.message.clone() })
+    }
+}
+
+/// Waits for background commands and releases the window.
+pub fn Launcher.close(move l: Launcher) needs { appkit.Ui } {
+    let Launcher { window, job, retired, .. } = l
+    appkit.Window.hide(window, 0)
+    job.drain_with({ move j =>
+        let _ = j.take()
+    })
+    retired.drain_with({ move j =>
+        let _ = j.take()
+    })
+}

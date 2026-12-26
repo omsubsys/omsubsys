@@ -1,0 +1,94 @@
+/// The system SSH command line. Port of `MacPlatform::ssh` in `src/config.rs`.
+namespace omcore
+
+@derive(Copy, Eq)
+pub enum SshMode {
+    /// A working connection: compression, keepalives and, for remote hosts, a
+    /// shared control master.
+    Interactive
+    /// A quick reachability check on a fresh connection.
+    Probe
+    /// An interactive terminal.
+    Tty
+}
+
+/// The argument vector, program first. `remote` is the shell command to run on
+/// the host; "" adds none.
+pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+    let argv: Vec<str> = ["/usr/bin/ssh"]
+    let destination: str = ""
+    let is_vm: bool = false
+    match host {
+        .Ssh(name) => {
+            destination = name.clone()
+            if paths.fixture_ssh_config is .Some(config) {
+                if !(mode is .Probe) {
+                    argv.push("-S")
+                    argv.push("${without_extension(config)}.sock")
+                }
+                argv.push("-F")
+                argv.push(config.clone())
+            }
+        }
+        .LocalVm { user, port, .. } => {
+            is_vm = true
+            destination = "127.0.0.1"
+            for a in ["-F", "/dev/null", "-p"] { argv.push(a.clone()) }
+            argv.push("$port")
+            if !user.is_empty() && user != "local" {
+                argv.push("-l")
+                argv.push(user.clone())
+            }
+            argv.push("-i")
+            argv.push("${paths.vm_ssh}/client")
+            argv.push("-o")
+            argv.push("UserKnownHostsFile=${paths.vm_ssh}/known_hosts")
+            for a in ["-oHostKeyAlgorithms=ssh-ed25519", "-oUpdateHostKeys=no", "-oIdentitiesOnly=yes",
+                "-oIdentityAgent=none", "-oGlobalKnownHostsFile=/dev/null", "-oControlPath=none"] {
+                argv.push(a.clone())
+            }
+        }
+    }
+    if mode is .Probe {
+        // A fresh connection cannot get stuck waiting for a stale control master.
+        for a in ["-q", "-S", "none", "-oControlMaster=no", "-oConnectTimeout=3"] { argv.push(a.clone()) }
+    } else {
+        if !is_vm {
+            for a in ["-oControlMaster=auto", "-oControlPersist=120", "-oControlPath=~/.ssh/omarchy-launchpad-z-%C"] {
+                argv.push(a.clone())
+            }
+        }
+        for a in ["-oCompression=yes", "-oConnectTimeout=8", "-oServerAliveInterval=10", "-oServerAliveCountMax=3"] {
+            argv.push(a.clone())
+        }
+    }
+    argv.push(if mode is .Tty { "-tt" } else { "-T" })
+    for a in ["-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "--"] { argv.push(a.clone()) }
+    argv.push(destination)
+    if mode is .Probe {
+        argv.push("true")
+    } else if !remote.is_empty() {
+        argv.push(remote.clone())
+    }
+    argv
+}
+
+priv fn without_extension(path: str) -> str {
+    let dot: u64 = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '.' { dot = i }
+        if path.byte(i) == '/' { dot = path.len() }
+    }
+    path[0..dot].clone()
+}
+
+pub fn command(argv: Vec<str>) -> std.sys.Command {
+    std.sys.argv_command(argv)
+}
+
+/// Appends ` 'arg'`, quoted for a POSIX shell.
+pub fn push_shell_arg(mut command: str, arg: str) {
+    command.push(" '")
+    command.push(arg.replace("'", "'\\''"))
+    command.push("'")
+}

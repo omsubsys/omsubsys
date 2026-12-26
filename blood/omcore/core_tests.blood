@@ -1,0 +1,83 @@
+namespace omcore
+
+fn rejected(raw: str) -> bool {
+    (try parse_host(raw)).is_err()
+}
+
+test "parses ssh and vm destinations and rejects option injection" {
+    assert (try parse_host(" studio \n")) == .Ok(Host.Ssh("studio"))
+    assert (try parse_host("user@backup")) == .Ok(Host.Ssh("user@backup"))
+    assert (try parse_host("vm://omarchy:2222")) == .Ok(Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 })
+    assert rejected("-oProxyCommand=x")
+    assert rejected("a@b@c")
+    assert rejected("vm://omarchy:0")
+    assert rejected("vm://-x:22")
+    assert rejected("two words")
+}
+
+fn test_paths(move config: Option<str>) -> Paths {
+    Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h/.ssh/seams-vm", fixture_ssh_config: config }
+}
+
+test "static ssh keeps the user's configuration and strict host keys" {
+    let argv = ssh_argv(test_paths(.None), .Ssh("user@backup"), .Interactive, "true")
+    assert argv[0] == "/usr/bin/ssh"
+    assert argv.contains("-oStrictHostKeyChecking=yes")
+    assert argv.contains("-oControlMaster=auto")
+    assert !argv.contains("-F")
+    assert argv[argv.len() - 3] == "--"
+    assert argv[argv.len() - 2] == "user@backup"
+    assert argv[argv.len() - 1] == "true"
+}
+
+test "vm ssh ignores user configuration and pins the local key" {
+    let host = Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+    let argv = ssh_argv(test_paths(.Some("/w/config")), host, .Probe, "")
+    assert argv.contains("/dev/null")
+    assert argv.contains("2222")
+    assert argv.contains("-oIdentitiesOnly=yes")
+    assert argv.contains("UserKnownHostsFile=/h/.ssh/seams-vm/known_hosts")
+    assert !argv.contains("/w/config")
+    assert argv[argv.len() - 1] == "true"
+}
+
+test "the fixture config replaces the control socket" {
+    let argv = ssh_argv(test_paths(.Some("/w.d/config")), .Ssh("omsubsys-fixture"), .Interactive, "x")
+    assert argv[1] == "-S"
+    assert argv[2] == "/w.d/config.sock"
+    assert argv[4] == "/w.d/config"
+}
+
+test "catalogue preserves names and rejects broken records" {
+    match try parse_catalogue("org.edit.desktop\tÉditor\nb\tB\n") {
+        .Ok(apps) => {
+            assert apps.len() == 2
+            assert apps[0].name == "Éditor"
+        }
+        .Err(_) => assert false
+    }
+    for data in ["missing-fields", "bad\tname\tmore", "\tname", "id\t"] {
+        assert (try parse_catalogue(data)).is_err()
+    }
+}
+
+test "desktop ids remain one remote argument" {
+    let command = agent_command(false, ["launch", "token", "a' b$$(false).desktop"])
+    assert command.ends_with(" --desktop 'launch' 'token' 'a'\\'' b$$(false).desktop'")
+    assert agent_command(true, ["list"]).contains("Omarchy Xwayland is not ready.")
+}
+
+test "window ids are non-zero 32 bit numbers" {
+    assert (try parse_window_id("42")) == .Ok(42u32)
+    for bad in ["0", "-1", "x", "4294967296"] {
+        assert (try parse_window_id(bad)).is_err()
+    }
+}
+
+test "maps characters and navigation to X keysyms" {
+    assert keysym("a") == .Some(97u32)
+    assert keysym("\u{f702}") == .Some(0xff51u32)
+    assert keysym("\u{f705}") == .Some(0xffbfu32)
+    assert keysym("ab") == .None
+    assert keysym("") == .None
+}

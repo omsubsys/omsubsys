@@ -1,0 +1,22 @@
+/// What modules tell the application to do. A module never calls another
+/// module: it pushes a `Command`, and `app.blood` routes it. Adding a variant
+/// is the integration owner's change.
+namespace client
+
+pub enum Command {
+    /// Open (or bring forward) a remote application.
+    Launch { app: omcore.App }
+    /// The machine manager chose a machine; save it and load its catalogue.
+    SelectHost { host: omcore.Host }
+    /// Reload the catalogue of the current machine.
+    Refresh
+    ShowLauncher
+    ShowManager
+    /// Ask for the guest's disk or login password.
+    Unlock
+    /// Open a terminal on the current machine.
+    Terminal
+    /// Show an error to the user.
+    Report { message: str }
+    Quit
+}

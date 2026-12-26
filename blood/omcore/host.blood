@@ -1,0 +1,114 @@
+/// Host destinations and the files that name them. Port of
+/// `crates/omsubsys-core/src/host.rs` and the path half of `src/config.rs`.
+namespace omcore
+
+/// Existing on-disk target filename kept for profile upgrades.
+pub const TARGET_FILE: str = "omarchy-launchpad.local"
+
+@derive(Eq)
+pub enum Host {
+    Ssh(str)
+    /// `target` is the whole `vm://user:port` destination.
+    LocalVm { target: str, user: str, port: u16 }
+}
+
+@derive(Eq, Show)
+pub struct Invalid {
+    pub message: str
+}
+
+pub fn Host.name(h: Host) -> str {
+    match h {
+        .Ssh(name) => name.clone()
+        .LocalVm { target, .. } => target.clone()
+    }
+}
+
+priv fn alphanumeric(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+}
+
+priv fn valid_component(value: str, punctuation: str) -> bool {
+    if value.is_empty() || value.starts_with("-") { return false }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if !alphanumeric(b) && !has_byte(punctuation, b) { return false }
+    }
+    true
+}
+
+priv fn has_byte(set: str, b: u8) -> bool {
+    for i in 0..set.len() {
+        if set.byte(i) == b { return true }
+    }
+    false
+}
+
+/// Parse a connectable target. A VM destination must name the guest user.
+pub fn parse_host(raw: str) -> Host fails { Invalid } {
+    let target = raw.trim().clone()
+    if target.starts_with("vm://") {
+        let address = target[5..target.len()].clone()
+        let parts = address.split(":")
+        if parts.len() != 2 { fail Invalid { message: "Expected vm://user:port" } }
+        let user = parts.get_cloned(0) ?? ""
+        let number = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0
+        if number == 0 || number > 65535 || !valid_component(user, "_-.") ||
+            !(alphanumeric(user.byte(0)) || user.byte(0) == '_') {
+            fail Invalid { message: "Invalid VM account or port" }
+        }
+        return .LocalVm { target: target, user: user, port: number.to_u16() }
+    }
+    let parts = target.split("@")
+    let ok = if parts.len() == 1 {
+        valid_component(target, "._-:")
+    } else if parts.len() == 2 {
+        valid_component(parts.get_cloned(0) ?? "", "._-:") && valid_component(parts.get_cloned(1) ?? "", "._-:")
+    } else {
+        false
+    }
+    if !ok {
+        fail Invalid { message: "Enter one SSH alias, user@host or vm://user:port in $TARGET_FILE." }
+    }
+    .Ssh(target)
+}
+
+/// Where the client keeps its state. Built once from the environment.
+pub struct Paths {
+    /// The selected-target file.
+    pub target: str
+    /// `~/Library/Application Support/omarchy-launchpad`.
+    pub directory: str
+    /// Keys and known hosts for local VMs.
+    pub vm_ssh: str
+    /// `OMSUBSYS_FIXTURE_SSH_CONFIG`: an SSH config for disposable test hosts.
+    pub fixture_ssh_config: Option<str>
+}
+
+/// Reads `HOME`, `OMSUBSYS_CONFIG` (or the older `OMARCHY_LAUNCHPAD_CONFIG`)
+/// and `OMSUBSYS_FIXTURE_SSH_CONFIG`.
+pub fn paths() -> Paths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/var/empty"
+    let directory = "$home/Library/Application Support/omarchy-launchpad"
+    let chosen = std.sys.Env.var("OMSUBSYS_CONFIG") ?? (std.sys.Env.var("OMARCHY_LAUNCHPAD_CONFIG") ?? "")
+    Paths {
+        target: if chosen.is_empty() { "$directory/$TARGET_FILE" } else { chosen }
+        directory: directory
+        vm_ssh: "$home/.ssh/seams-vm"
+        fixture_ssh_config: std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_SSH_CONFIG")
+    }
+}
+
+/// The selected machine.
+pub fn load_host(path: str) -> Host needs { std.sys.Fs } fails { Invalid } {
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail Invalid { message: "No machine selected." }
+    }
+    if text.trim().is_empty() { fail Invalid { message: "No machine selected." } }
+    parse_host(text)?
+}
+
+pub fn save_host(path: str, host: Host) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let line = "${host.name()}\n"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(line).view_of())?
+}
