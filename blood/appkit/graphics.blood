@@ -24,7 +24,8 @@ pub shareable extern service Graphics {
     @objc("layer")
     fn layer(view: Obj) -> Option<Obj>;
     @objc("setContents:")
-    fn set_contents(layer: Obj, image: Obj);
+    // `image` is `Obj.id()`, or 0 to clear: a nil handle cannot cross FFI.
+    fn set_contents(layer: Obj, image: u64);
     @objc("contents")
     fn contents(layer: Obj) -> Option<Obj>;
     @objc("setContentsGravity:")
@@ -72,7 +73,7 @@ pub fn present_imp(pair: Obj) {
         Graphics.transaction_begin(transaction)
         Graphics.set_disable_actions(transaction, 1)
         let layer = Rt.object_at(pair, 0)
-        Graphics.set_contents(layer, if Rt.count(pair) > 1 { Rt.object_at(pair, 1) } else { nil() })
+        Graphics.set_contents(layer, if Rt.count(pair) > 1 { Rt.object_at(pair, 1).id() } else { 0 })
         Graphics.transaction_commit(transaction)
         Rt.release(pair)
     }

@@ -22,6 +22,9 @@ pub shareable extern service App {
     fn date_after(cls: Obj, seconds: f64) -> Obj;
     @objc("setDelegate:")
     fn set_delegate(o: Obj, delegate: Obj);
+    // `delegate` is 0: a nil handle cannot cross FFI.
+    @objc("setDelegate:")
+    fn clear_delegate(o: Obj, delegate: u64);
 }
 
 pub shareable extern service Window {

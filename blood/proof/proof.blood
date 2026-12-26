@@ -194,6 +194,11 @@ fn check_drawing(mut report: Report, delegate: appkit.Obj) needs { appkit.Ui, ap
     for _ in 0..10 { appkit.run_once(0.01) }
     let shown = appkit.Graphics.contents(layer) is .Some(_)
     check(mut report, "frame reaches the CALayer through the main queue", shown, "$shown")?
+    appkit.present(layer, appkit.nil())
+    for _ in 0..10 { appkit.run_once(0.01) }
+    let cleared = appkit.Graphics.contents(layer).is_none()
+    check(mut report, "a nil frame clears the layer", cleared, "$cleared")?
+    appkit.App.clear_delegate(window, 0)
     appkit.Window.close(window)
     let _ = appkit.drain()
 }
