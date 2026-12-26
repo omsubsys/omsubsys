@@ -342,6 +342,10 @@ fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Pro
     // The source goes through a quoted here-document, untouched.
     let built = guest(paths, host, "cat > /tmp/vtool.c <<'VTOOL'\n$VTOOL\nVTOOL\ncc /tmp/vtool.c -o /tmp/vtool -lX11 && nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null & sleep 3; cat /tmp/vtool.keys")
     if !viewer_check(a, built.contains("watching"), "the guest tool builds and watches the window") { return false }
+    // The fixture answers a key release with a dialog that takes the keyboard,
+    // after which the agent rightly drops keys for this window. Stopped, it
+    // leaves the window and the focus as they are; the tool above still sees keys.
+    let _ = guest(paths, host, "pkill -STOP -f '^/usr/local/bin/omsubsys-fixture$$'")
     let passed = guest_clipboard(mut a, paths, host, window.window) &&
         quiet_change(mut a, window) &&
             guest_keys(mut a, paths, host, window.window) &&
@@ -350,7 +354,7 @@ fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Pro
     passed = passed && dock_menu_part(a, paths, host)
     let _ = guest(paths, host, "pkill -f '^/tmp/vtool' || true")
     end_sessions(mut a)
-    kill_fixture(paths, host)
+    let _ = guest(paths, host, "pkill -KILL -f '^/usr/local/bin/omsubsys-fixture$$'")
     pump(mut a, 500_000_000)
     passed
 }
