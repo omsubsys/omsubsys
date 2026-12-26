@@ -1,24 +1,330 @@
-/// The menu bar item. Work package "shell": port `status_menu` and
-/// `build_menu` of `src/ui.rs`, and the show-manager notification.
+/// The menu bar item and the main menu. Port of `status_menu`, `build_main_menu`
+/// and the icon setup of `src/ui.rs`. Owned by work package "shell".
 namespace client
 
+priv const ICON_RESOURCE: str = "omarchy-icon"
+
 pub shareable extern service StatusWidgets {
+    fn change_mode(path: std.ffi.CStr, mode: u16) -> i32 = "chmod";
+    fn home_directory() -> appkit.Obj = "NSHomeDirectory";
+    @c_symbol("blood_shell_show")
+    fn shell_show_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
+
+    @objc("defaultCenter")
+    fn distributed_center(cls: appkit.Obj) -> appkit.Obj;
+    // `object` is 0: a nil handle cannot cross FFI.
+    @objc("postNotificationName:object:")
+    fn post(center: appkit.Obj, name: appkit.Obj, object: u64);
+    @objc("addObserver:selector:name:object:suspensionBehavior:")
+    fn observe(center: appkit.Obj, observer: appkit.Obj, selector: appkit.Sel, name: appkit.Obj, object: u64, behavior: u64);
+    @objc("removeObserver:")
+    fn stop_observing(center: appkit.Obj, observer: appkit.Obj);
+
     @objc("systemStatusBar")
     fn status_bar(cls: appkit.Obj) -> appkit.Obj;
+    @objc("statusItemWithLength:")
+    fn status_item(bar: appkit.Obj, length: f64) -> appkit.Obj;
+    @objc("button")
+    fn status_button(item: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setMenu:")
+    fn set_menu(item: appkit.Obj, menu: appkit.Obj);
+    @objc("setAutoenablesItems:")
+    fn set_autoenables(menu: appkit.Obj, value: u8);
+    @objc("separatorItem")
+    fn separator(cls: appkit.Obj) -> appkit.Obj;
+    @objc("addItem:")
+    fn add_item(menu: appkit.Obj, item: appkit.Obj);
+    @objc("addItemWithTitle:action:keyEquivalent:")
+    fn add_titled_item(menu: appkit.Obj, title: appkit.Obj, action: appkit.Sel, key: appkit.Obj) -> appkit.Obj;
+    @objc("setView:")
+    fn set_item_view(item: appkit.Obj, view: appkit.Obj);
+    @objc("setTarget:")
+    fn set_item_target(item: appkit.Obj, target: appkit.Obj);
+    @objc("setTitle:")
+    fn set_item_title(item: appkit.Obj, title: appkit.Obj);
+    @objc("title")
+    fn item_title(item: appkit.Obj) -> appkit.Obj;
+    @objc("setEnabled:")
+    fn set_item_enabled(item: appkit.Obj, value: u8);
+    // The next two let a test choose a menu item as a click would.
+    @objc("indexOfItem:")
+    fn index_of_item(menu: appkit.Obj, item: appkit.Obj) -> i64;
+    @objc("performActionForItemAtIndex:")
+    fn choose_item(menu: appkit.Obj, index: i64);
+    @objc("isEnabled")
+    fn item_enabled(item: appkit.Obj) -> u8;
+    @objc("setImage:")
+    fn set_status_image(view: appkit.Obj, image: appkit.Obj);
+    @objc("setToolTip:")
+    fn set_status_tip(view: appkit.Obj, text: appkit.Obj);
+
+    @objc("mainBundle")
+    fn main_bundle(cls: appkit.Obj) -> appkit.Obj;
+    @objc("pathForResource:ofType:")
+    fn resource_path(bundle: appkit.Obj, name: appkit.Obj, kind: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("objectForInfoDictionaryKey:")
+    fn info_value(bundle: appkit.Obj, key: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("initWithContentsOfFile:")
+    fn image_from_file(image: appkit.Obj, path: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setSize:")
+    fn set_image_size(image: appkit.Obj, move size: appkit.Size);
+    @objc("setApplicationIconImage:")
+    fn set_app_icon(app: appkit.Obj, image: appkit.Obj);
+
+    @objc("labelWithString:")
+    fn menu_label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("setFrame:")
+    fn set_label_frame(view: appkit.Obj, move frame: appkit.Rect);
+    @objc("setFont:")
+    fn set_label_font(view: appkit.Obj, font: appkit.Obj);
+    @objc("setTextColor:")
+    fn set_label_color(view: appkit.Obj, color: appkit.Obj);
+    @objc("setUsesSingleLineMode:")
+    fn set_label_single_line(view: appkit.Obj, value: u8);
+    @objc("setLineBreakMode:")
+    fn set_label_line_break(view: appkit.Obj, mode: u64);
+    @objc("setStringValue:")
+    fn set_label_text(view: appkit.Obj, text: appkit.Obj);
+    @objc("stringValue")
+    fn label_text(view: appkit.Obj) -> appkit.Obj;
+    @objc("systemFontOfSize:")
+    fn menu_font(cls: appkit.Obj, size: f64) -> appkit.Obj;
+    @objc("boldSystemFontOfSize:")
+    fn menu_bold_font(cls: appkit.Obj, size: f64) -> appkit.Obj;
+    @objc("labelColor")
+    fn primary_color(cls: appkit.Obj) -> appkit.Obj;
+    @objc("secondaryLabelColor")
+    fn secondary_color(cls: appkit.Obj) -> appkit.Obj;
+    @objc("systemGreenColor")
+    fn green_color(cls: appkit.Obj) -> appkit.Obj;
 }
 
 @derive(Copy)
 pub struct StatusMenu {
-    /// False until ported: closing the launcher then ends the app.
-    pub installed: bool = false
+    /// Closing the launcher leaves the app in the menu bar.
+    pub installed: bool
+    pub item: appkit.Obj
+    pub menu: appkit.Obj
+    pub connection: appkit.Obj
+    pub host: appkit.Obj
+    pub open: appkit.Obj
+    pub manage: appkit.Obj
+    pub unlock: appkit.Obj
+    pub quit: appkit.Obj
+    /// "Quit omsubsys" in the main menu.
+    pub quit_app: appkit.Obj
+}
+
+priv fn text(value: str, body: (appkit.Obj) -> () from { body }) needs { appkit.Ui } {
+    let string = appkit.string(value)
+    body(string)
+    appkit.Rt.release(string)
+}
+
+/// The bundled Omarchy icon at `side` points, or `.None` outside a bundle that
+/// ships it.
+priv fn omarchy_icon(side: f64) -> Option<appkit.Obj> needs { appkit.Ui, StatusWidgets } {
+    let name = appkit.string(ICON_RESOURCE)
+    let kind = appkit.string("png")
+    defer appkit.Rt.release(name)
+    defer appkit.Rt.release(kind)
+    let bundle = StatusWidgets.main_bundle(appkit.class("NSBundle"))
+    let path = StatusWidgets.resource_path(bundle, name, kind) ?? return .None
+    let image = StatusWidgets.image_from_file(appkit.Rt.alloc(appkit.class("NSImage")), path) ?? return .None
+    if side > 0.0 { StatusWidgets.set_image_size(image, appkit.Size { width: side, height: side }) }
+    .Some(image)
+}
+
+priv fn version() -> str needs { appkit.Ui, StatusWidgets } {
+    let key = appkit.string("CFBundleShortVersionString")
+    defer appkit.Rt.release(key)
+    let bundle = StatusWidgets.main_bundle(appkit.class("NSBundle"))
+    match StatusWidgets.info_value(bundle, key) {
+        .Some(value) => appkit.to_str(value)
+        .None => "0.1.0"
+    }
+}
+
+priv fn label(into: appkit.Obj, value: str, move frame: appkit.Rect, font: appkit.Obj, color: appkit.Obj) -> appkit.Obj
+    needs { appkit.Ui, StatusWidgets }
+{
+    let string = appkit.string(value)
+    let field = StatusWidgets.menu_label(appkit.class("NSTextField"), string)
+    appkit.Rt.release(string)
+    StatusWidgets.set_label_frame(field, frame)
+    StatusWidgets.set_label_font(field, font)
+    StatusWidgets.set_label_color(field, color)
+    StatusWidgets.set_label_single_line(field, 1)
+    // NSLineBreakByTruncatingTail
+    StatusWidgets.set_label_line_break(field, 4)
+    appkit.Window.add_subview(into, field)
+    field
+}
+
+/// A menu item whose view is a new one of `height`, which it returns.
+priv fn panel_item(menu: appkit.Obj, height: f64) -> appkit.Obj needs { appkit.Ui, StatusWidgets } {
+    let item = appkit.Rt.new_object(appkit.class("NSMenuItem"))
+    let view = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSView")), appkit.Rect { x: 0.0, y: 0.0, width: 260.0, height: height })
+    StatusWidgets.set_item_view(item, view)
+    StatusWidgets.add_item(menu, item)
+    appkit.Rt.release(item)
+    appkit.Rt.release(view)
+    view
+}
+
+priv fn separate(menu: appkit.Obj) needs { appkit.Ui, StatusWidgets } {
+    StatusWidgets.add_item(menu, StatusWidgets.separator(appkit.class("NSMenuItem")))
+}
+
+priv fn command_item(menu: appkit.Obj, title: str, action: str, key: str) -> appkit.Obj needs { appkit.Ui, StatusWidgets } {
+    let title_string = appkit.string(title)
+    let key_string = appkit.string(key)
+    let item = StatusWidgets.add_titled_item(menu, title_string, appkit.selector(action), key_string)
+    appkit.Rt.release(title_string)
+    appkit.Rt.release(key_string)
+    item
+}
+
+priv fn delegate_item(menu: appkit.Obj, delegate: appkit.Obj, title: str, key: str) -> appkit.Obj needs { appkit.Ui, StatusWidgets } {
+    let item = command_item(menu, title, "bloodAction:", key)
+    StatusWidgets.set_item_target(item, delegate)
+    item
+}
+
+/// The main menu gives text fields their editing shortcuts. Returns its Quit.
+priv fn build_main_menu(delegate: appkit.Obj) -> appkit.Obj needs { appkit.Ui } {
+    let bar = appkit.menu_bar()
+    let quit = appkit.add_menu(bar, "omsubsys", [appkit.MenuItem { title: "Quit omsubsys", selector: "bloodAction:", key: "q" }], .Some(delegate))
+    let edit = [
+        appkit.MenuItem { title: "Undo", selector: "undo:", key: "z" }
+        appkit.MenuItem { title: "Cut", selector: "cut:", key: "x" }
+        appkit.MenuItem { title: "Copy", selector: "copy:", key: "c" }
+        appkit.MenuItem { title: "Paste", selector: "paste:", key: "v" }
+        appkit.MenuItem { title: "Select All", selector: "selectAll:", key: "a" }
+    ]
+    let _ = appkit.add_menu(bar, "Edit", edit, .None)
+    appkit.show_menu_bar(bar)
+    quit[0]
 }
 
 pub fn new_status_menu(delegate: appkit.Obj) -> StatusMenu needs { appkit.Ui, StatusWidgets } {
-    StatusMenu {}
+    if omarchy_icon(0.0) is .Some(icon) {
+        StatusWidgets.set_app_icon(appkit.application(), icon)
+        appkit.Rt.release(icon)
+    }
+    let quit_app = build_main_menu(delegate)
+    let menu = appkit.Rt.new_object(appkit.class("NSMenu"))
+    StatusWidgets.set_autoenables(menu, 0)
+    let fonts = appkit.class("NSFont")
+    let colors = appkit.class("NSColor")
+    let primary = StatusWidgets.primary_color(colors)
+    let secondary = StatusWidgets.secondary_color(colors)
+
+    let header = panel_item(menu, 76.0)
+    let picture = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSImageView")), appkit.Rect { x: 16.0, y: 14.0, width: 48.0, height: 48.0 })
+    if omarchy_icon(48.0) is .Some(icon) {
+        StatusWidgets.set_status_image(picture, icon)
+        appkit.Rt.release(icon)
+    }
+    appkit.Window.add_subview(header, picture)
+    appkit.Rt.release(picture)
+    let _ = label(header, "Omarchy", appkit.Rect { x: 80.0, y: 40.0, width: 164.0, height: 24.0 }, StatusWidgets.menu_bold_font(fonts, 17.0), primary)
+    let connection = label(header, "", appkit.Rect { x: 80.0, y: 17.0, width: 164.0, height: 20.0 }, StatusWidgets.menu_font(fonts, 14.0), secondary)
+    separate(menu)
+
+    let details = panel_item(menu, 50.0)
+    let font = StatusWidgets.menu_font(fonts, 13.0)
+    let _ = label(details, "Omarchy", appkit.Rect { x: 16.0, y: 27.0, width: 76.0, height: 18.0 }, font, secondary)
+    let _ = label(details, "Host", appkit.Rect { x: 16.0, y: 7.0, width: 76.0, height: 18.0 }, font, secondary)
+    let _ = label(details, "${version()} · Preview", appkit.Rect { x: 104.0, y: 27.0, width: 140.0, height: 18.0 }, font, primary)
+    let host = label(details, "", appkit.Rect { x: 104.0, y: 7.0, width: 140.0, height: 18.0 }, font, primary)
+    separate(menu)
+
+    let open = delegate_item(menu, delegate, "Show omsubsys…", "")
+    let manage = delegate_item(menu, delegate, "Manage Machines", "")
+    let unlock = delegate_item(menu, delegate, "Unlock Omarchy…", "")
+    separate(menu)
+    let quit = delegate_item(menu, delegate, "Quit Omarchy", "q")
+
+    // The bar does not retain its items.
+    let item = appkit.Rt.retain_raw(StatusWidgets.status_item(StatusWidgets.status_bar(appkit.class("NSStatusBar")), -1.0))
+    if StatusWidgets.status_button(item) is .Some(button) {
+        if omarchy_icon(18.0) is .Some(icon) {
+            StatusWidgets.set_status_image(button, icon)
+            appkit.Rt.release(icon)
+            text("") { s => StatusWidgets.set_item_title(button, s) }
+        } else {
+            text("Omarchy") { s => StatusWidgets.set_item_title(button, s) }
+        }
+        text("Omarchy") { s => StatusWidgets.set_status_tip(button, s) }
+    }
+    StatusWidgets.set_menu(item, menu)
+    StatusMenu {
+        installed: true
+        item: item
+        menu: menu
+        connection: connection
+        host: host
+        open: open
+        manage: manage
+        unlock: unlock
+        quit: quit
+        quit_app: quit_app
+    }
 }
 
 /// `machine` is "" when none is selected.
-pub fn StatusMenu.update(mut s: StatusMenu, machine: str, connection: omcore.Connection) needs { appkit.Ui, StatusWidgets } {}
+pub fn StatusMenu.update(mut s: StatusMenu, machine: str, connection: omcore.Connection) needs { appkit.Ui, StatusWidgets } {
+    let none = machine.is_empty()
+    let colors = appkit.class("NSColor")
+    let state: str = if none {
+        "Setup needed"
+    } else {
+        match connection {
+            .Checking => "Checking…"
+            .Online => "Running"
+            .Offline => "Offline"
+        }
+    }
+    let online = !none && connection == .Online
+    text("●  $state") { value => StatusWidgets.set_label_text(s.connection, value) }
+    StatusWidgets.set_label_color(s.connection, if online { StatusWidgets.green_color(colors) } else { StatusWidgets.secondary_color(colors) })
+    text(if none { "—" } else { machine }) { value => StatusWidgets.set_label_text(s.host, value) }
+    text(if none { "Set Up omsubsys…" } else { "Show omsubsys…" }) { value => StatusWidgets.set_item_title(s.open, value) }
+    StatusWidgets.set_item_enabled(s.open, if none || connection == .Online { 1 } else { 0 })
+    StatusWidgets.set_item_enabled(s.unlock, if connection == .Online { 1 } else { 0 })
+}
 
 /// Menu choices arrive as events and leave as commands.
-pub fn StatusMenu.handle(s: StatusMenu, event: appkit.Event, mut out: Vec<Command>) needs { appkit.Ui, StatusWidgets } {}
+pub fn StatusMenu.handle(s: StatusMenu, event: appkit.Event, mut out: Vec<Command>) needs { appkit.Ui, StatusWidgets } {
+    match event {
+        .Action { sender } => {
+            if sender == s.open {
+                out.push(.ShowLauncher)
+            } else if sender == s.manage {
+                out.push(.ShowManager)
+            } else if sender == s.unlock {
+                out.push(.Unlock)
+            } else if sender == s.quit || sender == s.quit_app {
+                out.push(.Quit)
+            }
+        }
+        .Named { name, .. } => {
+            if name == SHOW_EVENT { out.push(.ShowLauncher) }
+        }
+        _ => {}
+    }
+}
+
+/// A macOS notification saying a remote window is gone, for when the launcher
+/// that shows the reason is hidden. The texts are arguments, never script.
+pub fn lost_window_argv(app_name: str, message: str) -> Vec<str> {
+    let argv: Vec<str> = ["/usr/bin/osascript",
+        "-e", "on run argv",
+        "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e", "end run",
+        "--"]
+    argv.push(message.clone())
+    argv.push("omsubsys: $app_name")
+    argv
+}

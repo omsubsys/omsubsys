@@ -262,7 +262,7 @@ pub fn Machine.remove_vm_storage(m: Machine, root: str) -> () needs { std.sys.Fs
 
 // Reading.
 
-priv fn unreadable(why: str) -> Invalid {
+priv fn unreadable_profile(why: str) -> Invalid {
     Invalid { message: "Could not read saved machines. $why" }
 }
 
@@ -271,10 +271,10 @@ pub fn parse_machines(text: str) -> Vec<Machine> fails { Invalid } {
     let doc = try {
         std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })?
     } catch {
-        std.json.Bad { at, expected, .. } => fail unreadable("Expected $expected at byte $at.")
+        std.json.Bad { at, expected, .. } => fail unreadable_profile("Expected $expected at byte $at.")
     }
     let root = doc.root()
-    if !root.is_array() { fail unreadable("Expected a list of machines.") }
+    if !root.is_array() { fail unreadable_profile("Expected a list of machines.") }
     let machines = Vec.new<Machine>()
     let items = root.elems()
     loop {
@@ -291,14 +291,14 @@ priv struct Object {
 
 /// The members of an object, in order, with each value's JSON text.
 priv fn members(node: std.json.DocNode) -> Object fails { Invalid } {
-    if !node.is_object() { fail unreadable("Expected an object.") }
+    if !node.is_object() { fail unreadable_profile("Expected an object.") }
     let out = Object { keys: Vec.new<str>(), values: Vec.new<str>() }
     let fields = node.fields()
     loop {
         let .Some(field) = fields.next(node) else { break }
         out.keys.push(field.key_str())
         let raw = std.text.from_utf8_slice(field.value.raw_bytes()) catch {
-            _ => fail unreadable("Invalid text.")
+            _ => fail unreadable_profile("Invalid text.")
         }
         out.values.push(raw)
     }
@@ -310,7 +310,7 @@ priv fn known(object: Object, key: str) -> Option<str> fails { Invalid } {
     let found: Option<str> = .None
     for i in 0..object.keys.len() {
         if object.keys[i] == key {
-            if found.is_some() { fail unreadable("Duplicate field $key.") }
+            if found.is_some() { fail unreadable_profile("Duplicate field $key.") }
             found = .Some(object.values[i].clone())
         }
     }
@@ -318,7 +318,7 @@ priv fn known(object: Object, key: str) -> Option<str> fails { Invalid } {
 }
 
 priv fn required(object: Object, key: str) -> str fails { Invalid } {
-    let .Some(value) = known(object, key)? else { fail unreadable("Missing field $key.") }
+    let .Some(value) = known(object, key)? else { fail unreadable_profile("Missing field $key.") }
     value
 }
 
@@ -336,7 +336,7 @@ priv fn unknown(object: Object, names: [str]) -> Vec<Member> {
 
 priv fn text_value(json: str, key: str) -> str fails { Invalid } {
     try { std.json.decode<str>(json)? } catch {
-        std.json.Bad { .. } => fail unreadable("Field $key must be text.")
+        std.json.Bad { .. } => fail unreadable_profile("Field $key must be text.")
     }
 }
 
@@ -344,12 +344,12 @@ priv fn text_value(json: str, key: str) -> str fails { Invalid } {
 priv fn number_value(json: str, key: str, max: u64) -> u64 fails { Invalid } {
     for i in 0..json.len() {
         let b = json.byte(i)
-        if b < '0' || b > '9' { fail unreadable("Field $key must be a whole number.") }
+        if b < '0' || b > '9' { fail unreadable_profile("Field $key must be a whole number.") }
     }
     let n = std.num.parse_u64(json) catch {
-        _ => fail unreadable("Field $key is out of range.")
+        _ => fail unreadable_profile("Field $key is out of range.")
     }
-    if n > max { fail unreadable("Field $key is out of range.") }
+    if n > max { fail unreadable_profile("Field $key is out of range.") }
     n
 }
 
@@ -371,27 +371,27 @@ priv fn parse_machine(node: std.json.DocNode) -> Machine fails { Invalid } {
             extra: unknown(object, ["name", "kind", "destination"])
         }
     }
-    if kind != "vm" { fail unreadable("Unknown machine kind $kind.") }
+    if kind != "vm" { fail unreadable_profile("Unknown machine kind $kind.") }
     let workspace: str = ""
     if known(object, "workspace")? is .Some(json) {
         if json != "null" {
             workspace = text_value(json, "workspace")?
             // No client writes "", and it could not be told from none on writing.
-            if workspace.is_empty() { fail unreadable("Field workspace is empty.") }
+            if workspace.is_empty() { fail unreadable_profile("Field workspace is empty.") }
         }
     }
     let user = text_value(required(object, "user")?, "user")?
     let port = number_value(required(object, "port")?, "port", 65535)?.to_u16()
     let unattended = false
     if known(object, "unattended")? is .Some(json) {
-        if json != "true" && json != "false" { fail unreadable("Field unattended must be true or false.") }
+        if json != "true" && json != "false" { fail unreadable_profile("Field unattended must be true or false.") }
         unattended = json == "true"
     }
     let specs = VmSpecs {}
     let extra_specs = Vec.new<Member>()
     if known(object, "specs")? is .Some(json) {
         let doc = try { std.json.Doc.parse(json)? } catch {
-            std.json.Bad { .. } => fail unreadable("Invalid specs.")
+            std.json.Bad { .. } => fail unreadable_profile("Invalid specs.")
         }
         let inner = members(doc.root())?
         specs = VmSpecs {
@@ -517,7 +517,7 @@ priv fn read_existing(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails {
 
 priv fn parse_bytes(bytes: Vec<u8>) -> Vec<Machine> fails { Invalid } {
     let text = std.text.from_utf8_slice(bytes.view_of()) catch {
-        _ => fail unreadable("The file is not UTF-8 text.")
+        _ => fail unreadable_profile("The file is not UTF-8 text.")
     }
     parse_machines(text)?
 }
@@ -525,12 +525,12 @@ priv fn parse_bytes(bytes: Vec<u8>) -> Vec<Machine> fails { Invalid } {
 /// A missing file is an empty list; anything unreadable is a failure.
 pub fn load_machines(path: str) -> Vec<Machine> needs { std.sys.Fs } fails { Invalid } {
     let existing = try { read_existing(path)? } catch {
-        std.sys.IoError { kind, .. } => fail unreadable("$kind")
+        std.sys.IoError { kind, .. } => fail unreadable_profile("$kind")
     }
     let .Some(bytes) = existing else {
         // No file is a new profile; a link to no file is a lost one.
         if (try std.sys.Fs.lstat(path)).is_ok() {
-            fail unreadable("The file is a link to a file that does not exist.")
+            fail unreadable_profile("The file is a link to a file that does not exist.")
         }
         return Vec.new()
     }

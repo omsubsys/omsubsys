@@ -1,0 +1,361 @@
+/// One SSH command with a binary reply that can be cancelled, and the catalogue
+/// retry. Port of `Task` as `Catalogue` and `icons` in
+/// `crates/omsubsys-core/src/remote.rs` use it. The direct agent's catalogue is
+/// a `Fetch`, which can be stopped; the guest server's is a `Job`.
+namespace client
+
+priv const POLL_NS: u64 = 20_000_000
+priv const FETCH_STDERR_TAIL: u64 = 4096
+/// How long a child may linger after its output ends.
+priv const EXIT_GRACE_NS: u64 = 1_000_000_000
+
+pub struct FetchReply {
+    /// The exit code, or -1 when the command was killed or never ran.
+    pub code: i32
+    pub stdout: Vec<u8>
+    /// The end of stderr, trimmed.
+    pub stderr: str
+    /// Why the reply cannot be used apart from the exit code, or "".
+    pub broken: str
+}
+
+pub struct FetchArgs {
+    pub argv: Vec<str>
+    pub input: Vec<u8>
+    pub limit: u64
+    pub timeout_ns: u64
+    /// Closed by the main thread to kill the command.
+    pub stop: std.sync.Channel<u8>
+}
+
+pub linear struct Fetch {
+    priv stop: std.sync.Sink<u8>
+    priv thread: std.sys.Thread<FetchReply>
+}
+
+priv fn append_tail(mut tail: std.bytes.Bytes, more: [u8]) {
+    tail.push_bytes(more)
+    if tail.len() > FETCH_STDERR_TAIL { tail.consume(tail.len() - FETCH_STDERR_TAIL) }
+}
+
+priv fn trimmed(tail: std.bytes.Bytes) -> str {
+    let out = Vec.new<u8>()
+    for b in tail.view_of() { out.push(b) }
+    std.sys.decode_utf8_lossy(out).trim().clone()
+}
+
+priv fn exit_code(exit: std.sys.Exit) -> i32 {
+    match exit {
+        .Code { code } => code.to_i32()
+        _ => -1
+    }
+}
+
+priv fn failed_reply(message: str) -> FetchReply {
+    FetchReply { code: -1, stdout: Vec.new<u8>(), stderr: "", broken: message.clone() }
+}
+
+priv fn fetch_child(move argv: Vec<str>, input: [u8], limit: u64, timeout_ns: u64, stop: std.sync.Channel<u8>) -> FetchReply
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let broken: str = ""
+    // A helper may exit without reading; its status says what happened.
+    if (try child.write_all(input)) is .Err(e) {
+        if !(e.kind is .BrokenPipe) { broken = "Cannot send the request." }
+    }
+    child.close_stdin()
+    let out = std.bytes.Bytes.new()
+    let chunk = std.bytes.Bytes.new()
+    let tail = std.bytes.Bytes.new()
+    while broken.is_empty() {
+        if stop.try_recv() == .Err(.Closed) {
+            broken = "Cancelled."
+            break
+        }
+        if std.sys.Clock.now() >= deadline {
+            broken = "Timed out."
+            break
+        }
+        chunk.clear()
+        if (try child.read_stderr_within(mut chunk, 1_000_000)).is_ok() { append_tail(mut tail, chunk.view_of()) }
+        match try child.read_stdout_within(mut out, POLL_NS) {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) {
+                    broken = "Cannot read the reply."
+                    break
+                }
+            }
+        }
+        if out.len() > limit {
+            broken = "The reply was too large."
+            break
+        }
+    }
+    let stdout = Vec.new<u8>()
+    if broken.is_empty() {
+        if out.len() > limit { broken = "The reply was too large." }
+        for b in out.view_of() { stdout.push(b) }
+    }
+    if !broken.is_empty() || (try child.wait_within(EXIT_GRACE_NS)).ok().map({ move x => x.is_some() }) != .Some(true) {
+        child.abort()
+        return FetchReply { code: -1, stdout: stdout, stderr: trimmed(tail), broken: broken }
+    }
+    let output = child.close()?
+    append_tail(mut tail, std.bytes.of_str(output.stderr).view_of())
+    FetchReply { code: exit_code(output.status), stdout: stdout, stderr: trimmed(tail), broken: broken }
+}
+
+pub fn run_fetch(move args: FetchArgs) -> FetchReply needs { std.sys.Process, std.sys.Clock } {
+    let FetchArgs { argv, input, limit, timeout_ns, stop } = args
+    let reply: FetchReply = try { fetch_child(move argv, input.view_of(), limit, timeout_ns, stop)? } catch {
+        std.sys.IoError { kind, path } => failed_reply("Cannot start SSH: ${std.sys.IoError { kind: kind, path: path }}")
+    }
+    std.sync.Channel.close(stop)
+    std.sync.Channel.release(move stop)
+    reply
+}
+
+pub fn start_fetch(move argv: Vec<str>, move input: Vec<u8>, limit: u64, timeout_ns: u64) -> Option<Fetch>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let args = FetchArgs { argv: argv, input: input, limit: limit, timeout_ns: timeout_ns, stop: stop }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_fetch) {
+        .Ok(thread) => .Some(Fetch { stop: stopper, thread: thread })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let FetchArgs { stop: channel, .. } = arg
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move stopper)
+            .None
+        }
+    }
+}
+
+pub fn Fetch.done(f: Fetch) -> bool { f.thread.is_finished() }
+
+pub fn Fetch.cancel(f: Fetch) {
+    std.sync.Sink.close(f.stop)
+}
+
+/// Blocks until the command ends; `cancel` first to end it at once.
+pub fn Fetch.take(move f: Fetch) -> FetchReply {
+    let Fetch { stop, thread } = f
+    let reply = std.sys.Thread.join(move thread)
+    std.sync.Sink.release(move stop)
+    reply
+}
+
+priv const DIRECT_DEADLINE_NS: u64 = 30_000_000_000
+priv const VM_DEADLINE_NS: u64 = 60_000_000_000
+priv const RETRY_NS: u64 = 1_000_000_000
+
+/// Exit 75 is the guest's Xwayland probe still failing; an SSH failure retries
+/// only for what a booting VM says.
+pub fn vm_is_starting(code: i32, stderr: str) -> bool {
+    if code == 75 { return true }
+    if code != 255 && code != -1 { return false }
+    for line in stderr.lines() {
+        if line.trim().ends_with("Omarchy Xwayland is not ready.") || line.contains("Connection refused") ||
+            line.contains("Connection timed out") || line.contains("Operation timed out") ||
+            line.contains("Connection reset") || line.contains("Connection closed by ") {
+            return true
+        }
+    }
+    false
+}
+
+/// What an attempt came to.
+pub enum Attempt {
+    Ready(Vec<omcore.App>)
+    /// The VM is still starting: try again shortly.
+    Retry
+    Failed(str)
+}
+
+pub fn read_attempt(vm: bool, reply: FetchReply) -> Attempt {
+    if vm && reply.code != 0 && vm_is_starting(reply.code, reply.stderr) { return .Retry }
+    if reply.code == 0 && reply.broken.is_empty() {
+        let data: str = std.sys.decode_utf8_lossy(reply.stdout)
+        return match try omcore.parse_catalogue(data) {
+            .Ok(apps) => .Ready(apps.clone())
+            .Err(e) => .Failed(e.message.clone())
+        }
+    }
+    if !reply.stderr.is_empty() { return .Failed(reply.stderr.clone()) }
+    if !reply.broken.is_empty() { return .Failed(reply.broken.clone()) }
+    let code = if reply.code < 0 { "none" } else { "${reply.code}" }
+    .Failed("SSH transport ended (exit code $code). Check host access and agent installation.")
+}
+
+/// The deadline and retry state of one catalogue request.
+@derive(Copy)
+pub struct CatalogueClock {
+    pub vm: bool
+    pub started: u64
+    pub next_attempt: u64
+    pub waiting_for_vm: bool = false
+    pub done: bool = false
+}
+
+pub fn catalogue_clock(vm: bool, now: u64) -> CatalogueClock {
+    CatalogueClock { vm: vm, started: now, next_attempt: now }
+}
+
+pub fn CatalogueClock.remaining(c: CatalogueClock, now: u64) -> u64 {
+    let limit = if c.vm { VM_DEADLINE_NS } else { DIRECT_DEADLINE_NS }
+    if now - c.started >= limit { 0 } else { limit - (now - c.started) }
+}
+
+/// `.Some` once, when the request has run out of time.
+pub fn CatalogueClock.expired(mut c: CatalogueClock, now: u64) -> Option<str> {
+    if c.done || c.remaining(now) > 0 { return .None }
+    c.done = true
+    if c.vm && c.waiting_for_vm {
+        .Some("Timed out waiting for Omarchy's SSH service and desktop. Sign in to Omarchy if needed and try again.")
+    } else {
+        .Some("Timed out reading desktop apps.")
+    }
+}
+
+/// The catalogue command of the direct agent.
+pub fn catalogue_argv(paths: omcore.Paths, host: omcore.Host) -> Vec<str> {
+    let vm = host is .LocalVm { .. }
+    let ssh = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", ["list"]))
+    if !vm { return ssh }
+    // Retry detection reads OpenSSH's messages.
+    let argv: Vec<str> = ["/usr/bin/env", "LC_ALL=C"]
+    for a in ssh { argv.push(a.clone()) }
+    argv
+}
+
+/// The guest server's reply, read like a command's.
+pub fn job_reply(result: JobResult) -> FetchReply {
+    let code: i32 = match result.exit {
+        .Some(code) => code.to_i32()
+        .None => -1
+    }
+    let stdout = Vec.new<u8>()
+    for b in std.bytes.of_str(result.stdout).view_of() { stdout.push(b) }
+    let broken: str = if result.ok { "" } else { result.error.clone() }
+    FetchReply { code: code, stdout: stdout, stderr: result.error.clone(), broken: broken }
+}
+
+/// One catalogue request: attempts until it answers, fails or runs out of time.
+pub linear struct Catalogue {
+    priv paths: omcore.Paths
+    priv host: omcore.Host
+    /// Ask the guest server rather than the direct agent.
+    priv guest: bool
+    priv argv: Vec<str>
+    pub clock: CatalogueClock
+    priv attempt: Vec<Fetch>
+    priv asking: Vec<Job>
+}
+
+pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
+    needs { std.sys.Clock, std.sys.Fs }
+{
+    let now = std.sys.Clock.now()
+    Catalogue {
+        paths: paths.clone()
+        host: host.clone()
+        guest: guest_mode(paths)
+        argv: catalogue_argv(paths, host)
+        clock: catalogue_clock(host is .LocalVm { .. }, now)
+        attempt: Vec.new_linear<Fetch>()
+        asking: Vec.new_linear<Job>()
+    }
+}
+
+priv fn Catalogue.begin(mut c: Catalogue, now: u64) -> bool
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs }
+{
+    if c.guest {
+        let started: Option<Job> = start_guest_catalogue(c.paths, c.host)
+        if (move started) is .Some(job) {
+            c.asking.push_linear(job)
+            return true
+        }
+        return false
+    }
+    let limit = omcore.CATALOGUE_LIMIT
+    if start_fetch(c.argv.clone(), Vec.new<u8>(), limit, c.clock.remaining(now) + RETRY_NS) is .Some(fetch) {
+        c.attempt.push_linear(fetch)
+        return true
+    }
+    false
+}
+
+/// The finished attempt's reply, if there is one.
+priv fn Catalogue.reply(mut c: Catalogue) -> Option<FetchReply> {
+    if c.attempt.len() > 0 && c.attempt[0].done() {
+        let fetch = c.attempt.pop_linear() catch { std.NotFound { .. } => return .None }
+        return .Some(fetch.take())
+    }
+    if c.asking.len() > 0 && c.asking[0].done() {
+        let job = c.asking.pop_linear() catch { std.NotFound { .. } => return .None }
+        return .Some(job_reply(job.take()))
+    }
+    .None
+}
+
+/// `.Some` once, with the applications or why there are none.
+pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    if c.clock.done { return .None }
+    let now = std.sys.Clock.now()
+    if c.clock.expired(now) is .Some(message) {
+        c.cancel()
+        return .Some(.Failed(message.clone()))
+    }
+    if c.attempt.len() == 0 && c.asking.len() == 0 {
+        if now >= c.clock.next_attempt && !c.begin(now) {
+            c.clock.done = true
+            return .Some(.Failed("Cannot start SSH."))
+        }
+        return .None
+    }
+    let .Some(reply) = c.reply() else { return .None }
+    let outcome = read_attempt(c.clock.vm, reply)
+    if outcome is .Retry {
+        if !c.clock.waiting_for_vm {
+            std.sys.Stdio.eprintln("[vm-connect] Waiting for SSH and Xwayland.")
+        }
+        c.clock.waiting_for_vm = true
+        c.clock.next_attempt = now + RETRY_NS
+        return .None
+    }
+    c.clock.done = true
+    .Some(outcome)
+}
+
+/// Kills an attempt still running, without waiting for it. A guest server
+/// request cannot be stopped; its own timeout ends it.
+pub fn Catalogue.cancel(c: Catalogue) {
+    if c.attempt.len() > 0 { c.attempt[0].cancel() }
+}
+
+/// True when `close` will not block.
+pub fn Catalogue.idle(c: Catalogue) -> bool {
+    (c.attempt.len() == 0 || c.attempt[0].done()) && (c.asking.len() == 0 || c.asking[0].done())
+}
+
+pub fn Catalogue.close(move c: Catalogue) {
+    c.cancel()
+    let Catalogue { attempt, asking, .. } = c
+    attempt.drain_with({ move f =>
+        let _ = f.take()
+    })
+    asking.drain_with({ move j =>
+        let _ = j.take()
+    })
+}

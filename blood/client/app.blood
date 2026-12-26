@@ -5,6 +5,7 @@ namespace client
 
 /// How long the loop sleeps when nothing wakes it; bounds resize settling.
 priv const IDLE_SECONDS: f64 = 0.05
+priv const NOTICE_NS: u64 = 5_000_000_000
 
 pub linear struct Application {
     pub paths: omcore.Paths
@@ -15,6 +16,8 @@ pub linear struct Application {
     pub reachability: Reachability
     pub lock_prompt: LockPrompt
     pub sessions: Vec<Session>
+    /// Notifications still being delivered.
+    priv notices: Vec<Job>
     pub host: Option<omcore.Host>
     /// Open windows in this process even when a Dock app could be made.
     pub in_process: bool
@@ -43,6 +46,7 @@ pub fn start(regular: bool) -> Application needs { Client } {
         reachability: new_reachability()
         lock_prompt: new_lock_prompt()
         sessions: Vec.new_linear<Session>()
+        notices: Vec.new_linear<Job>()
         host: .None
         in_process: false
         error: ""
@@ -56,11 +60,14 @@ pub fn start(regular: bool) -> Application needs { Client } {
         .Ok(host) => app.configure(.Some(host.clone()))
         .Err(e) => app.launcher.set_status(e.message)
     }
-    app.launcher.present()
     if app.host.is_none() {
+        app.launcher.present()
         let commands = Vec.new<Command>()
         app.machines.present(mut commands)
         app.run_commands(move commands)
+    } else {
+        // The launcher appears once the machine is online.
+        app.show_pending = true
     }
     app
 }
@@ -73,6 +80,8 @@ priv fn Application.configure(mut a: Application, move host: Option<omcore.Host>
     a.launcher.set_install_available(false)
     a.launcher.clear("Checking connection…")
     a.host = host
+    let name = a.machine_name()
+    a.launcher.set_machine(a.paths, a.host.clone(), name)
     a.update_status_menu()
 }
 
@@ -88,11 +97,16 @@ priv fn Application.reload(mut a: Application) needs { Client } {
     }
 }
 
-priv fn Application.update_status_menu(mut a: Application) needs { Client } {
-    let name = match a.host.clone() {
+/// The saved profile's name, else the destination; "" with no machine.
+priv fn Application.machine_name(a: Application) -> str {
+    match a.host.clone() {
         .Some(host) => a.machines.display_name(host) ?? host.name()
         .None => ""
     }
+}
+
+priv fn Application.update_status_menu(mut a: Application) needs { Client } {
+    let name = a.machine_name()
     a.status_menu.update(name, a.connection)
 }
 
@@ -293,11 +307,16 @@ priv fn Application.report(mut a: Application, message: str) needs { Client } {
     a.error = message.clone()
 }
 
-/// An app's window is gone for good, with the reason. The launcher that shows
-/// `message` may be hidden, so this is where a user notification belongs; there
-/// is no notification service yet.
-priv fn Application.window_lost(mut a: Application, app_name: str, message: str) {
+/// An app's window is gone for good, with the reason. A hidden launcher cannot
+/// show `message`, so then macOS is asked to. A test posts nothing.
+priv fn Application.window_lost(mut a: Application, app_name: str, message: str)
+    needs { appkit.Ui, std.sys.Process, std.sys.Threads }
+{
     a.notice = "$app_name: $message"
+    if a.in_process || a.launcher.is_visible() { return }
+    if start_job(lost_window_argv(app_name, message), NOTICE_NS, 1024) is .Some(job) {
+        a.notices.push_linear(job)
+    }
 }
 
 priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mut out: Vec<Command>) needs { Client } {
@@ -369,8 +388,11 @@ pub fn Application.step(mut a: Application) needs { Client } {
 
 /// Ends every session before the process exits.
 pub fn Application.shutdown(move a: Application) needs { Client } {
-    let Application { launcher, machines, reachability, lock_prompt, sessions, .. } = a
+    let Application { launcher, machines, reachability, lock_prompt, sessions, notices, .. } = a
     sessions.drain_with({ move s => s.close() })
+    notices.drain_with({ move j =>
+        let _ = j.take()
+    })
     lock_prompt.close()
     machines.close()
     reachability.close()

@@ -9,6 +9,7 @@ rm -rf "$app"
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 install -m 755 "$binary" "$app/Contents/MacOS/$name"
 cp packaging/Info.plist "$app/Contents/Info.plist"
+cp crates/omsubsys-core/src/remote/icons.py packaging/omarchy-icon.png "$app/Contents/Resources/"
 plutil -replace CFBundleExecutable -string "$name" "$app/Contents/Info.plist"
 plutil -replace CFBundleName -string "$name" "$app/Contents/Info.plist"
 plutil -replace CFBundleDisplayName -string "$name" "$app/Contents/Info.plist" 2>/dev/null ||
