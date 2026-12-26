@@ -1,0 +1,87 @@
+/// Setup's worker threads with stub programs. Every wait is bounded and every
+/// stub ends by itself.
+namespace client
+
+priv fn setup_dir() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, omcore.Invalid } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "$base/omsubsys-test-${omcore.token()?}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn setup_stubs(root: str, disk_script: str) -> omcore.VmTools needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$root/prepare-vm-disk", std.bytes.of_str(disk_script))?
+    std.sys.Fs.write("$root/install-vm-runtime", std.bytes.of_str("echo 'The runtime download failed.' >&2\nexit 1\n"))?
+    omcore.vm_tools("$root/install-vm-runtime", "$root/prepare-vm-disk")
+}
+
+priv fn setup_request(root: str) -> VmRequest {
+    VmRequest { data: root.clone(), keys: "$root/keys", workspace: "$root/VMs/a", name: "Dev", user: "guest", port: 2222 }
+}
+
+priv fn await_setup(mut p: Provision) -> (Provisioned, str) needs { std.sys.Clock } {
+    let seen = Vec.new<str>()
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let result = p.result()
+        if p.progress() is .Some(line) { seen.push(line.clone()) }
+        if result is .Some(done) {
+            return (done.clone(), std.text.join(seen, "|"))
+        }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    (Provisioned { error: "still running", helper: "", workspace: "", name: "" }, "")
+}
+
+test "setup reports the first step that fails, once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = setup_dir()?
+        let p = start_provision(setup_stubs(root, "exit 0\n")?, setup_request(root), Vec.new<u8>(), "")
+        let (done, progress) = await_setup(mut p)
+        let again = p.result()
+        p.close()
+        assert done.error == "The runtime download failed."
+        assert done.name == "Dev" && done.workspace == "$root/VMs/a"
+        assert progress.ends_with("Preparing the Omarchy runtime…")
+        assert again.is_none()
+
+        let missing = start_provision(setup_stubs(root, "exit 0\n")?, setup_request(root), Vec.new<u8>(), "Could not find the script.")
+        let (refused, _) = await_setup(mut missing)
+        missing.close()
+        assert refused.error == "Could not find the script."
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "closing interrupts a running setup and what its script started" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = setup_dir()?
+        // The sleep is a child of the script, and holds its pipes.
+        let script = "( sleep 4; touch \"$${0%/*}/survived\" ) &\nwait\n"
+        let p = start_provision(setup_stubs(root, script)?, setup_request(root), Vec.new<u8>(), "")
+        std.sys.Clock.sleep(std.time.millis(500))
+        let began = std.sys.Clock.now()
+        p.close()
+        let waited = std.sys.Clock.now() - began
+        std.sys.Clock.sleep(std.time.seconds(5))
+        assert waited < 2_000_000_000
+        assert !std.sys.Fs.exists("$root/survived")?
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "closing interrupts the wait for a desktop" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = setup_dir()?
+        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None }
+        // Port 1 on this machine: refused at once, and retried until closed.
+        let w = wait_for_desktop(paths, omcore.parse_host("vm://guest:1")?)
+        std.sys.Clock.sleep(std.time.millis(300))
+        let early = w.result()
+        let began = std.sys.Clock.now()
+        w.close()
+        assert early.is_none()
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

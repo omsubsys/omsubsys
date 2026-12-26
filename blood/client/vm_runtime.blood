@@ -42,6 +42,7 @@ pub fn launch_vm(move argv: Vec<str>) -> VmRun needs { std.sys.Process } fails {
     let command = std.sys.argv_command(argv)
     let options = std.sys.SpawnOptions.piped()
     options.stdout = .Null
+    options.own_group = true
     let child = try { std.sys.spawn_io(command, options)? } catch {
         std.sys.IoError { kind, .. } => fail omcore.Invalid { message: "Could not start the Omarchy runtime. $kind" }
     }
@@ -121,10 +122,20 @@ pub fn VmRun.poll(mut v: VmRun) -> (bool, bool) needs { std.sys.Stdio } {
     (true, true)
 }
 
+/// How long the runtime gets to power off its guest and reap QEMU.
+priv const SHUTDOWN_NS: u64 = 60_000_000_000
+
 /// Stops the VM and waits. Returns "" or why it could not be stopped.
 pub fn VmRun.shutdown(move v: VmRun) -> str needs { std.sys.Process, std.sys.Clock } {
+    v.shutdown_within(SHUTDOWN_NS)
+}
+
+/// `shutdown` that gives up after `limit_ns` and kills the launcher's process
+/// group. The Rust client waits without limit, which can hang the app.
+pub fn VmRun.shutdown_within(move v: VmRun, limit_ns: u64) -> str needs { std.sys.Process, std.sys.Clock } {
     let VmRun { child, .. } = v
     child.close_stdin()
+    let deadline = std.sys.Clock.now() + limit_ns
     let failure: str = loop {
         // Waiting also drains the pipe, so the runtime cannot block on it.
         match try child.wait_within(100_000_000) {
@@ -137,9 +148,10 @@ pub fn VmRun.shutdown(move v: VmRun) -> str needs { std.sys.Process, std.sys.Clo
             }
             .Err(e) => break "${e.kind}"
         }
+        if std.sys.Clock.now() >= deadline { break "The runtime did not stop in time." }
     }
-    // The child has been waited for; this only releases the pipes, without
-    // waiting for anything it left running that still holds them.
+    // Releases the pipes without waiting for anything that still holds them,
+    // and kills the group if it is still running.
     child.abort()
     if failure.is_empty() { "" } else { "Could not stop the VM before removing its disk. $failure" }
 }

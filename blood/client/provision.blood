@@ -164,3 +164,72 @@ pub fn Provision.close(move p: Provision) {
     std.sync.Channel.release(move steps)
     std.sync.Shared.release_atomic(move cancel)
 }
+
+/// Waiting, off the main thread, for a started VM's desktop to answer.
+pub linear struct DesktopWait {
+    /// Empty once the worker was joined, or when none started.
+    priv worker: Vec<std.sys.Thread<str>>
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    priv done: bool
+}
+
+priv linear struct DesktopJob {
+    pub paths: omcore.Paths
+    pub host: omcore.Host
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn run_desktop_wait(move job: DesktopJob) -> str needs { std.sys.Process, std.sys.Clock } {
+    let DesktopJob { paths, host, cancel } = job
+    let error: str = try {
+        omcore.wait_for_vm_desktop(paths, host, cancel)?
+        ""
+    } catch {
+        omcore.Invalid { message } => message
+    }
+    std.sync.Shared.release_atomic(move cancel)
+    error
+}
+
+/// Gives the desktop of `host` ten minutes to answer over SSH.
+pub fn wait_for_desktop(paths: omcore.Paths, host: omcore.Host) -> DesktopWait
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let w = DesktopWait {
+        worker: Vec.new_linear<std.sys.Thread<str>>()
+        cancel: std.sync.Shared.new_atomic<bool>(false)
+        done: false
+    }
+    let job = DesktopJob { paths: paths.clone(), host: host.clone(), cancel: std.sync.Shared.share(w.cancel) }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, run_desktop_wait) {
+        .Ok(worker) => w.worker.push_linear(worker)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = failed
+            let DesktopJob { cancel, .. } = arg
+            std.sync.Shared.release_atomic(move cancel)
+        }
+    }
+    w
+}
+
+/// `.Some` once, when the wait ended: "" or why the desktop is not there.
+pub fn DesktopWait.result(mut w: DesktopWait) -> Option<str> {
+    if w.done { return .None }
+    if w.worker.len() == 0 {
+        w.done = true
+        return .Some("Could not check the Omarchy desktop.")
+    }
+    if !w.worker[0].is_finished() { return .None }
+    let worker = w.worker.pop_linear() catch { std.NotFound { .. } => return .None }
+    w.done = true
+    .Some(std.sys.Thread.join(move worker))
+}
+
+pub fn DesktopWait.close(move w: DesktopWait) {
+    let DesktopWait { worker, cancel, .. } = w
+    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+    worker.drain_with({ move running =>
+        let _ = std.sys.Thread.join(move running)
+    })
+    std.sync.Shared.release_atomic(move cancel)
+}
