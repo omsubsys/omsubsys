@@ -45,7 +45,7 @@ test "an attempt answers with the catalogue or why not" {
 }
 
 test "a VM catalogue asks SSH for untranslated messages" {
-    let paths = omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None }
+    let paths = omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None, host_dir: .None }
     let vm = catalogue_argv(paths, .LocalVm { target: "vm://u:2222", user: "u", port: 2222 })
     assert vm[0] == "/usr/bin/env"
     assert vm[1] == "LC_ALL=C"
@@ -156,7 +156,7 @@ fn answer(mut c: Catalogue) -> Option<Attempt>
 }
 
 fn vm_paths(root: str) -> omcore.Paths {
-    omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .None }
+    omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .None, host_dir: .None }
 }
 
 test "a catalogue request tries again while the VM starts" {

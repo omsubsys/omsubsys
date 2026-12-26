@@ -54,6 +54,7 @@ priv fn bench(root: str, config: str, saved: [omcore.Machine]) -> Bench needs { 
         directory: root.clone()
         vm_ssh: "$root/keys"
         fixture_ssh_config: .Some(config.clone())
+        host_dir: .None
     }
     if saved.len() > 0 {
         try { omcore.save_machines("$root/launchpad.machines.json", saved)? } catch {

@@ -83,6 +83,9 @@ pub struct Paths {
     pub vm_ssh: str
     /// `OMSUBSYS_FIXTURE_SSH_CONFIG`: an SSH config for disposable test hosts.
     pub fixture_ssh_config: Option<str>
+    /// `OMSUBSYS_HOST_DIR`: the folder of the remote home that a trial's agent
+    /// and server run from. See `trial_host.blood`.
+    pub host_dir: Option<str>
 }
 
 priv const TRANSPORT: str = "transport:"
@@ -109,7 +112,10 @@ pub fn paths() -> Paths needs { std.sys.Env } {
     let home = std.sys.Env.var("HOME") ?? "/var/empty"
     let directory = "$home/Library/Application Support/omarchy-launchpad"
     let chosen = std.sys.Env.var("OMSUBSYS_CONFIG") ?? (std.sys.Env.var("OMARCHY_LAUNCHPAD_CONFIG") ?? "")
+    // Only beside a scratch target file: the released profile never runs a trial.
+    let host_dir: Option<str> = if chosen.is_empty() { .None } else { std.sys.Env.var_non_empty("OMSUBSYS_HOST_DIR") }
     Paths {
+        host_dir: host_dir
         target: if chosen.is_empty() { "$directory/$TARGET_FILE" } else { chosen.clone() }
         directory: directory
         vm_ssh: "$home/.ssh/seams-vm"

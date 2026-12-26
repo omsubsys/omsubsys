@@ -20,6 +20,19 @@ test "bundle identifiers match the Rust client's" {
     assert identifier("studio", "b.desktop") == "${prefix}903f2b73fa38b87b"
 }
 
+test "only the released client's Dock apps take its identifiers" {
+    let parsed = try omcore.parse_host("studio")
+    match parsed {
+        .Ok(host) => {
+            let app = omcore.App { id: "a.desktop", name: "A" }
+            let released = bundle_id(host, app)
+            assert dock_identifier("/Applications/omsubsys.app/Contents/MacOS/omsubsys", host, app) == released
+            assert dock_identifier("/w/omsubsys-blood.app/Contents/MacOS/omsubsys-blood", host, app) == "$released.dev"
+        }
+        .Err(_) => assert false
+    }
+}
+
 // Written by the Rust `prepare`, byte for byte.
 priv const RUST_METADATA: str = "[\"studio\",\"org.example.Edit.desktop\",\"Éditeur \\\"Pro\\\" & Co \\\\ <x>\",\"3:16777233:68429399:1579320:1798276862:150444127\"]"
 

@@ -9,7 +9,7 @@ Package {
             name: "protocol"
             source: .Git {
                 url: "https://github.com/omsubsys/x11-bridge.git"
-                rev: "6229fa988dc863e9382152a9c159dced6c82fef0"
+                rev: "2c75e30dadea0789afb752ecefab247265ade357"
                 path: "blood/protocol"
             }
         }

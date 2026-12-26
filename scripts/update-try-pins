@@ -1,0 +1,64 @@
+#!/bin/bash
+# Move scripts/try-pins to newer commits.
+#
+#   scripts/update-try-pins                  the heads of the three main branches
+#   scripts/update-try-pins x11=COMMIT ...   these commits (x11, server, wayland);
+#                                            the others keep their pins
+#
+# A commit is accepted only if it is on its repository's main branch and every
+# check on it has finished successfully. Nothing is written unless all pass.
+# Needs `gh`, logged in. OMSUBSYS_GH names another program to run instead.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+gh=${OMSUBSYS_GH:-gh}
+pins=${OMSUBSYS_PINS_FILE:-scripts/try-pins}
+
+die() { echo "$*" >&2; exit 1; }
+
+# shellcheck source=scripts/try-pins
+. scripts/try-pins
+# shellcheck source=scripts/try-pins
+[[ $pins == scripts/try-pins ]] || . "$pins"
+x11=$x11_bridge_rev
+server=$server_rev
+wayland=$wayland_bridge_rev
+
+if [[ $# == 0 ]]; then x11=main server=main wayland=main; fi
+for argument in "$@"; do
+    case $argument in
+        x11=?*) x11=${argument#*=} ;;
+        server=?*) server=${argument#*=} ;;
+        wayland=?*) wayland=${argument#*=} ;;
+        *) die 'Usage: scripts/update-try-pins [x11=COMMIT] [server=COMMIT] [wayland=COMMIT]' ;;
+    esac
+done
+
+# `verified REPOSITORY COMMIT` prints the full commit if it passes.
+verified() {
+    local repository=omsubsys/$1 commit status checks
+    commit=$("$gh" api "repos/$repository/commits/$2" --jq .sha) || die "$repository has no commit $2."
+    [[ $commit =~ ^[0-9a-f]{40}$ ]] || die "$repository: unexpected answer for $2."
+    # main compared with itself or a later commit of it.
+    status=$("$gh" api "repos/$repository/compare/$commit...main" --jq .status) || die "$repository: cannot compare $commit with main."
+    [[ $status == identical || $status == ahead ]] || die "$repository: $commit is not on main."
+    checks=$("$gh" api --paginate "repos/$repository/commits/$commit/check-runs" \
+        --jq '.check_runs[] | "\(.status) \(.conclusion) \(.name)"') || die "$repository: cannot read the checks of $commit."
+    if grep -qvE '^completed (success|skipped|neutral) ' <<<"$checks"; then
+        die "$repository: not every check of $commit passed:
+$(grep -vE '^completed (success|skipped|neutral) ' <<<"$checks")"
+    fi
+    grep -q '^completed success ' <<<"$checks" || die "$repository: $commit has no successful check."
+    echo "$commit"
+}
+
+new_x11=$(verified x11-bridge "$x11")
+new_server=$(verified server "$server")
+new_wayland=$(verified wayland-bridge "$wayland")
+
+for line in "x11_bridge_rev $x11_bridge_rev $new_x11" "server_rev $server_rev $new_server" \
+    "wayland_bridge_rev $wayland_bridge_rev $new_wayland"; do
+    read -r name old new <<<"$line"
+    if [[ $old == "$new" ]]; then echo "$name stays ${new:0:12}"; else echo "$name ${old:0:12} -> ${new:0:12}"; fi
+    sed "s/^$name=.*/$name=$new/" "$pins" >"$pins.new"
+    mv "$pins.new" "$pins"
+done

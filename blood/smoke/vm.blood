@@ -88,7 +88,7 @@ priv fn vm_install_is_pinned(root: str) -> str
     omcore.write_private("$keys/client", std.sys.Fs.read(fixture_value(config, "IdentityFile"))?.view_of())?
     let host = omcore.parse_host("vm://bridge:$port")?
     let .LocalVm { port: number, .. } = host else { return "the guest has no port" }
-    let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: keys.clone(), fixture_ssh_config: .None }
+    let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: keys.clone(), fixture_ssh_config: .None, host_dir: .None }
 
     // Agents for both architectures; the install only copies them.
     for name in ["x11-bridge-agent-aarch64", "x11-bridge-agent-x86_64"] {

@@ -1,0 +1,33 @@
+namespace client
+
+priv fn checked(mut check: CatalogueCheck) -> bool
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until {
+        if check.poll().is_some() { return true }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    false
+}
+
+test "in a trial, Manage Machines checks a shared host through the trial agent" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-trial")?.keep()
+        // The stand-in for SSH keeps the command it was given.
+        let script = "$root/ssh"
+        std.sys.Fs.write(script, std.bytes.of_str("printf '%s' \"$$1\" >$root/command; printf 'calc.desktop\\tCalculator\\n'\n"))?
+        let paths = omcore.Paths {
+            target: "$root/target", directory: root.clone(), vm_ssh: root.clone()
+            fixture_ssh_config: .Some("transport:$script"), host_dir: .Some(".omsubsys-try")
+        }
+        let check = machine_catalogue_check(paths, omcore.Host.Ssh("studio"))
+        let answered = checked(mut check)
+        check.close()
+        let command = std.sys.Fs.read_text("$root/command")?
+        assert answered
+        assert command.contains("/.omsubsys-try/bin/x11-bridge-agent")
+        assert !command.contains("HOME/.local/bin")
+        std.sys.Fs.remove_tree(root)?
+    }
+}

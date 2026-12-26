@@ -99,6 +99,13 @@ pub fn bundle_id(host: omcore.Host, app: omcore.App) -> str {
     out
 }
 
+/// The identifier a client at `executable` gives its Dock app. A development
+/// build's differs, so macOS cannot take its app for the installed client's.
+pub fn dock_identifier(executable: str, host: omcore.Host, app: omcore.App) -> str {
+    let id = bundle_id(host, app)
+    if omcore.release_executable(executable) { id } else { "$id.dev" }
+}
+
 priv fn dock_fnv1a(seed: u64, text: str) -> u64 {
     let hash = seed
     for i in 0..text.len() { hash = dock_fnv1a_byte(hash, text.byte(i)) }
@@ -400,7 +407,7 @@ pub fn prepare_dock_app(root: str, source: DockSource, host: omcore.Host, app: o
     needs { appkit.Rt, DockTools, std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { DockError, std.sys.IoError }
 {
-    let id = bundle_id(host, app)
+    let id = dock_identifier(source.executable, host, app)
     let bundle = "$root/$id.app"
     let saved_icon: Option<Vec<u8>> = (try std.sys.Fs.read("$bundle/$DOCK_APP_ICON")).ok()
     let revision = dock_revision_of(source.executable)?
@@ -479,7 +486,7 @@ pub fn set_dock_icon() needs { appkit.Ui, DockTools, std.sys.Process, std.sys.Fs
 pub fn open_argv(executable: str, bundle: str) -> Vec<str> needs { std.sys.Env } {
     let argv: Vec<str> = ["/usr/bin/open"]
     if !executable.ends_with("/Contents/MacOS/omsubsys") {
-        for name in ["HOME", "OMSUBSYS_CONFIG", "OMARCHY_LAUNCHPAD_CONFIG", "OMSUBSYS_FIXTURE_SSH_CONFIG", "OMSUBSYS_PASTEBOARD"] {
+        for name in ["HOME", "OMSUBSYS_CONFIG", "OMARCHY_LAUNCHPAD_CONFIG", "OMSUBSYS_FIXTURE_SSH_CONFIG", "OMSUBSYS_PASTEBOARD", "OMSUBSYS_HOST_DIR"] {
             if std.sys.Env.var(name) is .Some(value) {
                 argv.push("--env")
                 argv.push("$name=$value")
