@@ -75,6 +75,7 @@ pub fn ViewerApp.step(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Cl
         for event in events {
             match event {
                 .Reopen => session.reopen()
+                .Terminate => quit = true
                 .Action { sender } => {
                     if sender == v.quit_item { quit = true }
                     if sender == v.close_item {
@@ -114,36 +115,54 @@ pub fn alert_detail(error: str) -> str {
     "$start\n…\n$end"
 }
 
-/// Blocks until dismissed, so only a failure that ends the viewer, or the
-/// user's own request failing, gets here; never a reconnection attempt.
-priv fn show_error(error: str) needs { appkit.Ui } {
-    let _ = appkit.alert("Remote application unavailable", alert_detail(error), ["OK"])
+/// Where the viewer's alerts go. An alert blocks until dismissed, so tests
+/// collect the texts instead.
+pub struct Alerts {
+    pub modal: bool
+    pub shown: Vec<str>
+}
+
+/// Only a failure that ends the viewer, or the user's own request failing, gets
+/// here; never a reconnection attempt.
+priv fn show_error(mut alerts: Alerts, error: str) needs { appkit.Ui } {
+    alerts.shown.push(error.clone())
+    if alerts.modal {
+        let _ = appkit.alert("Remote application unavailable", alert_detail(error), ["OK"])
+    }
 }
 
 /// Runs until the session's last window closes; returns the exit code.
 pub fn run_viewer(move entry: Result<DockEntry, str>) -> u8 needs { Client } {
     let delegate = appkit.launch(true)
+    let alerts = Alerts { modal: true, shown: Vec.new<str>() }
+    run_viewer_with(delegate, omcore.paths(), move entry, ["/usr/bin/open", "-a", TERMINAL_APP], mut alerts)
+}
+
+/// `run_viewer` in an application already launched, opening terminal scripts
+/// with `opener`.
+pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Result<DockEntry, str>, opener: Vec<str>, mut alerts: Alerts) -> u8
+    needs { Client }
+{
     match move entry {
         .Ok(wanted) => {
-            let paths = omcore.paths()
             if wants_terminal(wanted) {
-                let failure = open_terminal(paths, wanted.host)
+                let failure = open_terminal_with(paths, wanted.host, temporary_directory(), opener)
                 if failure.is_empty() { return 0 }
                 std.sys.Stdio.eprintln(failure)
-                show_error(failure)
+                show_error(mut alerts, failure)
                 return 1
             }
-            view_until_done(new_viewer_app(paths, delegate, wanted.clone()))
+            view_until_done(new_viewer_app(paths, delegate, wanted.clone()), mut alerts)
         }
         .Err(error) => {
             std.sys.Stdio.eprintln(error)
-            show_error(error)
+            show_error(mut alerts, error)
             1
         }
     }
 }
 
-priv fn view_until_done(move viewer: ViewerApp) -> u8 needs { Client } {
+priv fn view_until_done(move viewer: ViewerApp, mut alerts: Alerts) -> u8 needs { Client } {
     let failed: bool = false
     loop {
         let errors = Vec.new<str>()
@@ -153,13 +172,13 @@ priv fn view_until_done(move viewer: ViewerApp) -> u8 needs { Client } {
             viewer.close()
             if !errors.is_empty() {
                 failed = true
-                show_error(std.text.join(errors, "\n"))
+                show_error(mut alerts, std.text.join(errors, "\n"))
             }
             break
         }
         // With the guest server an error can leave the window usable.
         if !errors.is_empty() && viewer.session.len() > 0 && viewer.session[0].is_guest() {
-            show_error(std.text.join(errors, "\n"))
+            show_error(mut alerts, std.text.join(errors, "\n"))
         }
     }
     if failed { 1 } else { 0 }

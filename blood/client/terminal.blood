@@ -55,10 +55,16 @@ priv fn write_script(path: str, script: str) needs { std.sys.Fs } fails { std.sy
     std.sys.Fs.write(path, std.bytes.of_str(script))?
 }
 
+pub const TERMINAL_APP: str = "/System/Applications/Utilities/Terminal.app"
+
+/// Where the one-use terminal scripts go.
+pub fn temporary_directory() -> str needs { std.sys.Env } {
+    std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+}
+
 /// Returns "" or why the terminal could not be opened.
 pub fn open_terminal(paths: omcore.Paths, host: omcore.Host) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env }
 {
-    let directory = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
-    open_terminal_with(paths, host, directory, ["/usr/bin/open", "-a", "/System/Applications/Utilities/Terminal.app"])
+    open_terminal_with(paths, host, temporary_directory(), ["/usr/bin/open", "-a", TERMINAL_APP])
 }

@@ -6,8 +6,8 @@ namespace client
 /// What the connection is for.
 pub enum GuestJob {
     Catalogue
-    /// Find or open the app's window. With `previous`, find that window again
-    /// and never open another.
+    /// Find or open the app's window. With `previous`, reattach to that handle
+    /// on the same server, and fail on any other.
     Attach { app: str, previous: Option<GuestTarget> }
     /// Keep the server alive while its window is shown.
     Hold { target: GuestTarget }
@@ -18,12 +18,10 @@ pub enum GuestJob {
 pub struct GuestTarget {
     pub generation: str
     pub handle: str
-    /// How to find it after a server restart; `.None` when nothing is certain.
-    pub identity: Option<omcore.WindowIdentity>
 }
 
 pub struct ControlFailure {
-    /// The server's error code, or "unidentified", "restarted", "cancelled";
+    /// The server's error code, or "restarted", "cancelled";
     /// "" for transport and protocol faults.
     pub code: str
     pub message: str
@@ -36,8 +34,6 @@ pub enum GuestOutcome {
     Listed(str)
     /// `command` streams the window in another SSH channel.
     Attached { target: GuestTarget, command: str }
-    /// From `Hold`, after each snapshot that shows the window.
-    Seen(Option<omcore.WindowIdentity>)
     Closed
     Failed(ControlFailure)
 }
@@ -245,50 +241,26 @@ priv fn speak(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: Guest
             .Listed(lines)
         }
         .Attach { app, previous } => {
-            let windows = snapshot(mut child, mut input, limits, stop)?
             let handle: str = ""
-            let known: Option<omcore.WindowIdentity> = .None
             if previous is .Some(target) {
-                known = target.identity.clone()
-                if target.generation == hello.generation {
-                    if !omcore.guest_has_window(windows.view_of(), target.handle) {
-                        fail broken("stale_handle", "Guest server: stale_handle: window is no longer available.")
-                    }
-                    handle = target.handle.clone()
-                } else {
-                    // Handles die with the server, and `launch` could open a
-                    // second copy or answer another of the app's windows.
-                    let again: Option<str> = if target.identity is .Some(identity) {
-                        omcore.reidentify(windows.view_of(), identity)
-                    } else {
-                        .None
-                    }
-                    let .Some(match_) = again else {
-                        fail broken("unidentified", "The guest server restarted and the window cannot be identified for certain. Open the app again from omsubsys.")
-                    }
-                    handle = match_.clone()
+                if target.generation != hello.generation { fail broken("restarted", omcore.RESTARTED) }
+                let windows = snapshot(mut child, mut input, limits, stop)?
+                if !omcore.guest_has_window(windows.view_of(), target.handle) {
+                    fail broken("stale_handle", "Guest server: stale_handle: window is no longer available.")
                 }
+                handle = target.handle.clone()
             } else {
                 let line = ask(mut child, mut input, .Launch { app: app.clone() }, limits, stop)?
                 handle = omcore.guest_handle(line.view_of())?
             }
             let line = ask(mut child, mut input, .ResolveAttach { handle: handle.clone() }, limits, stop)?
             let command = omcore.guest_stream_command(omcore.guest_stream(line.view_of())?, handle)?
-            let shown = snapshot(mut child, mut input, limits, stop)?
-            if omcore.guest_has_window(shown.view_of(), handle) {
-                known = omcore.window_identity(shown.view_of(), handle)
-            }
-            .Attached { target: GuestTarget { generation: hello.generation.clone(), handle: handle, identity: known }, command: command }
+            .Attached { target: GuestTarget { generation: hello.generation.clone(), handle: handle }, command: command }
         }
         .Hold { target } => {
-            if hello.generation != target.generation { fail broken("restarted", "Guest server restarted.") }
+            if hello.generation != target.generation { fail broken("restarted", omcore.RESTARTED) }
             loop {
-                let windows = snapshot(mut child, mut input, limits, stop)?
-                // A minimized window can disappear from the snapshot. Let the
-                // bridge decide whether the window has really gone.
-                if omcore.guest_has_window(windows.view_of(), target.handle) {
-                    let _ = found.send(.Seen(omcore.window_identity(windows.view_of(), target.handle)))
-                }
+                let _ = snapshot(mut child, mut input, limits, stop)?
                 if pause(mut child, mut input, HOLD_INTERVAL_NS, stop)? { break }
             }
             fail broken("cancelled", "Cancelled.")

@@ -36,14 +36,6 @@ pub struct GuestStream {
     pub argv: Vec<str>
 }
 
-/// What tells a window apart after a server restart has retired its handle.
-@derive(Eq)
-pub struct WindowIdentity {
-    pub title: str
-    pub width: u64
-    pub height: u64
-}
-
 pub fn guest_fault(message: str) -> GuestFault {
     GuestFault { code: "", message: message.clone() }
 }
@@ -350,39 +342,33 @@ pub fn guest_has_window(windows: [GuestWindow], handle: str) -> bool {
     find_window(windows, handle).is_some()
 }
 
-/// What identifies `handle` among `windows`: `.None` when it is absent, has no
-/// title, or shares its title with another window.
-pub fn window_identity(windows: [GuestWindow], handle: str) -> Option<WindowIdentity> {
-    let .Some(at) = find_window(windows, handle) else { return .None }
-    let title = windows[at].title.clone()
-    if title.is_empty() { return .None }
-    for i in 0..windows.len() {
-        if i != at && windows[i].title == title { return .None }
-    }
-    .Some(WindowIdentity { title: title, width: windows[at].width, height: windows[at].height })
-}
-
-/// The one window that is certainly the one described, after a server restart.
-/// Anything less than exactly one match answers `.None`: attaching to the wrong
-/// window would send it the user's input.
-pub fn reidentify(windows: [GuestWindow], identity: WindowIdentity) -> Option<str> {
-    let found: Option<str> = .None
-    for window in windows {
-        if window.title != identity.title { continue }
-        if found.is_some() || window.width != identity.width || window.height != identity.height {
-            return .None
-        }
-        found = .Some(window.handle.clone())
-    }
-    found
-}
-
 pub const RECONNECT_ATTEMPTS: u32 = 4
+/// How long a window must keep working before its failures are forgotten.
+pub const HEALTHY_NS: u64 = 30_000_000_000
+
+/// Said when the server's generation changed: its handles are gone, and no
+/// property of a window proves it is the one the user was typing into.
+pub const RESTARTED: str = "The guest server restarted. Open the app again from omsubsys."
+
+/// Whether the window has worked long enough to start counting attempts afresh.
+pub struct Health {
+    /// Monotonic time the window began working, 0 while it does not.
+    pub since: u64
+    pub failures: u32
+}
+
+/// `Health` after a look at the window at `now`.
+pub fn observe_health(health: Health, now: u64, working: bool, healthy_ns: u64) -> Health {
+    if !working { return Health { since: 0, failures: health.failures } }
+    let since = if health.since == 0 { now } else { health.since }
+    let failures = if now - since >= healthy_ns { 0 } else { health.failures }
+    Health { since: since, failures: failures }
+}
 
 /// Seconds to wait before reconnect attempt number `failures`, or `.None` to
 /// give up. A window that never attached is not retried: asking the server to
 /// launch again could open a second copy.
 pub fn reconnect_delay(failures: u32, attached: bool, code: str) -> Option<u64> {
-    if !attached || failures > RECONNECT_ATTEMPTS || code == "stale_handle" || code == "unidentified" { return .None }
+    if !attached || failures > RECONNECT_ATTEMPTS || code == "stale_handle" || code == "restarted" { return .None }
     .Some(failures.to_u64())
 }

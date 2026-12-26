@@ -208,7 +208,7 @@ priv linear struct Guest {
     target: Option<GuestTarget>
     /// Monotonic time of the next attempt, 0 for none.
     retry_at: u64
-    failures: u32
+    health: omcore.Health
 }
 
 priv fn Guest.attach(mut g: Guest, app: str) -> bool
@@ -222,8 +222,9 @@ priv fn Guest.attach(mut g: Guest, app: str) -> bool
 
 /// Schedules another attempt. False when the session is over, having said why.
 priv fn Guest.retry(mut g: Guest, message: str, code: str, mut out: Vec<Command>) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    g.failures += 1
-    let .Some(seconds) = omcore.reconnect_delay(g.failures, g.target.is_some(), code) else {
+    let failures = g.health.failures + 1
+    g.health = omcore.Health { since: 0, failures: failures }
+    let .Some(seconds) = omcore.reconnect_delay(failures, g.target.is_some(), code) else {
         out.push(.Report { message: message.clone() })
         return false
     }
@@ -248,6 +249,8 @@ pub linear struct Session {
     priv guest: Vec<Guest>
     pub viewers: Vec<Viewer>
     priv opened: bool
+    /// `omcore.HEALTHY_NS`; tests shorten it.
+    pub healthy_ns: u64
     /// Why the session could not start; reported by the first `tick`.
     priv failure: str
 }
@@ -336,6 +339,7 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
         guest: Vec.new_linear<Guest>()
         viewers: Vec.new_linear<Viewer>()
         opened: false
+        healthy_ns: omcore.HEALTHY_NS
         failure: ""
     }
     if guest {
@@ -347,7 +351,7 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
                 closing: Vec.new_linear<Link>()
                 target: .None
                 retry_at: 0
-                failures: 0
+                health: omcore.Health { since: 0, failures: 0 }
             }
             if !g.attach(session.app.id) { session.failure = "Cannot start SSH." }
             session.guest.push_linear(g)
@@ -378,6 +382,13 @@ pub fn Session.is_for(s: Session, host: omcore.Host, app_id: str) -> bool {
 }
 
 pub fn Session.is_guest(s: Session) -> bool { s.guest.len() > 0 }
+
+/// What a session without a window is doing, or "" when it has one.
+pub fn Session.status_note(s: Session) -> str {
+    if s.viewers.len() > 0 { return "" }
+    if s.guest.len() > 0 && s.guest[0].target.is_some() { return "Reconnecting to ${s.app.name}…" }
+    "Opening ${s.app.name}…"
+}
 
 /// Asks the guest app to close its window. It may refuse, as for unsaved work,
 /// so the window stays until the guest destroys it. Returns "" or why not.
@@ -542,25 +553,14 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
         return g.closing.len() > 0
     }
     for report in reports { out.push(report.clone()) }
-    loop {
-        let .Some(outcome) = take_outcome(g.holding) else { break }
-        match move outcome {
-            .Seen(identity) => {
-                if g.target is .Some(current) {
-                    g.target = .Some(GuestTarget { generation: current.generation.clone(), handle: current.handle.clone(), identity: identity.clone() })
-                }
-            }
-            other => {
-                viewer.close()
-                end_link(mut g.holding)
-                if other is .Failed(failure) {
-                    return g.retry(failure.message, failure.code, mut out)
-                }
-                return g.retry("Guest server control connection ended.", "", mut out)
-            }
-        }
+    if take_outcome(g.holding) is .Some(outcome) {
+        viewer.close()
+        end_link(mut g.holding)
+        if outcome is .Failed(failure) { return g.retry(failure.message, failure.code, mut out) }
+        return g.retry("Guest server control connection ended.", "", mut out)
     }
-    if viewer.frames > 0 && appkit.Window.is_visible(viewer.window) != 0 { g.failures = 0 }
+    let working = viewer.frames > 0 && appkit.Window.is_visible(viewer.window) != 0
+    g.health = omcore.observe_health(g.health.clone(), std.sys.Clock.now(), working, s.healthy_ns)
     s.viewers.push_linear(viewer)
     true
 }
@@ -613,7 +613,7 @@ priv struct CatalogueArgs {
 
 priv fn run_guest_catalogue(move args: CatalogueArgs) -> JobResult needs { std.sys.Process, std.sys.Clock } {
     let CatalogueArgs { argv, failure } = args
-    if !failure.is_empty() { return JobResult { ok: false, stdout: "", error: failure } }
+    if !failure.is_empty() { return JobResult { ok: false, stdout: "", error: failure, exit: .None } }
     let found = std.sync.Channel.new<GuestOutcome>(0)
     let stop = std.sync.Channel.new<u8>(0)
     let sink = found.sink()
@@ -622,9 +622,9 @@ priv fn run_guest_catalogue(move args: CatalogueArgs) -> JobResult needs { std.s
     std.sync.Channel.release(move found)
     std.sync.Channel.release(move stop)
     match move outcome {
-        .Listed(lines) => JobResult { ok: true, stdout: lines, error: "" }
-        .Failed(failure) => JobResult { ok: false, stdout: "", error: omcore.last_line(failure.message) }
-        _ => JobResult { ok: false, stdout: "", error: "Invalid guest server response." }
+        .Listed(lines) => JobResult { ok: true, stdout: lines, error: "", exit: .Some(0u8) }
+        .Failed(failure) => JobResult { ok: false, stdout: "", error: omcore.last_line(failure.message), exit: failure.exit }
+        _ => JobResult { ok: false, stdout: "", error: "Invalid guest server response.", exit: .None }
     }
 }
 

@@ -111,18 +111,18 @@ test "stream commands quote the server path and check the handle" {
     assert (try guest_stream_command(telnet, "g-1")).is_err()
 }
 
-test "a restarted server's window is found again only when certain" {
-    let before: Vec<GuestWindow> = [window("a-1", "Notes", 100), window("a-2", "Other", 100)]
-    let .Some(identity) = window_identity(before, "a-1") else { assert false; return }
-    assert window_identity(before, "a-9").is_none()
-    assert window_identity([window("a-1", "", 1)], "a-1").is_none()
-    assert window_identity([window("a-1", "T", 1), window("a-2", "T", 1)], "a-1").is_none()
-    assert reidentify([window("b-7", "Other", 100), window("b-8", "Notes", 100)], identity) == .Some("b-8")
-    assert reidentify([window("b-7", "Other", 100)], identity).is_none()
-    assert reidentify([window("b-1", "Notes", 100), window("b-2", "Notes", 100)], identity).is_none()
-    assert reidentify([window("b-1", "Notes", 101)], identity).is_none()
-    assert reidentify([window("b-1", "Notes", 101), window("b-2", "Notes", 100)], identity).is_none()
-    assert reidentify([window("b-2", "Notes", 100), window("b-1", "Notes", 101)], identity).is_none()
+test "failures are forgotten only after the window has worked for a while" {
+    let broken = Health { since: 0, failures: 3 }
+    let first = observe_health(broken, 1000, true, HEALTHY_NS)
+    assert first.since == 1000 && first.failures == 3
+    let early = observe_health(first.clone(), 1000 + HEALTHY_NS - 1, true, HEALTHY_NS)
+    assert early.since == 1000 && early.failures == 3
+    assert observe_health(early.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).failures == 0
+    // A window that stops working starts its wait again.
+    let lost = observe_health(early.clone(), 2000, false, HEALTHY_NS)
+    assert lost.since == 0 && lost.failures == 3
+    assert observe_health(lost.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).failures == 3
+    assert HEALTHY_NS == 30_000_000_000
 }
 
 test "reconnection backs off and gives up" {
@@ -131,7 +131,7 @@ test "reconnection backs off and gives up" {
     assert reconnect_delay(5, true, "").is_none()
     assert reconnect_delay(1, false, "").is_none()
     assert reconnect_delay(1, true, "stale_handle").is_none()
-    assert reconnect_delay(1, true, "unidentified").is_none()
+    assert reconnect_delay(1, true, "restarted").is_none()
 }
 
 test "requests are single bounded lines" {
