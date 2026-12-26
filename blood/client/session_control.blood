@@ -132,7 +132,7 @@ priv fn finish(move child: std.sys.IoChild, move worked: GuestOutcome) -> GuestO
 
 /// The end of what SSH wrote to stderr. A descendant can hold the pipe open, so
 /// this is bounded in time as well as size.
-priv fn stderr_tail(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } {
+fn stderr_tail(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } {
     let until = std.sys.Clock.now() + 200_000_000
     let tail = std.bytes.Bytes.new()
     while std.sys.Clock.now() < until {

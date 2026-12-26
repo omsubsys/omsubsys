@@ -7,7 +7,7 @@ priv fn nibble(c: u8) -> u8 {
     if c <= '9' { c - '0' } else { c - 'a' + 10 }
 }
 
-priv fn bytes(hex: str) -> std.bytes.Bytes {
+priv fn from_hex(hex: str) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     for i in 0..hex.len() / 2 {
         out.push_byte(nibble(hex.byte(i * 2)) * 16 + nibble(hex.byte(i * 2 + 1)))
@@ -44,7 +44,7 @@ priv fn bodies(wire: [u8]) -> Vec<str> {
 
 /// A server frame: the body from its hex, then `payload` bytes of video.
 priv fn frame(mut wire: std.bytes.Bytes, body: str, payload: u64) {
-    let data = bytes(body)
+    let data = from_hex(body)
     wire.push_u32_le(data.len().to_u32())
     wire.push_u32_le(payload.to_u32())
     wire.push_bytes(data.view_of())

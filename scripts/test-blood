@@ -20,16 +20,18 @@ if [ "$mode" != e2e ]; then
     # A command line action must run and exit, never open the app. The config
     # override and the alarm keep a regression away from the real profile.
     (cd blood && "$BLOOD" build client.main -o dist/omsubsys-blood)
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    mkdir "$scratch/marked"
+    : > "$scratch/marked/.omsubsys-test-home"
     status=0
-    OMSUBSYS_CONFIG=/var/empty/no-target perl -e 'alarm 20; exec @ARGV' \
+    HOME="$scratch/marked" OMSUBSYS_CONFIG=/var/empty/no-target perl -e 'alarm 20; exec @ARGV' \
         blood/dist/omsubsys-blood --check-target 'two words' >/dev/null 2>&1 || status=$?
     [ "$status" = 1 ] || { echo "--check-target exited $status, expected 1" >&2; exit 1; }
     echo 'ok: command line actions exit without opening the app'
     # Fail closed: without its overrides a development build must not start.
     # HOME is a scratch directory so that a regression cannot reach real files.
     (cd blood && "$BLOOD" build smoke.main -o dist/blood-smoke)
-    scratch=$(mktemp -d)
-    trap 'rm -rf "$scratch"' EXIT
     refused() { # expected status, message, binary
         status=0
         env -u OMSUBSYS_CONFIG -u OMARCHY_LAUNCHPAD_CONFIG -u OMSUBSYS_FIXTURE_SSH_CONFIG \
@@ -40,6 +42,12 @@ if [ "$mode" != e2e ]; then
     }
     refused 1 'set OMSUBSYS_CONFIG' blood/dist/omsubsys-blood
     refused 2 'Refusing to start' blood/dist/blood-smoke
+    # A target file is not enough: Dock apps and VM data live under HOME.
+    status=0
+    HOME="$scratch" OMSUBSYS_CONFIG=/var/empty/no-target perl -e 'alarm 20; exec @ARGV' \
+        blood/dist/omsubsys-blood --check-target studio >"$scratch/out" 2>&1 || status=$?
+    [ "$status" = 1 ] && grep -q 'set HOME to a scratch folder' "$scratch/out" ||
+        { echo "A development build accepted an unmarked HOME (status $status)" >&2; exit 1; }
     echo 'ok: development builds refuse to start without their overrides'
 fi
 if [ "$mode" != unit ]; then

@@ -79,6 +79,8 @@ priv const UNLOCK_RESPOND_NS: u64 = 12_000_000_000
 // A job cannot be interrupted, so each command gets a limit.
 priv const UNLOCK_PROBE_TIMEOUT_NS: u64 = 10_000_000_000
 priv const UNLOCK_LOCK_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long quitting lets a lock command finish.
+priv const UNLOCK_QUIT_GRACE_NS: u64 = 3_000_000_000
 priv const UNLOCK_REPLY_LIMIT: u64 = 4096
 priv const UNLOCK_READ_SLICE_NS: u64 = 5_000_000
 
@@ -200,8 +202,7 @@ priv fn mirror_child(move argv: Vec<str>, updates: std.sync.Sink<MirrorUpdate>, 
     let stopped = try { mirror_exchange(mut child, updates, input)? } catch {
         std.sys.IoError { kind, path } => {
             // SSH's last words explain a connection that could not be written to.
-            let output = child.close()?
-            let detail = omcore.last_line(output.stderr)
+            let detail = omcore.last_line(end_mirror_child(move child))
             if !detail.is_empty() { return detail }
             fail std.sys.IoError { kind: kind, path: path }
         }
@@ -214,9 +215,19 @@ priv fn mirror_child(move argv: Vec<str>, updates: std.sync.Sink<MirrorUpdate>, 
         child.abort()
         return ""
     }
-    let output = child.close()?
-    let detail = omcore.last_line(output.stderr)
+    let detail = omcore.last_line(end_mirror_child(move child))
     if detail.is_empty() { "Gliff disconnected." } else { detail }
+}
+
+/// Ends a mirror whose pipes closed and returns the end of its stderr. The
+/// program may keep running, and the window waits for this thread when it
+/// closes, so it gets a short grace and is then killed.
+priv fn end_mirror_child(move child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Clock } {
+    std.sys.IoChild.close_stdin(mut child)
+    let _ = try std.sys.IoChild.wait_within(mut child, 500_000_000)
+    let detail = stderr_tail(mut child)
+    child.abort()
+    detail
 }
 
 /// True when told to stop, false at the end of the server's output.
@@ -567,7 +578,7 @@ priv fn LockWindow.tick(mut w: LockWindow, paths: omcore.Paths, host: omcore.Hos
         .Some(.WaitingForMirror) => {
             if w.geometry.is_some() {
                 let argv = omcore.ssh_argv(paths, host, .Interactive, lock_probe_command(true))
-                match start_job(move argv, UNLOCK_PROBE_TIMEOUT_NS, UNLOCK_REPLY_LIMIT) {
+                match start_stoppable_job(move argv, UNLOCK_PROBE_TIMEOUT_NS, UNLOCK_REPLY_LIMIT, 0) {
                     .Some(job) => {
                         put_text(w.form.status, "Confirming Omarchy is locked…")
                         put_job(mut w.verify, mut retired, job)
@@ -726,6 +737,14 @@ pub fn LockPrompt.form(l: LockPrompt) -> Option<LockForm> {
     }
 }
 
+/// Bytes of the password the window still holds, for the tests.
+pub fn LockPrompt.held_password_bytes(l: LockPrompt) -> u64 {
+    match l.window {
+        .Some(window) => window.password.len()
+        .None => 0
+    }
+}
+
 pub fn LockPrompt.is_visible(l: LockPrompt) -> bool needs { Client } {
     match l.window {
         .Some(window) => window.visible()
@@ -775,7 +794,7 @@ pub fn LockPrompt.lock(mut l: LockPrompt, paths: omcore.Paths, host: omcore.Host
     l.set_host(.Some(host.clone()))
     if l.locking.is_some() { return }
     let argv = omcore.ssh_argv(paths, host, .Interactive, lock_command())
-    match start_job(move argv, UNLOCK_LOCK_TIMEOUT_NS, UNLOCK_REPLY_LIMIT) {
+    match start_stoppable_job(move argv, UNLOCK_LOCK_TIMEOUT_NS, UNLOCK_REPLY_LIMIT, UNLOCK_QUIT_GRACE_NS) {
         .Some(job) => {
             put_job(mut l.locking, mut l.retired, job)
             l.prompted = l.is_visible()
@@ -882,7 +901,7 @@ pub fn LockPrompt.tick(mut l: LockPrompt, paths: omcore.Paths, host: Option<omco
     if l.probe.is_none() && l.supported && now >= l.next_probe {
         l.next_probe = now + UNLOCK_POLL_NS
         let argv = omcore.ssh_argv(paths, machine, .Interactive, lock_probe_command(false))
-        match start_job(move argv, UNLOCK_PROBE_TIMEOUT_NS, UNLOCK_REPLY_LIMIT) {
+        match start_stoppable_job(move argv, UNLOCK_PROBE_TIMEOUT_NS, UNLOCK_REPLY_LIMIT, 0) {
             .Some(job) => put_job(mut l.probe, mut l.retired, job)
             .None => {
                 if l.answer("Could not check the lock state.", mut out) { return }
@@ -933,6 +952,13 @@ pub fn LockPrompt.close(move l: LockPrompt) needs { Client } {
     }
     push_if_any(mut retired, move probe)
     push_if_any(mut retired, move locking)
-    // Each has a time limit.
+    // All are told first, so that their graces run side by side.
+    let ending = Vec.new_linear<Job>()
+    while retired.len() > 0 {
+        let job = retired.pop_linear() catch { std.NotFound { .. } => break }
+        job.stop()
+        ending.push_linear(job)
+    }
     retired.drain_with({ move job => let _ = job.take() })
+    ending.drain_with({ move job => let _ = job.take() })
 }

@@ -103,7 +103,7 @@ priv fn made(
     prepared
 }
 
-priv fn check(passed: bool, name: str) -> bool needs { std.sys.Stdio } {
+priv fn verify(passed: bool, name: str) -> bool needs { std.sys.Stdio } {
     if passed { step_passed(name) } else { std.sys.Stdio.eprintln("FAIL $name") }
     passed
 }
@@ -129,7 +129,7 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
     let fallback: Vec<u8> = (try std.sys.Fs.read(client.resource("omarchy-icon.png") ?? "")).ok() ?? []
 
     let first = made(root, source, host, other, .None)
-    let ok = check(first == bundle && names(root) == "$id.app " && !fallback.is_empty() &&
+    let ok = verify(first == bundle && names(root) == "$id.app " && !fallback.is_empty() &&
         same_bytes("$resources/App.png", fallback) && client.resource("vm_apps.py").is_some() &&
         same_bytes("$resources/vm_apps.py", (try std.sys.Fs.read(client.resource("vm_apps.py") ?? "")).ok() ?? []) &&
         ((try std.sys.Fs.read("$resources/App.icns")).ok() ?? []).len() > 8 &&
@@ -140,12 +140,12 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
 
     let before = inode(viewer)
     let again = made(root, source, host, other, .None)
-    let ok = check(again == bundle && inode(viewer) == before, "an unchanged Dock app is left alone")
+    let ok = verify(again == bundle && inode(viewer) == before, "an unchanged Dock app is left alone")
     if !ok { return false }
 
     let updated = made(root, source, host, renamed, .Some(red_png()))
     let shown = appkit.to_str(Probe.display_name(Probe.file_manager(appkit.class("NSFileManager")), appkit.string(bundle)))
-    let ok = check(updated == bundle && names(root) == "$id.app " && inode(viewer) != before && shown == renamed.name &&
+    let ok = verify(updated == bundle && names(root) == "$id.app " && inode(viewer) != before && shown == renamed.name &&
         same_bytes("$resources/App.png", red_png()) && badged(bundle, scratch) &&
         output(["/usr/bin/codesign", "--verify", "--strict", bundle.clone()]).is_some(),
         "a rename and a new icon update the same bundle, badged, shown as '$shown'")
@@ -153,7 +153,7 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
 
     // Without an icon from the host, the one it has stays.
     let kept = made(root, source, host, other, .None)
-    let ok = check(kept == bundle && same_bytes("$resources/App.png", red_png()) && badged(bundle, scratch),
+    let ok = verify(kept == bundle && same_bytes("$resources/App.png", red_png()) && badged(bundle, scratch),
         "the saved icon survives an update without one")
     if !ok { return false }
 
@@ -162,11 +162,11 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
         .Ok(found) => found.host.name() == "omsubsys-fixture" && found.app.id == other.id && found.app.name == other.name
         .Err(_) => false
     }
-    if !check(reads, "the bundle names the machine and application to open") { return false }
+    if !verify(reads, "the bundle names the machine and application to open") { return false }
 
     let argv = client.open_argv(executable, bundle)
     let shipped = client.open_argv("/Applications/omsubsys.app/Contents/MacOS/omsubsys", bundle)
-    let ok = check(argv.contains("--env") && argv.contains("OMSUBSYS_CONFIG=$target") && shipped.len() == 2,
+    let ok = verify(argv.contains("--env") && argv.contains("OMSUBSYS_CONFIG=$target") && shipped.len() == 2,
         "a development build hands its overrides to the viewer")
     if !ok { return false }
 
@@ -177,7 +177,7 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
     let _ = try std.sys.write_text("$broken/MacOS/client", "#!/bin/sh\n")
     let inner = inode(viewer)
     let failed = made(root, client.DockSource { executable: "$broken/MacOS/client", marker: "" }, host, renamed, .None)
-    let ok = check(failed.starts_with("error: ") && inode(viewer) == inner && names(root) == "$id.app ",
+    let ok = verify(failed.starts_with("error: ") && inode(viewer) == inner && names(root) == "$id.app ",
         "a failed update keeps the installed app and no staging directory ($failed)")
     if !ok { return false }
 
@@ -185,6 +185,6 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
     let forged = client.encode_dock_metadata(client.DockMetadata { host: "another", id: other.id.clone(), name: "x", revision: "x" })
     let _ = try std.sys.write_text("$resources/desktop-entry.json", forged)
     let collision = made(root, source, host, other, .None)
-    check(collision == "error: Remote app bundle ID collision" && inode(viewer) == inner,
+    verify(collision == "error: Remote app bundle ID collision" && inode(viewer) == inner,
         "an identifier collision is refused")
 }

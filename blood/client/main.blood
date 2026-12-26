@@ -6,10 +6,12 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std
             // `args` starts after the program name.
             let args = std.os.args()
             let executable = (try std.sys.Process.self_path()).ok() ?? ""
-            let override_set = std.sys.Env.var_non_empty("OMSUBSYS_CONFIG").is_some() ||
-                std.sys.Env.var_non_empty("OMARCHY_LAUNCHPAD_CONFIG").is_some()
-            if !omcore.may_start(executable, override_set) {
-                std.sys.Stdio.eprintln("This is a development build: set OMSUBSYS_CONFIG to a scratch target file.")
+            let target: str = std.sys.Env.var_non_empty("OMSUBSYS_CONFIG") ?? (std.sys.Env.var_non_empty("OMARCHY_LAUNCHPAD_CONFIG") ?? "")
+            let home: str = std.sys.Env.var("HOME") ?? "/var/empty"
+            let scratch_home = (try std.sys.Fs.exists("$home/${omcore.SCRATCH_MARKER}")).ok() ?? false
+            let refusal = omcore.start_refusal(executable, is_development_copy(executable), target, home, scratch_home)
+            if !refusal.is_empty() {
+                std.sys.Stdio.eprintln(refusal)
                 return 1u8
             }
             if run_cli(args.view_of()) is .Some(code) { return code }

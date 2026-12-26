@@ -30,6 +30,8 @@ subprocess.run(["scripts/build-blood"], check=True)
 with tempfile.TemporaryDirectory(prefix="launchpad-") as tmp:
     root = Path(tmp)
     config = root / "target.local"
+    # A development build starts only with a HOME marked as scratch.
+    (root / ".omsubsys-test-home").touch()
     (root / "apps.tsv").write_text("calc.desktop\tCalculator\ncode.desktop\tCode Editor\nfiles.desktop\tFiles\n")
     (root / "vm-state").write_text("ready\n")
     shutil.copy2("tests/native/transport.sh", root / "transport.sh")

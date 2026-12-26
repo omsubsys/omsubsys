@@ -61,7 +61,7 @@ struct Lab {
 }
 
 /// Runs the prompt as the main loop does until `done`, for at most `seconds`.
-priv fn pump(mut prompt: client.LockPrompt, mut lab: Lab, seconds: u64, done: (client.LockPrompt, str) -> bool from { })
+priv fn pump_prompt(mut prompt: client.LockPrompt, mut lab: Lab, seconds: u64, done: (client.LockPrompt, str) -> bool from { })
     -> bool needs { client.Client, Probe }
 {
     let deadline = std.sys.Clock.now() + seconds * 1_000_000_000
@@ -123,7 +123,7 @@ fn unlock_scenario(mut a: client.Application) -> bool needs { client.Client, Pro
         if target.byte(i) == '/' { slash = i }
     }
     let dir = "${target[0..slash]}/unlock"
-    if !write_stubs(dir) { return check(false, "unlock stubs could not be written") }
+    if !write_stubs(dir) { return verify(false, "unlock stubs could not be written") }
     let paths = a.paths.clone()
     paths.fixture_ssh_config = .Some("transport:$dir/transport.sh")
     let .Ok(host) = try omcore.parse_host("omsubsys-fixture") else { return false }
@@ -138,18 +138,18 @@ priv fn unlock_steps(mut prompt: client.LockPrompt, mut lab: Lab) -> bool needs 
     let dir = lab.dir.clone()
     let commands = Vec.new<client.Command>()
     prompt.request(mut commands)
-    let told = pump(mut prompt, mut lab, 8, { _p, reports => reports.contains("Omarchy is already unlocked.") })
-    if !check(told && prompt.form().is_none(), "asking to unlock an unlocked machine says so") { return false }
+    let told = pump_prompt(mut prompt, mut lab, 8, { _p, reports => reports.contains("Omarchy is already unlocked.") })
+    if !verify(told && prompt.form().is_none(), "asking to unlock an unlocked machine says so") { return false }
 
     lab.reports = ""
     prompt.lock(lab.paths, lab.host.clone(), mut commands)
-    let shown = pump(mut prompt, mut lab, 10, { p, _reports => p.is_visible() })
-    if !check(shown && lab.reports.is_empty(), "locking opens the password window (${lab.reports})") { return false }
-    let ready = pump(mut prompt, mut lab, 10, { p, _reports => status_of(p).is_empty() })
+    let shown = pump_prompt(mut prompt, mut lab, 10, { p, _reports => p.is_visible() })
+    if !verify(shown && lab.reports.is_empty(), "locking opens the password window (${lab.reports})") { return false }
+    let ready = pump_prompt(mut prompt, mut lab, 10, { p, _reports => status_of(p).is_empty() })
     let args = std.sys.decode_utf8_lossy(read_bytes("$dir/gliff.args"))
     let .Some(form) = prompt.form() else { return false }
     let secure = appkit.class("NSSecureTextField")
-    let ok = check(ready && args == "--stdio --low-bandwidth\n" && Probe.is_kind(form.password, secure) != 0 &&
+    let ok = verify(ready && args == "--stdio --low-bandwidth\n" && Probe.is_kind(form.password, secure) != 0 &&
         client.UnlockWidgets.can_become_key(form.window) != 0,
         "the mirror starts and the password field is a secure one")
     if !ok { return false }
@@ -159,19 +159,19 @@ priv fn unlock_steps(mut prompt: client.LockPrompt, mut lab: Lab) -> bool needs 
     appkit.Rt.release(value)
     Probe.click(form.unlock, 0)
     let want = expected_keys()
-    let typed = pump(mut prompt, mut lab, 10, { p, _reports => status_of(p) == "Checking password…" })
-    let sent = pump(mut prompt, mut lab, 3, { _p, _reports => true }) && typed
-    let _ = pump(mut prompt, mut lab, 1, { _p, _reports => false })
+    let typed = pump_prompt(mut prompt, mut lab, 10, { p, _reports => status_of(p) == "Checking password…" })
+    let sent = pump_prompt(mut prompt, mut lab, 3, { _p, _reports => true }) && typed
+    let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
     let input = read_bytes("$dir/input.bin")
     let field = appkit.to_str(client.UnlockWidgets.text(form.password))
-    if !check(sent && !want.is_empty() && contains(input.view_of(), want.view_of()) && field.is_empty(),
+    if !verify(sent && !want.is_empty() && contains(input.view_of(), want.view_of()) && field.is_empty(),
         "the click, Escape, password and Enter reach gliff and the field is emptied") { return false }
 
-    if !check(clean("$dir/commands.log") && clean("$dir/env.log") && clean("$dir/gliff.args") && !lab.reports.contains("Sm0ke"),
+    if !verify(clean("$dir/commands.log") && clean("$dir/env.log") && clean("$dir/gliff.args") && !lab.reports.contains("Sm0ke"),
         "the password is in no command, environment or message") { return false }
 
-    let refused = pump(mut prompt, mut lab, 8, { p, _reports => status_of(p) == "Omarchy is still locked. Try again." })
-    if !check(refused, "a machine that stays locked asks again") { return false }
+    let refused = pump_prompt(mut prompt, mut lab, 8, { p, _reports => status_of(p) == "Omarchy is still locked. Try again." })
+    if !verify(refused, "a machine that stays locked asks again") { return false }
 
     for (entry, answer) in [("", "Enter your Linux password."), ("é", "Enter a password using printable ASCII.")] {
         let value = appkit.string(entry.clone())
@@ -179,11 +179,11 @@ priv fn unlock_steps(mut prompt: client.LockPrompt, mut lab: Lab) -> bool needs 
         appkit.Rt.release(value)
         Probe.click(form.unlock, 0)
         let wanted = answer.clone()
-        let _ = pump(mut prompt, mut lab, 1, { _p, _reports => false })
-        if !check(status_of(prompt) == wanted, "'$entry' is refused with '$answer'") { return false }
+        let _ = pump_prompt(mut prompt, mut lab, 1, { _p, _reports => false })
+        if !verify(status_of(prompt) == wanted, "'$entry' is refused with '$answer'") { return false }
     }
 
     let _ = try std.sys.write_text("$dir/state.json", "{\"locked\": false}\n")
-    let closed = pump(mut prompt, mut lab, 8, { p, _reports => p.form().is_none() })
-    check(closed && lab.reports.is_empty(), "unlocking closes the window")
+    let closed = pump_prompt(mut prompt, mut lab, 8, { p, _reports => p.form().is_none() })
+    verify(closed && lab.reports.is_empty(), "unlocking closes the window")
 }

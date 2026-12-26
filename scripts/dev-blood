@@ -17,7 +17,13 @@ exec 2> >(tee -a "$error_log" >&2)
 echo "Dev error log: $error_log"
 export OMSUBSYS_CONFIG=${OMSUBSYS_CONFIG:-${OMARCHY_LAUNCHPAD_CONFIG:-$PWD/omarchy-launchpad.local}}
 dev_home=${OMSUBSYS_DEV_HOME:-$PWD/dist/dev-home}
+if [[ $dev_home -ef $HOME ]]; then
+    echo 'OMSUBSYS_DEV_HOME must be a scratch folder, not your home folder.' >&2
+    exit 1
+fi
 (umask 077; mkdir -p "$dev_home")
+# A development build starts only with a HOME marked as scratch.
+: > "$dev_home/.omsubsys-test-home"
 export OMSUBSYS_PASTEBOARD=${OMSUBSYS_PASTEBOARD-dev.omarchy.omsubsys.dev}
 dev_dir=$(mktemp -d "${TMPDIR:-/tmp}/omsubsys-dev.XXXXXX")
 reload_file="$dev_dir/reload"
