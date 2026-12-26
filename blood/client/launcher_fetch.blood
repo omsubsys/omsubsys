@@ -1,10 +1,12 @@
 /// One SSH command with a binary reply that can be cancelled, and the catalogue
 /// retry. Port of `Task` as `Catalogue` and `icons` in
 /// `crates/omsubsys-core/src/remote.rs` use it. The direct agent's catalogue is
-/// a `Fetch`, which can be stopped; the guest server's is a `Job`.
+/// a `Fetch`, the guest server's a `GuestRequest`; both can be stopped.
 namespace client
 
 priv const POLL_NS: u64 = 20_000_000
+/// At most PIPE_BUF, so that a write to a writable pipe cannot block.
+priv const PIPE_CHUNK: u64 = 512
 priv const FETCH_STDERR_TAIL: u64 = 4096
 /// How long a child may linger after its output ends.
 priv const EXIT_GRACE_NS: u64 = 1_000_000_000
@@ -62,11 +64,8 @@ priv fn fetch_child(move argv: Vec<str>, input: [u8], limit: u64, timeout_ns: u6
     let deadline = std.sys.Clock.now() + timeout_ns
     let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
     let broken: str = ""
-    // A helper may exit without reading; its status says what happened.
-    if (try child.write_all(input)) is .Err(e) {
-        if !(e.kind is .BrokenPipe) { broken = "Cannot send the request." }
-    }
-    child.close_stdin()
+    let sent: u64 = 0
+    if input.len() == 0 { child.close_stdin() }
     let out = std.bytes.Bytes.new()
     let chunk = std.bytes.Bytes.new()
     let tail = std.bytes.Bytes.new()
@@ -78,6 +77,25 @@ priv fn fetch_child(move argv: Vec<str>, input: [u8], limit: u64, timeout_ns: u6
         if std.sys.Clock.now() >= deadline {
             broken = "Timed out."
             break
+        }
+        // In pieces between the checks above: a command that reads nothing
+        // must not hold this thread.
+        if sent < input.len() {
+            let end = std.num.min(input.len(), sent + PIPE_CHUNK)
+            match try child.write_some(input[sent..end]) {
+                .Ok(n) => sent += n
+                .Err(e) => {
+                    // A helper may exit without reading; its status says what
+                    // happened.
+                    if e.kind is .BrokenPipe {
+                        sent = input.len()
+                    } else if !(e.kind is .WouldBlock) {
+                        broken = "Cannot send the request."
+                        break
+                    }
+                }
+            }
+            if sent == input.len() { child.close_stdin() }
         }
         chunk.clear()
         if (try child.read_stderr_within(mut chunk, 1_000_000)).is_ok() { append_tail(mut tail, chunk.view_of()) }
@@ -257,21 +275,28 @@ pub linear struct Catalogue {
     priv argv: Vec<str>
     pub clock: CatalogueClock
     priv attempt: Vec<Fetch>
-    priv asking: Vec<Job>
+    priv asking: Vec<GuestRequest>
 }
 
 pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
     needs { std.sys.Clock, std.sys.Fs }
 {
     let now = std.sys.Clock.now()
+    let request = catalogue_of(paths, host, catalogue_argv(paths, host), catalogue_clock(host is .LocalVm { .. }, now))
+    request.guest = guest_mode(paths)
+    request
+}
+
+/// A direct-agent request running `argv`, on `clock`.
+pub fn catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>, clock: CatalogueClock) -> Catalogue {
     Catalogue {
         paths: paths.clone()
         host: host.clone()
-        guest: guest_mode(paths)
-        argv: catalogue_argv(paths, host)
-        clock: catalogue_clock(host is .LocalVm { .. }, now)
+        guest: false
+        argv: argv
+        clock: clock
         attempt: Vec.new_linear<Fetch>()
-        asking: Vec.new_linear<Job>()
+        asking: Vec.new_linear<GuestRequest>()
     }
 }
 
@@ -279,9 +304,9 @@ priv fn Catalogue.begin(mut c: Catalogue, now: u64) -> bool
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs }
 {
     if c.guest {
-        let started: Option<Job> = start_guest_catalogue(c.paths, c.host)
-        if (move started) is .Some(job) {
-            c.asking.push_linear(job)
+        let started: Option<GuestRequest> = start_guest_catalogue(c.paths, c.host)
+        if (move started) is .Some(request) {
+            c.asking.push_linear(request)
             return true
         }
         return false
@@ -338,10 +363,10 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
     .Some(outcome)
 }
 
-/// Kills an attempt still running, without waiting for it. A guest server
-/// request cannot be stopped; its own timeout ends it.
+/// Kills an attempt still running, without waiting for it.
 pub fn Catalogue.cancel(c: Catalogue) {
     if c.attempt.len() > 0 { c.attempt[0].cancel() }
+    if c.asking.len() > 0 { c.asking[0].cancel() }
 }
 
 /// True when `close` will not block.
