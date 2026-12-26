@@ -181,7 +181,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     if (try std.sys.write_text(outage, "")).is_err() { return false }
     pump(mut a, 2_500_000_000)
     let gone = a.sessions.len() == 1 && a.sessions[0].viewers.len() == 0
-    let _ = try std.sys.Fs.remove(outage)
+    remove(outage)
     if !check(a, gone, "a lost network closes the window and keeps the session") { return false }
     let .Some(back) = wait_new_window(mut a, restarted.window, GREEN) else {
         return check(a, false, "the window returns with the network")
@@ -197,7 +197,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     if (try std.sys.write_text(outage, "")).is_err() { return false }
     pump(mut a, 1_200_000_000)
     // The harness's own route in, past the outage.
-    let _ = try std.sys.Fs.remove(outage)
+    remove(outage)
     let _ = guest(paths, host, "$daemon; pkill -f '^/usr/local/bin/omsubsys-fixture$$'; true")
     let ended = wait_ended(mut a)
     let _ = check(a, ended && a.error.contains("cannot be identified"), "a window lost with its server is not guessed at")
@@ -237,9 +237,136 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let started = std.sys.Clock.now()
     let gave_up = wait_ended(mut a)
     let waited = (std.sys.Clock.now() - started) / 1_000_000_000
-    let _ = try std.sys.Fs.remove(outage)
+    remove(outage)
     let _ = check(a, gave_up && !a.error.is_empty() && waited >= 10, "a long outage gives up after four attempts (${waited}s)")
     gave_up && waited >= 10 && copies(paths, host) == "1"
+}
+
+/// Prints "down" or "up" for Shift as the guest's X server has it. XTEST input
+/// shows here, which is what a key stuck in the guest means.
+priv const SHIFT_STATE: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\"); x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(b\":9\")); x.XKeysymToKeycode.argtypes=[c.c_void_p,c.c_ulong]; n=x.XKeysymToKeycode(d,0xffe1); k=(c.c_char*32)(); x.XQueryKeymap.argtypes=[c.c_void_p,c.c_char*32]; x.XQueryKeymap(d,k); print(\"down\" if k.raw[n//8]>>(n%8)&1 else \"up\")'"
+
+/// Prints the name of the guest window that has X input focus.
+priv const FOCUS: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\"); x.XOpenDisplay.restype=c.c_void_p; d=c.c_void_p(x.XOpenDisplay(b\":9\")); w=c.c_ulong(); r=c.c_int(); x.XGetInputFocus(d,c.byref(w),c.byref(r)); n=c.c_char_p(); x.XFetchName.argtypes=[c.c_void_p,c.c_ulong,c.POINTER(c.c_char_p)]; x.XFetchName(d,w,c.byref(n)); print((n.value or b\"none\").decode())'"
+
+/// Gives the fixture's main window X input focus.
+priv const GIVE_FOCUS: str = "python3 -c 'import ctypes as c; x=c.CDLL(\"libX11.so.6\"); V=c.c_void_p; L=c.c_ulong; P=c.POINTER; x.XOpenDisplay.restype=V; d=V(x.XOpenDisplay(b\":9\")); x.XDefaultRootWindow.argtypes=[V]; x.XDefaultRootWindow.restype=L; a=L(); b=L(); k=P(L)(); n=c.c_uint(); x.XQueryTree.argtypes=[V,L,P(L),P(L),P(P(L)),P(c.c_uint)]; x.XQueryTree(d,x.XDefaultRootWindow(d),c.byref(a),c.byref(b),c.byref(k),c.byref(n)); x.XFetchName.argtypes=[V,L,P(c.c_char_p)]; x.XSetInputFocus.argtypes=[V,L,c.c_int,L]; named=lambda w,s: x.XFetchName(d,w,c.byref(s)) and s.value==b\"omsubsys fixture\"; [x.XSetInputFocus(d,w,2,0) for w in k[:n.value] if named(w,c.c_char_p())]; x.XSync(d,0)'"
+
+/// Focuses the streamed window as a window manager would, and waits until the
+/// guest reports it. The fixture has no window manager, its dialog takes focus
+/// whenever a key is released, and the agent drops keys for an unfocused window.
+priv fn focus(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool
+    needs { client.Client, Probe }
+{
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until {
+        let _ = guest(paths, host, GIVE_FOCUS)
+        pump(mut a, 500_000_000)
+        if guest(paths, host, FOCUS) == TITLE { return true }
+    }
+    false
+}
+
+priv fn shift(window: appkit.Obj, down: bool) needs { appkit.Ui, Probe } {
+    let number = appkit.Window.number(window)
+    let events = appkit.class("NSEvent")
+    let empty = appkit.string("")
+    let at = appkit.Point { x: 10.0, y: 10.0 }
+    // FlagsChanged, with the generic and the left-hand Shift bits.
+    let mods: u64 = if down { 0x20002 } else { 0 }
+    appkit.App.send_event(window, Probe.key_event(events, 12, at, mods, 0.0, number, 0, empty, empty, 0, 56))
+    appkit.Rt.release(empty)
+}
+
+/// The first session's window once it has drawn, if it is not `before`.
+priv fn wait_drawn(mut a: client.Application, before: appkit.Obj) -> Option<appkit.Obj> needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until && a.sessions.len() > 0 {
+        a.step()
+        if a.sessions.len() > 0 && a.sessions[0].viewers.len() == 1 {
+            if a.sessions[0].viewers[0].frames > 0 && a.sessions[0].viewers[0].window != before {
+                return .Some(a.sessions[0].viewers[0].window)
+            }
+        }
+    }
+    .None
+}
+
+/// The connection dies while Shift is held: the guest must see it released.
+/// Repeated, because a server that loses the release does not do so every time.
+priv fn held_key_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    let name = "a key held as the connection dies is released in the guest"
+    launch(mut a)
+    let .Some(window) = wait_drawn(mut a, appkit.nil()) else { return check(a, false, name) }
+    for round in 0..3u64 {
+        // Past the first snapshot of the control connection.
+        pump(mut a, 3_500_000_000)
+        std.sys.Stdio.eprintln("note sessions: round ${round + 1}, guest focus was on ${guest(paths, host, FOCUS)}")
+        if !focus(mut a, paths, host) { return check(a, false, "the guest window takes focus") }
+        shift(window, true)
+        pump(mut a, 700_000_000)
+        if guest(paths, host, SHIFT_STATE) != "down" { return check(a, false, "Shift reaches the guest and stays down") }
+        let cut = "rm -f /tmp/shift; (sleep 0.5; pkill -u bridge -f '^sshd: bridge'; sleep 2; DISPLAY=:9 $SHIFT_STATE > /tmp/shift) >/dev/null 2>&1 &"
+        let _ = guest(paths, host, cut)
+        // No reconnection, which might release the key itself, before the sample.
+        if (try std.sys.write_text(outage, "")).is_err() { return false }
+        pump(mut a, 3_500_000_000)
+        remove(outage)
+        let .Some(again) = wait_drawn(mut a, window) else { return check(a, false, name) }
+        window = again
+        let after = guest(paths, host, "cat /tmp/shift")
+        if after != "up" { return check(a, false, "$name (round ${round + 1}: $after)") }
+    }
+    check(a, true, name)
+}
+
+/// Nine viewers of one app against one guest, past the point where streams that
+/// each hold a control connection use up the server's sixteen.
+priv fn many_viewers_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, server: str) -> bool
+    needs { client.Client, Probe }
+{
+    a.error = ""
+    let streams = "pgrep -fc '^[^ ]*$server stream ' || true"
+    let shown: u64 = 0
+    while shown < 9 {
+        let .Some(session) = client.start_session_in(paths, host.clone(), fixture_app(), true) else { break }
+        a.sessions.push_linear(session)
+        let index = a.sessions.len() - 1
+        let until = std.sys.Clock.now() + PATIENCE_NS
+        let drawn = false
+        while !drawn && a.sessions.len() == index + 1 && std.sys.Clock.now() < until && a.error.is_empty() {
+            a.step()
+            if a.sessions.len() == index + 1 && a.sessions[index].viewers.len() == 1 {
+                drawn = a.sessions[index].viewers[0].frames > 0
+            }
+        }
+        if !drawn { break }
+        shown += 1
+    }
+    let open = guest(paths, host, streams)
+    let all = shown == 9 && a.sessions.len() == 9 && a.error.is_empty() && open == "9" && copies(paths, host) == "1"
+    let _ = check(a, all, "nine viewers of one app attach to one guest ($shown shown, $open streams)")
+    end_sessions(mut a)
+    pump(mut a, 1_500_000_000)
+    let left = guest(paths, host, streams)
+    let closed = left == "0" && copies(paths, host) == "1"
+    let _ = check(a, closed, "closing them ends their streams and leaves the app running ($left left)")
+    // The control connections are free again.
+    a.error = ""
+    launch(mut a)
+    let again = wait_drawn(mut a, appkit.nil()).is_some()
+    let _ = check(a, again, "a viewer attaches after they are closed")
+    all && closed && again
+}
+
+priv fn remove(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try {
+        std.sys.Fs.remove(path)?
+    } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot remove $path: $kind")
+    }
 }
 
 fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
@@ -257,7 +384,22 @@ fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, P
     let passed = guest_part(mut a, paths, host, server, outage)
     end_sessions(mut a)
     kill_fixture(paths, host)
-    let _ = try std.sys.Fs.remove(omcore.guest_marker(paths))
+    if passed {
+        // Both run even if the first fails.
+        let released = held_key_part(mut a, paths, host, outage)
+        end_sessions(mut a)
+        kill_fixture(paths, host)
+        pump(mut a, 500_000_000)
+        let many = if client.guest_revision() is .Some(revision) {
+            many_viewers_part(mut a, paths, host, omcore.guest_server_name(revision))
+        } else {
+            false
+        }
+        end_sessions(mut a)
+        kill_fixture(paths, host)
+        passed = released && many
+    }
+    remove(omcore.guest_marker(paths))
     a.error = ""
     passed
 }
