@@ -172,6 +172,28 @@ priv fn run_dock_viewer(a: client.Application, paths: omcore.Paths, move entry: 
     (code, alerts.shown.clone())
 }
 
+/// Takes a viewer over its stream's end, and says whether the next one in its
+/// window would bring it forward.
+priv fn next_activates(a: client.Application, move first: Vec<str>) -> Option<bool> needs { client.Client, Probe } {
+    let .Some(viewer) = client.open_viewer(move first, a.delegate) else { return .None }
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    let reports = Vec.new<client.Command>()
+    while viewer.tick(mut reports) && std.sys.Clock.now() < until { appkit.run_once(0.05) }
+    let shell = viewer.detach()
+    let next: Vec<str> = ["/bin/sleep", "1"]
+    let .Some(again) = client.open_viewer_in(move next, shell, a.delegate) else { return .None }
+    let activates = again.will_activate()
+    again.close()
+    .Some(activates)
+}
+
+/// A connection lost before the first picture: the user is still waiting for the
+/// window they opened, so it must appear as a new one does.
+priv fn undrawn_part(a: client.Application) -> bool needs { client.Client, Probe } {
+    let lost: Vec<str> = ["/usr/bin/false"]
+    check(a, next_activates(a, move lost) == .Some(true), "a window lost before it drew still comes to the front")
+}
+
 /// What the Dock viewer exits with when it has no session to show.
 priv fn viewer_exits_part(a: client.Application, paths: omcore.Paths) -> bool needs { client.Client, Probe } {
     let (bad, shown) = run_dock_viewer(a, paths, .Err("broken Dock entry"), ["/usr/bin/false"])
@@ -253,7 +275,8 @@ priv fn flapping_part(mut a: client.Application, paths: omcore.Paths, host: omco
     a.error = ""
     launch(mut a)
     if wait_drawn(mut a, appkit.nil()).is_none() { return check(a, false, "the app opens to be cut off") }
-    // `omcore.HEALTHY_NS`, shortened so this takes seconds.
+    // `omcore.HEALTHY_NS`, lengthened so that a cut SSH is slow to make still
+    // counts as made straight away.
     a.sessions[0].healthy_ns = 8_000_000_000
     for i in 0..4u64 {
         if !cut_and_return(mut a, paths, host) { return check(a, false, "cut ${i + 1} of 4 reconnects") }
@@ -270,7 +293,8 @@ priv fn flapping_part(mut a: client.Application, paths: omcore.Paths, host: omco
     }
     let back = cut_and_return(mut a, paths, host)
     let ended = wait_ended(mut a)
-    check(a, !back && ended && !a.error.is_empty(), "a window that keeps failing is given up, though each attempt drew")
+    let said = a.error.starts_with("Gave up reconnecting to ${host.name()}: the window closed")
+    check(a, !back && ended && said, "a window that keeps failing is given up, though each attempt drew")
 }
 
 /// Cuts the network for `ns`: the connections die and new ones fail.
@@ -296,10 +320,11 @@ priv fn outage_part(mut a: client.Application, paths: omcore.Paths, host: omcore
     a.error = ""
     launch(mut a)
     if wait_drawn(mut a, appkit.nil()).is_none() { return check(a, false, "the app opens before the outages") }
-    for round in 0..2u64 {
-        let waiting = cut_off(mut a, paths, host, outage, 5_000_000_000)
+    // Poor Wi-Fi: more outages in a row than a crashing window is allowed.
+    for round in 0..6u64 {
+        let waiting = cut_off(mut a, paths, host, outage, 4_000_000_000)
         let back = wait_drawn(mut a, appkit.nil()).is_some()
-        if !check(a, waiting && back, "outage ${round + 1} of two, 5 s each and seconds apart, is survived") { return false }
+        if !check(a, waiting && back, "outage ${round + 1} of six, 4 s each and 1 s apart, is survived") { return false }
         pump(mut a, 1_000_000_000)
     }
     let waiting = cut_off(mut a, paths, host, outage, 30_000_000_000)
@@ -470,7 +495,8 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let gave_up = wait_ended(mut a)
     let waited = (std.sys.Clock.now() - started) / 1_000_000_000
     remove(outage)
-    ok = check(a, gave_up && !a.error.is_empty() && waited >= 7, "a long outage gives up when its attempts are spent (${waited}s)") && ok
+    let said = a.error.starts_with("Couldn't reconnect to ${host.name()} after ") && a.error.len() < 600
+    ok = check(a, gave_up && said && waited >= 7, "a long outage gives up when its attempts are spent, saying so (${waited}s)") && ok
     ok && gave_up && waited >= 7 && copies(paths, host) == "1"
 }
 
@@ -750,6 +776,7 @@ fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, P
     kill_fixture(paths, host)
     pump(mut a, 500_000_000)
     if !viewer_exits_part(a, paths) { return false }
+    if !undrawn_part(a) { return false }
     if !direct_part(mut a, paths, host) { return false }
     let .Some(server) = std.sys.Env.var_non_empty("OMSUBSYS_TEST_GUEST_SERVER") else {
         std.sys.Stdio.eprintln("skip sessions: guest server (set OMSUBSYS_TEST_GUEST_SERVER)")
