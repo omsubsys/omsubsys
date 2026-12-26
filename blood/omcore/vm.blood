@@ -97,6 +97,19 @@ priv fn describe(failure: str, stderr: str) -> str {
     if detail.is_empty() { failure.clone() } else { "$failure $detail" }
 }
 
+/// Ends a setup script and what it started: TERM first, so that its cleanup
+/// traps run, then KILL for what is left after a few seconds. Never for a VM.
+priv fn interrupt(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/kill")
+    std.sys.arg(mut command, "-TERM")
+    // The child leads a process group of its own.
+    std.sys.arg(mut command, "-${child.pid()}")
+    command.stderr = .Null
+    let _ = try std.sys.Process.run_status(command)
+    let _ = try child.wait_within(3_000_000_000)
+    child.abort()
+}
+
 /// Runs `argv`, writing `input` to it. Fails only if it could not run or was
 /// interrupted; the caller judges `ok`.
 priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.Atomic<bool>>, failure: str) -> Ran
@@ -116,7 +129,7 @@ priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.A
     child.close_stdin()
     loop {
         if cancelled(cancel) {
-            child.abort()
+            interrupt(move child)
             fail interrupted()
         }
         match try child.wait_within(100_000_000) {
@@ -150,7 +163,7 @@ pub fn run_until(argv: Vec<str>, timeout_ns: u64, cancel: std.sync.Shared<std.sy
     loop {
         let late = std.sys.Clock.now() >= deadline
         if cancelled(cancel) || late {
-            child.abort()
+            interrupt(move child)
             return if late { expired.clone() } else { "Interrupted." }
         }
         match try child.wait_within(100_000_000) {

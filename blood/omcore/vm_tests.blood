@@ -387,6 +387,19 @@ priv fn pinned(tools: VmTools, keys: str, port: u16, public: str) -> str
     error
 }
 
+test "interrupting a setup script lets its cleanup run" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = temp()?
+        script("$root/setup", "here=$$(dirname \"$$0\")\ntrap 'rm -f \"$$here/temporary\"' EXIT\ntrap 'exit 1' HUP INT TERM\n: > \"$$here/temporary\"\nsleep 20")?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        let timed = run_until(["/bin/sh", "$root/setup"], 1_000_000_000, cancel, "late")
+        std.sync.Shared.release_atomic(move cancel)
+        assert timed == "late"
+        assert !there("$root/temporary")
+        remove_quietly(root)
+    }
+}
+
 priv linear struct Canceller {
     pub marker: str
     pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
