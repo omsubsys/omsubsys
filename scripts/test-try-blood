@@ -5,6 +5,8 @@
 # PROGRAMS holds x11-bridge-agent, omsubsys-server and wayland-bridge-agent for
 # Docker's architecture (scripts/build-guest-binaries). OMSUBSYS_TEST_IMAGE
 # names this run's Docker tag.
+# The quoted commands are run by eval or by the shell on the host.
+# shellcheck disable=SC2016,SC2088,SC2329
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ $# == 1 && -x $1/omsubsys-server ]] || { echo 'Usage: scripts/test-try-blood PROGRAMS' >&2; exit 2; }
@@ -134,6 +136,7 @@ check 'a second install replaces a running trial' eval 'try --yes --no-run try-f
 on_host 'echo mine >~/.omsubsys-try/keep-me'
 check 'undo keeps a folder holding something else' eval '! try --undo --yes >"$work/out" 2>&1 && says "keep-me" && on_host "test -f ~/.omsubsys-try/keep-me" && [[ -d $trial ]]'
 on_host 'rm ~/.omsubsys-try/keep-me'
+check 'installing again after that works' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
 check 'the trial server is running before undo' on_host '~/.omsubsys-try/bin/omsubsys-server connect </dev/null; sleep 1; ps -eo args | grep -q "[.]omsubsys-try/libexec"'
 check 'undo lists and removes the trial' eval 'try --undo --yes try-fixture >"$work/out" 2>&1'
 check 'it listed what it removed' says 'libexec/omsubsys-server'

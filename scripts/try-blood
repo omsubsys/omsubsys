@@ -226,11 +226,13 @@ run_client() {
     echo "Starting the trial client. Quit it from its menu, or press Ctrl-C here."
     echo "Its messages go to $logs/client.log"
     local status=0
+    # Ctrl-C ends the client; this script goes on to say what is next.
+    trap : INT
     env HOME="$trial/home" OMSUBSYS_CONFIG="$trial/target.local" OMSUBSYS_HOST_DIR="$host_dir" \
         "$executable" 2>&1 | tee "$logs/client.log" || status=$?
     echo "The client ended (status $status)."
     echo "Logs for a report: $logs"
-    echo "To remove the trial: scripts/try-blood --undo"
+    echo "To remove the trial: scripts/try-blood --undo --dir $trial"
 }
 
 new_logs() {
@@ -258,7 +260,8 @@ undo_host() {
 
 undo() {
     local hosts left=() each
-    hosts=${host:-$(recorded_hosts)}
+    # Every host it was put on: the Mac folder is what remembers them.
+    hosts=$({ printf '%s\n' "$host"; recorded_hosts; } | sed '/^$/d' | sort -u)
     [[ $mac_only == 1 ]] && hosts=
     for each in $hosts; do
         valid_host "$each" || die "Not an SSH host name: $each"
