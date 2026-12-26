@@ -73,10 +73,59 @@ priv fn fixture_app() -> omcore.App {
     omcore.App { id: APP_ID, name: "omsubsys smoke fixture" }
 }
 
-priv fn launch(mut a: client.Application) needs { client.Client, Probe } {
-    // After an outage the list comes back with the next probe.
+/// Waits for the launcher's list, which after an outage comes back with the next
+/// probe. Without it there is nothing to open, and every later check would fail
+/// for that one reason.
+priv fn has_list(mut a: client.Application) -> bool needs { client.Client } {
     let until = std.sys.Clock.now() + PATIENCE_NS
     while a.launcher.apps.len() == 0 && std.sys.Clock.now() < until { a.step() }
+    a.launcher.apps.len() > 0 || check(a, false, "the app list is empty")
+}
+
+/// Steps until the launcher says `status`.
+priv fn wait_status(mut a: client.Application, status: str) -> bool needs { client.Client } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.launcher.message != status && std.sys.Clock.now() < until { a.step() }
+    a.launcher.message == status
+}
+
+/// The network goes, comes back, and drops again for a second while the list is
+/// being read, too briefly for a probe to see. True when the list still arrives.
+priv fn second_drop(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    let offline = wait_status(mut a, "Omarchy is offline.")
+    remove(outage)
+    a.error = ""
+    if !offline || !wait_status(mut a, "Reading installed apps…") { return false }
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    pump(mut a, 1_000_000_000)
+    remove(outage)
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.launcher.apps.len() == 0 && a.error.is_empty() && std.sys.Clock.now() < until { a.step() }
+    a.error.is_empty() && a.launcher.apps.len() > 0
+}
+
+/// Clearing the launcher, as Refresh and a change of machine do, while a cut
+/// request waits to try again. Only the launcher runs, so that no probe reloads.
+priv fn forgotten_list(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    let out = Vec.new<client.Command>()
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    a.launcher.load_apps(paths, host)
+    let until = std.sys.Clock.now() + 800_000_000
+    while std.sys.Clock.now() < until { a.launcher.tick(mut out) }
+    a.launcher.clear("No machine selected.")
+    remove(outage)
+    let after = std.sys.Clock.now() + 4_000_000_000
+    while std.sys.Clock.now() < after { a.launcher.tick(mut out) }
+    out.is_empty() && a.launcher.apps.len() == 0 && a.launcher.message == "No machine selected."
+}
+
+priv fn launch(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    if !has_list(mut a) { return false }
     a.error = ""
     // The same path as the Open button: the application routes the command.
     for i in 0..a.launcher.apps.len() {
@@ -86,6 +135,7 @@ priv fn launch(mut a: client.Application) needs { client.Client, Probe } {
         }
     }
     a.step()
+    true
 }
 
 priv fn press_a(window: Seen) needs { appkit.Ui, Probe } {
@@ -110,9 +160,9 @@ priv fn kill_fixture(paths: omcore.Paths, host: omcore.Host) needs { std.sys.Pro
 }
 
 priv fn direct_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool needs { client.Client, Probe } {
-    launch(mut a)
+    if !launch(mut a) { return false }
     if !check(a, wait_shown(mut a, RED).is_some(), "the app opens") { return false }
-    launch(mut a)
+    if !launch(mut a) { return false }
     pump(mut a, 1_000_000_000)
     let single = a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1"
     if !check(a, single, "launching it again opens nothing twice") { return false }
@@ -276,7 +326,7 @@ priv fn flapping_part(mut a: client.Application, paths: omcore.Paths, host: omco
     kill_fixture(paths, host)
     pump(mut a, 500_000_000)
     a.error = ""
-    launch(mut a)
+    if !launch(mut a) { return false }
     if wait_drawn(mut a, appkit.nil()).is_none() { return check(a, false, "the app opens to be cut off") }
     // `omcore.HEALTHY_NS`, lengthened so that a cut SSH is slow to make still
     // counts as made straight away.
@@ -321,7 +371,7 @@ priv fn outage_part(mut a: client.Application, paths: omcore.Paths, host: omcore
     kill_fixture(paths, host)
     pump(mut a, 500_000_000)
     a.error = ""
-    launch(mut a)
+    if !launch(mut a) { return false }
     if wait_drawn(mut a, appkit.nil()).is_none() { return check(a, false, "the app opens before the outages") }
     // Poor Wi-Fi: more outages in a row than a crashing window is allowed.
     for round in 0..6u64 {
@@ -377,7 +427,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     a.error = ""
     a.launcher.load_apps(paths, host)
     if !check(a, wait_error(mut a, "Install the guest server"), "a missing server says how to install it") { return false }
-    launch(mut a)
+    if !launch(mut a) { return false }
     let refused = wait_error(mut a, "Install the guest server") && wait_ended(mut a)
     if !check(a, refused, "a launch without the server ends with the same advice") { return false }
 
@@ -404,21 +454,15 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let listed = a.error.is_empty() && a.launcher.apps.len() == 1 && a.launcher.apps[0].id == APP_ID
     if !check(a, listed, "the guest server lists apps") { return false }
 
-    // The network drops again while the list is being read after coming back.
-    a.launcher.clear("")
-    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    if !check(a, second_drop(mut a, paths, host, outage), "a list lost to a second drop is read again") { return false }
+    if !check(a, forgotten_list(mut a, paths, host, outage), "a list asked for again is dropped with its machine") { return false }
     a.launcher.load_apps(paths, host)
-    pump(mut a, 1_000_000_000)
-    remove(outage)
-    let until = std.sys.Clock.now() + PATIENCE_NS
-    while a.launcher.apps.len() == 0 && a.error.is_empty() && std.sys.Clock.now() < until { a.step() }
-    let again = a.error.is_empty() && a.launcher.apps.len() == 1
-    if !check(a, again, "a list lost to a cut connection is read again") { return false }
+    if !has_list(mut a) { return false }
 
-    launch(mut a)
+    if !launch(mut a) { return false }
     let .Some(first) = wait_shown(mut a, RED) else { return check(a, false, "the guest server's window shows") }
     ok = check(a, a.sessions[0].is_guest() && copies(paths, host) == "1", "the guest server's window shows") && ok
-    launch(mut a)
+    if !launch(mut a) { return false }
     pump(mut a, 1_000_000_000)
     if !check(a, a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1", "launching it again opens nothing twice") {
         return false
@@ -437,14 +481,14 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     ok = check(a, a.notice == "${fixture_app().name}: ${a.error}", "a lost window reaches the notification hook") && ok
     if !stopped { return false }
     kill_fixture(paths, host)
-    launch(mut a)
+    if !launch(mut a) { return false }
     if wait_shown(mut a, RED).is_none() { return check(a, false, "it opens again after a restart") }
     // Long enough for the control connection to have seen the window.
     pump(mut a, 3_500_000_000)
     if !impostor_part(mut a, paths, host) { return false }
     kill_fixture(paths, host)
     keep_server(paths, host, name)
-    launch(mut a)
+    if !launch(mut a) { return false }
     let .Some(third) = wait_shown(mut a, RED) else { return check(a, false, "it opens again after the look-alike") }
     press_a(third)
     let .Some(restarted) = wait_shown(mut a, GREEN) else { return check(a, false, "input reaches the guest again") }
@@ -458,7 +502,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let waiting = a.sessions.len() == 1 && a.sessions[0].status_note() == note
     // The reachability probe may run during the outage. Then the host is offline,
     // the list is empty and there is no Open to press.
-    if a.launcher.apps.len() > 0 { launch(mut a) }
+    if a.launcher.apps.len() > 0 && !launch(mut a) { return false }
     let told = a.launcher.message == note || a.launcher.message == "Omarchy is offline."
     ok = check(a, waiting && told, "Open while reconnecting says so (said '${a.launcher.message}')") && ok
     pump(mut a, 1_500_000_000)
@@ -476,7 +520,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     kill_fixture(paths, host)
 
     // Remote close, asked for from the viewer's menu.
-    launch(mut a)
+    if !launch(mut a) { return false }
     if !check(a, wait_shown(mut a, RED).is_some(), "it opens afresh from the launcher") { return false }
     end_sessions(mut a)
     pump(mut a, 500_000_000)
@@ -504,7 +548,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     if !quitting_part(mut a, paths, host) { return false }
 
     // An outage longer than its attempts gives up, and says why.
-    launch(mut a)
+    if !launch(mut a) { return false }
     if !check(a, wait_shown(mut a, RED).is_some(), "the app opens again") { return false }
     let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
     if (try std.sys.write_text(outage, "")).is_err() { return false }
@@ -585,7 +629,7 @@ priv fn held_key_part(mut a: client.Application, paths: omcore.Paths, host: omco
         end_sessions(mut a)
         kill_fixture(paths, host)
         pump(mut a, 500_000_000)
-        launch(mut a)
+        if !launch(mut a) { return false }
         let .Some(window) = wait_drawn(mut a, appkit.nil()) else { return check(a, false, name) }
         // Past the first snapshot of the control connection.
         pump(mut a, 3_500_000_000)
@@ -648,7 +692,7 @@ priv fn many_viewers_part(mut a: client.Application, paths: omcore.Paths, host: 
     let _ = check(a, closed, "closing them ends their streams and leaves the app running ($left left)")
     // The control connections are free again.
     a.error = ""
-    launch(mut a)
+    if !launch(mut a) { return false }
     let again = wait_drawn(mut a, appkit.nil()).is_some()
     let _ = check(a, again, "a viewer attaches after they are closed")
     all && closed && again
@@ -717,7 +761,7 @@ priv fn two_viewers_part(mut a: client.Application, paths: omcore.Paths, host: o
     kill_fixture(paths, host)
     pump(mut a, 500_000_000)
     a.error = ""
-    launch(mut a)
+    if !launch(mut a) { return false }
     let .Some(one) = wait_drawn_at(mut a, 0) else { return check(a, false, "the first of two windows opens") }
     let .Some(session) = client.start_session_in(paths, host.clone(), fixture_app(), true) else { return false }
     a.sessions.push_linear(session)
@@ -806,14 +850,18 @@ fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, P
     end_sessions(mut a)
     kill_fixture(paths, host)
     if passed {
-        // Both run even if the first fails.
+        // Each runs even if one before it failed, unless that left no app list to
+        // open from: then launch() has said so and the rest could only repeat it.
         if client.guest_revision() is .Some(revision) {
             keep_server(paths, host, omcore.guest_server_name(revision))
         }
         let released = held_key_part(mut a, paths, host, outage)
-        let flapping = flapping_part(mut a, paths, host)
-        let outages = outage_part(mut a, paths, host, outage)
-        let two = if client.guest_revision() is .Some(revision) {
+        let usable = released || a.launcher.apps.len() > 0
+        let flapping = usable && flapping_part(mut a, paths, host)
+        usable = usable && (flapping || a.launcher.apps.len() > 0)
+        let outages = usable && outage_part(mut a, paths, host, outage)
+        usable = usable && (outages || a.launcher.apps.len() > 0)
+        let two = if usable && client.guest_revision() is .Some(revision) {
             two_viewers_part(mut a, paths, host, omcore.guest_server_name(revision), outage)
         } else {
             false
@@ -821,7 +869,8 @@ fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, P
         end_sessions(mut a)
         kill_fixture(paths, host)
         pump(mut a, 500_000_000)
-        let many = if client.guest_revision() is .Some(revision) {
+        usable = usable && (two || a.launcher.apps.len() > 0)
+        let many = if usable && client.guest_revision() is .Some(revision) {
             many_viewers_part(mut a, paths, host, omcore.guest_server_name(revision))
         } else {
             false
