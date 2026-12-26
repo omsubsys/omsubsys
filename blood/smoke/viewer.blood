@@ -289,11 +289,11 @@ priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcor
 
     // The application is still running; opening it again attaches a new window.
     launch(mut a)
-    let found: Option<Seen> = match wait_shown(mut a, RED) {
-        .Some(seen) => .Some(seen)
-        .None => wait_shown(mut a, GREEN)
-    }
-    let .Some(again) = found else { return viewer_check(a, false, "the closed window opens again") }
+    // Whatever it shows: the pixels painted earlier depend on what the guest has
+    // redrawn since, and the stopped fixture redraws nothing.
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while find(a, TITLE).is_none() && std.sys.Clock.now() < until { a.step() }
+    let .Some(again) = find(a, TITLE) else { return viewer_check(a, false, "the closed window opens again") }
     let size = appkit.Window.bounds(again.view)
     viewer_check(a, size.width == 420.0 && size.height == 300.0, "it opens again where and as large as it was (${size.width} x ${size.height})")
 }
