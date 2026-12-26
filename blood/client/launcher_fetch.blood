@@ -282,12 +282,19 @@ pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
     needs { std.sys.Clock, std.sys.Fs }
 {
     let now = std.sys.Clock.now()
+    let request = catalogue_of(paths, host, catalogue_argv(paths, host), catalogue_clock(host is .LocalVm { .. }, now))
+    request.guest = guest_mode(paths)
+    request
+}
+
+/// A direct-agent request running `argv`, on `clock`.
+pub fn catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>, clock: CatalogueClock) -> Catalogue {
     Catalogue {
         paths: paths.clone()
         host: host.clone()
-        guest: guest_mode(paths)
-        argv: catalogue_argv(paths, host)
-        clock: catalogue_clock(host is .LocalVm { .. }, now)
+        guest: false
+        argv: argv
+        clock: clock
         attempt: Vec.new_linear<Fetch>()
         asking: Vec.new_linear<GuestRequest>()
     }
