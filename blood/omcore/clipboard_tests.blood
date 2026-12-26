@@ -1,0 +1,24 @@
+namespace omcore
+
+test "pasteboard sync skips echoes and stale remote copies" {
+    let sync = ClipboardState {}
+    assert sync.focus(1)
+    assert !sync.focus(1)
+
+    sync.receive("linux")
+    assert sync.take_remote(.Some("mac")) == .Some("linux")
+    assert sync.take_remote(.Some("mac")) == .None
+    sync.receive("same")
+    assert sync.take_remote(.Some("same")) == .None
+
+    // A local copy made while unfocused beats an older X11 copy.
+    sync.receive("stale")
+    assert sync.focus(2)
+    assert sync.take_remote(.Some("mac")) == .None
+
+    // What this sync wrote itself is not offered back.
+    sync.receive("guest")
+    assert sync.take_remote(.None) == .Some("guest")
+    sync.written(3)
+    assert !sync.focus(3)
+}
