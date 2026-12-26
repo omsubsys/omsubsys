@@ -225,7 +225,8 @@ priv fn mirror_child(move argv: Vec<str>, updates: std.sync.Sink<MirrorUpdate>, 
 priv fn end_mirror_child(move child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Clock } {
     std.sys.IoChild.close_stdin(mut child)
     let _ = try std.sys.IoChild.wait_within(mut child, 500_000_000)
-    let detail = stderr_tail(mut child)
+    let heard = std.bytes.Bytes.new()
+    let detail = stderr_tail(mut child, mut heard)
     child.abort()
     detail
 }

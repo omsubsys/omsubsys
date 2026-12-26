@@ -13,6 +13,8 @@ pub shareable extern service SessionWidgets {
     fn is_miniaturized(window: appkit.Obj) -> u8;
     @objc("deminiaturize:")
     fn deminiaturize(window: appkit.Obj, sender: u64);
+    @objc("miniaturize:")
+    fn miniaturize(window: appkit.Obj, sender: u64);
     @objc("menu")
     fn item_menu(item: appkit.Obj) -> Option<appkit.Obj>;
     @objc("setWindowsMenu:")
@@ -208,7 +210,9 @@ priv linear struct Guest {
     target: Option<GuestTarget>
     /// Monotonic time of the next attempt, 0 for none.
     retry_at: u64
-    health: omcore.Health
+    retries: omcore.Retries
+    /// The window of a lost connection, at most one, until it has a viewer again.
+    placeholder: Vec<Shell>
 }
 
 priv fn Guest.attach(mut g: Guest, app: str) -> bool
@@ -221,19 +225,44 @@ priv fn Guest.attach(mut g: Guest, app: str) -> bool
 }
 
 /// Schedules another attempt. False when the session is over, having said why.
-priv fn Guest.retry(mut g: Guest, message: str, code: str, mut out: Vec<Command>) -> bool needs { std.sys.Clock, std.sys.Stdio } {
-    let failures = g.health.failures + 1
-    g.health = omcore.Health { since: 0, failures: failures }
-    let .Some(seconds) = omcore.reconnect_delay(failures, g.target.is_some(), code) else {
-        out.push(.Report { message: message.clone() })
-        return false
+/// `drew` when the window just lost had a picture.
+priv fn Guest.retry(mut g: Guest, message: str, code: str, drew: bool, limit: u32, mut out: Vec<Command>) -> bool
+    needs { std.sys.Clock, std.sys.Stdio }
+{
+    let (retries, pause) = omcore.after_failure(g.retries.clone(), drew, limit)
+    g.retries = retries
+    if omcore.may_reconnect(g.target.is_some(), code) {
+        if pause is .Some(seconds) {
+            std.sys.Stdio.eprintln("[guest-server] Reconnecting in ${seconds}s: $message")
+            g.retry_at = std.sys.Clock.now() + seconds * 1_000_000_000
+            return true
+        }
     }
-    std.sys.Stdio.eprintln("[guest-server] Reconnecting in ${seconds}s: $message")
-    g.retry_at = std.sys.Clock.now() + seconds * 1_000_000_000
-    true
+    out.push(.Report { message: message.clone() })
+    false
 }
 
-priv fn Guest.end(move g: Guest) {
+/// Keeps a lost connection's window while the app reconnects, so it can still
+/// be seen and given up on, and comes back where it was. It is left in place:
+/// position, size, Space and keyboard focus stay as the user has them.
+priv fn Guest.stand_in(mut g: Guest, app_name: str, move lost: Viewer) needs { appkit.Ui, appkit.Graphics } {
+    let shell = lost.detach()
+    appkit.set_title(shell.window, "Reconnecting to $app_name…")
+    g.placeholder.push(shell)
+}
+
+priv fn Guest.remove_stand_in(mut g: Guest) needs { appkit.Ui } {
+    while g.placeholder.len() > 0 {
+        let window = (g.placeholder.pop() catch { std.NotFound { .. } => break }).window
+        // Without the delegate, closing it is not taken for the user's doing.
+        appkit.App.clear_delegate(window, 0)
+        appkit.Window.close(window)
+        appkit.Rt.release(window)
+    }
+}
+
+priv fn Guest.end(move g: Guest) needs { appkit.Ui } {
+    g.remove_stand_in()
     let Guest { attaching, holding, closing, .. } = g
     attaching.drain_with({ move l => l.end() })
     holding.drain_with({ move l => l.end() })
@@ -249,8 +278,9 @@ pub linear struct Session {
     priv guest: Vec<Guest>
     pub viewers: Vec<Viewer>
     priv opened: bool
-    /// `omcore.HEALTHY_NS`; tests shorten it.
+    /// `omcore.HEALTHY_NS` and `omcore.RECONNECT_ATTEMPTS`; tests shorten them.
     pub healthy_ns: u64
+    pub attempt_limit: u32
     /// Why the session could not start; reported by the first `tick`.
     priv failure: str
 }
@@ -340,6 +370,7 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
         viewers: Vec.new_linear<Viewer>()
         opened: false
         healthy_ns: omcore.HEALTHY_NS
+        attempt_limit: omcore.RECONNECT_ATTEMPTS
         failure: ""
     }
     if guest {
@@ -351,7 +382,8 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
                 closing: Vec.new_linear<Link>()
                 target: .None
                 retry_at: 0
-                health: omcore.Health { since: 0, failures: 0 }
+                retries: omcore.Retries { since: 0, drops: 0, attempts: 0 }
+                placeholder: Vec.new<Shell>()
             }
             if !g.attach(session.app.id) { session.failure = "Cannot start SSH." }
             session.guest.push_linear(g)
@@ -383,6 +415,21 @@ pub fn Session.is_for(s: Session, host: omcore.Host, app_id: str) -> bool {
 
 pub fn Session.is_guest(s: Session) -> bool { s.guest.len() > 0 }
 
+/// The window on screen (or minimised) still waiting for the app to come back.
+pub fn Session.reconnecting_window(s: Session) -> Option<appkit.Obj> needs { appkit.Ui, SessionWidgets } {
+    if s.guest.len() == 0 || s.guest[0].target.is_none() { return .None }
+    let window = if s.guest[0].placeholder.len() > 0 {
+        s.guest[0].placeholder[0].window
+    } else if s.viewers.len() > 0 && s.viewers[0].frames == 0 {
+        s.viewers[0].window
+    } else {
+        return .None
+    }
+    // A new or guest-hidden window is neither.
+    if appkit.Window.is_visible(window) == 0 && SessionWidgets.is_miniaturized(window) == 0 { return .None }
+    .Some(window)
+}
+
 /// What a session without a window is doing, or "" when it has one.
 pub fn Session.status_note(s: Session) -> str {
     if s.viewers.len() > 0 { return "" }
@@ -408,7 +455,7 @@ pub fn Session.close_remote(mut s: Session) -> str
 /// Attaches new windows, updates the open ones and reconnects. False once the
 /// application has no window left and none can appear; then call `close`.
 pub fn Session.tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, events: [appkit.Event], mut out: Vec<Command>) -> bool
-    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, SessionWidgets }
 {
     if !s.failure.is_empty() {
         out.push(.Report { message: s.failure.clone() })
@@ -488,8 +535,11 @@ priv fn take_outcome(links: Vec<Link>) -> Option<GuestOutcome> {
 }
 
 priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: appkit.Obj, events: [appkit.Event], mut out: Vec<Command>) -> bool
-    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, SessionWidgets }
 {
+    let limit = s.attempt_limit
+    // Closing the "Reconnecting" window gives up on the app, quietly.
+    if g.placeholder.len() > 0 && closed(g.placeholder[0].window, events) { return false }
     if take_outcome(g.closing) is .Some(outcome) {
         end_link(mut g.closing)
         // A refused request leaves the viewer usable. While reconnecting it is
@@ -509,26 +559,32 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
             .Attached { target, command } => {
                 g.target = .Some(target.clone())
                 let .Some(link) = start_link(g.argv, .Hold { target: target.clone() }, 0, ATTACH_LATE) else {
-                    return g.retry("Cannot start SSH.", "", mut out)
+                    return g.retry("Cannot start SSH.", "", false, limit, mut out)
                 }
                 g.holding.push_linear(link)
                 let argv = omcore.ssh_argv(paths, s.host, .Interactive, command)
-                let .Some(viewer) = open_viewer(move argv, delegate) else {
-                    end_link(mut g.holding)
-                    return g.retry("Cannot open another window.", "", mut out)
+                let opened = if g.placeholder.len() > 0 {
+                    open_viewer_in(move argv, g.placeholder[0], delegate)
+                } else {
+                    open_viewer(move argv, delegate)
                 }
+                let .Some(viewer) = opened else {
+                    end_link(mut g.holding)
+                    return g.retry("Cannot open another window.", "", false, limit, mut out)
+                }
+                g.placeholder.clear()
                 s.viewers.push_linear(viewer)
                 s.opened = true
                 return true
             }
-            .Failed(failure) => return g.retry(failure.message, failure.code, mut out)
-            _ => return g.retry("Invalid guest server response.", "", mut out)
+            .Failed(failure) => return g.retry(failure.message, failure.code, false, limit, mut out)
+            _ => return g.retry("Invalid guest server response.", "", false, limit, mut out)
         }
     }
     if g.retry_at != 0 {
         if std.sys.Clock.now() >= g.retry_at {
             g.retry_at = 0
-            if !g.attach(s.app.id) { return g.retry("Cannot start SSH.", "", mut out) }
+            if !g.attach(s.app.id) { return g.retry("Cannot start SSH.", "", false, limit, mut out) }
         }
         return true
     }
@@ -544,23 +600,24 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
         return g.closing.len() > 0
     }
     if !alive {
-        viewer.close()
-        end_link(mut g.holding)
+        let drew = viewer.frames > 0
         // A report means the stream failed; without one the window was destroyed.
+        if reports.len() > 0 { g.stand_in(s.app.name, move viewer) } else { viewer.close() }
+        end_link(mut g.holding)
         for report in reports {
-            if report is .Report { message } { return g.retry(message, "", mut out) }
+            if report is .Report { message } { return g.retry(message, "", drew, limit, mut out) }
         }
         return g.closing.len() > 0
     }
     for report in reports { out.push(report.clone()) }
     if take_outcome(g.holding) is .Some(outcome) {
-        viewer.close()
+        let drew = viewer.frames > 0
+        g.stand_in(s.app.name, move viewer)
         end_link(mut g.holding)
-        if outcome is .Failed(failure) { return g.retry(failure.message, failure.code, mut out) }
-        return g.retry("Guest server control connection ended.", "", mut out)
+        if outcome is .Failed(failure) { return g.retry(failure.message, failure.code, drew, limit, mut out) }
+        return g.retry("Guest server control connection ended.", "", drew, limit, mut out)
     }
-    let working = viewer.frames > 0 && appkit.Window.is_visible(viewer.window) != 0
-    g.health = omcore.observe_health(g.health.clone(), std.sys.Clock.now(), working, s.healthy_ns)
+    g.retries = omcore.observe_window(g.retries.clone(), std.sys.Clock.now(), viewer.frames > 0, s.healthy_ns)
     s.viewers.push_linear(viewer)
     true
 }
@@ -578,6 +635,12 @@ priv fn closed(window: appkit.Obj, events: [appkit.Event]) -> bool {
 /// launched again): the newest visible one, else the newest minimized one. A
 /// window the guest has hidden stays hidden.
 pub fn Session.reopen(s: Session) needs { appkit.Ui, SessionWidgets } {
+    if s.reconnecting_window() is .Some(window) {
+        if SessionWidgets.is_miniaturized(window) != 0 { SessionWidgets.deminiaturize(window, 0) }
+        appkit.Window.show(window, 0)
+        appkit.App.activate(appkit.application(), 1)
+        return
+    }
     let count = s.viewers.len()
     for i in 0..count {
         let window = s.viewers[count - 1 - i].window
