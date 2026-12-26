@@ -292,8 +292,9 @@ pub linear struct Catalogue {
     pub clock: CatalogueClock
     priv attempt: Vec<Fetch>
     priv asking: Vec<GuestRequest>
-    /// Attempts lost to a cut connection.
+    /// Attempts lost to a cut connection, and what the last of them said.
     priv cuts: u32
+    priv cut_reason: str
 }
 
 pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
@@ -316,6 +317,7 @@ pub fn catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>,
         attempt: Vec.new_linear<Fetch>()
         asking: Vec.new_linear<GuestRequest>()
         cuts: 0
+        cut_reason: ""
     }
 }
 
@@ -359,7 +361,9 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
     let now = std.sys.Clock.now()
     if c.clock.expired(now) is .Some(message) {
         c.cancel()
-        return .Some(.Failed(message.clone()))
+        // A try that hangs after a cut connection must not replace the reason.
+        let why: str = if c.cut_reason.is_empty() { message.clone() } else { c.cut_reason.clone() }
+        return .Some(.Failed(why))
     }
     if c.attempt.len() == 0 && c.asking.len() == 0 {
         if now >= c.clock.next_attempt && !c.begin(now) {
@@ -369,7 +373,7 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
         return .None
     }
     let .Some(reply) = c.reply() else { return .None }
-    let cut = connection_cut(reply.clone())
+    let cut = connection_cut(reply)
     let outcome = read_attempt(c.clock.vm, reply)
     if outcome is .Retry {
         if !c.clock.waiting_for_vm {
@@ -379,11 +383,14 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
         c.clock.next_attempt = now + RETRY_NS
         return .None
     }
-    if cut && outcome is .Failed(_) && c.cuts < CUT_LIMIT {
-        c.clock.next_attempt = now + (RETRY_NS << c.cuts)
-        c.cuts += 1
-        std.sys.Stdio.eprintln("[catalogue] The connection was cut; asking again.")
-        return .None
+    if cut && c.cuts < CUT_LIMIT {
+        if outcome is .Failed(why) {
+            c.cut_reason = why.clone()
+            c.clock.next_attempt = now + (RETRY_NS << c.cuts)
+            c.cuts += 1
+            std.sys.Stdio.eprintln("[catalogue] The connection was cut; asking again.")
+            return .None
+        }
     }
     c.clock.done = true
     .Some(outcome)

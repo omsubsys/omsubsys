@@ -222,6 +222,24 @@ test "a connection that stays cut is reported after three more tries" {
     }
 }
 
+test "a try that hangs after a cut connection leaves the reason standing" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let script = "test -e $root/cut && exec sleep 20; : > $root/cut; echo 'Connection reset by peer' >&2; exit 255"
+        let now = std.sys.Clock.now()
+        // Two of the thirty seconds are left.
+        let clock = CatalogueClock { vm: false, started: now - 28_000_000_000, next_attempt: now }
+        let request = catalogue_of(vm_paths(root), .Ssh("studio"), ["/bin/sh", "-c", script], clock)
+        let message: str = match answer(mut request) {
+            .Some(.Failed(why)) => why.clone()
+            _ => ""
+        }
+        assert message.trim() == "Connection reset by peer"
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
 test "only a cut connection is worth asking again" {
     assert lost("", 255)
     // The guest server's relay ended under the request.
