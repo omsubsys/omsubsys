@@ -1,0 +1,433 @@
+/// The files under `machine_fixtures` come from the Rust client's own code;
+/// `machine_fixtures/check` regenerates and compares them. Tests run from
+/// `blood/` and only write under temporary directories.
+namespace omcore
+
+priv const FIXTURES: str = "omcore/machine_fixtures"
+priv const W1: str = "0123456789abcdef0123456789abcdef"
+priv const W2: str = "fedcba9876543210fedcba9876543210"
+
+/// The same list `machine_fixtures/main.rs` builds with the Rust types.
+priv fn fixture_machines() -> Vec<Machine> fails { Invalid } {
+    [
+        Machine.from_host(parse_host("studio")?)
+        Machine { name: "Büro \"Linux\" \\ 日本\t\u{1}\u{1f}\u{7f}\u{2028}/", connection: .Remote { destination: "user@backup" } }
+        Machine { name: "Omarchy", connection: .Vm { workspace: W1, user: "guest", port: 2222, unattended: true, specs: VmSpecs { cpus: .Some(4), memory_gib: .Some(6), disk_gib: .Some(128) } } }
+        Machine { name: "Partial", connection: .Vm { workspace: W2, user: "", port: 65535, unattended: false, specs: VmSpecs { memory_gib: .Some(8) } } }
+        Machine.from_host(parse_host("vm://legacy:2200")?)
+    ]
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text(path)?
+}
+
+/// A new empty directory; a failed test leaves it behind for inspection.
+priv fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "$base/omsubsys-test-${token()?}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("/bin/chmod")
+    std.sys.arg(mut command, mode)
+    std.sys.arg(mut command, path)
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn encoded(machines: [Machine]) -> str {
+    encode_machines(machines).to_str() ?? ""
+}
+
+priv fn load_error(path: str) -> str needs { std.sys.Fs } {
+    try {
+        let _ = load_machines(path)?
+        ""
+    } catch {
+        Invalid { message } => message
+    }
+}
+
+priv fn save_error(path: str, machines: [Machine]) -> str needs { std.sys.Fs } {
+    try {
+        save_machines(path, machines)?
+        ""
+    } catch {
+        Invalid { message } => message
+    }
+}
+
+priv fn names(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.list(dir)?.len()
+}
+
+test "reads the rust file and writes it back byte for byte" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let written = read("$FIXTURES/machines.json")?
+        let loaded = load_machines("$FIXTURES/machines.json")?
+        assert loaded == fixture_machines()?
+        assert encoded(loaded.view_of()) == written
+        assert read("$FIXTURES/empty.json")? == "[]"
+        assert load_machines("$FIXTURES/empty.json")?.len() == 0
+        assert encoded(Vec.new<Machine>().view_of()) == "[]"
+    }
+}
+
+test "accepts and rejects the same inputs as the rust client" {
+    provide { std.sys.SystemFs } {
+        let cases = read("$FIXTURES/cases.tsv")?
+        let count: u64 = 0
+        let wrong = Vec.new<str>()
+        for line in cases.lines() {
+            if line.is_empty() { continue }
+            let fields = line.split("\t")
+            let name = fields.get_cloned(0) ?? ""
+            let verdict = fields.get_cloned(1) ?? ""
+            let input = std.json.decode<str>(fields.get_cloned(2) ?? "")?
+            count += 1
+            let ours = try parse_machines(input)
+            // Rust keeps an empty workspace id that no client writes; refusing
+            // the file leaves it as it is.
+            let expected_reject = verdict == "reject" || name == "empty_workspace"
+            match move ours {
+                .Ok(machines) => {
+                    if expected_reject {
+                        wrong.push("$name accepted")
+                    } else {
+                        // What Rust read, without the fields it dropped.
+                        let theirs = parse_machines(verdict[7..verdict.len()])?
+                        let mine = Vec.new<Machine>()
+                        for m in machines { mine.push(Machine { name: m.name.clone(), connection: m.connection.clone() }) }
+                        if mine != theirs { wrong.push("$name differs") }
+                    }
+                }
+                .Err(_) => if !expected_reject { wrong.push("$name rejected") }
+            }
+        }
+        assert count > 35
+        assert std.text.join(wrong, ", ") == ""
+    }
+}
+
+test "keeps unknown fields, in a form the rust client reads" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = scratch()?
+        let path = "$dir/machines.json"
+        put(path, "[{\"name\":\"a\",\"kind\":\"remote\",\"destination\":\"h\",\"colour\":\"red\",\"nested\":{\"x\":[1,2.50,null]}},\n{\"gpu\":true,\"name\":\"b\",\"kind\":\"vm\",\"user\":\"u\",\"port\":22,\"specs\":{\"cpus\":2,\"gpus\":\"\\u00e9\"}}]")?
+        let loaded = load_machines(path)?
+        save_machines(path, loaded.view_of())?
+        let first = read(path)?
+        // `machine_fixtures/check` has the Rust client read this same file.
+        assert first == read("$FIXTURES/written_by_blood.json")?
+        assert first.contains("\"colour\": \"red\"")
+        assert first.contains("\"nested\": {\"x\":[1,2.50,null]}")
+        assert first.contains("\"gpu\": true")
+        assert first.contains("\"gpus\": \"\\u00e9\"")
+        let again = load_machines(path)?
+        assert again == loaded
+        save_machines(path, again.view_of())?
+        assert read(path)? == first
+        remove_quietly(dir)
+    }
+}
+
+test "a damaged file is reported and never written over" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = scratch()?
+        let path = "$dir/machines.json"
+        let good = fixture_machines()?
+        for damaged in ["", "[{\"name\":\"a\",\"kind\":\"remote\",\"desti", "\0\0\0\0", "not json"] {
+            put(path, damaged)?
+            assert load_error(path).starts_with("Could not read saved machines.")
+            assert save_error(path, good.view_of()).starts_with("Could not read saved machines.")
+            assert read(path)? == damaged
+        }
+        std.sys.Fs.write(path, [0xffu8, 0xfeu8])?
+        assert save_error(path, good.view_of()) == "Could not read saved machines. The file is not UTF-8 text."
+        assert std.sys.Fs.read(path)?.len() == 2
+        // A directory in the way is not an empty list.
+        std.sys.Fs.remove(path)?
+        std.sys.Fs.create_dir(path)?
+        assert load_error(path).starts_with("Could not read saved machines.")
+        assert save_error(path, good.view_of()).starts_with("Could not read saved machines.")
+        assert names(dir)? == 1
+        remove_quietly(dir)
+    }
+}
+
+test "new files are private, existing permissions and links are kept" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = scratch()?
+        let path = "$dir/nested/machines.json"
+        assert load_machines(path)?.len() == 0
+        save_machines(path, fixture_machines()?.view_of())?
+        assert mode_of(path)? == 0o600
+        assert read(path)? == read("$FIXTURES/machines.json")?
+        // Only the store itself is left behind.
+        assert names("$dir/nested")? == 1
+
+        let readable = "$dir/readable.json"
+        std.sys.Fs.create_dir("$dir/other")?
+        std.sys.Fs.write(readable, std.bytes.of_str("[]"))?
+        chmod("640", readable)?
+        let before = mode_of(readable)?
+        assert before == 0o640
+        save_machines(readable, fixture_machines()?.view_of())?
+        assert mode_of(readable)? == before
+
+        let link = "$dir/link.json"
+        std.sys.Fs.symlink(path, link)?
+        save_machines(link, Vec.new<Machine>().view_of())?
+        assert std.sys.Fs.lstat(link)?.kind is .Symlink
+        assert read(path)? == "[]"
+        assert mode_of(path)? == 0o600
+
+        let dangling = "$dir/dangling.json"
+        std.sys.Fs.symlink("$dir/missing", dangling)?
+        assert save_error(dangling, Vec.new<Machine>().view_of()) != ""
+        assert std.sys.Fs.lstat(dangling)?.kind is .Symlink
+        remove_quietly(dir)
+    }
+}
+
+/// Writes half of what it is given and then reports a full disk.
+priv layer std.sys.Fs.FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } {
+        std.sys.Fs.write_all(fd, bytes[0..bytes.len() / 2])?
+        fail std.sys.io(.Other { code: 28 }, "disk full")
+    }
+    ..
+}
+
+priv layer std.sys.Fs.RefusedRename: std.sys.Fs needs { std.sys.Fs } {
+    fn rename_os(from: std.path.OsPath, to: std.path.OsPath) fails { std.sys.IoError } {
+        fail std.sys.io(.Denied, "rename")
+    }
+    ..
+}
+
+test "a full disk or a refused rename keeps the old file and no scratch file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = scratch()?
+        let path = "$dir/machines.json"
+        save_machines(path, fixture_machines()?.view_of())?
+        let original = read(path)?
+        provide { std.sys.Fs.FullDisk } {
+            assert save_error(path, Vec.new<Machine>().view_of()).starts_with("Could not save machines.")
+        }
+        assert read(path)? == original
+        assert names(dir)? == 1
+        provide { std.sys.Fs.RefusedRename } {
+            assert save_error(path, Vec.new<Machine>().view_of()).starts_with("Could not save machines.")
+        }
+        assert read(path)? == original
+        assert names(dir)? == 1
+        // A first save that fails leaves nothing that would read as damage.
+        let fresh = "$dir/fresh.json"
+        provide { std.sys.Fs.FullDisk } {
+            assert save_error(fresh, fixture_machines()?.view_of()) != ""
+        }
+        assert load_machines(fresh)?.len() == 0
+        assert names(dir)? == 1
+        remove_quietly(dir)
+    }
+}
+
+test "multiple machines keep their addresses and independent vm workspaces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.Net.Live } {
+        let dir = scratch()?
+        let first = parse_host("studio")?
+        let second = parse_host("user@backup")?
+        let saved: Vec<Machine> = [Machine.from_host(first), Machine.from_host(second)]
+        let none = Vec.new<u16>()
+        saved.push(create_vm("Development", VmSpecs {}, saved.view_of(), none.view_of(), token()?)?)
+        saved.push(create_vm(" Testing ", VmSpecs {}, saved.view_of(), none.view_of(), token()?)?)
+        let store = "$dir/machines.json"
+        save_machines(store, saved.view_of())?
+        let saved = load_machines(store)?
+        assert saved.len() == 4
+        assert saved[0].matches(first)
+        assert saved[1].matches(second)
+        assert saved[2].name == "Development"
+        assert saved[3].name == "Testing"
+        assert saved[2].address() != saved[3].address()
+
+        let vm_root = "$dir/VMs"
+        let first_storage = saved[2].vm_storage(vm_root)?
+        let second_storage = saved[3].vm_storage(vm_root)?
+        assert first_storage != second_storage
+        for i in 2..4 {
+            let port = match saved[i].connection {
+                .Vm { port, .. } => port
+                .Remote { .. } => 0u16
+            }
+            let workspace = saved[i].vm_storage(vm_root)?
+            let settings = "$workspace/settings.json"
+            assert mode_of(settings)? == 0o600
+            assert mode_of("$workspace/.omarchy-qemu-storage")? == 0o600
+            assert mode_of(workspace)? == 0o700
+            let initial = read(settings)?
+            assert initial.contains("\"mappings\":[{\"guestPort\":22,\"hostPort\":$port,\"protocol\":\"tcp\"}]")
+            put(settings, "{\"userPreference\":true}")?
+            let _ = saved[i].vm_storage(vm_root)?
+            assert read(settings)? == "{\"userPreference\":true}"
+        }
+        assert names(vm_root)? == 2
+        // The shared factory cache survives the removal of a VM that links to it.
+        std.sys.Fs.create_dir("$dir/VMs/shell-factory")?
+        put("$dir/VMs/shell-factory/image", "image")?
+        std.sys.Fs.symlink("../shell-factory", "$first_storage/shell-factory")?
+        saved[2].remove_vm_storage(vm_root)?
+        assert !std.sys.Fs.exists(first_storage)?
+        assert read("$dir/VMs/shell-factory/image")? == "image"
+        assert std.sys.Fs.exists(saved[3].vm_storage(vm_root)?)?
+        remove_quietly(dir)
+    }
+}
+
+test "workspace operations distinguish remote legacy and invalid profiles" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = scratch()?
+        let root = "$dir/VMs"
+        let remote = Machine.from_host(parse_host("studio")?)
+        assert storage_error(remote, root) == "Select a VM first."
+        assert remote.guest_password_file(root) == .None
+        assert removal_error(remote, root) == "Select a VM first."
+
+        let vm = Machine.from_host(parse_host("vm://guest:2222")?)
+        assert vm.vm_storage(root)? == ""
+        assert vm.guest_password_file(root) == .None
+        assert removal_error(vm, root) == ""
+
+        let bad = Machine { name: "b", connection: .Vm { workspace: "../invalid-workspace-id", user: "g", port: 2222, unattended: false, specs: VmSpecs {} } }
+        assert storage_error(bad, root) == "Invalid VM workspace ID."
+        assert bad.guest_password_file(root) == .None
+        assert removal_error(bad, root) == "Invalid VM workspace ID."
+        assert !std.sys.Fs.exists(root)?
+
+        // A link where the workspace should be is refused, and so is its target.
+        let managed = Machine { name: "m", connection: .Vm { workspace: W1, user: "g", port: 2222, unattended: true, specs: VmSpecs {} } }
+        std.sys.Fs.make_dir_all("$dir/elsewhere")?
+        std.sys.Fs.make_dir_all(root)?
+        std.sys.Fs.symlink("$dir/elsewhere", "$root/$W1")?
+        assert storage_error(managed, root) == "Could not prepare the VM workspace. VM workspace is not a directory"
+        assert removal_error(managed, root) == "Could not remove the VM disk. Workspace is not a directory."
+        assert std.sys.Fs.exists("$dir/elsewhere")?
+
+        // Only an owner-only password file is offered.
+        std.sys.Fs.remove("$root/$W1")?
+        let workspace = managed.vm_storage(root)?
+        std.sys.Fs.create_dir("$workspace/shell")?
+        let password = "$workspace/shell/guest-password"
+        std.sys.Fs.write(password, std.bytes.of_str("x\n"))?
+        chmod("644", password)?
+        assert managed.guest_password_file(root) == .None
+        std.sys.Fs.remove(password)?
+        write_private(password, std.bytes.of_str("x\n").view_of())?
+        assert managed.guest_password_file(root) == .Some(password)
+        remove_quietly(dir)
+    }
+}
+
+priv fn storage_error(m: Machine, root: str) -> str needs { std.sys.Fs, std.sys.Random } {
+    try {
+        let _ = m.vm_storage(root)?
+        ""
+    } catch {
+        Invalid { message } => message
+    }
+}
+
+priv fn removal_error(m: Machine, root: str) -> str needs { std.sys.Fs } {
+    try {
+        m.remove_vm_storage(root)?
+        ""
+    } catch {
+        Invalid { message } => message
+    }
+}
+
+test "host specs suggest half the mac within limits" {
+    let mac = HostSpecs { cpus: 10, memory_gib: 16, free_disk_gib: 500 }
+    assert mac.ranges() == [
+        SpecRange { min: 4, suggested: 5, max: 10 }
+        SpecRange { min: 2, suggested: 8, max: 12 }
+        SpecRange { min: 32, suggested: 128, max: 500 }
+    ]
+    let small = HostSpecs { cpus: 8, memory_gib: 4, free_disk_gib: 20 }
+    assert small.ranges() == [
+        SpecRange { min: 4, suggested: 4, max: 8 }
+        SpecRange { min: 2, suggested: 2, max: 2 }
+        SpecRange { min: 32, suggested: 32, max: 32 }
+    ]
+    let specs = VmSpecs { cpus: .Some(4), memory_gib: .Some(6), disk_gib: .Some(128) }
+    assert specs.environment() == ["OMARCHY_QEMU_GPU_CPUS=4", "OMARCHY_QEMU_GPU_MEMORY_MIB=6144", "OMARCHY_QEMU_GPU_DISK_GIB=128"]
+    // Older saved VMs have no specs key.
+    let old = parse_machines("[{\"name\":\"Old\",\"kind\":\"vm\",\"workspace\":null,\"user\":\"\",\"port\":2222}]")?
+    assert old[0].connection == .Vm { workspace: "", user: "", port: 2222, unattended: false, specs: VmSpecs {} }
+}
+
+test "saved machine identity comes from the profile and survives upgrades" {
+    let saved = parse_machines("[{\"name\":\"Studio\",\"kind\":\"remote\",\"destination\":\"user@studio\"},{\"name\":\"Dev\",\"kind\":\"vm\",\"workspace\":\"$W1\",\"user\":\"guest\",\"port\":2222},{\"name\":\"Old\",\"kind\":\"vm\",\"workspace\":null,\"user\":\"\",\"port\":2222}]")?
+    assert saved[0].identity_id() == "ssh:user@studio"
+    assert saved[0].kind() == "Remote"
+    assert saved[1].identity_id() == "vm:$W1"
+    assert saved[1].kind() == "VM"
+    assert saved[2].identity_id() == "vm:local:2222"
+    assert saved[2].address() == "127.0.0.1:2222"
+}
+
+test "vm host requires a guest username start" {
+    assert (try vm_host("", 2222)).is_err()
+    assert (try vm_host("root", 2222)).is_ok()
+    assert (try vm_host("-guest", 2222)).is_err()
+    assert vm_host(" guest ", 2222)?.name() == "vm://guest:2222"
+}
+
+test "a new vm skips saved, running and bound ports and checks its name" {
+    provide { std.sys.Net.Live, std.sys.Random.Live } {
+        let none = Vec.new<Machine>()
+        let free = Vec.new<u16>()
+        let first = port_of(create_vm("a", VmSpecs {}, none.view_of(), free.view_of(), token()?)?)
+        assert first >= 2222
+        let second = port_of(create_vm("a", VmSpecs {}, none.view_of(), one(first).view_of(), token()?)?)
+        assert second > first
+        let saved: Vec<Machine> = [Machine.from_host(parse_host("vm://g:$first")?)]
+        assert port_of(create_vm("a", VmSpecs {}, saved.view_of(), one(second).view_of(), token()?)?) > second
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(first), std.sys.ListenOptions {})?
+        let while_bound = try create_vm("a", VmSpecs {}, none.view_of(), free.view_of(), "w")
+        std.sys.Net.close(move listener)?
+        match move while_bound {
+            .Ok(machine) => assert port_of(machine) != first
+            .Err(_) => assert false
+        }
+        for name in ["", "   ", "a\nb", "x\u{9f}"] {
+            assert (try create_vm(name, VmSpecs {}, none.view_of(), free.view_of(), "w")).is_err()
+        }
+        let long = std.bytes.Bytes.new()
+        for _ in 0..80 { long.push_str("é") }
+        let eighty = long.to_str()?
+        assert (try create_vm(eighty, VmSpecs {}, none.view_of(), free.view_of(), "w")).is_ok()
+        long.push_str("é")
+        assert (try create_vm(long.to_str()?, VmSpecs {}, none.view_of(), free.view_of(), "w")).is_err()
+    }
+}
+
+priv fn port_of(m: Machine) -> u16 {
+    match m.connection {
+        .Vm { port, .. } => port
+        .Remote { .. } => 0
+    }
+}
+
+priv fn one(port: u16) -> Vec<u16> { [port] }
