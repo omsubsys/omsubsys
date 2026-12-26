@@ -1,0 +1,493 @@
+/// VM setup against stub runtimes in temporary directories: no image is
+/// downloaded from a server, no disk is configured and no VM starts. `shasum`
+/// and `ssh-keygen` are the real ones.
+namespace omcore
+
+priv const LEGACY_WORKSPACE: str = "11111111111111111111111111111111"
+priv const FIRST_WORKSPACE: str = "22222222222222222222222222222222"
+priv const SECOND_WORKSPACE: str = "33333333333333333333333333333333"
+priv const HOST_KEY: str = "AAAAC3NzaC1lZDI1NTE5AAAAIGVZy0Rk0wMN1bZ5dP1ySxYGUuUcS0j8cJqKpQm0uQmD"
+
+priv fn temp() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "$base/omsubsys-test-${token()?}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.resolve(dir)?
+}
+
+priv fn file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(directory_of(path))?
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+priv fn text_of(path: str) -> str needs { std.sys.Fs } { 
+    try { std.sys.Fs.read_text(path)? } catch {
+        _ => ""
+    }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+/// An executable `/bin/bash` script.
+priv fn script(path: str, body: str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    file(path, "#!/bin/bash\nset -eu\n$body\n")?
+    let command = std.sys.command("/bin/chmod")
+    std.sys.arg(mut command, "755")
+    std.sys.arg(mut command, path)
+    let _ = std.sys.Process.run(command)?
+}
+
+priv fn permissions(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn manifest(root: str, digest: str, bytes: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    file("$root/Runtime/Contents/Resources/guest/factory.json",
+        "{\"disk\":{\"sha256\":\"$digest\",\"bytes\":$bytes}}")?
+}
+
+priv fn repeat(c: str, count: u64) -> str {
+    let out = std.bytes.Bytes.new()
+    for _ in 0..count { out.push_str(c) }
+    out.to_str() ?? ""
+}
+
+priv fn held(helper: str, workspace: str) -> Option<bool> needs { std.sys.Fs, std.sys.Process } {
+    let prepared = try prepare_factory(helper, workspace)
+    match move prepared {
+        .Ok(found) => match move found {
+            .Some(factory) => {
+                let cached = factory.cached
+                factory.release()
+                .Some(cached)
+            }
+            .None => .None
+        }
+        .Err(_) => .None
+    }
+}
+
+test "shares factory images by digest across workspaces" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let root = temp()?
+        let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+        file(helper, "")?
+        let digest = repeat("a", 64)
+        manifest(root, digest, 5)?
+        let image = "$digest.img"
+        let vms = "$root/VMs"
+        let legacy = "$vms/$LEGACY_WORKSPACE"
+        let first = "$vms/$FIRST_WORKSPACE"
+        let second = "$vms/$SECOND_WORKSPACE"
+        file("$legacy/shell-factory/$image", "image")?
+        std.sys.Fs.create_dir(first)?
+        std.sys.Fs.create_dir(second)?
+
+        let .Some(factory) = prepare_factory(helper, first)? else {
+            assert false
+            return
+        }
+        let cached = factory.cached
+        // The cache is locked while one VM fills it.
+        let blocked = held(helper, second)
+        factory.release()
+        assert cached
+        assert blocked == .None
+        std.sys.Fs.remove_tree(legacy)?
+        std.sys.Fs.remove_tree(first)?
+        assert held(helper, second) == .Some(true)
+        assert text_of("$second/shell-factory/$image") == "image"
+        assert std.sys.Fs.read_link("$second/shell-factory")? == "../shell-factory"
+
+        let newer = repeat("b", 64)
+        manifest(root, newer, 5)?
+        assert held(helper, second) == .Some(false)
+        assert !there("$second/shell-factory/$newer.img")
+        file("$second/shell-factory/$newer.img", "newer")?
+        assert text_of("$vms/shell-factory/$newer.img") == "newer"
+
+        // A VM from before sharing keeps its cache and seeds the download.
+        let old = "$vms/$LEGACY_WORKSPACE"
+        let third = repeat("c", 64)
+        manifest(root, third, 9)?
+        file("$old/shell-factory/$third.img.zst.download", "partial")?
+        assert held(helper, old) == .Some(false)
+        assert text_of("$vms/shell-factory/$third.img.zst.download") == "partial"
+        assert there("$old/shell-factory.legacy")
+        std.sys.Fs.remove("$old/shell-factory")?
+        std.sys.Fs.symlink("/elsewhere", "$old/shell-factory")?
+        assert held(helper, old) == .None
+        assert std.sys.Fs.read_link("$old/shell-factory")? == "/elsewhere"
+        remove_quietly(root)
+    }
+}
+
+priv fn download_json(identity: str, total: u64, image: str, parts: str) -> str {
+    "{\"format\":1,\"kind\":\"try-omarchy-factory-download\",\"identity\":\"$identity\",\"image\":{\"bytes\":$total,\"sha256\":\"$image\"},\"parts\":[$parts]}"
+}
+
+priv fn part_json(url: str, bytes: u64, digest: str) -> str {
+    "{\"url\":\"$url\",\"bytes\":$bytes,\"sha256\":\"$digest\"}"
+}
+
+test "refuses a download manifest that does not match the factory" {
+    let id = repeat("a", 64)
+    let sum = repeat("b", 64)
+    let part = part_json("https://example.invalid/0", 3, sum)
+    assert (try parse_download(download_json(id, 3, sum, part), id)).is_ok()
+    for bad in [
+        download_json(sum, 3, sum, part)
+        download_json(id, 4, sum, part)
+        download_json(id, 3, "nope", part)
+        download_json(id, 0, sum, "")
+        download_json(id, 3, sum, part_json("http://example.invalid/0", 3, sum))
+        download_json(id, 3, sum, part_json("https://example.invalid/0", 3, "xyz"))
+        download_json(id, 3, sum, "$part,${part_json("https://example.invalid/1", 0, sum)}")
+        "not json"
+        "{}"
+    ] {
+        assert (try parse_download(bad, id)).is_err()
+    }
+}
+
+/// Serves `--range` of the file named like the URL's last component, printing
+/// the status a server with ranges sends.
+priv const STUB_CURL: str = "out=; range=; url=\nwhile (($$#)); do\n  case $$1 in\n    --range) range=$$2; shift;;\n    --output) out=$$2; shift;;\n    https://*) url=$$1;;\n  esac\n  shift\ndone\nhere=$$(dirname \"$$0\")\necho \"$${url##*/} $$range\" >> \"$$here/requests\"\nstart=$${range%-*}; end=$${range#*-}\ntail -c +$$((start + 1)) \"$$here/served/$${url##*/}\" | head -c $$((end - start + 1)) > \"$$out\"\nprintf %s \"$$(cat \"$$here/status\" 2>/dev/null || echo 206)\""
+
+priv fn sha256(path: str) -> str needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    let command = std.sys.command("/usr/bin/shasum")
+    std.sys.arg(mut command, "-a")
+    std.sys.arg(mut command, "256")
+    std.sys.arg(mut command, path)
+    command.stdout = .Capture
+    let output = std.sys.Process.run(command)?
+    output.stdout.clone()[0..64].clone()
+}
+
+priv fn stub_tools(root: str) -> VmTools {
+    VmTools {
+        curl: "$root/curl"
+        shasum: "/usr/bin/shasum"
+        ssh_keygen: "/usr/bin/ssh-keygen"
+        install_runtime: "$root/install-vm-runtime"
+        prepare_disk: "$root/prepare-vm-disk"
+    }
+}
+
+/// Runs a download and returns its error and the lines it reported.
+priv fn downloaded(root: str, digest: str) -> (str, str)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads }
+{
+    let channel = std.sync.Channel<VmStep>.unbounded()
+    let progress = channel.sink()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let error: str = try {
+        let _ = download_factory(stub_tools(root), "$root/guest", "$root/cache", digest, progress, cancel)?
+        ""
+    } catch {
+        Invalid { message } => message
+    }
+    std.sync.Sink.release(move progress)
+    std.sync.Shared.release_atomic(move cancel)
+    let lines = Vec.new<str>()
+    let bytes: u64 = 0
+    loop {
+        match move channel.try_recv() {
+            .Ok(step) => match step {
+                .Text { line } => lines.push(line.clone())
+                .Received { bytes: more, .. } => bytes += more
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move channel)
+    lines.push("bytes=$bytes")
+    (error, std.text.join(lines, "\n"))
+}
+
+test "downloads the image in verified parts and resumes a partial one" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Random.Live } {
+        let root = temp()?
+        script("$root/curl", STUB_CURL)?
+        let digest = repeat("d", 64)
+        let pieces = ["one-", "two-", "three-", "four-", "five-", "six"]
+        let whole = std.text.join(listed(["one-", "two-", "three-", "four-", "five-", "six"]), "")
+        file("$root/whole", whole)?
+        let parts = Vec.new<str>()
+        for i in 0..pieces.len() {
+            file("$root/served/p$i", pieces[i])?
+            parts.push(part_json("https://images.invalid/p$i", pieces[i].len(), sha256("$root/served/p$i")?))
+        }
+        file("$root/guest/download.json", download_json(digest, whole.len(), sha256("$root/whole")?, std.text.join(parts, ",")))?
+        std.sys.Fs.create_dir("$root/cache")?
+        // Part 2 stopped after two bytes last time.
+        file("$root/cache/.$digest.parts/2", "th")?
+
+        let (error, log) = downloaded(root, digest)
+        assert error == ""
+        let image = "$root/cache/$digest.img.zst"
+        assert text_of(image) == whole
+        assert !there("$root/cache/.$digest.parts")
+        let requests = text_of("$root/requests")
+        assert requests.contains("p2 2-5\n")
+        assert requests.contains("p0 0-3\n")
+        assert log.contains("Verifying the Omarchy image…")
+        assert log.contains("bytes=${whole.len()}")
+
+        // A verified image is not fetched again.
+        file("$root/requests", "")?
+        let (again, _) = downloaded(root, digest)
+        assert again == ""
+        assert text_of("$root/requests") == ""
+
+        // A server without ranges, then one that sends other bytes.
+        std.sys.Fs.remove(image)?
+        file("$root/status", "200")?
+        let (status, _) = downloaded(root, digest)
+        assert status.starts_with("Omarchy image part ")
+        assert status.ends_with("The image server returned an incomplete byte range.")
+        assert !there(image)
+        std.sys.Fs.remove("$root/status")?
+        std.sys.Fs.remove_tree("$root/cache/.$digest.parts")?
+        file("$root/served/p4", "FIVE-")?
+        let (tampered, _) = downloaded(root, digest)
+        assert tampered == "Omarchy image part 5. The downloaded data failed verification."
+        assert !there(image)
+        remove_quietly(root)
+    }
+}
+
+/// A runtime whose launcher and first-boot script only record what they got.
+priv fn stub_vm(root: str) needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    let digest = repeat("e", 64)
+    manifest(root, digest, 5)?
+    file("$root/Runtime/Contents/MacOS/omarchy-vm-helper", "")?
+    script("$root/Runtime/Contents/Resources/scripts/run-qemu-gpu.sh",
+        "[[ $$OMARCHY_QEMU_GPU_DRY_RUN == 1 ]]\nmkdir -p \"$$OMARCHY_QEMU_GPU_STATE_ROOT/shell\"\nprintf disk > \"$$OMARCHY_QEMU_GPU_STATE_ROOT/shell/disk.img\"")?
+    file("$root/VMs/shell-factory/$digest.img", "image")?
+    std.sys.Fs.make_dir_all("$root/VMs/$FIRST_WORKSPACE")?
+    std.sys.Fs.create_dir_mode("$root/keys", 0o700)?
+    script("$root/prepare-vm-disk",
+        "[[ $$1 != --check ]] || exit 0\nhere=$$(dirname \"$$0\")\n[[ ! -e $$here/broken ]] || { cat >/dev/null; echo 'prepare-vm-disk: no engine' >&2; exit 1; }\ncat > \"$$here/password\"\nprintf '%s\\n%s\\n' \"$$2\" \"$$3\" > \"$$here/arguments\"\necho 'ssh-ed25519 $HOST_KEY'")?
+}
+
+priv fn prepared(root: str, mut password: Vec<u8>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Random }
+{
+    let channel = std.sync.Channel<VmStep>.unbounded()
+    let progress = channel.sink()
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let request = DiskRequest {
+        helper: "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+        keys: "$root/keys"
+        workspace: "$root/VMs/$FIRST_WORKSPACE"
+        user: "guest"
+        port: 2222
+    }
+    let error: str = try {
+        prepare_disk(stub_tools(root), request, mut password, progress, cancel)?
+        ""
+    } catch {
+        Invalid { message } => message
+    }
+    std.sync.Sink.release(move progress)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Channel.release(move channel)
+    error
+}
+
+priv fn bytes_of(text: str) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for byte in std.bytes.of_str(text) { out.push(byte) }
+    out
+}
+
+/// `prepared` with a typed password, which must come back wiped.
+priv fn attempt(root: str, password: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Random }
+{
+    let secret = bytes_of(password)
+    let error = prepared(root, mut secret)
+    for i in 0..secret.len() {
+        if secret[i] != 0 { return "the password was not wiped" }
+    }
+    error
+}
+
+priv fn entries(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let names = Vec.new<str>()
+    for entry in std.sys.Fs.list(dir)? { names.push(entry.name.clone()) }
+    names.sort()
+    std.text.join(names, " ")
+}
+
+test "seeds a fresh disk, saves the password and pins the key it read" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = temp()?
+        stub_vm(root)?
+        let workspace = "$root/VMs/$FIRST_WORKSPACE"
+        let known = "$root/keys/known_hosts"
+        let others = "[127.0.0.1]:2223 ssh-ed25519 $HOST_KEY\nexample.invalid ssh-ed25519 $HOST_KEY\n"
+        file(known, "[127.0.0.1]:2222 ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIO1dstale0000000000000000000000000000000000\n$others")?
+
+        // A failed first boot leaves no disk, stage or pin behind.
+        file("$root/broken", "")?
+        let before = text_of(known)
+        assert attempt(root, "hunter2") == "Could not configure the Omarchy guest. prepare-vm-disk: no engine"
+        assert text_of(known) == before
+        assert entries(workspace)? == "shell-factory"
+        std.sys.Fs.remove("$root/broken")?
+
+        assert attempt(root, "hunter2") == ""
+        assert text_of("$workspace/shell/disk.img") == "disk"
+        assert entries(workspace)? == "shell shell-factory"
+        // The typed password reaches the script's stdin and nowhere else.
+        assert text_of("$root/password") == "hunter2\n"
+        assert !there("$workspace/shell/guest-password")
+        assert text_of("$root/arguments") == "guest\n$root/keys/client.pub\n"
+        assert text_of(known) == "$others[127.0.0.1]:2222 ssh-ed25519 $HOST_KEY\n"
+        assert permissions("$root/keys/client")? == 0o600
+        assert text_of("$root/keys/client.pub").starts_with("ssh-ed25519 ")
+        assert entries("$root/keys")? == ".launchpad.lock client client.pub known_hosts"
+
+        // An existing disk is never seeded again.
+        let pinned = text_of(known)
+        assert attempt(root, "x") == "Automatic setup requires a fresh VM disk."
+        assert text_of("$workspace/shell/disk.img") == "disk"
+        assert text_of(known) == pinned
+        assert entries(workspace)? == "shell shell-factory"
+
+        // With no password one is generated and kept for its owner.
+        std.sys.Fs.remove_tree("$workspace/shell")?
+        let client = text_of("$root/keys/client")
+        assert attempt(root, "") == ""
+        let generated = text_of("$workspace/shell/guest-password")
+        assert generated.len() == 33
+        assert generated == text_of("$root/password")
+        assert permissions("$workspace/shell/guest-password")? == 0o600
+        assert text_of("$root/keys/client") == client
+        remove_quietly(root)
+    }
+}
+
+priv fn pinned(tools: VmTools, keys: str, port: u16, public: str) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+{
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let error: str = try {
+        pin_host_key(tools, keys, port, public, cancel)?
+        ""
+    } catch {
+        Invalid { message } => message
+    }
+    std.sync.Shared.release_atomic(move cancel)
+    error
+}
+
+test "pinning refuses anything but one ed25519 key and never loses the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let root = temp()?
+        let keys = "$root/keys"
+        std.sys.Fs.create_dir_mode(keys, 0o700)?
+        let known = "$keys/known_hosts"
+        let original = "[127.0.0.1]:2222 ssh-ed25519 $HOST_KEY"
+        file(known, original)?
+        let tools = stub_tools(root)
+        for bad in ["", "ssh-rsa AAAA", "ssh-ed25519", "ssh-ed25519 AAAA extra", "ssh-ed25519 AA;A", "ssh-ed25519 AAAA\nssh-ed25519 BBBB"] {
+            assert pinned(tools, keys, 2222, bad) != ""
+            assert text_of(known) == original
+        }
+        // A new port is added after an unterminated last line.
+        assert pinned(tools, keys, 2223, "ssh-ed25519 $HOST_KEY\n") == ""
+        assert text_of(known) == "$original\n[127.0.0.1]:2223 ssh-ed25519 $HOST_KEY\n"
+        // If ssh-keygen cannot edit the file, it stays as it was.
+        script("$root/keygen", "exit 1")?
+        let broken = VmTools {
+            curl: tools.curl.clone()
+            shasum: tools.shasum.clone()
+            ssh_keygen: "$root/keygen"
+            install_runtime: tools.install_runtime.clone()
+            prepare_disk: tools.prepare_disk.clone()
+        }
+        let before = text_of(known)
+        assert pinned(broken, keys, 2222, "ssh-ed25519 $HOST_KEY") == "Could not replace the VM's previous SSH host key."
+        assert text_of(known) == before
+        assert entries(keys)? == ".launchpad.lock known_hosts"
+        // Another holder of the key lock is not waited for.
+        let .Some(lock) = try_lock("$keys/.launchpad.lock")? else {
+            assert false
+            return
+        }
+        let blocked = pinned(tools, keys, 2222, "ssh-ed25519 $HOST_KEY")
+        unlock(move lock)
+        assert blocked == "Another operation is configuring VM SSH access."
+        remove_quietly(root)
+    }
+}
+
+test "installs the runtime through its script and reports its last error" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let root = temp()?
+        file("$root/helper", "")?
+        file("$root/install-vm-runtime", "echo \"$$1/../helper\"\n")?
+        let tools = stub_tools(root)
+        std.sys.Fs.create_dir("$root/Runtime")?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let helper = install_vm_runtime(tools, "$root/Runtime", cancel)?
+        file("$root/install-vm-runtime", "echo first >&2\necho 'Not enough space.' >&2\necho >&2\nexit 1\n")?
+        let failed: str = try {
+            let _ = install_vm_runtime(tools, "$root/Runtime", cancel)?
+            ""
+        } catch {
+            Invalid { message } => message
+        }
+        file("$root/prepare-vm-disk", "echo 'start Docker' >&2\nexit 1\n")?
+        let docker: str = try {
+            check_docker(tools, cancel)?
+            ""
+        } catch {
+            Invalid { message } => message
+        }
+        assert helper == "$root/Runtime/../helper"
+        assert failed == "Not enough space."
+        assert docker == "Docker is unavailable for automatic VM setup. start Docker"
+        remove_quietly(root)
+    }
+}
+
+test "the runtime sees only the variables this client sets" {
+    provide { std.sys.SystemProcess } {
+        let argv = launch_argv("/r/run-headless.sh", "/R/Contents/MacOS/helper", "Dev", "/s", 2222,
+            VmSpecs { cpus: .Some(4) })
+        assert argv[4] == "OMARCHY_PRODUCT_NAME=Dev"
+        assert argv[6] == "OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:2222:22"
+        assert argv[argv.len() - 3] == "/bin/bash"
+        assert argv[argv.len() - 1] == "/R/Contents/MacOS/../Resources/scripts"
+        // The same wrapper around `env` shows what the runtime is started with.
+        let shown: Vec<str> = argv[0..argv.len() - 3].to_vec()
+        shown.push("/usr/bin/env")
+        let command = std.sys.argv_command(shown)
+        command.stdout = .Capture
+        command.env = .Some(["OMARCHY_INHERITED=1", "TRYOMARCHY_X=2", "SDL_VIDEODRIVER=x", "KEEP=yes"])
+        let output = std.sys.Process.run(command)?
+        let text = output.stdout.clone()
+        assert text.contains("KEEP=yes\n")
+        assert !text.contains("INHERITED") && !text.contains("TRYOMARCHY_X") && !text.contains("SDL_")
+        assert text.contains("OMARCHY_PRODUCT_NAME=Dev\n")
+        assert text.contains("OMARCHY_QEMU_GPU_STATE_ROOT=/s\n")
+        assert text.contains("OMARCHY_QEMU_GPU_IMMERSIVE=0\n")
+        assert text.contains("OMARCHY_QEMU_GPU_BRIDGES=clipboard battery timezone\n")
+        assert text.contains("OMARCHY_QEMU_GPU_CPUS=4\n")
+    }
+}
+
+priv fn listed(items: [str]) -> Vec<str> {
+    let out = Vec.new<str>()
+    for item in items { out.push(item.clone()) }
+    out
+}
