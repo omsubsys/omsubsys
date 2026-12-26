@@ -34,6 +34,9 @@ scripts/test-blood e2e          # list apps, open a window, resize, click, type,
 
 Docker builds on a shared Mac are memory and disk hungry: run one `e2e` at a time.
 
+The guest server scenarios need `OMSUBSYS_TEST_GUEST_SERVER`, an absolute path to a static Linux
+`omsubsys-server`. A run that skips a scenario says so and exits 3, unless `OMSUBSYS_ALLOW_SKIP=1`.
+
 `e2e` uses the Docker guest of `scripts/test-native` and needs `../x11-bridge` or
 `OMSUBSYS_TEST_BRIDGE_BINARY`. To run the client by hand:
 

@@ -1,0 +1,269 @@
+/// The control connection against stand-in servers on a local shell: what
+/// each failure reports, and that reconnecting never asks for a second copy.
+namespace client
+
+priv const SERVER: str = "log=$$1 generation=$$2 windows=$$3\nwhile IFS= read -r line; do\n    printf '%s\\n' \"$$line\" >> \"$$log\"\n    case \"$$line\" in\n        *'\"hello\"'*) printf '{\"ok\":{\"version\":1,\"generation\":\"%s\",\"adapter\":\"x\",\"capabilities\":[\"snapshot\",\"close\",\"list_apps\",\"launch\",\"resolve_attach\",\"input\"]}}\\n' \"$$generation\" ;;\n        *'\"list_apps\"'*) printf '%s\\n' '{\"ok\":{\"apps\":[{\"id\":\"a.desktop\",\"name\":\"Ay\"},{\"id\":\"b.desktop\",\"name\":\"Bee\"}]}}' ;;\n        *'\"snapshot\"'*) printf '{\"ok\":{\"windows\":%s}}\\n' \"$$windows\" ;;\n        *'\"launch\"'*) printf '{\"ok\":{\"handle\":\"%s-1\"}}\\n' \"$$generation\" ;;\n        *'\"resolve_attach\"'*)\n            handle=$${line#*'\"handle\":\"'}; handle=$${handle%%'\"'*}\n            printf '{\"ok\":{\"transport\":\"x11-bridge-stdio\",\"argv\":[\"/bin/server\",\"stream\",\"%s\",\"--input\"]}}\\n' \"$$handle\" ;;\n        *'\"close\"'*) printf '%s\\n' '{\"ok\":{\"accepted\":true}}' ;;\n    esac\ndone\n"
+
+priv const ONE_WINDOW: str = "[{\"handle\":\"g-1\",\"title\":\"Notes\",\"width\":96,\"height\":64}]"
+
+priv struct Ran {
+    pub outcome: GuestOutcome
+    /// Every request the stand-in received.
+    pub requests: str
+    pub elapsed_ns: u64
+}
+
+priv fn run(argv: Vec<str>, job: GuestJob) -> (GuestOutcome, u64) needs { std.sys.Process, std.sys.Clock } {
+    let found = std.sync.Channel.new<GuestOutcome>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    let sink = found.sink()
+    let started = std.sys.Clock.now()
+    let outcome = control_exchange(argv.clone(), job, 2_000_000_000, 4_000_000_000, "late", sink, stop)
+    let elapsed = std.sys.Clock.now() - started
+    std.sync.Sink.release(move sink)
+    std.sync.Channel.release(move found)
+    std.sync.Channel.release(move stop)
+    (outcome, elapsed)
+}
+
+priv fn serve(generation: str, windows: str, job: GuestJob) -> Ran
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env }
+    fails { std.sys.IoError, std.Malformed }
+{
+    let temp = std.r#test.TempDir.with_prefix("guest")?.keep()
+    let log = std.path.join(temp.clone(), "requests")
+    std.sys.Fs.write(log, std.bytes.of_str(""))?
+    let argv: Vec<str> = ["/bin/sh", "-c", SERVER, "sh", log.clone(), generation.clone(), windows.clone()]
+    let (outcome, elapsed) = run(argv, job)
+    let requests = std.sys.Fs.read_text(log)?
+    std.sys.Fs.remove(log)?
+    std.sys.Fs.remove(temp)?
+    Ran { outcome: outcome, requests: requests, elapsed_ns: elapsed }
+}
+
+priv fn script(text: str, job: GuestJob) -> (GuestOutcome, u64) needs { std.sys.Process, std.sys.Clock } {
+    let (outcome, elapsed) = run(["/bin/sh", "-c", text.clone()], job)
+    (outcome, elapsed)
+}
+
+priv fn failure(outcome: GuestOutcome) -> ControlFailure {
+    match outcome {
+        .Failed(found) => found.clone()
+        _ => ControlFailure { code: "did not fail", message: "did not fail", exit: .None }
+    }
+}
+
+priv fn attached(outcome: GuestOutcome) -> Option<(GuestTarget, str)> {
+    match outcome {
+        .Attached { target, command } => .Some((target.clone(), command.clone()))
+        _ => .None
+    }
+}
+
+priv fn known(generation: str, handle: str) -> GuestJob {
+    .Attach { app: "a.desktop", previous: .Some(GuestTarget { generation: generation.clone(), handle: handle.clone() }) }
+}
+
+test "a catalogue arrives as the agent lists it" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let ran = serve("g", "[]", .Catalogue)?
+        match move ran.outcome {
+            .Listed(lines) => assert lines == "a.desktop\tAy\nb.desktop\tBee\n"
+            _ => assert false
+        }
+    }
+}
+
+test "a first attach launches and records its server and handle" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let ran = serve("g", ONE_WINDOW, .Attach { app: "a.desktop", previous: .None })?
+        let .Some((target, command)) = attached(ran.outcome) else { assert false; return }
+        assert target.generation == "g" && target.handle == "g-1"
+        assert command == "exec '/bin/server' 'stream' 'g-1' '--input'"
+        assert ran.requests.contains("{\"op\":\"launch\",\"app\":\"a.desktop\"}")
+        assert ran.requests.contains("\"input\":true")
+    }
+}
+
+test "the same server gets the same handle back without a launch" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let ran = serve("g", ONE_WINDOW, known("g", "g-1"))?
+        let .Some((target, _)) = attached(ran.outcome) else { assert false; return }
+        assert target.handle == "g-1"
+        assert !ran.requests.contains("launch")
+        let gone = serve("g", ONE_WINDOW, known("g", "g-7"))?
+        assert failure(gone.outcome).code == "stale_handle"
+        assert !gone.requests.contains("launch") && !gone.requests.contains("resolve_attach")
+    }
+}
+
+test "after a restart nothing is attached or launched, however alike a window looks" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        // The same title and size as before, as an unrelated app could have.
+        for windows in [ONE_WINDOW, "[]"] {
+            let ran = serve("g", windows, known("old", "old-4"))?
+            let refused = failure(ran.outcome)
+            assert refused.code == "restarted" && refused.message.starts_with(omcore.RESTARTED)
+            assert !ran.requests.contains("launch") && !ran.requests.contains("resolve_attach")
+        }
+    }
+}
+
+test "a refused close is reported and the server's answer kept" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let hello = "read h; echo '{\"ok\":{\"version\":1,\"generation\":\"g\",\"capabilities\":[\"close\"]}}'; read c; "
+        let target = GuestTarget { generation: "g", handle: "g-1" }
+        let (unaccepted, _) = script("${hello}echo '{\"ok\":{\"accepted\":false}}'", .Close { target: target.clone() })
+        assert failure(unaccepted).message.starts_with("Guest app did not accept a close request.")
+        let (refused, _) = script("${hello}echo '{\"error\":{\"code\":\"stale_handle\",\"message\":\"gone\"}}'", .Close { target: target.clone() })
+        assert failure(refused).code == "stale_handle" && failure(refused).message.starts_with("Guest server: stale_handle: gone")
+    }
+}
+
+test "close is refused after a restart and accepted by the same server" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let target = GuestTarget { generation: "g", handle: "g-1" }
+        let ran = serve("g", "[]", .Close { target: target.clone() })?
+        assert ran.outcome is .Closed
+        let restarted = serve("h", "[]", .Close { target: target.clone() })?
+        assert failure(restarted.outcome).message.contains("restarted")
+        assert !restarted.requests.contains("\"close\"")
+    }
+}
+
+test "holding notices the server going" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let target = GuestTarget { generation: "g", handle: "g-1" }
+        let server = "read h; echo '{\"ok\":{\"version\":1,\"generation\":\"g\",\"capabilities\":[\"snapshot\"]}}'; read s; echo '{\"ok\":{\"windows\":[{\"handle\":\"g-1\",\"title\":\"T\"}]}}'; sleep 0.3; echo gone >&2"
+        let (outcome, elapsed) = run(["/bin/sh", "-c", server.clone()], .Hold { target: target })
+        let lost = failure(outcome)
+        assert lost.message.contains("closed the control connection") && lost.message.ends_with("gone")
+        // Noticed when it happened, not at the next snapshot three seconds on.
+        assert elapsed < 2_000_000_000
+        let other = GuestTarget { generation: "old", handle: "old-1" }
+        let (restarted, _) = script(server, .Hold { target: other })
+        assert failure(restarted).code == "restarted"
+    }
+}
+
+test "missing, incompatible and broken servers are reported" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (missing, _) = script("echo 'Install the guest server using Set up access in omsubsys, or disable guest server mode.' >&2; exit 1", .Catalogue)
+        let found = failure(missing)
+        assert found.message.contains("closed the control connection") && found.message.contains("Install the guest server")
+        assert found.exit == .Some(1u8)
+        let hello = "read h; echo '{\"ok\":{\"version\":2,\"generation\":\"g\",\"capabilities\":[\"list_apps\"]}}'"
+        let (version, _) = script(hello, .Catalogue)
+        assert failure(version).message.contains("Incompatible guest server handshake.")
+        let (lacking, _) = script("read h; echo '{\"ok\":{\"version\":1,\"generation\":\"g\",\"capabilities\":[]}}'", .Catalogue)
+        assert failure(lacking).message.contains("missing capability: list_apps")
+        let (busy, _) = script("read h; echo '{\"error\":{\"code\":\"busy\",\"message\":\"Too many control connections\"}}'", .Catalogue)
+        assert failure(busy).code == "busy" && failure(busy).message.contains("Guest server: busy: Too many")
+        let (garbled, _) = script("read h; echo 'Welcome to the machine'", .Catalogue)
+        assert failure(garbled).message.contains("Invalid guest server response.")
+        let (partial, _) = script("read h; printf '{\"ok\":{}}'", .Catalogue)
+        assert failure(partial).message.contains("framing")
+        // An endless reply is cut off at the limit, not collected.
+        let (endless, elapsed) = script("read h; exec cat /dev/zero", .Catalogue)
+        assert failure(endless).message.contains("framing")
+        assert elapsed < 3_000_000_000
+        // A server that stops reading must not kill the client with SIGPIPE.
+        let (deaf, _) = script("exec 0<&-; echo '{\"ok\":{\"version\":1,\"generation\":\"g\",\"capabilities\":[\"list_apps\"]}}'", .Catalogue)
+        assert deaf is .Failed(_)
+        let (silent, waited) = script("exec sleep 30", .Catalogue)
+        assert failure(silent).message.contains("late")
+        assert waited < 4_000_000_000
+    }
+}
+
+test "a failed command keeps its exit status for the VM startup retry" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let argv: Vec<str> = ["/bin/sh", "-c", "echo 'Omarchy Xwayland is not ready.' >&2; exit 75"]
+        let listed = run_guest_catalogue(CatalogueArgs { argv: argv.clone(), failure: "" })
+        assert !listed.ok && listed.exit == .Some(75u8) && listed.error.ends_with("Omarchy Xwayland is not ready.")
+        assert omcore.vm_is_starting(listed.exit, listed.error)
+        let direct = run_job(JobArgs { argv: argv, timeout_ns: 5_000_000_000, limit: 4096 })
+        assert !direct.ok && direct.exit == .Some(75u8)
+        let late = run_job(JobArgs { argv: ["/bin/sh", "-c", "exec sleep 5"], timeout_ns: 100_000_000, limit: 4096 })
+        assert !late.ok && late.exit.is_none()
+    }
+}
+
+// The three transport tests of `transport.rs`; the third is in omcore.
+
+test "successful protocol waits are bounded when the child lingers" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let server = "read h; echo '{\"ok\":{\"version\":1,\"generation\":\"g\",\"capabilities\":[\"list_apps\"]}}'; read l; echo '{\"ok\":{\"apps\":[]}}'; exec sleep 30"
+        let (outcome, elapsed) = script(server, .Catalogue)
+        assert outcome is .Failed(_)
+        assert elapsed < 4_000_000_000
+    }
+}
+
+test "protocol eof preserves the child exit code" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let (outcome, _) = script("exec 1>&-; sleep 0.04; exit 75", .Catalogue)
+        let found = failure(outcome)
+        assert found.exit == .Some(75u8)
+        assert omcore.vm_is_starting(found.exit, found.message)
+    }
+}
+
+test "a stopped connection ends at once" {
+    provide { std.sys.SystemProcess, std.sys.Clock.Live } {
+        let found = std.sync.Channel.new<GuestOutcome>(0)
+        let stop = std.sync.Channel.new<u8>(0)
+        let sink = found.sink()
+        let stopper = stop.sink()
+        std.sync.Sink.close(stopper)
+        std.sync.Sink.release(move stopper)
+        let started = std.sys.Clock.now()
+        let outcome = control_exchange(["/bin/sh", "-c", "exec sleep 30"], .Catalogue, 10_000_000_000, 0, "late", sink, stop)
+        assert failure(outcome).code == "cancelled"
+        assert std.sys.Clock.now() - started < 1_000_000_000
+        std.sync.Sink.release(move sink)
+        std.sync.Channel.release(move found)
+        std.sync.Channel.release(move stop)
+    }
+}
+
+test "the terminal script is private, connects strictly and is cleaned up on failure" {
+    provide { std.sys.SystemProcess, std.sys.Random.Live, std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.r#test.TempDir.with_prefix("terminal")?.keep()
+        let paths = omcore.Paths { target: "/t/t.local", directory: "/t", vm_ssh: "/h/a b", fixture_ssh_config: .None }
+        let host = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+        assert open_terminal_with(paths, host, temp.clone(), ["/usr/bin/true"]) == ""
+        let entries = std.sys.Fs.list(temp.clone())?
+        assert entries.len() == 1
+        let path = std.path.join(temp.clone(), entries[0].name)
+        assert path.ends_with(".command")
+        assert std.sys.Fs.stat(path)?.mode.to_u32() & 0x1ff == 0x1c0
+        let script = std.sys.Fs.read_text(path)?
+        assert script.starts_with("#!/bin/sh\n/bin/rm -f -- \"$$0\"\nexec /usr/bin/ssh '-F' '/dev/null'")
+        assert script.contains("'UserKnownHostsFile=/h/a b/known_hosts'")
+        assert script.ends_with("'-tt' '-x' '-oBatchMode=yes' '-oStrictHostKeyChecking=yes' '--' '127.0.0.1'\n")
+        std.sys.Fs.remove(path)?
+        assert open_terminal_with(paths, host, temp.clone(), ["/usr/bin/false"]).starts_with("Could not open Terminal.")
+        assert std.sys.Fs.list(temp.clone())?.len() == 0
+        std.sys.Fs.remove(temp)?
+    }
+}
+
+test "a long error fits an alert and keeps both ends" {
+    assert alert_detail("short") == "short"
+    let long: str = "first: "
+    for _ in 0..3000u64 { long.push("é") }
+    long.push(" the last line")
+    let shown = alert_detail(long)
+    assert shown.starts_with("first: ") && shown.ends_with(" the last line")
+    assert shown.len() < 1100
+}
+
+test "only a vm's own terminal entry opens Terminal" {
+    let vm = omcore.Host.LocalVm { target: "vm://o:22", user: "o", port: 22 }
+    let terminal = omcore.App { id: "omarchy-terminal.desktop", name: "Terminal" }
+    assert wants_terminal(DockEntry { host: vm.clone(), app: terminal.clone(), guest_server: false })
+    assert !wants_terminal(DockEntry { host: vm.clone(), app: terminal.clone(), guest_server: true })
+    assert !wants_terminal(DockEntry { host: .Ssh("s"), app: terminal.clone(), guest_server: false })
+    assert !wants_terminal(DockEntry { host: vm, app: omcore.App { id: "x.desktop", name: "X" }, guest_server: false })
+}
