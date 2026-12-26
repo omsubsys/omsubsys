@@ -192,9 +192,11 @@ fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe
     let _ = try std.sys.Fs.make_dir_all("$broken/MacOS")
     let _ = try std.sys.Fs.make_dir_all("$broken/Resources")
     let _ = try std.sys.write_text("$broken/MacOS/client", "#!/bin/sh\n")
+    let _ = try std.sys.write_text("$broken/Info.plist",
+        "<?xml version=\"1.0\"?><plist version=\"1.0\"><dict><key>CFBundleShortVersionString</key><string>1.0</string></dict></plist>")
     let inner = inode(viewer)
     let failed = made(root, client.DockSource { executable: "$broken/MacOS/client", marker: "" }, host, renamed, .None)
-    let ok = verify(failed.starts_with("error: ") && inode(viewer) == inner && names(root) == "$id.app ",
+    let ok = verify(failed.contains("omarchy-icon.png") && inode(viewer) == inner && names(root) == "$id.app ",
         "a failed update keeps the installed app and no staging directory ($failed)")
     if !ok { return false }
 
