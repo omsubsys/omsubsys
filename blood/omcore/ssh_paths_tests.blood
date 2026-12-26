@@ -5,7 +5,7 @@ namespace omcore
 test "ssh reads the known hosts path as one file whatever HOME holds" {
     provide { std.sys.SystemProcess } {
         let home = "/var/empty/a  b \"c\" %d"
-        let paths = Paths { target: "$home/target", directory: home.clone(), vm_ssh: "$home/.ssh/seams-vm", fixture_ssh_config: .None }
+        let paths = Paths { target: "$home/target", directory: home.clone(), vm_ssh: "$home/.ssh/seams-vm", fixture_ssh_config: .None, host_dir: .None }
         let argv = ssh_argv(paths, parse_host("vm://guest:2222")?, .Interactive, "true")
         let shown: Vec<str> = [argv[0].clone(), "-G"]
         for i in 1..argv.len() { shown.push(argv[i].clone()) }

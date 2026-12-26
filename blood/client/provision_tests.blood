@@ -73,7 +73,7 @@ test "closing interrupts a running setup and what its script started" {
 test "closing interrupts the wait for a desktop" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
         let root = setup_dir()?
-        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None }
+        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None, host_dir: .None }
         // Port 1 on this machine: refused at once, and retried until closed.
         let w = wait_for_desktop(paths, omcore.parse_host("vm://guest:1")?)
         vm_pause(300)

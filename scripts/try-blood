@@ -27,7 +27,7 @@ wayland_bridge_rev=63ac298cffaead672ba80db927dc0832bad48fdd
 
 marker=.omsubsys-try-mac
 host_dir=.omsubsys-try
-app_identifier=dev.omarchy.omsubsys.blood
+app_identifier=dev.omarchy.omsubsys.try
 
 die() { echo "$*" >&2; exit 1; }
 usage() { sed -n '2,13s/^# \{0,1\}//p' "$0" >&2; exit 2; }
@@ -160,6 +160,12 @@ build_app() {
     rm -rf "$trial/app/omsubsys-blood.app"
     mkdir -p "$trial/app"
     cp -R "$built" "$trial/app/omsubsys-blood.app"
+    # An identifier of its own, so its preferences are its own too.
+    local plist=$trial/app/omsubsys-blood.app/Contents/Info.plist
+    if [[ -f $plist ]]; then
+        plutil -replace CFBundleIdentifier -string "$app_identifier" "$plist"
+        codesign --force --sign - "$trial/app/omsubsys-blood.app"
+    fi
 }
 
 versions() {

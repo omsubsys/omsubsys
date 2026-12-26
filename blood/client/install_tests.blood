@@ -41,7 +41,7 @@ test "the agent archive is piped to the install script over the pinned connectio
         let root = "$base/omsubsys-test-${omcore.token()?}"
         std.sys.Fs.create_dir_mode(root, 0o700)?
         std.sys.Fs.write("$root/agents.tar", std.bytes.of_str("archive bytes"))?
-        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None }
+        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None, host_dir: .None }
         let host = omcore.parse_host("vm://guest:2222")?
         let argv = omcore.install_agent_argv(paths, host, "$root/agents.tar", "\necho script", "abc")
         assert argv.contains("-oStrictHostKeyChecking=yes")

@@ -31,6 +31,15 @@ test "the trial refuses anything that reaches the installed setup" {
     }
 }
 
+test "a trial installs nothing on a shared host, only in its own virtual machine" {
+    let paths = trial_paths(.Some(TRIAL))
+    let script = "dir=\"$$HOME/.local/bin\"\nmv agent \"$$dir/x11-bridge-agent\""
+    let shared = install_agent_argv(paths, Host.Ssh("studio"), "/a.tar", script, "")
+    assert remote_of(shared).starts_with("echo 'Not part of the trial")
+    let own = install_agent_argv(paths, Host.LocalVm { target: "vm://u@2222", user: "u", port: 2222 }, "/a.tar", script, "")
+    assert remote_of(own).contains("$$HOME/.local/bin")
+}
+
 test "only a trial rewrites ssh commands" {
     let host = Host.Ssh("studio")
     let command = agent_command(false, "", ["list"])

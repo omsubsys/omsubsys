@@ -34,11 +34,14 @@ programs, several minutes the first time) and the Blood toolchain
   cannot be separated without also moving the applications' other data.
 - **Locking and unlocking** use the host's own lock screen.
 
-## Not in this build yet
+## What the trial cannot check
 
-Clipboard exchange, Manage Machines, local VM setup and installing agents from
-the app. A Dock app you pin from the trial does not start from the Dock by
-itself: open applications from the trial's launcher.
+- **Installing agents from the app.** "Set up access" and the command line
+  install write to `~/.local/bin`, so the trial refuses them on your hosts.
+- **Local VM setup.** Use `scripts/trial-vm`, which keeps a VM in a folder of
+  its own; its first lines say how.
+- **Starting from a pinned Dock icon.** A Dock app pinned from the trial does not
+  start by itself: open applications from the trial's launcher.
 
 ## Checklist
 
@@ -59,10 +62,12 @@ Most important first. Stop and report at the first failure that matters to you.
 | 11 | Turn Wi-Fi off for 20 seconds, then on | The window says it is reconnecting and carries on without reopening. |
 | 12 | Open Chromium or a web app | It shows; typing and links work. See the shared profile above. |
 | 13 | Quit the client, run `scripts/try-blood HOST` again | Same applications; a running one is shown, not started twice. |
-| 14 | Lock the host, then choose "Unlock Omarchy…" from the menu bar item | The host unlocks after your password; nothing is stored or logged. |
-| 15 | `scripts/try-blood --wayland HOST` with a native Wayland window open | A list of windows and a correct picture of the one you choose. |
-| 16 | Use the installed omsubsys app | It works as before the trial. |
-| 17 | `scripts/try-blood --undo`, answer `y` to both | It lists the host and Mac files, removes them, and the installed app still works. |
+| 14 | Copy text on the Mac and paste it in a remote window, then copy there and paste on the Mac | The text arrives unchanged both ways. |
+| 15 | Lock the host, then choose "Unlock Omarchy…" from the menu bar item | The host unlocks after your password; nothing is stored or logged. |
+| 16 | `scripts/try-blood --wayland HOST` with a native Wayland window open | A list of windows and a correct picture of the one you choose. |
+| 17 | Choose "Manage Machines" from the menu bar item | The window lists the trial's host and shows it as reachable. |
+| 18 | Use the installed omsubsys app | It works as before the trial. |
+| 19 | `scripts/try-blood --undo`, answer `y` to both | It lists the host and Mac files, removes them, and the installed app still works. |
 
 <!-- Items collected from the work packages go here, in order of importance. -->
 

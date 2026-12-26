@@ -20,23 +20,9 @@ trial=${2:-$HOME/omsubsys-vm-trial}
 repo=$(cd "$(dirname "$0")/.." && pwd -P)
 
 # The trial folder. Everything under it is disposable, so it must be its own.
-[[ $trial == /* ]] || fail 'give the trial folder as an absolute path'
-[[ $trial != *[[:space:]\"\'\\%\$]* ]] || fail "the trial folder path must have no spaces or quotes: $trial"
-[[ $trial != */../* && $trial != */.. ]] || fail 'the trial folder path must not contain ..'
-trial=${trial%/}
-[[ -n $trial && ! -L $trial ]] || fail 'the trial folder must not be / or a link'
-if [[ -d $trial ]]; then trial=$(cd "$trial" && pwd -P); fi
-real_home=$(cd "$HOME" && pwd -P)
-case $trial/ in
-    "$real_home/" | "$real_home/Library/"* | "$real_home/.ssh/"* | "$real_home/.config/"*)
-        fail "the trial folder must not be your home folder or inside your settings: $trial" ;;
-esac
-case $real_home/ in
-    "$trial/"*) fail "the trial folder must not contain your home folder: $trial" ;;
-esac
-if [[ -e $trial && ! -f $trial/.omsubsys-vm-trial ]]; then
-    [[ -d $trial && -z $(ls -A "$trial") ]] || fail "$trial exists and this script did not make it"
-fi
+# shellcheck source=scripts/trial-common
+. "$repo/scripts/trial-common"
+trial=$(trial_folder "$trial" .omsubsys-vm-trial) || exit 1
 # ssh reads your real SSH config whatever HOME says, so no remote machines.
 profile="$trial/home/Library/Application Support/omarchy-launchpad/machines.json"
 if [[ -f $profile ]] && grep -Eq '"kind"[[:space:]]*:[[:space:]]*"remote"' "$profile"; then

@@ -16,8 +16,10 @@ pub enum SshMode {
 /// the host; "" adds none.
 pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
     let trial = paths.host_dir.is_some()
+    // A trial's own virtual machines are all its own, so they are set up as usual.
+    let shared_host = host is .Ssh(_)
     let remote: str = match paths.host_dir.clone() {
-        .Some(dir) => if remote.is_empty() { "" } else { on_trial_host(remote, dir) }
+        .Some(dir) => if remote.is_empty() || !shared_host { remote.clone() } else { on_trial_host(remote, dir) }
         .None => remote.clone()
     }
     if lab_transport(paths) is .Some(script) {
