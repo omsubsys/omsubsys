@@ -1,8 +1,64 @@
-/// A Terminal.app window on the machine. Work package "sessions": port
-/// `open_vm_terminal` of `src/viewer_app.rs`.
+/// A Terminal.app window on the machine. Port of `open_vm_terminal` of
+/// `src/viewer_app.rs`.
 namespace client
 
+/// The script Terminal runs. It removes itself before connecting.
+pub fn terminal_script(paths: omcore.Paths, host: omcore.Host) -> str {
+    let argv = omcore.ssh_argv(paths, host, .Tty, "")
+    let script: str = "#!/bin/sh\n/bin/rm -f -- \"$$0\"\nexec /usr/bin/ssh"
+    for i in 1..argv.len() { omcore.push_shell_arg(mut script, argv[i]) }
+    script.push("\n")
+    script
+}
+
+/// Writes the script into `directory`, private to the user, and hands its path
+/// to `opener`. Returns "" or why the terminal could not be opened.
+pub fn open_terminal_with(paths: omcore.Paths, host: omcore.Host, directory: str, opener: [str]) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random }
+{
+    let random = (try std.sys.Random.bytes(16)).ok() ?? Vec.new<u8>()
+    if random.len() != 16 { return "Could not open Terminal. No random name." }
+    let path = std.path.join(directory, "Omarchy-${std.enc.hex_str(random.view_of())}.command")
+    try { write_script(path, terminal_script(paths, host))? } catch {
+        std.sys.IoError { kind, path: at } => {
+            let _ = try std.sys.Fs.remove(path)
+            return "Could not open Terminal. ${std.sys.IoError { kind: kind, path: at }}"
+        }
+    }
+    let argv = Vec.new<str>()
+    for part in opener { argv.push(part.clone()) }
+    argv.push(path.clone())
+    let command = std.sys.argv_command(argv)
+    std.sys.timeout(mut command, 10_000_000_000)
+    let failure: str = match try std.sys.run_bytes(command, 4096) {
+        .Ok(output) => {
+            if output.status == (.Code { code: 0 }) && !output.timed_out {
+                ""
+            } else {
+                "Could not open Terminal. ${omcore.last_line(std.sys.decode_utf8_lossy(output.stderr.clone()))}"
+            }
+        }
+        .Err(e) => "Could not open Terminal. $e"
+    }
+    if !failure.is_empty() {
+        let _ = try std.sys.Fs.remove(path)
+    }
+    failure
+}
+
+priv fn write_script(path: str, script: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    // 0700, set before the script is in the file.
+    let mode = try std.sys.set_file_mode(fd, 0x1c0)
+    std.sys.Fs.close_quiet(move fd)
+    mode?
+    std.sys.Fs.write(path, std.bytes.of_str(script))?
+}
+
 /// Returns "" or why the terminal could not be opened.
-pub fn open_terminal(paths: omcore.Paths, host: omcore.Host) -> str needs { std.sys.Process, std.sys.Fs, std.sys.Random } {
-    "Terminal is not ported yet."
+pub fn open_terminal(paths: omcore.Paths, host: omcore.Host) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env }
+{
+    let directory = std.sys.Env.var_non_empty("TMPDIR") ?? "/tmp"
+    open_terminal_with(paths, host, directory, ["/usr/bin/open", "-a", "/System/Applications/Utilities/Terminal.app"])
 }

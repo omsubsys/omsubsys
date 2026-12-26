@@ -1,0 +1,331 @@
+/// One guest server control connection over SSH, on its own thread. The I/O
+/// half of `crates/omsubsys-core/src/guest_server.rs`, with the bounds of
+/// `Task` in `transport.rs`.
+namespace client
+
+/// What the connection is for.
+pub enum GuestJob {
+    Catalogue
+    /// Find or open the app's window. With `previous`, find that window again
+    /// and never open another.
+    Attach { app: str, previous: Option<GuestTarget> }
+    /// Keep the server alive while its window is shown.
+    Hold { target: GuestTarget }
+    Close { target: GuestTarget }
+}
+
+/// The window a viewer is attached to.
+pub struct GuestTarget {
+    pub generation: str
+    pub handle: str
+    /// How to find it after a server restart; `.None` when nothing is certain.
+    pub identity: Option<omcore.WindowIdentity>
+}
+
+pub struct ControlFailure {
+    /// The server's error code, or "unidentified", "restarted", "cancelled";
+    /// "" for transport and protocol faults.
+    pub code: str
+    pub message: str
+    /// SSH's exit status, when it ended by itself.
+    pub exit: Option<u8>
+}
+
+pub enum GuestOutcome {
+    /// `id<TAB>name` lines, as the direct agent lists them.
+    Listed(str)
+    /// `command` streams the window in another SSH channel.
+    Attached { target: GuestTarget, command: str }
+    /// From `Hold`, after each snapshot that shows the window.
+    Seen(Option<omcore.WindowIdentity>)
+    Closed
+    Failed(ControlFailure)
+}
+
+pub struct ControlArgs {
+    pub argv: Vec<str>
+    pub job: GuestJob
+    /// For each reply.
+    pub request_ns: u64
+    /// For the whole job; 0 for none.
+    pub overall_ns: u64
+    /// The message when a reply is late.
+    pub late: str
+    pub found: std.sync.Sink<GuestOutcome>
+    /// Closed by the owner to end the connection.
+    pub stop: std.sync.Channel<u8>
+}
+
+pub const HOLD_INTERVAL_NS: u64 = 3_000_000_000
+priv const SLICE_NS: u64 = 50_000_000
+priv const STDERR_TAIL: u64 = 4096
+
+priv struct Limits {
+    request_ns: u64
+    /// Monotonic time; 0 for none.
+    deadline: u64
+    late: str
+}
+
+pub fn run_control(move args: ControlArgs) -> u8 needs { std.sys.Process, std.sys.Clock, appkit.Rt, appkit.App } {
+    let ControlArgs { argv, job, request_ns, overall_ns, late, found, stop } = args
+    let outcome = control_exchange(move argv, job, request_ns, overall_ns, late, found, stop)
+    let _ = found.send(move outcome)
+    appkit.wake()
+    std.sync.Sink.release(move found)
+    std.sync.Channel.close(stop)
+    std.sync.Channel.release(move stop)
+    0
+}
+
+/// Runs `argv`, speaks `job` over it and reports how it ended. SSH must also
+/// exit cleanly for the result to count.
+pub fn control_exchange(move argv: Vec<str>, job: GuestJob, request_ns: u64, overall_ns: u64, late: str, found: std.sync.Sink<GuestOutcome>, stop: std.sync.Channel<u8>) -> GuestOutcome
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let deadline = if overall_ns == 0 { 0 } else { std.sys.Clock.now() + overall_ns }
+    let limits = Limits { request_ns: request_ns, deadline: deadline, late: late.clone() }
+    let spawned = try std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())
+    match move spawned {
+        .Ok(child) => {
+            let input = std.bytes.Bytes.new()
+            let worked = try { perform(mut child, mut input, job, limits, found, stop)? } catch {
+                ControlFailure { code, message, exit } => GuestOutcome.Failed(ControlFailure { code: code, message: message, exit: exit })
+            }
+            finish(move child, move worked)
+        }
+        .Err(e) => .Failed(ControlFailure { code: "", message: "Cannot start SSH: $e", exit: .None })
+    }
+}
+
+/// Ends SSH and folds what it said into the outcome.
+priv fn finish(move child: std.sys.IoChild, move worked: GuestOutcome) -> GuestOutcome needs { std.sys.Process, std.sys.Clock } {
+    let failed = worked is .Failed(_)
+    if worked is .Failed(failure) {
+        if failure.code == "cancelled" {
+            child.abort()
+            return worked
+        }
+    }
+    // The server's relay exits when its input ends. A failure gets a shorter
+    // grace; either way a child that lingers cannot keep the thread.
+    std.sys.IoChild.close_stdin(mut child)
+    let waited = try std.sys.IoChild.wait_within(mut child, if failed { 500_000_000 } else { 1_000_000_000 })
+    let exit: Option<u8> = match move waited {
+        .Ok(.Some(.Code { code })) => .Some(code)
+        _ => .None
+    }
+    let detail = stderr_tail(mut child)
+    child.abort()
+    match move worked {
+        .Failed(failure) => {
+            let message = "${failure.message} $detail".trim().clone()
+            .Failed(ControlFailure { code: failure.code.clone(), message: message, exit: exit })
+        }
+        other => {
+            if exit == .Some(0u8) { return other }
+            let message: str = if !detail.is_empty() {
+                detail.clone()
+            } else {
+                "SSH transport ended. Check host access and agent installation."
+            }
+            .Failed(ControlFailure { code: "", message: message, exit: exit })
+        }
+    }
+}
+
+/// The end of what SSH wrote to stderr. A descendant can hold the pipe open, so
+/// this is bounded in time as well as size.
+priv fn stderr_tail(mut child: std.sys.IoChild) -> str needs { std.sys.Clock } {
+    let until = std.sys.Clock.now() + 200_000_000
+    let tail = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        match try std.sys.IoChild.read_stderr_within(mut child, mut tail, 20_000_000) {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(_) => break
+        }
+        if tail.len() > STDERR_TAIL { tail.consume(tail.len() - STDERR_TAIL) }
+    }
+    std.sys.decode_utf8_lossy(tail.view_of().to_vec()).trim().clone()
+}
+
+priv fn broken(code: str, message: str) -> ControlFailure {
+    ControlFailure { code: code.clone(), message: message.clone(), exit: .None }
+}
+
+/// The next reply line, newline included; what is left when the child closes.
+priv fn read_line(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, limits: Limits, stop: std.sync.Channel<u8>) -> Vec<u8>
+    needs { std.sys.Clock }
+    fails { ControlFailure }
+{
+    let started = std.sys.Clock.now()
+    let scanned: u64 = 0
+    loop {
+        for i in scanned..input.len() {
+            if input.view_of()[i] == '\n' {
+                let line = input.view_of()[0..i + 1].to_vec()
+                input.consume(i + 1)
+                return line
+            }
+        }
+        scanned = input.len()
+        if input.len() > omcore.GUEST_MAX_RESPONSE { break }
+        if stop.try_recv() == .Err(.Closed) { fail broken("cancelled", "Cancelled.") }
+        let now = std.sys.Clock.now()
+        if now - started >= limits.request_ns || (limits.deadline != 0 && now >= limits.deadline) {
+            fail broken("", limits.late)
+        }
+        match try std.sys.IoChild.read_stdout_within(mut child, mut input, SLICE_NS) {
+            .Ok(n) => {
+                if n == 0 { break }
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { fail broken("", "Guest server connection failed: $e") }
+            }
+        }
+    }
+    let rest = input.view_of().to_vec()
+    input.clear()
+    rest
+}
+
+priv fn ask(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, request: omcore.GuestRequest, limits: Limits, stop: std.sync.Channel<u8>) -> Vec<u8>
+    needs { std.sys.Clock }
+    fails { ControlFailure, omcore.GuestFault }
+{
+    let line = omcore.guest_request(request)?
+    let bytes = std.bytes.of_str(line)
+    // A failed write means SSH has gone; reading says why.
+    let _ = try std.sys.IoChild.write_all(mut child, bytes.view_of())
+    read_line(mut child, mut input, limits, stop)?
+}
+
+priv fn snapshot(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, limits: Limits, stop: std.sync.Channel<u8>) -> Vec<omcore.GuestWindow>
+    needs { std.sys.Clock }
+    fails { ControlFailure, omcore.GuestFault }
+{
+    let line = ask(mut child, mut input, .Snapshot, limits, stop)?
+    omcore.guest_snapshot(line.view_of())?
+}
+
+priv fn perform(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: GuestJob, limits: Limits, found: std.sync.Sink<GuestOutcome>, stop: std.sync.Channel<u8>) -> GuestOutcome
+    needs { std.sys.Clock }
+    fails { ControlFailure }
+{
+    try { speak(mut child, mut input, job, limits, found, stop)? } catch {
+        ControlFailure { code, message, exit } => fail ControlFailure { code: code, message: message, exit: exit }
+        omcore.GuestFault { code, message } => {
+            let fault = omcore.GuestFault { code: code, message: message }
+            fail broken(fault.code, fault.text())
+        }
+    }
+}
+
+priv fn speak(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, job: GuestJob, limits: Limits, found: std.sync.Sink<GuestOutcome>, stop: std.sync.Channel<u8>) -> GuestOutcome
+    needs { std.sys.Clock }
+    fails { ControlFailure, omcore.GuestFault }
+{
+    let required: Vec<str> = match job {
+        .Catalogue => ["list_apps"]
+        .Attach { .. } => ["snapshot", "launch", "resolve_attach", "input"]
+        .Hold { .. } => ["snapshot"]
+        .Close { .. } => ["close"]
+    }
+    let greeting = ask(mut child, mut input, .Hello, limits, stop)?
+    let hello = omcore.guest_hello(greeting.view_of(), required.view_of())?
+    match job {
+        .Catalogue => {
+            let line = ask(mut child, mut input, .ListApps, limits, stop)?
+            let lines: str = ""
+            for app in omcore.guest_apps(line.view_of())? {
+                lines.push("${app.id}\t${app.name}\n")
+            }
+            .Listed(lines)
+        }
+        .Attach { app, previous } => {
+            let windows = snapshot(mut child, mut input, limits, stop)?
+            let handle: str = ""
+            let known: Option<omcore.WindowIdentity> = .None
+            if previous is .Some(target) {
+                known = target.identity.clone()
+                if target.generation == hello.generation {
+                    if !omcore.guest_has_window(windows.view_of(), target.handle) {
+                        fail broken("stale_handle", "Guest server: stale_handle: window is no longer available.")
+                    }
+                    handle = target.handle.clone()
+                } else {
+                    // Handles die with the server, and `launch` could open a
+                    // second copy or answer another of the app's windows.
+                    let again: Option<str> = if target.identity is .Some(identity) {
+                        omcore.reidentify(windows.view_of(), identity)
+                    } else {
+                        .None
+                    }
+                    let .Some(match_) = again else {
+                        fail broken("unidentified", "The guest server restarted and the window cannot be identified for certain. Open the app again from omsubsys.")
+                    }
+                    handle = match_.clone()
+                }
+            } else {
+                let line = ask(mut child, mut input, .Launch { app: app.clone() }, limits, stop)?
+                handle = omcore.guest_handle(line.view_of())?
+            }
+            let line = ask(mut child, mut input, .ResolveAttach { handle: handle.clone() }, limits, stop)?
+            let command = omcore.guest_stream_command(omcore.guest_stream(line.view_of())?, handle)?
+            let shown = snapshot(mut child, mut input, limits, stop)?
+            if omcore.guest_has_window(shown.view_of(), handle) {
+                known = omcore.window_identity(shown.view_of(), handle)
+            }
+            .Attached { target: GuestTarget { generation: hello.generation.clone(), handle: handle, identity: known }, command: command }
+        }
+        .Hold { target } => {
+            if hello.generation != target.generation { fail broken("restarted", "Guest server restarted.") }
+            loop {
+                let windows = snapshot(mut child, mut input, limits, stop)?
+                // A minimized window can disappear from the snapshot. Let the
+                // bridge decide whether the window has really gone.
+                if omcore.guest_has_window(windows.view_of(), target.handle) {
+                    let _ = found.send(.Seen(omcore.window_identity(windows.view_of(), target.handle)))
+                }
+                if pause(mut child, mut input, HOLD_INTERVAL_NS, stop)? { break }
+            }
+            fail broken("cancelled", "Cancelled.")
+        }
+        .Close { target } => {
+            if hello.generation != target.generation {
+                fail broken("restarted", "Guest server restarted. Reopen the viewer before closing its remote window.")
+            }
+            let line = ask(mut child, mut input, .Close { handle: target.handle.clone() }, limits, stop)?
+            if !omcore.guest_accepted(line.view_of())? { fail broken("", "Guest app did not accept a close request.") }
+            .Closed
+        }
+    }
+}
+
+/// Waits between snapshots, noticing at once when the connection closes. True
+/// when told to stop.
+priv fn pause(mut child: std.sys.IoChild, mut input: std.bytes.Bytes, ns: u64, stop: std.sync.Channel<u8>) -> bool
+    needs { std.sys.Clock }
+    fails { ControlFailure }
+{
+    let until = std.sys.Clock.now() + ns
+    let noise = std.bytes.Bytes.new()
+    while std.sys.Clock.now() < until {
+        if stop.try_recv() == .Err(.Closed) { return true }
+        // SSH's warnings must not fill its pipe over a long session.
+        let _ = try std.sys.IoChild.read_stderr_within(mut child, mut noise, 1_000_000)
+        noise.clear()
+        match try std.sys.IoChild.read_stdout_within(mut child, mut input, SLICE_NS) {
+            .Ok(n) => {
+                if n == 0 { fail broken("", "Guest server closed the control connection.") }
+                if input.len() > omcore.GUEST_MAX_RESPONSE { fail broken("", "Invalid guest server response framing.") }
+            }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { fail broken("", "Guest server connection failed: $e") }
+            }
+        }
+    }
+    false
+}

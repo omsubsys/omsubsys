@@ -1,9 +1,201 @@
-/// The process behind one Dock app: one session and its menu. Work package
-/// "sessions": port `run`, `build_menu` and `alert` of `src/viewer_app.rs`.
+/// The process behind one Dock app: one session and its menu. Port of `run`,
+/// `build_menu` and `alert` of `src/viewer_app.rs`.
 namespace client
+
+priv const VIEWER_IDLE_SECONDS: f64 = 0.05
+priv const VM_TERMINAL_ID: str = "omarchy-terminal.desktop"
+
+pub linear struct ViewerApp {
+    pub session: Vec<Session>
+    paths: omcore.Paths
+    delegate: appkit.Obj
+    /// "Close Remote Window"; nil without the guest server.
+    pub close_item: appkit.Obj
+    pub quit_item: appkit.Obj
+}
+
+/// A VM's Terminal entry is a real terminal, not a streamed one.
+pub fn wants_terminal(entry: DockEntry) -> bool {
+    entry.host is .LocalVm { .. } && !entry.guest_server && entry.app.id == VM_TERMINAL_ID
+}
+
+priv fn add_item(menu: appkit.Obj, title: str, action: str, key: str) -> appkit.Obj needs { appkit.Rt, SessionWidgets } {
+    let name = appkit.string(title)
+    let shortcut = appkit.string(key)
+    let item = SessionWidgets.add_titled_item(menu, name, appkit.selector(action), shortcut)
+    appkit.Rt.release(name)
+    appkit.Rt.release(shortcut)
+    item
+}
+
+priv fn submenu(bar: appkit.Obj, title: str) -> appkit.Obj needs { appkit.Rt, SessionWidgets } {
+    let item = appkit.Rt.new_object(appkit.class("NSMenuItem"))
+    let name = appkit.string(title)
+    let menu = SessionWidgets.init_menu(appkit.Rt.alloc(appkit.class("NSMenu")), name)
+    appkit.Rt.release(name)
+    SessionWidgets.set_submenu(item, menu)
+    SessionWidgets.add_item(bar, item)
+    appkit.Rt.release(item)
+    menu
+}
+
+/// The menu bar. Returns the close-remote item (nil unless `guest`) and Quit.
+/// Quit is an action of ours so the connections are ended properly.
+priv fn build_menu(name: str, delegate: appkit.Obj, guest: bool) -> (appkit.Obj, appkit.Obj)
+    needs { appkit.Rt, appkit.App, SessionWidgets }
+{
+    let bar = appkit.Rt.new_object(appkit.class("NSMenu"))
+    let application = submenu(bar, name)
+    let quit = add_item(application, "Quit $name", "bloodAction:", "q")
+    SessionWidgets.set_menu_target(quit, delegate)
+    let windows = submenu(bar, "Window")
+    let _ = add_item(windows, "Close Window", "performClose:", "w")
+    let _ = add_item(windows, "Minimize", "performMiniaturize:", "m")
+    let close = appkit.nil()
+    if guest {
+        close = add_item(windows, "Close Remote Window", "bloodAction:", "")
+        SessionWidgets.set_menu_target(close, delegate)
+    }
+    SessionWidgets.set_main_menu(appkit.application(), bar)
+    SessionWidgets.set_windows_menu(appkit.application(), windows)
+    appkit.Rt.release(application)
+    appkit.Rt.release(windows)
+    appkit.Rt.release(bar)
+    (close, quit)
+}
+
+/// Starts the entry's session and installs its menu.
+pub fn new_viewer_app(paths: omcore.Paths, delegate: appkit.Obj, move entry: DockEntry) -> ViewerApp needs { Client } {
+    let DockEntry { host, app, guest_server } = entry
+    let name = app.name.clone()
+    let (close_item, quit_item) = build_menu(name, delegate, guest_server)
+    let session = Vec.new_linear<Session>()
+    if start_session_in(paths, move host, move app, guest_server) is .Some(started) {
+        session.push_linear(started)
+    }
+    ViewerApp { session: session, paths: paths.clone(), delegate: delegate, close_item: close_item, quit_item: quit_item }
+}
+
+/// One turn of the loop. False when the process should end. `errors` receives
+/// what the user should see.
+pub fn ViewerApp.step(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Client } {
+    appkit.run_once(VIEWER_IDLE_SECONDS)
+    appkit.pooled() {
+        if v.session.len() == 0 {
+            errors.push("Cannot start SSH.")
+            return false
+        }
+        let session = v.session.pop_linear() catch { std.NotFound { .. } => return false }
+        let events = appkit.drain()
+        let quit = false
+        for event in events {
+            match event {
+                .Reopen => session.reopen()
+                .Action { sender } => {
+                    if sender == v.quit_item { quit = true }
+                    if sender == v.close_item {
+                        let failure = session.close_remote()
+                        if !failure.is_empty() { errors.push(failure) }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let commands = Vec.new<Command>()
+        let keep = !quit && session.tick(v.paths, v.delegate, events.view_of(), mut commands)
+        for command in commands {
+            if command is .Report { message } { errors.push(message.clone()) }
+        }
+        v.session.push_linear(session)
+        keep
+    }
+}
+
+pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Ui, appkit.Graphics } {
+    let ViewerApp { session, .. } = v
+    session.drain_with({ move s => s.close() })
+}
+
+/// The alert for a failed viewer, not yet shown. A long error as ordinary text
+/// grows an alert past the screen and hides its buttons, so it scrolls.
+pub fn error_alert(error: str) -> appkit.Obj needs { appkit.Ui, SessionWidgets } {
+    let alert = appkit.Rt.new_object(appkit.class("NSAlert"))
+    let title = appkit.string("Remote application unavailable")
+    SessionWidgets.set_message_text(alert, title)
+    appkit.Rt.release(title)
+    let frame = appkit.Rect { x: 0.0, y: 0.0, width: 480.0, height: 200.0 }
+    let scroll = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSScrollView")), frame)
+    SessionWidgets.set_scrolls(scroll, 1)
+    // NSBezelBorder
+    SessionWidgets.set_border(scroll, 2)
+    let view = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTextView")), frame)
+    let text = appkit.string(error)
+    SessionWidgets.set_text(view, text)
+    appkit.Rt.release(text)
+    SessionWidgets.set_text_editable(view, 0)
+    if SessionWidgets.fixed_font(appkit.class("NSFont"), 11.0) is .Some(font) {
+        SessionWidgets.set_font(view, font)
+    }
+    SessionWidgets.set_vertically_resizable(view, 1)
+    // NSViewWidthSizable
+    appkit.Window.set_autoresizing(view, 2)
+    SessionWidgets.set_document(scroll, view)
+    SessionWidgets.set_accessory(alert, scroll)
+    appkit.Rt.release(view)
+    appkit.Rt.release(scroll)
+    alert
+}
+
+priv fn show_error(error: str) needs { appkit.Ui, SessionWidgets } {
+    appkit.pooled() {
+        appkit.App.activate(appkit.application(), 1)
+        let alert = error_alert(error)
+        let _ = SessionWidgets.run_modal(alert)
+        appkit.Rt.release(alert)
+    }
+}
 
 /// Runs until the session's last window closes; returns the exit code.
 pub fn run_viewer(move entry: Result<DockEntry, str>) -> u8 needs { Client } {
-    std.sys.Stdio.eprintln("The Dock viewer is not ported yet.")
-    1u8
+    let delegate = appkit.launch(true)
+    match move entry {
+        .Ok(wanted) => {
+            let paths = omcore.paths()
+            if wants_terminal(wanted) {
+                let failure = open_terminal(paths, wanted.host)
+                if failure.is_empty() { return 0 }
+                std.sys.Stdio.eprintln(failure)
+                show_error(failure)
+                return 1
+            }
+            view_until_done(new_viewer_app(paths, delegate, wanted.clone()))
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln(error)
+            show_error(error)
+            1
+        }
+    }
+}
+
+priv fn view_until_done(move viewer: ViewerApp) -> u8 needs { Client } {
+    let failed: bool = false
+    loop {
+        let errors = Vec.new<str>()
+        let keep = viewer.step(mut errors)
+        for error in errors { std.sys.Stdio.eprintln(error) }
+        if !keep {
+            viewer.close()
+            if !errors.is_empty() {
+                failed = true
+                show_error(std.text.join(errors, "\n"))
+            }
+            break
+        }
+        // With the guest server an error can leave the window usable.
+        if !errors.is_empty() && viewer.session.len() > 0 && viewer.session[0].is_guest() {
+            show_error(std.text.join(errors, "\n"))
+        }
+    }
+    if failed { 1 } else { 0 }
 }
