@@ -179,11 +179,21 @@ priv fn guest_keys(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let paste = key_down(window, "v", 9, 0x100000)
     let claimed = ViewerProbe.key_equivalent(window, copy) != 0 && ViewerProbe.key_equivalent(window, paste) != 0
     pump(mut a, 500_000_000)
-    let _ = guest(paths, host, ": > /tmp/vtool.keys.old; cp /tmp/vtool.keys /tmp/vtool.keys.old")
-    appkit.App.send_event(appkit.application(), copy)
-    appkit.App.send_event(appkit.application(), paste)
     let reached = wait_key(mut a, paths, host, "down 99\nup 99") && wait_key(mut a, paths, host, "down 118\nup 118")
-    if !viewer_check(a, claimed && reached, "Cmd-C and Cmd-V reach the guest past the Edit menu as c and v") { return false }
+    let seen = keys_seen(paths, host)
+    if !viewer_check(a, claimed && reached, "the remote view claims Cmd-C and Cmd-V ahead of the Edit menu, and the guest gets c and v (claimed=$claimed guest='$seen')") { return false }
+    // NSApplication offers a key only to the key window, which a locked screen
+    // does not give. What it does with one is then left unchecked.
+    if appkit.Window.is_key(window) != 0 {
+        let _ = guest(paths, host, "pkill -f '^/tmp/vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+        pump(mut a, 500_000_000)
+        appkit.App.send_event(appkit.application(), copy)
+        appkit.App.send_event(appkit.application(), paste)
+        let typed = wait_key(mut a, paths, host, "down 99\nup 99") && wait_key(mut a, paths, host, "down 118\nup 118")
+        if !viewer_check(a, typed, "Cmd-C and Cmd-V typed with the Edit menu present reach the guest") { return false }
+    } else {
+        std.sys.Stdio.eprintln("skip viewer: Cmd-C and Cmd-V through NSApplication, as no window can be key")
+    }
     // The launcher, where the search field is, keeps the menu's commands.
     let all = key_down(a.launcher.window, "a", 0, 0x100000)
     let left = ViewerProbe.key_equivalent(a.launcher.window, all) == 0 &&
