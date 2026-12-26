@@ -13,5 +13,6 @@ Package {
                 path: "blood/protocol"
             }
         }
+        Dep { name: "cbor", source: .Blood }
     ]
 }

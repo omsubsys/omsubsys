@@ -1,0 +1,248 @@
+namespace omcore
+
+// Bytes printed by `minicbor::to_vec` over `gliff-proto` at
+// 9d93732ae3fd4319e071feeecf38ab2cfc19edfc, the revision the Rust client pins.
+
+priv fn nibble(c: u8) -> u8 {
+    if c <= '9' { c - '0' } else { c - 'a' + 10 }
+}
+
+priv fn bytes(hex: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for i in 0..hex.len() / 2 {
+        out.push_byte(nibble(hex.byte(i * 2)) * 16 + nibble(hex.byte(i * 2 + 1)))
+    }
+    out
+}
+
+priv fn hex(data: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for byte in data {
+        let high = (byte >> 4).to_u64()
+        let low = (byte & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+/// The CBOR body of each frame in `wire`, in hex.
+priv fn bodies(wire: [u8]) -> Vec<str> {
+    let out = Vec.new<str>()
+    let at: u64 = 0
+    loop {
+        if at + 8 > wire.len() { break }
+        let length = wire[at..at + 4].load_u32_le(0).to_u64()
+        assert wire[at + 4..at + 8].load_u32_le(0) == 0
+        out.push(hex(wire[at + 8..at + 8 + length]))
+        at += 8 + length
+    }
+    assert at == wire.len()
+    out
+}
+
+/// A server frame: the body from its hex, then `payload` bytes of video.
+priv fn frame(mut wire: std.bytes.Bytes, body: str, payload: u64) {
+    let data = bytes(body)
+    wire.push_u32_le(data.len().to_u32())
+    wire.push_u32_le(payload.to_u32())
+    wire.push_bytes(data.view_of())
+    for i in 0..payload { wire.push_byte(7) }
+}
+
+priv const HELLO_ACK: str = "8200840182f464746573748080"
+priv const HELLO_ACK_HEADLESS: str = "8200840182f5616f8184616f1907801904381903e880"
+priv const CONFIG: str = "82018b0102f6184018401903e840f618401840181e"
+priv const CONFIG_LARGE: str = "82018b0102001905001902d01905dc430102034104190780190438183c"
+priv const CONFIG_AV1: str = "82018b0302f6184018401903e840f618401840181e"
+priv const CONFIG_DUAL: str = "82018b0101f6184018401903e840f618401840181e"
+priv const VIDEO: str = "8202860100f5800300"
+priv const VIDEO_2: str = "820286021a004c4b40f4818420000a0a0300"
+priv const VIDEO_AUX: str = "8202860100f5800302"
+priv const CURSOR_SHAPE: str = "820386010202000010"
+priv const CURSOR_POS: str = "820484fb3ff0000000000000fb400000000000000001f5"
+priv const CLIP_OFFER: str = "82058301816a746578742f706c61696e80"
+priv const PING: str = "820c8107"
+priv const FAILURE: str = "820983190100746e6f20487970726c616e6420696e7374616e636501"
+/// A variant this build does not have.
+priv const UNKNOWN: str = "8218288101"
+
+test "encodes client messages as gliff-proto does" {
+    let out = std.bytes.Bytes.new()
+    gliff_hello(mut out)
+    gliff_ack(mut out, 2, 1000)
+    gliff_ack(mut out, 70000, 1798300000000)
+    for t in [0u64, 23, 24, 256, 18446744073709551615] { gliff_pong(mut out, t) }
+    let got = bodies(out.view_of())
+    assert got[0] == "82008301608581011905001902d0810280"
+    assert got[1] == "820682021903e8"
+    assert got[2] == "8206821a000111701b000001a2b3085f00"
+    assert got[3] == "82108100"
+    assert got[4] == "82108117"
+    assert got[5] == "8210811818"
+    assert got[6] == "821081190100"
+    assert got[7] == "8210811bffffffffffffffff"
+    assert got.len() == 8
+}
+
+// Port of `focuses_and_clears_remote_field_before_entering_password`.
+test "focuses and clears remote field before entering password" {
+    for byte in 32u8..=126u8 { assert us_key(byte).is_some() }
+    assert us_key('A') == .Some((30, true))
+    assert us_key('~') == .Some((41, true))
+    assert us_key('|') == .Some((43, true))
+    let output = Geometry { width: 1280, height: 720, scale_milli: 2000 }
+    match move gliff_unlock(output, std.bytes.of_str("!").view_of()) {
+        .Some(wire) => {
+            let got = bodies(wire.view_of())
+            let want: Vec<str> = [
+                "820382fb4074000000000000fb4066800000000000"
+                "820482190110f5"
+                "820482190110f4"
+                "82028201f5"
+                "82028201f4"
+                "820282182af5"
+                "82028202f5"
+                "82028202f4"
+                "820282182af4"
+                "820282181cf5"
+                "820282181cf4"
+            ]
+            assert got.len() == want.len()
+            for i in 0..want.len() { assert got[i] == want[i] }
+        }
+        .None => assert false
+    }
+    for invalid in ["", "aé", "a\r", "a\n", "a\u{1b}"] {
+        assert gliff_unlock(output, std.bytes.of_str(invalid).view_of()).is_none()
+    }
+}
+
+test "a fractional scale centres the pointer in logical pixels" {
+    match move gliff_unlock(Geometry { width: 1280, height: 720, scale_milli: 1500 }, std.bytes.of_str("a").view_of()) {
+        .Some(wire) => assert bodies(wire.view_of())[0] == "820382fb407aaaaaaaaaaaabfb406e000000000000"
+        .None => assert false
+    }
+}
+
+// The wipe is only complete while the buffer never reallocates.
+test "the unlock buffer is sized before the password goes in" {
+    let password = std.bytes.Bytes.new()
+    for i in 0..200 { password.push_byte('~') }
+    match move gliff_unlock(Geometry { width: 1280, height: 720, scale_milli: 1000 }, password.view_of()) {
+        .Some(wire) => assert wire.len() <= 256 + 200 * 56
+        .None => assert false
+    }
+}
+
+struct Seen {
+    pub geometry: Option<Geometry>
+    pub replies: Vec<str>
+    pub error: str
+    pub held: u64
+}
+
+/// Feeds `wire` in pieces of `step` bytes.
+priv fn receive(wire: [u8], step: u64) -> Seen {
+    let receiver = new_gliff_receiver()
+    let replies = std.bytes.Bytes.new()
+    let latest: Option<Geometry> = .None
+    let error = ""
+    let held: u64 = 0
+    let at: u64 = 0
+    loop {
+        if at >= wire.len() { break }
+        let end = if at + step < wire.len() { at + step } else { wire.len() }
+        match try receiver.feed(wire[at..end], 1000, mut replies) {
+            .Ok(found) => if found.is_some() { latest = found }
+            .Err(e) => {
+                error = e.message.clone()
+                break
+            }
+        }
+        if receiver.buffered() > held { held = receiver.buffered() }
+        at = end
+    }
+    Seen { geometry: latest, replies: bodies(replies.view_of()), error: error, held: held }
+}
+
+// Port of `acknowledges_video_without_decoding_or_retaining_pixels`.
+test "acknowledges video without decoding or retaining pixels" {
+    let wire = std.bytes.Bytes.new()
+    frame(mut wire, HELLO_ACK, 0)
+    frame(mut wire, CONFIG, 0)
+    frame(mut wire, VIDEO, 3)
+    frame(mut wire, CONFIG, 0)
+    frame(mut wire, CURSOR_SHAPE, 16)
+    frame(mut wire, CURSOR_POS, 0)
+    frame(mut wire, CLIP_OFFER, 0)
+    frame(mut wire, UNKNOWN, 5000)
+    frame(mut wire, PING, 0)
+    frame(mut wire, VIDEO_2, 3)
+    for step in [1u64, 7, 4096, 1000000] {
+        let seen = receive(wire.view_of(), step)
+        assert seen.error == ""
+        assert seen.geometry == .Some(Geometry { width: 64, height: 64, scale_milli: 1000 })
+        assert seen.replies.len() == 3
+        // Ack of frame 1, Pong 7, ack of frame 2, at the time given.
+        assert seen.replies[0] == "820682011903e8"
+        assert seen.replies[1] == "82108107"
+        assert seen.replies[2] == "820682021903e8"
+        // Headers and bodies only: the 5000 byte payload is never held.
+        assert seen.held < 100
+    }
+}
+
+test "a video frame is acknowledged only once its payload has arrived" {
+    let wire = std.bytes.Bytes.new()
+    frame(mut wire, HELLO_ACK, 0)
+    frame(mut wire, CONFIG, 0)
+    frame(mut wire, VIDEO, 3)
+    let seen = receive(wire.view_of()[0..wire.len() - 1], 1000000)
+    assert seen.geometry == .None
+    assert seen.replies.len() == 0
+}
+
+priv fn refusal(first: str, payload: u64, second: str) -> str {
+    let wire = std.bytes.Bytes.new()
+    frame(mut wire, first, 0)
+    if !second.is_empty() { frame(mut wire, second, payload) }
+    receive(wire.view_of(), 1000000).error
+}
+
+test "rejects a server that is not a compatible mirror" {
+    assert refusal(HELLO_ACK_HEADLESS, 0, "") == "Gliff did not start a compatible mirror."
+    assert refusal(HELLO_ACK, 0, HELLO_ACK) == "Gliff did not start a compatible mirror."
+    for early in [PING, CONFIG, UNKNOWN, CURSOR_POS, "ff"] {
+        assert refusal(early, 0, "") == "Gliff did not acknowledge the mirror."
+    }
+    assert refusal(HELLO_ACK, 3, VIDEO) == "Gliff sent video before configuration."
+    for wrong in [CONFIG_AV1, CONFIG_DUAL] {
+        assert refusal(HELLO_ACK, 0, wrong) == "Unsupported Gliff video configuration."
+    }
+    // 1280 x 720 is the largest the client asked for; this one has a pipeline and extradata.
+    assert refusal(HELLO_ACK, 0, CONFIG_LARGE) == ""
+    assert refusal(HELLO_ACK, 0, FAILURE) == "no Hyprland instance"
+    assert refusal(HELLO_ACK, 0, "8202820100") == "Invalid Gliff message."
+    let video = std.bytes.Bytes.new()
+    frame(mut video, HELLO_ACK, 0)
+    frame(mut video, CONFIG, 0)
+    for case in [(VIDEO, 2u64), (VIDEO_AUX, 3u64), (VIDEO, 0u64)] {
+        let (body, length) = case
+        let wire = std.bytes.Bytes.new()
+        wire.push_bytes(video.view_of())
+        frame(mut wire, body, length)
+        assert receive(wire.view_of(), 1000000).error == "Invalid Gliff video payload."
+    }
+}
+
+test "rejects frames over the limits before reading them" {
+    for sizes in [(1048577u32, 0u32), (1u32, 67108865u32)] {
+        let (body, payload) = sizes
+        let wire = std.bytes.Bytes.new()
+        wire.push_u32_le(body)
+        wire.push_u32_le(payload)
+        assert receive(wire.view_of(), 8).error == "Gliff sent a frame larger than the limit."
+    }
+}
