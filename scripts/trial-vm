@@ -82,7 +82,8 @@ In Manage Machines choose "Create an Omarchy VM", enter a username, leave the
 password blank, then "Create and start VM".
 
   * Expect large downloads (the runtime and the Omarchy image).
-  * Do not click "Set up access...": Terminal does not use the trial folder.
+  * You do not need "Set up access..." for a VM created here. If you do use it,
+    the Terminal script it opens uses the trial folder too.
   * Add no remote machines: ssh would use your real SSH settings.
   * While the VM runs, the guest shares your Mac clipboard.
 
