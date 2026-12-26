@@ -105,7 +105,10 @@ priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.A
 {
     if cancelled(cancel) { fail interrupted() }
     let command = std.sys.argv_command(argv)
-    let child = try { std.sys.spawn_io(command, std.sys.SpawnOptions.piped())? } catch {
+    let options = std.sys.SpawnOptions.piped()
+    // Its own process group, so interrupting also stops what a script started.
+    options.own_group = true
+    let child = try { std.sys.spawn_io(command, options)? } catch {
         std.sys.IoError { kind, .. } => fail Invalid { message: "$failure $kind" }
     }
     // A command may exit before reading; its own error then matters more.

@@ -1,0 +1,107 @@
+/// The runtime is a stub script; nothing virtual starts. Every wait is bounded,
+/// and the stub gives up on its own after `STUB_LIFE` half-seconds.
+namespace client
+
+/// Run from `blood/`; the launcher is the Rust client's, unchanged.
+priv const HEADLESS: str = "../src/vm_run/run-headless.sh"
+
+priv const STUB_LAUNCHER: str = "#!/bin/bash\nset -eu\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\n[[ $$script_dir == */Resources/scripts ]]\n[[ $$OMARCHY_PRODUCT_NAME == Development ]]\n[[ $$OMARCHY_QEMU_GPU_PORT_FORWARDS == tcp:32222:22 ]]\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\n[[ \"$${args[*]}\" == \"-device virtio-gpu-pci,id=omarchy-gpu,max_outputs=1 -display none\" ]]\ncd \"$$OMARCHY_QEMU_GPU_STATE_ROOT\"\ntrap 'touch shutdown; exit 0' TERM\nBODY\n"
+
+priv const READY_BODY: str = "echo \"[qemu-gpu] Ready. QMP: test\" >&2\nfor _ in {1..200}; do sleep 0.1; done\nexit 9"
+
+priv fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, omcore.Invalid } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "$base/omsubsys-test-${omcore.token()?}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.resolve(dir)?
+}
+
+/// A stub runtime under `root`; returns its helper.
+priv fn runtime(root: str, body: str) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    std.sys.Fs.make_dir_all("$root/Runtime/Contents/MacOS")?
+    std.sys.Fs.make_dir_all("$root/Runtime/Contents/Resources/scripts")?
+    std.sys.Fs.create_dir("$root/Development guest")?
+    let launcher = STUB_LAUNCHER.replace("BODY", body)
+    std.sys.Fs.write("$root/Runtime/Contents/Resources/scripts/run-qemu-gpu.sh", std.bytes.of_str(launcher))?
+    "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+}
+
+priv fn start_stub(root: str, helper: str) -> VmRun needs { std.sys.Process } fails { omcore.Invalid } {
+    launch_vm(omcore.launch_argv(HEADLESS, helper, "Development", "$root/Development guest", 32222, omcore.VmSpecs {}))?
+}
+
+/// Polls until `message`, the exit, or five seconds; returns whether it exited.
+priv fn poll_until(mut run: VmRun, message: str) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let (_, exited) = run.poll()
+        if exited { return true }
+        if run.message == message { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+test "starts headless and stops when the client closes the pipe" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = scratch()?
+        let helper = runtime(root, READY_BODY)?
+        let run = start_stub(root, helper)?
+        let exited = poll_until(mut run, "VM started.")
+        let ready = run.ready
+        let early = there("$root/Development guest/shutdown")
+        // A later child must not hold the runtime's stdin open.
+        let other = start_job(["/bin/sleep", "3"], 10_000_000_000, 64)
+        let began = std.sys.Clock.now()
+        let failure = run.shutdown_within(10_000_000_000)
+        let waited = std.sys.Clock.now() - began
+        match move other {
+            .Some(job) => { let _ = job.take() }
+            .None => {}
+        }
+        assert !exited && ready
+        assert !early
+        assert failure == ""
+        assert waited < 2_000_000_000
+        assert there("$root/Development guest/shutdown")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "reports why the runtime stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let endings = [
+            ("exit 0", "VM stopped.")
+            ("exit 7", "Omarchy stopped unexpectedly. Try starting the VM again.")
+            ("echo 'run-qemu-gpu: Not enough disk space.' >&2; exit 1", "Not enough disk space.")
+        ]
+        for i in 0..endings.len() {
+            let (body, message) = endings[i]
+            let root = scratch()?
+            let helper = runtime(root, body)?
+            let run = start_stub(root, helper)?
+            let exited = poll_until(mut run, "")
+            let text = run.message.clone()
+            let ready = run.ready
+            let _ = run.shutdown_within(10_000_000_000)
+            assert exited && !ready
+            assert text == message
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+    }
+}
+
+test "a runtime that ignores the closed pipe is killed and reported" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        // No launcher here: the child itself never reads its stdin.
+        let run = launch_vm(["/bin/sh", "-c", "sleep 20 & wait"])?
+        let began = std.sys.Clock.now()
+        let failure = run.shutdown_within(500_000_000)
+        assert std.sys.Clock.now() - began < 5_000_000_000
+        assert failure == "Could not stop the VM before removing its disk. The runtime did not stop in time."
+    }
+}

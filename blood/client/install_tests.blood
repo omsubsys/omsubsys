@@ -1,0 +1,33 @@
+namespace client
+
+test "the guest server marker sits beside the target file" {
+    assert guest_server_marker("/a/b.c/target.local") == "/a/b.c/target.guest-server"
+    assert guest_server_marker("/a/b.c/target") == "/a/b.c/target.guest-server"
+    assert guest_server_marker("/a/.target") == "/a/.target.guest-server"
+}
+
+test "the agent archive is piped to the install script over the pinned connection" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let root = "$base/omsubsys-test-${omcore.token()?}"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        std.sys.Fs.write("$root/agents.tar", std.bytes.of_str("archive bytes"))?
+        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None }
+        let host = omcore.parse_host("vm://guest:2222")?
+        let argv = omcore.install_agent_argv(paths, host, "$root/agents.tar", "\necho script", "abc")
+        assert argv.contains("-oStrictHostKeyChecking=yes")
+        assert argv.contains("UserKnownHostsFile=$root/keys/known_hosts")
+        assert argv[argv.len() - 1] == "set -- 'abc'\necho script"
+        // With `cat` in place of `ssh`, the wrapper feeds it the archive.
+        let piped: Vec<str> = argv[0..5].to_vec()
+        piped.push("/bin/cat")
+        match move start_job(move piped, 5_000_000_000, 64) {
+            .Some(job) => {
+                let result = job.take()
+                assert result.ok && result.stdout == "archive bytes"
+            }
+            .None => assert false
+        }
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
