@@ -45,6 +45,8 @@ shareable extern service Probe {
     fn perform(target: appkit.Obj, selector: appkit.Sel, sender: appkit.Obj);
     fn copy_data(provider: appkit.Obj) -> appkit.Obj = "CGDataProviderCopyData";
     fn data_bytes(data: appkit.Obj, move range: CfRange, @ptr mut out: [u8]) = "CFDataGetBytes";
+    @c_symbol("smoke_cancel_tracking")
+    fn cancel_tracking_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel) -> ()>;
     @objc("name")
     fn pasteboard_name(board: appkit.Obj) -> appkit.Obj;
     @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
