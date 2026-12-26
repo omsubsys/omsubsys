@@ -106,6 +106,18 @@ for linked in bin/x11-bridge-agent versions; do
     check "an install refuses a linked $linked" eval '! env HOME="$host" sh scripts/try-host.sh install mine </dev/null >"$work/out" 2>&1 && says "is a link" && installed_intact'
 done
 
+# The server's HOME gains folders while it runs.
+new_host
+new_trial "$trial"
+mkdir -p "$host/.omsubsys-try/h/.cache/rosetta" "$host/.omsubsys-try/h/.config/app"
+check 'undo removes empty folders the server left in its HOME' eval 'try --undo --yes --remove-logs --dir "$trial" && [[ ! -e $host/.omsubsys-try ]] && installed_intact'
+new_host
+new_trial "$trial"
+mkdir -p "$host/.omsubsys-try/h/.cache"
+echo mine >"$host/.omsubsys-try/h/.cache/file"
+check 'and keeps a file found there' eval '! try --undo --yes --remove-logs --dir "$trial" && says "h/.cache/file" && [[ -f $host/.omsubsys-try/h/.cache/file && -f $trial/hosts ]]'
+rm -rf "$trial"
+
 # A name with a newline in it is two lines in a list.
 new_host
 new_trial "$trial"

@@ -26,7 +26,13 @@ umask 077
 work=$(mktemp -d /tmp/omsubsys-try.XXXXXXXX)
 work=$(cd "$work" && pwd -P)
 container=
+# macOS keeps preferences in the real home whatever HOME says, so the client run
+# here writes the trial's. One that was not there before is removed again.
+preferences=$HOME/Library/Preferences/dev.omarchy.omsubsys.try.plist
+had_preferences=0
+[[ ! -f $preferences ]] || had_preferences=1
 cleanup() {
+    [[ $had_preferences == 1 || ! -f $preferences ]] || defaults delete dev.omarchy.omsubsys.try || true
     [[ -z $container ]] || docker rm -f "$container" >/dev/null
     rm -rf "$work"
 }

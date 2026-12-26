@@ -175,6 +175,9 @@ remove)
     [ -z "$(trial_processes)" ] || die 'Trial programs are still running; nothing was removed.'
     clean_incoming
     for name in $files; do through_link "$name" || rm -f "$root/$name"; done
+    # h is the trial server's HOME. What runs there makes folders of its own, such
+    # as a cache; the empty ones go with it. Files stay, and are listed.
+    [ -L "$root/h" ] || [ ! -d "$root/h" ] || find "$root/h" -mindepth 1 -depth -type d -empty -exec rmdir {} \;
     for name in $folders; do through_link "$name" || rmdir "$root/$name" 2>/dev/null || true; done
     left=$(cd "$root" && find . ! -name . ! -name .omsubsys-try-owner)
     if [ -n "$left" ]; then
