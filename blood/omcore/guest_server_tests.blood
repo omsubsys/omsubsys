@@ -1,0 +1,203 @@
+namespace omcore
+
+priv fn bytes(text: str) -> Vec<u8> {
+    std.bytes.of_str(text)
+}
+
+priv fn payload(text: str) -> std.Result<str, str> {
+    match try guest_payload(bytes(text).view_of()) {
+        .Ok(found) => .Ok(std.text.from_utf8_slice(found.view_of()) ?? "")
+        .Err(f) => .Err(f.text())
+    }
+}
+
+priv fn refused(text: str, fragment: str) -> bool {
+    match payload(text) {
+        .Ok(_) => false
+        .Err(message) => message.contains(fragment)
+    }
+}
+
+test "control replies require newline and report protocol faults" {
+    assert payload("{\"ok\":{\"accepted\":true}}\n") == .Ok("{\"accepted\":true}")
+    assert refused("", "closed the control connection")
+    assert refused("{\"ok\":{}}", "framing")
+    assert refused("{\"error\":{}}\n", "Invalid guest server response")
+    assert refused("{\"error\":{\"code\":\"incompatible_version\",\"message\":\"Requires v1\"}}\n", "incompatible_version")
+}
+
+test "malformed replies are refused without trapping" {
+    for bad in [
+        "not json\n", "[]\n", "{}\n", "{\"ok\":{}} trailing\n", "{\"ok\":{}}{}\n", "{\"ok\":{},\"error\":{}}\n",
+        "{\"other\":{}}\n", "{\"ok\":{\n", "\n"
+    ] {
+        assert payload(bad).is_err()
+    }
+    // Invalid UTF-8.
+    let raw = bytes("{\"ok\":\"?\"}\n")
+    raw[7] = 0xff
+    assert (try guest_payload(raw.view_of())).is_err()
+    // Nesting deep enough to overflow a recursive reader.
+    let deep = std.bytes.Bytes.new()
+    deep.push_str("{\"ok\":")
+    for _ in 0..1000000u64 { deep.push_byte('[') }
+    deep.push_byte('\n')
+    assert (try guest_payload(deep.view_of())).is_err()
+    // Fields of the wrong type or missing.
+    assert (try guest_handle(bytes("{\"ok\":{\"handle\":7}}\n").view_of())).is_err()
+    assert (try guest_handle(bytes("{\"ok\":{}}\n").view_of())).is_err()
+    assert (try guest_handle(bytes("{\"ok\":{\"handle\":\"\"}}\n").view_of())).is_err()
+    assert (try guest_snapshot(bytes("{\"ok\":{\"windows\":{}}}\n").view_of())).is_err()
+    assert (try guest_stream(bytes("{\"ok\":{\"transport\":\"x\",\"argv\":[1]}}\n").view_of())).is_err()
+}
+
+test "an oversized reply is refused" {
+    let line = std.bytes.Bytes.new()
+    line.push_str("{\"ok\":\"")
+    while line.len() < GUEST_MAX_RESPONSE { line.push_byte('a') }
+    line.push_str("\"}\n")
+    match try guest_payload(line.view_of()) {
+        .Ok(_) => assert false
+        .Err(f) => assert f.message.contains("framing")
+    }
+}
+
+priv fn hello(text: str, required: [str]) -> str {
+    match try guest_hello(bytes(text).view_of(), required) {
+        .Ok(found) => found.generation.clone()
+        .Err(f) => f.text()
+    }
+}
+
+test "incompatible version and missing capability are reported" {
+    assert hello("{\"ok\":{\"version\":2,\"generation\":\"guest\",\"capabilities\":[\"snapshot\"]}}\n", ["snapshot"]).contains("Incompatible")
+    assert hello("{\"ok\":{\"version\":1,\"generation\":\"\",\"capabilities\":[]}}\n", []).contains("Incompatible")
+    // Unknown fields, such as `adapter`, are ignored.
+    let good = "{\"ok\":{\"version\":1,\"generation\":\"guest\",\"adapter\":\"x11-bridge\",\"capabilities\":[\"snapshot\"]}}\n"
+    assert hello(good, ["snapshot"]) == "guest"
+    assert hello(good, ["launch"]).contains("missing capability: launch")
+}
+
+priv fn window(handle: str, title: str, width: u64) -> GuestWindow {
+    GuestWindow { handle: handle.clone(), title: title.clone(), width: width, height: 10 }
+}
+
+test "snapshot rejects duplicate handles" {
+    for bad in ["[{\"handle\":\"g-1\"},{\"handle\":\"g-1\"}]", "[{\"handle\":\"\"}]"] {
+        assert (try guest_snapshot(bytes("{\"ok\":{\"windows\":$bad}}\n").view_of())).is_err()
+    }
+    match try guest_snapshot(bytes("{\"ok\":{\"windows\":[{\"handle\":\"g-1\",\"title\":\"A\",\"width\":3,\"height\":4},{\"handle\":\"g-2\"}]}}\n").view_of()) {
+        .Ok(windows) => {
+            assert windows.len() == 2 && windows[0].width == 3 && windows[1].title == ""
+        }
+        .Err(_) => assert false
+    }
+}
+
+test "stream commands quote the server path and check the handle" {
+    let stream = GuestStream { transport: "x11-bridge-stdio", argv: ["/home/a b's/server", "stream", "generation-1", "--input"] }
+    match try guest_stream_command(stream, "generation-1") {
+        .Ok(command) => assert command == "exec '/home/a b'\\''s/server' 'stream' 'generation-1' '--input'"
+        .Err(_) => assert false
+    }
+    assert (try guest_stream_command(stream, "generation-2")).is_err()
+    for argv in [
+        "server stream g-1 --input", "/s run g-1 --input", "/s stream g-1 --inputs", "/s stream g-1", "/s stream g-1 --input x"
+    ] {
+        let other = GuestStream { transport: "x11-bridge-stdio", argv: argv.split(" ") }
+        assert (try guest_stream_command(other, "g-1")).is_err()
+    }
+    let telnet = GuestStream { transport: "telnet", argv: ["/s", "stream", "g-1", "--input"] }
+    assert (try guest_stream_command(telnet, "g-1")).is_err()
+}
+
+test "failures are forgotten only after the window has worked for a while" {
+    let broken = Health { since: 0, failures: 3 }
+    let first = observe_health(broken, 1000, true, HEALTHY_NS)
+    assert first.since == 1000 && first.failures == 3
+    let early = observe_health(first.clone(), 1000 + HEALTHY_NS - 1, true, HEALTHY_NS)
+    assert early.since == 1000 && early.failures == 3
+    assert observe_health(early.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).failures == 0
+    // A window that stops working starts its wait again.
+    let lost = observe_health(early.clone(), 2000, false, HEALTHY_NS)
+    assert lost.since == 0 && lost.failures == 3
+    assert observe_health(lost.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).failures == 3
+    assert HEALTHY_NS == 30_000_000_000
+}
+
+test "reconnection backs off and gives up" {
+    assert reconnect_delay(1, true, "") == .Some(1u64)
+    assert reconnect_delay(4, true, "bridge_timeout") == .Some(4u64)
+    assert reconnect_delay(5, true, "").is_none()
+    assert reconnect_delay(1, false, "").is_none()
+    assert reconnect_delay(1, true, "stale_handle").is_none()
+    assert reconnect_delay(1, true, "restarted").is_none()
+}
+
+test "requests are single bounded lines" {
+    match try guest_request(.Hello) {
+        .Ok(line) => assert line == "{\"op\":\"hello\",\"version\":1}\n"
+        .Err(_) => assert false
+    }
+    match try guest_request(.ListApps) {
+        .Ok(line) => assert line == "{\"op\":\"list_apps\"}\n"
+        .Err(_) => assert false
+    }
+    match try guest_request(.Launch { app: "a\"b\n.desktop" }) {
+        .Ok(line) => assert line == "{\"op\":\"launch\",\"app\":\"a\\\"b\\n.desktop\"}\n"
+        .Err(_) => assert false
+    }
+    let huge: str = ""
+    for _ in 0..8200u64 { huge.push("a") }
+    assert (try guest_request(.Launch { app: huge })).is_err()
+}
+
+test "the marker sits beside the target file" {
+    for (target, marker) in [
+        ("/a/omarchy-launchpad.local", "/a/omarchy-launchpad.guest-server")
+        ("/a.b/target", "/a.b/target.guest-server")
+        ("/a/.hidden", "/a/.hidden.guest-server")
+    ] {
+        let paths = Paths { target: target.clone(), directory: "/a", vm_ssh: "/v", fixture_ssh_config: .None }
+        assert guest_marker(paths) == marker
+    }
+}
+
+test "the revision cannot carry shell text" {
+    assert (try parse_guest_revision("b7a2b1b\n")) == .Ok("b7a2b1b")
+    for bad in ["", "..", "a b", "a;rm", "$$(x)", "a/b"] {
+        assert (try parse_guest_revision(bad)).is_err()
+    }
+}
+
+test "the server is run under its installed name" {
+    let command = guest_connect_command("abc", "")
+    assert command.contains("server=\"$$HOME/.local/bin/launchpad-server-abc\"")
+    assert command.ends_with("fi\nexec \"$$server\" connect")
+    assert guest_connect_command("abc", "check\n").ends_with("fi\ncheck\nexec \"$$server\" connect")
+}
+
+test "vm open passes host size only to the vm wrapper" {
+    let args = ["open", "token", "app.desktop"]
+    let size: Option<(u32, u32)> = .Some((1440, 900))
+    let sized = agent_command_sized(true, "helper", args, size)
+    assert sized.ends_with(" \"$$agent\" 'open' '--host-display=1440x900' 'token' 'app.desktop'")
+    assert sized.contains("exec /usr/bin/python3 -c 'helper' \"$$agent\"")
+    assert agent_command_sized(true, "helper", args, .None).ends_with(" 'open' 'token' 'app.desktop'")
+    let attach = agent_command_sized(true, "helper", ["attach-app", "token", "1", "app.desktop"], size)
+    assert attach.ends_with(" 'attach-app' 'token' '1' 'app.desktop'") && attach.contains("python3")
+    let regular = agent_command_sized(false, "helper", args, size)
+    assert regular.ends_with(" --desktop 'open' 'token' 'app.desktop'")
+    assert !regular.contains("--host-display=") && !regular.contains("python3")
+    let list = agent_command_sized(true, "helper", ["list"], size)
+    assert list.contains("Omarchy Xwayland is not ready.") && list.ends_with(" 'list'") && !list.contains("python3")
+}
+
+test "classifies vm startup failures from exit code and transport text" {
+    assert vm_is_starting(.Some(75), "anything")
+    assert vm_is_starting(.Some(255), "stderr: Omarchy Xwayland is not ready.")
+    assert vm_is_starting(.None, "ssh: Connection refused")
+    assert vm_is_starting(.Some(255), "Connection reset by peer")
+    assert !vm_is_starting(.Some(255), "Permission denied (publickey).")
+    assert !vm_is_starting(.Some(1), "Omarchy Xwayland is not ready.")
+}

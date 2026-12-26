@@ -161,14 +161,19 @@ pub fn Launcher.present(l: Launcher) needs { appkit.Ui } {
 }
 
 /// Asks the host for its catalogue, dropping any request still running.
-pub fn Launcher.load_apps(mut l: Launcher, paths: omcore.Paths, host: omcore.Host) needs { appkit.Ui, Widgets, std.sys.Process, std.sys.Threads } {
+pub fn Launcher.load_apps(mut l: Launcher, paths: omcore.Paths, host: omcore.Host) needs { appkit.Ui, Widgets, std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock } {
     l.set_status("Loading apps…")
     while l.job.len() > 0 {
         l.retired.push_linear(l.job.pop_linear() catch { std.NotFound { .. } => break })
     }
-    let vm = host is .LocalVm { .. }
-    let argv = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", ["list"]))
-    if start_job(move argv, CATALOGUE_TIMEOUT_NS, omcore.CATALOGUE_LIMIT) is .Some(job) {
+    let started: Option<Job> = if guest_mode(paths) {
+        start_guest_catalogue(paths, host)
+    } else {
+        let vm = host is .LocalVm { .. }
+        let argv = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", ["list"]))
+        start_job(move argv, CATALOGUE_TIMEOUT_NS, omcore.CATALOGUE_LIMIT)
+    }
+    if (move started) is .Some(job) {
         l.job.push_linear(job)
     } else {
         l.set_status("Cannot start SSH.")

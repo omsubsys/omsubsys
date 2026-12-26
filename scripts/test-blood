@@ -5,6 +5,9 @@
 #                             guest (shows windows and takes focus briefly)
 #   scripts/test-blood        both
 # The guest setup is scripts/test-native's; see there for the agent binary.
+# The guest server scenarios need OMSUBSYS_TEST_GUEST_SERVER, a static
+# omsubsys/server binary for Docker's architecture. A run that skips any
+# scenario exits 3; OMSUBSYS_ALLOW_SKIP=1 accepts an incomplete run.
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/blood-env
@@ -40,6 +43,11 @@ if [ "$mode" != e2e ]; then
     echo 'ok: development builds refuse to start without their overrides'
 fi
 if [ "$mode" != unit ]; then
+    server=${OMSUBSYS_TEST_GUEST_SERVER:-}
+    if [ -n "$server" ] && { [ ! -f "$server" ] || [ "${server#/}" = "$server" ]; }; then
+        echo "OMSUBSYS_TEST_GUEST_SERVER must be an absolute path to a file: $server" >&2
+        exit 2
+    fi
     (cd blood && "$BLOOD" build smoke.main -o dist/blood-smoke)
     app=blood/dist/omsubsys-blood-smoke.app
     scripts/bundle-blood blood/dist/blood-smoke "$app" blood-smoke dev.omarchy.omsubsys.blood-smoke
@@ -54,11 +62,28 @@ if [ "$mode" != unit ]; then
     cat > "$run/runner" <<RUNNER
 #!/bin/sh
 : "\${OMSUBSYS_CONFIG:?not set}" "\${OMSUBSYS_FIXTURE_SSH_CONFIG:?not set}"
-HOME="$run/home" OMSUBSYS_PASTEBOARD="dev.omarchy.omsubsys.test.$$" \\
-    exec "$PWD/$app/Contents/MacOS/blood-smoke"
+# Keep a copy of the output, to find skipped scenarios, and the exit status.
+{
+    status=0
+    HOME="$run/home" OMSUBSYS_PASTEBOARD="dev.omarchy.omsubsys.test.$$" \\
+        "$PWD/$app/Contents/MacOS/blood-smoke" || status=\$?
+    echo "\$status" > "$run/status"
+} 2>&1 | tee "$run/log"
+exit "\$(cat "$run/status")"
 RUNNER
     chmod +x "$run/runner"
     OMSUBSYS_TEST_RUNNER="$run/runner" \
         OMSUBSYS_TEST_IMAGE=${OMSUBSYS_TEST_IMAGE:-omsubsys-blood} \
         scripts/test-native
+    if grep -q '^skip ' "$run/log"; then
+        {
+            echo '################################################################'
+            echo '##  INCOMPLETE: SCENARIOS WERE SKIPPED. THIS IS NOT A PASS.   ##'
+            echo '################################################################'
+            grep '^skip ' "$run/log"
+        } >&2
+        [ "${OMSUBSYS_ALLOW_SKIP:-}" = 1 ] || exit 3
+    else
+        echo 'ok: every end-to-end scenario ran'
+    fi
 fi
