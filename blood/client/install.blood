@@ -19,7 +19,7 @@ pub fn can_install_agent() -> bool needs { std.sys.Process, std.sys.Fs } {
 }
 
 /// Beside the target file, `<name>.guest-server` turns the guest server on.
-pub fn guest_server_marker(target: str) -> str {
+priv fn guest_server_marker(target: str) -> str {
     let end = target.len()
     for i in 0..target.len() {
         if target.byte(i) == '/' { end = target.len() }
@@ -34,29 +34,121 @@ priv fn refusal(message: str) -> Option<Job> needs { std.sys.Process, std.sys.Th
     start_job(["/bin/sh", "-c", "printf '%s\\n' \"$$1\" >&2; exit 1", "install-agent", message.clone()], 30_000_000_000, 1024)
 }
 
-/// Poll the job like any other; its `error` explains a failure.
-pub fn install_agent(paths: omcore.Paths, host: omcore.Host) -> Option<Job>
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
+/// The command that installs on `host`, or why nothing can be installed.
+priv struct AgentPlan {
+    pub argv: Vec<str>
+    pub refused: str
+}
+
+priv fn refused(message: str) -> AgentPlan { AgentPlan { argv: Vec.new<str>(), refused: message.clone() } }
+
+priv fn agent_plan(paths: omcore.Paths, host: omcore.Host) -> AgentPlan
+    needs { std.sys.Process, std.sys.Fs }
 {
     let marker = guest_server_marker(paths.target)
     let guest = if (try std.sys.Fs.stat(marker)).ok() is .Some(stat) { stat.kind is .File } else { false }
     let archive = resource("linux-agents.tar")
     if archive is .None {
-        if guest { return refusal("Use a release build to install the guest server.") }
+        if guest { return refused("Use a release build to install the guest server.") }
         if source_installer() is .Some(installer) {
-            return start_job(["/bin/bash", installer.clone(), host.name()], INSTALL_TIMEOUT_NS, OUTPUT_LIMIT)
+            return AgentPlan { argv: ["/bin/bash", installer.clone(), host.name()], refused: "" }
         }
-        return refusal("Use a release build to install the bridge agent from omsubsys.")
+        return refused("Use a release build to install the bridge agent from omsubsys.")
     }
     let revision: str = ""
     if guest {
         let path = bundled("guest-server-rev", ".github/guest-server-rev") ?? ""
         revision = ((try std.sys.Fs.read_text(path)).ok() ?? "").trim().clone()
-        if revision.is_empty() { return refusal("Could not find the guest server revision.") }
+        if revision.is_empty() { return refused("Could not find the guest server revision.") }
     }
     let script_path = bundled("install-linux.sh", "crates/omsubsys-core/src/remote/install-linux.sh") ?? ""
     let script: str = (try std.sys.Fs.read_text(script_path)).ok() ?? ""
-    if script.is_empty() { return refusal("Could not find the install-linux.sh script.") }
-    let argv = omcore.install_agent_argv(paths, host, archive ?? "", script, revision)
+    if script.is_empty() { return refused("Could not find the install-linux.sh script.") }
+    AgentPlan { argv: omcore.install_agent_argv(paths, host, archive ?? "", script, revision), refused: "" }
+}
+
+/// Poll the job like any other; its `error` explains a failure.
+pub fn install_agent(paths: omcore.Paths, host: omcore.Host) -> Option<Job>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
+{
+    let AgentPlan { argv, refused } = agent_plan(paths, host)
+    if !refused.is_empty() { return refusal(refused) }
     start_job(move argv, INSTALL_TIMEOUT_NS, OUTPUT_LIMIT)
+}
+
+/// An install that closing the app can interrupt, which a `Job` cannot.
+pub linear struct AgentInstall {
+    /// Empty once the worker was joined, or when none started.
+    priv worker: Vec<std.sys.Thread<str>>
+    priv cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    /// Why nothing was started.
+    priv refused: str
+    priv done: bool
+}
+
+priv linear struct InstallJob {
+    pub argv: Vec<str>
+    pub timeout_ns: u64
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn run_install(move job: InstallJob) -> str needs { std.sys.Process, std.sys.Clock } {
+    let InstallJob { argv, timeout_ns, cancel } = job
+    let error = omcore.run_until(argv, timeout_ns, cancel, "Timed out installing the bridge agent.")
+    std.sync.Shared.release_atomic(move cancel)
+    error
+}
+
+pub fn start_agent_install(paths: omcore.Paths, host: omcore.Host) -> AgentInstall
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
+{
+    let AgentPlan { argv, refused } = agent_plan(paths, host)
+    start_install(move argv, refused)
+}
+
+/// `start_agent_install` with the command to run; `refused` runs none.
+priv fn start_install(move argv: Vec<str>, refused: str) -> AgentInstall
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let install = AgentInstall {
+        worker: Vec.new_linear<std.sys.Thread<str>>()
+        cancel: std.sync.Shared.new_atomic<bool>(false)
+        refused: refused.clone()
+        done: false
+    }
+    if !refused.is_empty() { return install }
+    let job = InstallJob { argv: argv, timeout_ns: INSTALL_TIMEOUT_NS, cancel: std.sync.Shared.share(install.cancel) }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, run_install) {
+        .Ok(worker) => install.worker.push_linear(worker)
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = failed
+            let InstallJob { cancel, .. } = arg
+            std.sync.Shared.release_atomic(move cancel)
+            install.refused = "Could not install the bridge agent."
+        }
+    }
+    install
+}
+
+/// `.Some` once, when the install ended: "" or why it failed.
+pub fn AgentInstall.result(mut i: AgentInstall) -> Option<str> {
+    if i.done { return .None }
+    if !i.refused.is_empty() {
+        i.done = true
+        return .Some(i.refused.clone())
+    }
+    if i.worker.len() == 0 || !i.worker[0].is_finished() { return .None }
+    let worker = i.worker.pop_linear() catch { std.NotFound { .. } => return .None }
+    i.done = true
+    .Some(std.sys.Thread.join(move worker))
+}
+
+/// Stops a running install and what it started.
+pub fn AgentInstall.close(move i: AgentInstall) {
+    let AgentInstall { worker, cancel, .. } = i
+    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+    worker.drain_with({ move running =>
+        let _ = std.sys.Thread.join(move running)
+    })
+    std.sync.Shared.release_atomic(move cancel)
 }

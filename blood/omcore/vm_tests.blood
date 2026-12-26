@@ -20,10 +20,9 @@ priv fn file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError 
     std.sys.Fs.write(path, std.bytes.of_str(text))?
 }
 
-priv fn text_of(path: str) -> str needs { std.sys.Fs } { 
-    try { std.sys.Fs.read_text(path)? } catch {
-        _ => ""
-    }
+priv fn text_of(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
 }
 
 priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }

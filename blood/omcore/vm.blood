@@ -134,6 +134,41 @@ priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.A
     }
 }
 
+/// Runs `argv` until it ends, `cancel` is set or `timeout_ns` passed. Returns
+/// "" or why it did not succeed; `expired` is the answer for the timeout.
+pub fn run_until(argv: Vec<str>, timeout_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>, expired: str) -> str
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let command = std.sys.argv_command(argv)
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => return "$kind"
+    }
+    child.close_stdin()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let late = std.sys.Clock.now() >= deadline
+        if cancelled(cancel) || late {
+            child.abort()
+            return if late { expired.clone() } else { "Interrupted." }
+        }
+        match try child.wait_within(100_000_000) {
+            .Ok(status) => if status.is_some() { break }
+            .Err(_) => break
+        }
+    }
+    match try child.close() {
+        .Ok(output) => if output.status == (.Code { code: 0 }) {
+            ""
+        } else {
+            let detail = last_line(output.stderr)
+            if detail.is_empty() { "The command failed." } else { detail.clone() }
+        }
+        .Err(e) => "${e.kind}"
+    }
+}
+
 priv fn completed(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.Atomic<bool>>, failure: str) -> str
     needs { std.sys.Process }
     fails { Invalid }
