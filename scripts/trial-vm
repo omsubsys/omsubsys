@@ -24,7 +24,7 @@ repo=$(cd "$(dirname "$0")/.." && pwd -P)
 . "$repo/scripts/trial-common"
 trial=$(trial_folder "$trial" .omsubsys-vm-trial) || exit 1
 # ssh reads your real SSH config whatever HOME says, so no remote machines.
-profile="$trial/home/Library/Application Support/omarchy-launchpad/machines.json"
+profile="$trial/target.machines.json"
 if [[ -f $profile ]] && grep -Eq '"kind"[[:space:]]*:[[:space:]]*"remote"' "$profile"; then
     fail 'the trial profile has a remote machine; remove it in Manage Machines or delete the trial folder'
 fi
@@ -42,6 +42,16 @@ DOCKER_HOST=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docke
 export DOCKER_HOST
 [[ $DOCKER_HOST == unix:///* ]] || fail 'select a local Docker Engine context'
 docker info >/dev/null 2>&1 || fail 'start Docker Desktop'
+
+# A new trial VM must not take the SSH port of a VM you already have: that one
+# may be stopped now. 2222 is what a VM set up by hand uses.
+reserved=2222
+for file in "$HOME/Library/Application Support/omarchy-launchpad/"*machines.json; do
+    [[ -f $file ]] || continue
+    for port in $(grep -Eo '"port"[[:space:]]*:[[:space:]]*[0-9]+' "$file" | grep -Eo '[0-9]+$'); do
+        reserved=$reserved,$port
+    done
+done
 
 if [[ -n $check_only ]]; then
     echo "trial-vm: safe to run with $trial"
@@ -61,6 +71,9 @@ scripts/bundle-blood blood/dist/omsubsys-blood "$app" omsubsys-blood dev.omarchy
 cp "$agent" "$trial/agent/x11-bridge-agent-aarch64"
 COPYFILE_DISABLE=1 tar --no-xattrs -cf "$app/Contents/Resources/linux-agents.tar" \
     -C "$trial/agent" x11-bridge-agent-aarch64
+# "Set up access..." runs this script; beside the bundled agent it needs no
+# x11-bridge checkout.
+install -m 755 scripts/local-vm "$app/Contents/Resources/local-vm"
 codesign --force --sign - "$app"
 
 cat <<NOTES
@@ -81,5 +94,6 @@ NOTES
 export HOME="$trial/home"
 export OMSUBSYS_CONFIG="$trial/target.local"
 export OMSUBSYS_PASTEBOARD=dev.omarchy.omsubsys.trial
-unset OMARCHY_LAUNCHPAD_CONFIG OMSUBSYS_FIXTURE_SSH_CONFIG
+export OMSUBSYS_RESERVED_VM_PORTS="$reserved"
+unset OMARCHY_LAUNCHPAD_CONFIG OMSUBSYS_FIXTURE_SSH_CONFIG OMSUBSYS_FIXTURE_TRANSPORT
 exec "$app/Contents/MacOS/omsubsys-blood"

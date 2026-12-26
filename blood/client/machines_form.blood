@@ -116,6 +116,8 @@ pub fn Machines.save_new(mut m: Machines) needs { Client } {
             if m.running(port) { ports.push(port) }
         }
     }
+    // Ports that belong to VMs this profile does not hold, as in a trial.
+    for port in reserved_ports(std.sys.Env.var("OMSUBSYS_RESERVED_VM_PORTS") ?? "") { ports.push(port) }
     let created: Option<omcore.Machine> = .None
     let error: str = try {
         let workspace = omcore.token()?
@@ -180,6 +182,25 @@ priv fn Machines.append(mut m: Machines, move machine: omcore.Machine) -> str ne
     MachineWidgets.reload(m.controls.table)
     m.select(MachineWidgets.row_count(m.controls.table).to_u64() - 1)
     ""
+}
+
+/// The ports in a comma-separated list; anything else in it is left out.
+pub fn reserved_ports(list: str) -> Vec<u16> {
+    let ports = Vec.new<u16>()
+    let number: u64 = 0
+    let digits = true
+    for i in 0..list.len() + 1 {
+        if i == list.len() || list.byte(i) == ',' {
+            if digits && number > 0 && number < 65536 { ports.push(number.to_u16()) }
+            number = 0
+            digits = true
+        } else if list.byte(i) >= '0' && list.byte(i) <= '9' && number < 65536 {
+            number = number * 10 + (list.byte(i) - '0').to_u64()
+        } else {
+            digits = false
+        }
+    }
+    ports
 }
 
 pub fn default_vm_name(saved: [omcore.Machine]) -> str {
