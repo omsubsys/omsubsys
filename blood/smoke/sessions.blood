@@ -74,6 +74,9 @@ priv fn fixture_app() -> omcore.App {
 }
 
 priv fn launch(mut a: client.Application) needs { client.Client, Probe } {
+    // After an outage the list comes back with the next probe.
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.launcher.apps.len() == 0 && std.sys.Clock.now() < until { a.step() }
     a.error = ""
     // The same path as the Open button: the application routes the command.
     for i in 0..a.launcher.apps.len() {
