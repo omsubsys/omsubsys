@@ -531,6 +531,17 @@ priv fn vm_connect(base: str) -> u64 needs { client.Client, Probe } {
     settle(mut b)
     let c = b.m.controls
 
+    // "Set up access…" hands Terminal a script; the stub keeps a copy of it.
+    put("$root/open.sh", "cp \"$$1\" '$root/setup.command'\nrm -f \"$$1\"\nrmdir \"$$(dirname \"$$1\")\"\n")
+    b.m.opener = ["/bin/sh", "$root/open.sh"]
+    click(mut b, c.details_button)
+    click(mut b, c.setup_vm)
+    let home = std.sys.Env.var("HOME") ?? ""
+    let setup = read("$root/setup.command")
+    expect(mut b, setup.contains("\nexport 'HOME=$home'\n"), "the setup script keeps this process's HOME")
+    expect(mut b, setup.contains("\nexport 'OMSUBSYS_PASTEBOARD="), "and its pasteboard")
+    click(mut b, c.back)
+
     let asked: u64 = 0
     for pair in [("missing-agent", "install the bridge agent"), ("denied", "Permission denied"), ("empty", "No desktop apps found.")] {
         let (state, message) = pair

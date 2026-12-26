@@ -404,8 +404,16 @@ pub fn Machines.setup_selected_vm(mut m: Machines) needs { Client } {
 }
 
 /// The script Terminal runs: it removes itself, then runs `local-vm provision`.
-pub fn vm_setup_script(script: str, user: str, port: u16, app: str) -> str {
-    let text: str = "#!/bin/bash\nrm -f -- \"$$0\"\nrmdir -- \"$$(dirname -- \"$$0\")\"\n/bin/bash"
+/// Terminal does not inherit this process's environment, so `environment`
+/// ("NAME=value") is exported first.
+pub fn vm_setup_script(script: str, user: str, port: u16, app: str, environment: [str]) -> str {
+    let text: str = "#!/bin/bash\nrm -f -- \"$$0\"\nrmdir -- \"$$(dirname -- \"$$0\")\"\n"
+    for entry in environment {
+        text.push("export")
+        omcore.push_shell_arg(mut text, entry.clone())
+        text.push("\n")
+    }
+    text.push("/bin/bash")
     omcore.push_shell_arg(mut text, script)
     text.push(" provision")
     omcore.push_shell_arg(mut text, user)
@@ -413,6 +421,15 @@ pub fn vm_setup_script(script: str, user: str, port: u16, app: str) -> str {
     omcore.push_shell_arg(mut text, app)
     text.push("\nresult=$$?\nif [ \"$$result\" -ne 0 ]; then read -r -p 'Setup failed. Press Return to close. '; fi\nexit \"$$result\"\n")
     text
+}
+
+/// What decides which profile and keys the setup script writes.
+priv fn setup_environment() -> Vec<str> needs { std.sys.Env } {
+    let out = Vec.new<str>()
+    for name in ["HOME", "OMSUBSYS_CONFIG", "OMSUBSYS_PASTEBOARD"] {
+        if std.sys.Env.var(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
 }
 
 /// Returns "" or why the setup could not be opened. `opener` gets the script.
@@ -434,7 +451,8 @@ priv fn open_vm_setup(user: str, port: u16, opener: [str]) -> str
     }
     let command_file = std.path.join(directory, "Set up Omarchy.command")
     let failure: str = try {
-        write_executable(command_file, vm_setup_script(script, user, port, app))?
+        let environment = setup_environment()
+        write_executable(command_file, vm_setup_script(script, user, port, app, environment.view_of()))?
         ""
     } catch {
         std.sys.IoError { kind, .. } => "$kind"

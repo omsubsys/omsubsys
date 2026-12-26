@@ -54,8 +54,9 @@ test "keeps the machine list beside the target file" {
 }
 
 test "the setup script quotes everything and removes itself" {
-    let script = vm_setup_script("/A B/it's/local-vm", "tester", 2222, "/Apps/omsubsys.app/x")
-    assert script.starts_with("#!/bin/bash\nrm -f -- \"$$0\"\nrmdir -- \"$$(dirname -- \"$$0\")\"\n")
+    let environment = ["HOME=/tmp/scratch's home", "OMSUBSYS_CONFIG=/tmp/a b/launchpad.local"]
+    let script = vm_setup_script("/A B/it's/local-vm", "tester", 2222, "/Apps/omsubsys.app/x", environment[0..environment.len()])
+    assert script.starts_with("#!/bin/bash\nrm -f -- \"$$0\"\nrmdir -- \"$$(dirname -- \"$$0\")\"\nexport 'HOME=/tmp/scratch'\\''s home'\nexport 'OMSUBSYS_CONFIG=/tmp/a b/launchpad.local'\n/bin/bash ")
     assert script.contains("/bin/bash '/A B/it'\\''s/local-vm' provision 'tester' 2222 '/Apps/omsubsys.app/x'\n")
     assert script.ends_with("exit \"$$result\"\n")
 }
