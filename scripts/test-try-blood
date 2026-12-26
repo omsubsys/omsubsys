@@ -96,9 +96,10 @@ try() {
         OMSUBSYS_TRY_APP="${OMSUBSYS_TEST_APP:-$work/app.app}" scripts/try-blood --dir "$trial" "$@"
 }
 on_host() { docker exec -u bridge -e HOME=/home/bridge "$container" sh -c "$1"; }
-# Everything in the home but the trial and the SSH key, with contents.
+# Everything in the home but the trial and the SSH key, with contents. Opening
+# an application makes an empty ~/.cache, as it does for the installed setup.
 home_state() {
-    on_host 'cd ~ && find . -path ./.omsubsys-try -prune -o -path ./.ssh -prune -o -print | sort &&
+    on_host 'cd ~ && find . -path ./.omsubsys-try -prune -o -path ./.ssh -prune -o -path ./.cache -empty -prune -o -print | sort &&
         find . -path ./.omsubsys-try -prune -o -path ./.ssh -prune -o -type f -exec sha256sum {} + | sort'
 }
 failed=0
@@ -184,11 +185,17 @@ if [[ -n ${OMSUBSYS_TEST_APP:-} ]]; then
     : >"$trial/target.guest-server"
     executable=$trial/app/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
     check 'the client reads the applications through the trial agent' client "$executable" --check-target try-fixture
-    check 'the client installs nothing on the host' eval '! client "$executable" --install-agent try-fixture >"$work/out" 2>&1 && says "Not part of the trial"'
+    check 'the client installs nothing on the host' eval '! client "$executable" --install-agent try-fixture >"$work/out" 2>&1 && unchanged'
     check 'a window of the client runs through the trial server' viewer_reaches_the_trial_server
     check 'and the installed setup is still unchanged' unchanged
 fi
-check 'the trial server starts' on_host '~/.omsubsys-try/bin/omsubsys-server connect </dev/null; sleep 1; test -S ~/.omsubsys-try/h/.local/state/launchpad-server/control.sock'
+# Over SSH, as the client runs it; the connection stays open for a while.
+host_server() { sleep "$1" | /usr/bin/ssh -F "$work/config" -T try-fixture '"$HOME/.omsubsys-try/bin/omsubsys-server" connect'; }
+server_runs() { on_host 'ps -eo args | grep -q "[.]omsubsys-try/libexec/omsubsys-server"'; }
+host_server 4 >"$work/server.log" 2>&1 &
+sleep 2
+check 'the trial server starts, with its own socket' eval 'server_runs && on_host "test -S ~/.omsubsys-try/h/.local/state/launchpad-server/control.sock"'
+wait || true
 check 'with its own state, leaving the installed state alone' unchanged
 check 'no Wayland session is reported plainly' eval '! try --wayland try-fixture </dev/null >"$work/out" 2>&1 && says "No Hyprland session"'
 check 'a second install replaces a running trial' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
@@ -197,7 +204,9 @@ on_host 'echo mine >~/.omsubsys-try/keep-me'
 check 'undo keeps a folder holding something else' eval '! try --undo --yes >"$work/out" 2>&1 && says "keep-me" && on_host "test -f ~/.omsubsys-try/keep-me" && [[ -d $trial ]]'
 on_host 'rm ~/.omsubsys-try/keep-me'
 check 'installing again after that works' eval 'try --yes --no-run try-fixture >"$work/out" 2>&1'
-check 'the trial server is running before undo' on_host '~/.omsubsys-try/bin/omsubsys-server connect </dev/null; sleep 1; ps -eo args | grep -q "[.]omsubsys-try/libexec"'
+host_server 30 >"$work/server.log" 2>&1 &
+sleep 2
+check 'the trial server is running before undo' server_runs
 check 'undo lists and removes the trial' eval 'try --undo --yes try-fixture >"$work/out" 2>&1'
 check 'it listed what it removed' says 'libexec/omsubsys-server'
 check 'no trial program is left running' on_host '! ps -eo args | grep -q "[.]omsubsys-try"'

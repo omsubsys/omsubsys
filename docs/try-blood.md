@@ -6,7 +6,8 @@ machine while the installed setup stays as it is.
     scripts/try-blood HOST
 
 `HOST` is the SSH name you already use. It has to work without a password or a
-new host key (`ssh HOST true`). The Mac needs Docker (to build the Linux
+new host key (`ssh HOST true`). The pinned commits of the Linux programs are in
+`scripts/try-pins`. The Mac needs Docker (to build the Linux
 programs, several minutes the first time) and the Blood toolchain
 (`scripts/blood-env` says where).
 
