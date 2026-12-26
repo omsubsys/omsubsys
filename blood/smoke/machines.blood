@@ -195,8 +195,25 @@ priv fn saved_addresses(b: Bench) -> str needs { std.sys.Fs } {
     out
 }
 
-/// The runtime's own script, as the Rust test writes it.
-priv const STUB_QEMU: str = "#!/bin/bash\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\ntrap 'exit 0' TERM\necho '[qemu-gpu] Ready. fixture' >&2\nwhile :; do sleep 0.1; done\n"
+/// The runtime's own script, as the Rust test writes it, except that it takes
+/// until the file `off` exists to shut down and leaves `gone` when it has.
+priv const STUB_QEMU: str = "#!/bin/bash\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\ntrap 'while [ ! -e \"$$script_dir/off\" ]; do sleep 0.05; done; : > \"$$script_dir/gone\"; exit 0' TERM\necho '[qemu-gpu] Ready. fixture' >&2\nwhile :; do sleep 0.1; done\n"
+
+/// Writes the stub runtime under `root`; returns its scripts directory.
+priv fn stub_runtime(root: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let scripts = "$root/Runtime/Contents/Resources/scripts"
+    make_dir("$root/Runtime/Contents/MacOS")
+    make_dir(scripts)
+    put("$root/Runtime/Contents/MacOS/omarchy-vm-helper", "")
+    put("$scripts/run-qemu-gpu.sh", STUB_QEMU)
+    scripts
+}
+
+/// Turns the loop for `ns`.
+priv fn turn_for(mut b: Bench, ns: u64) needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until { turn(mut b) }
+}
 
 /// TEST_MANAGE_MACHINES: a saved VM, two SSH machines and the new VM form.
 /// SSH is denied by its config, so no saved alias reaches a network.
@@ -255,10 +272,8 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
     overlap_free(mut b, "stopped details")
 
     // Start the VM with a runtime that installs when told to.
-    make_dir("$root/Runtime/Contents/MacOS")
-    make_dir("$root/Runtime/Contents/Resources/scripts")
-    put("$root/Runtime/Contents/MacOS/omarchy-vm-helper", "")
-    put("$root/Runtime/Contents/Resources/scripts/run-qemu-gpu.sh", STUB_QEMU)
+    let scripts = stub_runtime(root)
+    let started = false
     put("$root/install-vm-runtime", "while [ ! -e '$root/release' ]; do sleep 0.05; done\necho \"$$1/Contents/MacOS/omarchy-vm-helper\"\n")
     b.m.tools = omcore.vm_tools("$root/install-vm-runtime", "$root/prepare-vm-disk")
     if client.enabled(c.open_vm) {
@@ -274,6 +289,7 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
         expect(mut b, wait_text(mut b, c.vm_status, "VM status: Running"), "the runtime reports ready")
         expect(mut b, client.hidden(c.open_vm) && client.enabled(c.connect) && client.hidden(c.progress), "running controls")
         overlap_free(mut b, "running")
+        started = true
     } else {
         std.sys.Stdio.eprintln("skip machines: starting a VM needs Apple silicon and macOS 15")
     }
@@ -295,6 +311,20 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
     expect(mut b, client.hidden(c.scroll), "the table menu opens the details")
     click(mut b, c.remove)
     click(mut b, c.remove)
+    if started {
+        // The runtime holds on to its disk until `off` exists.
+        turn_for(mut b, 1_000_000_000)
+        expect(mut b, shows(c.vm_status, "VM status: Shutting down"), "shutting down status")
+        expect(mut b, shows(c.operation_title, "Shutting down your VM") && !client.hidden(c.progress), "shutting down phase")
+        expect(mut b, button_title(c.open_vm) == "Shutting down…" && !client.enabled(c.open_vm), "no start while shutting down")
+        expect(mut b, client.hidden(c.connect) && client.hidden(c.remove), "no other action while shutting down")
+        expect(mut b, exists(disk) && row_count(b) == 1 && b.m.running(port), "nothing is removed while the runtime lives")
+        put("$scripts/off", "")
+        let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+        while row_count(b) > 0 && std.sys.Clock.now() < until { turn(mut b) }
+        expect(mut b, exists("$scripts/gone"), "the runtime shut down on its own")
+        settle(mut b)
+    }
     expect(mut b, row_count(b) == 0 && client.hidden(c.scroll) && client.hidden(c.connect), "the VM is gone")
     expect(mut b, height_of(b) == 356.0, "the empty window is 356 high")
     expect(mut b, !client.hidden(c.add_remote) && !client.hidden(c.create_vm), "setup choices show")
@@ -456,6 +486,37 @@ priv fn saved_vm(unattended: bool) -> Vec<omcore.Machine> {
         connection: .Vm { workspace: "", user: "omarchy", port: 2222, unattended: unattended, specs: omcore.VmSpecs {} }
     })
     out
+}
+
+/// Quitting with a VM running returns at once and leaves the runtime to shut
+/// its guest down.
+priv fn quit_with_vm(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/quit"
+    make_dir("$root/storage")
+    let scripts = stub_runtime(root)
+    let b = bench(root, "$root/ssh_config", Vec.new<omcore.Machine>().view_of())
+    let port: u16 = 2299
+    let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+    let error = b.m.run_vm(helper, "Quit VM", "$root/storage", port, omcore.VmSpecs {})
+    expect(mut b, error.is_empty(), "the stub runtime starts: $error")
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while b.m.vm_message(port) != .Some("VM started.") && std.sys.Clock.now() < until { turn(mut b) }
+    expect(mut b, b.m.vm_message(port) == .Some("VM started."), "and reports ready")
+
+    let before = std.sys.Clock.now()
+    let failures = finish(move b)
+    if std.sys.Clock.now() - before > 5_000_000_000 || exists("$scripts/gone") {
+        std.sys.Stdio.eprintln("FAIL machines: quitting does not wait for the runtime")
+        failures += 1
+    }
+    put("$scripts/off", "")
+    let gone = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while !exists("$scripts/gone") && std.sys.Clock.now() < gone { appkit.run_once(0.01) }
+    if !exists("$scripts/gone") {
+        std.sys.Stdio.eprintln("FAIL machines: the runtime shuts down after quitting")
+        failures += 1
+    }
+    failures
 }
 
 /// TEST_VM_CONNECT: access failures are reported at once, a VM that is still
@@ -684,6 +745,7 @@ fn machines_scenario(mut a: client.Application) -> bool needs { client.Client, P
     make_dir(omcore.directory_of(agents))
     put(agents, "stub agents\n")
     failures += manage(base)
+    failures += quit_with_vm(base)
     failures += vm_connect(base)
     failures += repair(base)
     failures += unreadable(base)

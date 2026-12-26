@@ -96,7 +96,9 @@ pub fn Machines.vm_state(m: Machines, machine: omcore.Machine) -> Option<VmState
     let .Vm { workspace, port, .. } = machine.connection else { return .None }
     if workspace.is_empty() { return .Some(.External) }
     for i in 0..m.vms.len() {
-        if m.vms[i].port == port && m.vms[i].run.ready { return .Some(.Running) }
+        if m.vms[i].port != port { continue }
+        if m.vms[i].run.stopping { return .Some(.ShuttingDown) }
+        if m.vms[i].run.ready { return .Some(.Running) }
     }
     let preparing = m.pending.len() > 0 && m.pending[0].stage == .PreparingVm && match m.pending[0].host.clone() {
         .LocalVm { port: pending, .. } => pending == port
@@ -125,12 +127,12 @@ pub fn Machines.specs_of(m: Machines, host: omcore.Host) -> omcore.VmSpecs {
     omcore.VmSpecs {}
 }
 
-/// Starts the runtime and keeps it. Returns "" or why it did not start.
+/// Starts the runtime and keeps it. Returns "" or why it did not start. A port
+/// whose runtime has not exited gets no second one.
 pub fn Machines.run_vm(mut m: Machines, helper: str, name: str, storage: str, port: u16, specs: omcore.VmSpecs) -> str
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
 {
-    let stopped = m.stop_vm(port)
-    if !stopped.is_empty() { return stopped }
+    if m.running(port) { return "The VM is still shutting down." }
     match try start_vm(helper, name, storage, port, specs) {
         .Ok(run) => {
             m.vms.push_linear(VmEntry { port: port, run: run })
@@ -140,27 +142,27 @@ pub fn Machines.run_vm(mut m: Machines, helper: str, name: str, storage: str, po
     }
 }
 
-/// Stops the VM on `port`, if this process runs one. Returns "" or why not.
-pub fn Machines.stop_vm(mut m: Machines, port: u16) -> str needs { std.sys.Process, std.sys.Clock } {
-    let failure: str = ""
+/// Tells the VM on `port` to shut down, without waiting. True when this process
+/// runs one; it stays listed until `poll_vms` sees it exit.
+pub fn Machines.stop_vm(mut m: Machines, port: u16) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let found = false
     let kept = Vec.new_linear<VmEntry>()
     while m.vms.len() > 0 {
         let entry = m.vms.pop_linear() catch { std.NotFound { .. } => break }
         if entry.port == port {
-            let VmEntry { run, .. } = entry
-            failure = run.shutdown()
-        } else {
-            kept.push_linear(entry)
+            found = true
+            entry.run.stop()
         }
+        kept.push_linear(entry)
     }
     while kept.len() > 0 {
         m.vms.push_linear(kept.pop_linear() catch { std.NotFound { .. } => break })
     }
     kept.drain_with({ move v =>
         let VmEntry { run, .. } = v
-        let _ = run.shutdown()
+        run.detach()
     })
-    failure
+    found
 }
 
 pub fn Machines.prepare_new_vm(mut m: Machines, move machine: omcore.Machine, move password: Vec<u8>) needs { Client } {
@@ -320,7 +322,7 @@ pub fn Machines.poll_runtime(mut m: Machines) needs { Client } {
     m.update_controls()
 }
 
-pub fn Machines.poll_vms(mut m: Machines) needs { Client } {
+pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client } {
     let active = m.selected_vm_port()
     let waiting: Option<u16> = if m.busy() && m.pending[0].stage == .WaitingForDesktop {
         match m.pending[0].host.clone() {
@@ -332,6 +334,8 @@ pub fn Machines.poll_vms(mut m: Machines) needs { Client } {
     }
     let message: str = ""
     let setup_failed = false
+    let removals = Vec.new<u16>()
+    let failures = Vec.new<str>()
     let kept = Vec.new_linear<VmEntry>()
     while m.vms.len() > 0 {
         let entry = m.vms.pop_linear() catch { std.NotFound { .. } => break }
@@ -345,7 +349,11 @@ pub fn Machines.poll_vms(mut m: Machines) needs { Client } {
         }
         if exited {
             let VmEntry { run, .. } = entry
-            let _ = run.shutdown()
+            if m.removing.contains(port) {
+                removals.push(port)
+                failures.push(run.failure())
+            }
+            run.detach()
         } else {
             kept.push_linear(entry)
         }
@@ -355,7 +363,7 @@ pub fn Machines.poll_vms(mut m: Machines) needs { Client } {
     }
     kept.drain_with({ move v =>
         let VmEntry { run, .. } = v
-        let _ = run.shutdown()
+        run.detach()
     })
     if setup_failed {
         let pending = m.pending.pop_linear() catch { std.NotFound { .. } => return }
@@ -371,6 +379,9 @@ pub fn Machines.poll_vms(mut m: Machines) needs { Client } {
             }
         }
         m.update_controls()
+    }
+    for i in 0..removals.len() {
+        if m.finish_removal(removals[i], failures[i]) { out.push(.Deselected) }
     }
 }
 

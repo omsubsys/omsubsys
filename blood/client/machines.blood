@@ -222,6 +222,7 @@ pub enum VmState {
     Stopped
     Starting
     Running
+    ShuttingDown
 }
 
 /// A VM this process runs.
@@ -264,6 +265,8 @@ pub linear struct Machines {
     pub load_error: str
     priv pending: Vec<Pending>
     priv vms: Vec<VmEntry>
+    /// Ports whose machine is removed once its runtime has exited.
+    priv removing: Vec<u16>
     priv verified: Vec<Access>
     priv repair: Vec<u16>
     priv runtime: Vec<RuntimePreparation>
@@ -306,6 +309,7 @@ pub fn new_machines(paths: omcore.Paths, delegate: appkit.Obj) -> Machines needs
         load_error: load_error
         pending: Vec.new_linear<Pending>()
         vms: Vec.new_linear<VmEntry>()
+        removing: Vec.new<u16>()
         verified: Vec.new<Access>()
         repair: Vec.new<u16>()
         runtime: Vec.new_linear<RuntimePreparation>()
@@ -435,7 +439,8 @@ pub fn Machines.handle(mut m: Machines, event: appkit.Event, mut out: Vec<Comman
     }
 }
 
-/// Stops owned VMs and closes the window.
+/// Closes the window. Owned VMs are told to stop and shut down on their own, so
+/// quitting never waits for a guest.
 pub fn Machines.close(move m: Machines) needs { Client } {
     let Machines { window, source, pending, vms, runtime, retired, .. } = m
     appkit.Window.hide(window, 0)
@@ -443,7 +448,7 @@ pub fn Machines.close(move m: Machines) needs { Client } {
     runtime.drain_with({ move r => r.close() })
     vms.drain_with({ move v =>
         let VmEntry { run, .. } = v
-        let _ = run.shutdown()
+        run.detach()
     })
     retired.drain_with({ move j =>
         let _ = j.take()
@@ -562,6 +567,41 @@ pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
         return false
     }
     let row = row.to_u64()
+    if m.saved[row].connection is .Vm { port, .. } {
+        m.forget_access(port)
+        m.forget_repair(port)
+        m.unqueue(port)
+        // The disk stays until the runtime using it has exited; `poll_vms`
+        // finishes the removal then.
+        if m.stop_vm(port) {
+            if !m.removing.contains(port) { m.removing.push(port) }
+            if m.vm_message(port) is .Some(message) { m.message(message) }
+            return false
+        }
+    }
+    m.delete_machine(row)
+}
+
+/// Finishes the removal that waited for the VM on `port` to shut down. True
+/// when the current machine went.
+pub fn Machines.finish_removal(mut m: Machines, port: u16, failure: str) -> bool needs { Client } {
+    m.removing.retain({ waiting => waiting != port })
+    for i in 0..m.saved.len() {
+        if m.saved[i].connection is .Vm { port: saved_port, .. } {
+            if saved_port != port { continue }
+            if !failure.is_empty() {
+                m.error("Could not stop the VM before removing its disk. $failure")
+                return false
+            }
+            return m.delete_machine(i)
+        }
+    }
+    false
+}
+
+/// Deletes the machine in `row`, its disk included. True when it was current.
+/// Another selected machine, or a form being filled in, stays as it is.
+priv fn Machines.delete_machine(mut m: Machines, row: u64) -> bool needs { Client } {
     let saved = Vec.new<omcore.Machine>()
     for i in 0..m.saved.len() {
         if i != row { saved.push(m.saved[i].clone()) }
@@ -571,15 +611,9 @@ pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
         .Some(host) => removed.matches(host)
         .None => false
     }
-    if removed.connection is .Vm { port, .. } {
-        m.forget_access(port)
-        m.forget_repair(port)
-        m.unqueue(port)
-        let failure = m.stop_vm(port)
-        if !failure.is_empty() {
-            m.message(failure)
-            return false
-        }
+    let selected = MachineWidgets.selected(m.controls.table)
+    let elsewhere = m.editing != .Nothing || (selected >= 0 && selected.to_u64() != row)
+    if removed.connection is .Vm { .. } {
         try { removed.remove_vm_storage("${m.vm_data}/VMs")? } catch {
             omcore.Invalid { message } => {
                 m.message(message)
@@ -606,17 +640,26 @@ pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
         m.message(failure)
         return false
     }
-    m.details = false
+    if !elsewhere { m.details = false }
     rebuild_rows(m.source, m.saved.view_of(), m.active)
     MachineWidgets.reload(m.controls.table)
     let count = MachineWidgets.row_count(m.controls.table)
-    if count > 0 {
+    if elsewhere {
+        if selected >= 0 {
+            // The rows below the removed one moved up by one.
+            let index = selected.to_u64()
+            let next = if index > row { index - 1 } else { index }
+            MachineWidgets.select_indexes(m.controls.table, MachineWidgets.index_set_of(appkit.class("NSIndexSet"), next), 0)
+        }
+        m.selection = MachineWidgets.selected(m.controls.table)
+        m.update_controls()
+    } else if count > 0 {
         m.select(std.num.min(row, count.to_u64() - 1))
     } else {
         m.selection_changed()
     }
     m.message("Removed ${removed.name}.")
-    m.focus(m.controls.table)
+    if !elsewhere { m.focus(m.controls.table) }
     was_current
 }
 

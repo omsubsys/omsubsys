@@ -214,7 +214,7 @@ pub fn Machines.connect(mut m: Machines, install: bool) needs { Client } {
                 m.show_selected_details()
                 return
             }
-            if state == .Starting {
+            if state == .Starting || state == .ShuttingDown {
                 if !m.details { m.show_selected_details() }
                 return
             }
@@ -265,7 +265,7 @@ pub fn Machines.tick(mut m: Machines, mut out: Vec<Command>) needs { Client } {
     m.reap()
     if MachineWidgets.selected(m.controls.table) != m.selection { m.selection_changed() }
     m.poll_runtime()
-    if m.vms.len() > 0 { m.poll_vms() }
+    if m.vms.len() > 0 { m.poll_vms(mut out) }
     if !m.busy() { return }
     let pending = m.pending.pop_linear() catch { std.NotFound { .. } => return }
     match pending.stage {

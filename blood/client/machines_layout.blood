@@ -224,14 +224,15 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
     let vm = vm_state.is_some()
     let remote = selected.is_some() && !vm
     let usable = idle && !m.confirming
-    let busy = !m.confirming && (!idle || vm_state == .Some(.Starting))
+    let shutting_down = vm_state == .Some(.ShuttingDown)
+    let busy = !m.confirming && (!idle || vm_state == .Some(.Starting) || shutting_down)
     let advanced = creating && m.editing_options
     show(c.remove, !(!showing || editing || selected.is_none() || busy))
     let setup_needed = match selected.clone() {
         .Some(machine) => m.setup_needed(machine)
         .None => false
     }
-    let start_primary = vm_state == .Some(.Stopped) || vm_state == .Some(.Starting)
+    let start_primary = vm_state == .Some(.Stopped) || vm_state == .Some(.Starting) || shutting_down
     show(c.details_button, !(showing || selected.is_none()))
     allow(c.details_button, idle)
     let can_add = idle && m.load_error.is_empty()
@@ -259,7 +260,13 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
     show(c.open_vm, start_primary && !m.confirming)
     let can_start = usable && vm_state == .Some(.Stopped) && m.supported
     allow(c.open_vm, can_start)
-    title(c.open_vm, if vm_state == .Some(.Starting) { "Starting VM…" } else { "Start VM" })
+    title(c.open_vm, if shutting_down {
+        "Shutting down…"
+    } else if vm_state == .Some(.Starting) {
+        "Starting VM…"
+    } else {
+        "Start VM"
+    })
     return_key(c.open_vm, can_start)
     let show_setup = showing && !editing && !busy && !m.confirming
     show(c.setup_vm, show_setup && setup_needed && !start_primary)
@@ -285,6 +292,7 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
             .Stopped => "Stopped"
             .Starting => "Starting"
             .Running => "Running"
+            .ShuttingDown => "Shutting down"
         }
         let access: str = match selected.clone() {
             .Some(machine) => match machine.connection {
@@ -309,7 +317,7 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
             MachineWidgets.stop_animation(c.progress, 0)
         }
     }
-    set_field(c.operation_title, m.phase())
+    set_field(c.operation_title, if shutting_down && idle { "Shutting down your VM" } else { m.phase() })
 
     let hint: str = match m.editing {
         .Remote => "Use an SSH alias (such as studio) or user@host. First confirm key-based login in Terminal."
@@ -326,7 +334,7 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
             "Start the VM in its own app before connecting."
         } else if vm_state == .Some(.Stopped) {
             "Start this VM before connecting."
-        } else if vm_state == .Some(.Starting) {
+        } else if vm_state == .Some(.Starting) || shutting_down {
             ""
         } else if setup_needed {
             "If SSH access is missing, sign in to Omarchy and choose Set up access."
