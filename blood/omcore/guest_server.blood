@@ -342,33 +342,63 @@ pub fn guest_has_window(windows: [GuestWindow], handle: str) -> bool {
     find_window(windows, handle).is_some()
 }
 
-pub const RECONNECT_ATTEMPTS: u32 = 4
-/// How long a window must keep working before its failures are forgotten.
-pub const HEALTHY_NS: u64 = 30_000_000_000
-
 /// Said when the server's generation changed: its handles are gone, and no
 /// property of a window proves it is the one the user was typing into.
 pub const RESTARTED: str = "The guest server restarted. Open the app again from omsubsys."
 
-/// Whether the window has worked long enough to start counting attempts afresh.
-pub struct Health {
-    /// Monotonic time the window began working, 0 while it does not.
+/// Failed attempts allowed in one outage; with `reconnect_pause` the pauses
+/// add up to about a minute. A count, so that a Mac which sleeps through an
+/// outage still has its attempts on waking.
+pub const RECONNECT_ATTEMPTS: u32 = 8
+/// Times a working window may be lost before it has again worked for
+/// `HEALTHY_NS`.
+pub const DROP_LIMIT: u32 = 4
+/// How long a window must keep working before its drops are forgotten.
+pub const HEALTHY_NS: u64 = 30_000_000_000
+
+/// The two budgets of reconnecting: attempts that get no picture, and pictures
+/// that are lost again. A stream that draws once and dies uses the second.
+pub struct Retries {
+    /// Monotonic time the window began to draw, 0 while it does not.
     pub since: u64
-    pub failures: u32
+    pub drops: u32
+    /// Failed attempts since a window last drew.
+    pub attempts: u32
 }
 
-/// `Health` after a look at the window at `now`.
-pub fn observe_health(health: Health, now: u64, working: bool, healthy_ns: u64) -> Health {
-    if !working { return Health { since: 0, failures: health.failures } }
-    let since = if health.since == 0 { now } else { health.since }
-    let failures = if now - since >= healthy_ns { 0 } else { health.failures }
-    Health { since: since, failures: failures }
+/// `Retries` after a look at the window at `now`. Minimised or hidden, a window
+/// that draws is working.
+pub fn observe_window(retries: Retries, now: u64, drawing: bool, healthy_ns: u64) -> Retries {
+    if !drawing { return Retries { since: 0, drops: retries.drops, attempts: retries.attempts } }
+    let since = if retries.since == 0 { now } else { retries.since }
+    let drops = if now - since >= healthy_ns { 0 } else { retries.drops }
+    Retries { since: since, drops: drops, attempts: 0 }
 }
 
-/// Seconds to wait before reconnect attempt number `failures`, or `.None` to
-/// give up. A window that never attached is not retried: asking the server to
-/// launch again could open a second copy.
-pub fn reconnect_delay(failures: u32, attached: bool, code: str) -> Option<u64> {
-    if !attached || failures > RECONNECT_ATTEMPTS || code == "stale_handle" || code == "restarted" { return .None }
-    .Some(failures.to_u64())
+/// Seconds before attempt number `attempt` of an outage: 1, 2, 4, 8, then 10.
+pub fn reconnect_pause(attempt: u32) -> u64 {
+    if attempt >= 5 { 10 } else if attempt == 4 { 8 } else if attempt == 3 { 4 } else if attempt == 2 { 2 } else { 1 }
 }
+
+/// Counts a failure, `drew` when the window lost had drawn, and answers the
+/// seconds to wait before trying again, or `.None` to give up.
+pub fn after_failure(retries: Retries, drew: bool, limit: u32) -> (Retries, Option<u64>) {
+    if drew {
+        let drops = retries.drops + 1
+        let next = Retries { since: 0, drops: drops, attempts: 0 }
+        let pause: Option<u64> = if drops > DROP_LIMIT { .None } else { .Some(1) }
+        (next, pause)
+    } else {
+        let attempts = retries.attempts + 1
+        let next = Retries { since: 0, drops: retries.drops, attempts: attempts }
+        let pause: Option<u64> = if attempts > limit { .None } else { .Some(reconnect_pause(attempts)) }
+        (next, pause)
+    }
+}
+
+/// Whether a failure with `code` may be retried at all. A window that never
+/// attached is not: asking the server to launch again could open a second copy.
+pub fn may_reconnect(attached: bool, code: str) -> bool {
+    attached && code != "stale_handle" && code != "restarted"
+}
+
