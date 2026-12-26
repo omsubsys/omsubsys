@@ -404,6 +404,17 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let listed = a.error.is_empty() && a.launcher.apps.len() == 1 && a.launcher.apps[0].id == APP_ID
     if !check(a, listed, "the guest server lists apps") { return false }
 
+    // The network drops again while the list is being read after coming back.
+    a.launcher.clear("")
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    a.launcher.load_apps(paths, host)
+    pump(mut a, 1_000_000_000)
+    remove(outage)
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.launcher.apps.len() == 0 && a.error.is_empty() && std.sys.Clock.now() < until { a.step() }
+    let again = a.error.is_empty() && a.launcher.apps.len() == 1
+    if !check(a, again, "a list lost to a cut connection is read again") { return false }
+
     launch(mut a)
     let .Some(first) = wait_shown(mut a, RED) else { return check(a, false, "the guest server's window shows") }
     ok = check(a, a.sessions[0].is_guest() && copies(paths, host) == "1", "the guest server's window shows") && ok
