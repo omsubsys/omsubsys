@@ -1,9 +1,185 @@
-/// The process behind one Dock app: one session and its menu. Work package
-/// "sessions": port `run`, `build_menu` and `alert` of `src/viewer_app.rs`.
+/// The process behind one Dock app: one session and its menu. Port of `run`,
+/// `build_menu` and `alert` of `src/viewer_app.rs`.
 namespace client
+
+priv const VIEWER_IDLE_SECONDS: f64 = 0.05
+priv const VM_TERMINAL_ID: str = "omarchy-terminal.desktop"
+
+pub linear struct ViewerApp {
+    pub session: Vec<Session>
+    paths: omcore.Paths
+    delegate: appkit.Obj
+    /// "Close Remote Window"; nil without the guest server.
+    pub close_item: appkit.Obj
+    pub quit_item: appkit.Obj
+}
+
+/// A VM's Terminal entry is a real terminal, not a streamed one.
+pub fn wants_terminal(entry: DockEntry) -> bool {
+    entry.host is .LocalVm { .. } && !entry.guest_server && entry.app.id == VM_TERMINAL_ID
+}
+
+priv fn item(title: str, selector: str, key: str) -> appkit.MenuItem {
+    appkit.MenuItem { title: title.clone(), selector: selector.clone(), key: key.clone() }
+}
+
+/// The menu bar. Returns the close-remote item (nil unless `guest`) and Quit.
+/// Quit is an action of ours so the connections are ended properly.
+priv fn build_menu(name: str, delegate: appkit.Obj, guest: bool) -> (appkit.Obj, appkit.Obj)
+    needs { appkit.Ui, SessionWidgets }
+{
+    let bar = appkit.menu_bar()
+    let quit = appkit.add_menu(bar, name, [item("Quit $name", "bloodAction:", "q")], .Some(delegate))
+    let entries: Vec<appkit.MenuItem> = [
+        item("Close Window", "performClose:", "w"), item("Minimize", "performMiniaturize:", "m")
+    ]
+    if guest { entries.push(item("Close Remote Window", "bloodAction:", "")) }
+    // The first two go up the responder chain to the key window.
+    let windows = appkit.add_menu(bar, "Window", entries.view_of(), .None)
+    let close = appkit.nil()
+    if guest {
+        close = windows[2]
+        appkit.Dialogs.set_item_target(close, delegate)
+    }
+    appkit.show_menu_bar(bar)
+    if SessionWidgets.item_menu(windows[0]) is .Some(menu) {
+        SessionWidgets.set_windows_menu(appkit.application(), menu)
+    }
+    (close, quit[0])
+}
+
+/// Starts the entry's session and installs its menu.
+pub fn new_viewer_app(paths: omcore.Paths, delegate: appkit.Obj, move entry: DockEntry) -> ViewerApp needs { Client } {
+    let DockEntry { host, app, guest_server } = entry
+    let name = app.name.clone()
+    let (close_item, quit_item) = build_menu(name, delegate, guest_server)
+    let session = Vec.new_linear<Session>()
+    if start_session_in(paths, move host, move app, guest_server) is .Some(started) {
+        session.push_linear(started)
+    }
+    ViewerApp { session: session, paths: paths.clone(), delegate: delegate, close_item: close_item, quit_item: quit_item }
+}
+
+/// One turn of the loop. False when the process should end. `errors` receives
+/// what the user should see.
+pub fn ViewerApp.step(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Client } {
+    appkit.run_once(VIEWER_IDLE_SECONDS)
+    appkit.pooled() {
+        if v.session.len() == 0 {
+            errors.push("Cannot start SSH.")
+            return false
+        }
+        let session = v.session.pop_linear() catch { std.NotFound { .. } => return false }
+        let events = appkit.drain()
+        let quit = false
+        for event in events {
+            match event {
+                .Reopen => session.reopen()
+                .Terminate => quit = true
+                .Action { sender } => {
+                    if sender == v.quit_item { quit = true }
+                    if sender == v.close_item {
+                        let failure = session.close_remote()
+                        if !failure.is_empty() { errors.push(failure) }
+                    }
+                }
+                _ => {}
+            }
+        }
+        let commands = Vec.new<Command>()
+        let keep = !quit && session.tick(v.paths, v.delegate, events.view_of(), mut commands)
+        for command in commands {
+            if command is .Report { message } { errors.push(message.clone()) }
+        }
+        v.session.push_linear(session)
+        keep
+    }
+}
+
+pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Ui, appkit.Graphics } {
+    let ViewerApp { session, .. } = v
+    session.drain_with({ move s => s.close() })
+}
+
+priv const DETAIL_HEAD: u64 = 300
+priv const DETAIL_TAIL: u64 = 700
+
+/// The text for the alert. A long error grows an alert past the screen and
+/// hides its button, so the middle is left out; stderr has all of it.
+pub fn alert_detail(error: str) -> str {
+    if error.len() <= DETAIL_HEAD + DETAIL_TAIL { return error.clone() }
+    let head = error.floor_char_boundary(DETAIL_HEAD)
+    let tail = error.floor_char_boundary(error.len() - DETAIL_TAIL)
+    let start = error[0..head].clone()
+    let end = error[tail..error.len()].clone()
+    "$start\n…\n$end"
+}
+
+/// Where the viewer's alerts go. An alert blocks until dismissed, so tests
+/// collect the texts instead.
+pub struct Alerts {
+    pub modal: bool
+    pub shown: Vec<str>
+}
+
+/// Only a failure that ends the viewer, or the user's own request failing, gets
+/// here; never a reconnection attempt.
+priv fn show_error(mut alerts: Alerts, error: str) needs { appkit.Ui } {
+    alerts.shown.push(error.clone())
+    if alerts.modal {
+        let _ = appkit.alert("Remote application unavailable", alert_detail(error), ["OK"])
+    }
+}
 
 /// Runs until the session's last window closes; returns the exit code.
 pub fn run_viewer(move entry: Result<DockEntry, str>) -> u8 needs { Client } {
-    std.sys.Stdio.eprintln("The Dock viewer is not ported yet.")
-    1u8
+    let delegate = appkit.launch(true)
+    let alerts = Alerts { modal: true, shown: Vec.new<str>() }
+    run_viewer_with(delegate, omcore.paths(), move entry, ["/usr/bin/open", "-a", TERMINAL_APP], mut alerts)
+}
+
+/// `run_viewer` in an application already launched, opening terminal scripts
+/// with `opener`.
+pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Result<DockEntry, str>, opener: Vec<str>, mut alerts: Alerts) -> u8
+    needs { Client }
+{
+    match move entry {
+        .Ok(wanted) => {
+            if wants_terminal(wanted) {
+                let failure = open_terminal_with(paths, wanted.host, temporary_directory(), opener)
+                if failure.is_empty() { return 0 }
+                std.sys.Stdio.eprintln(failure)
+                show_error(mut alerts, failure)
+                return 1
+            }
+            view_until_done(new_viewer_app(paths, delegate, wanted.clone()), mut alerts)
+        }
+        .Err(error) => {
+            std.sys.Stdio.eprintln(error)
+            show_error(mut alerts, error)
+            1
+        }
+    }
+}
+
+priv fn view_until_done(move viewer: ViewerApp, mut alerts: Alerts) -> u8 needs { Client } {
+    let failed: bool = false
+    loop {
+        let errors = Vec.new<str>()
+        let keep = viewer.step(mut errors)
+        for error in errors { std.sys.Stdio.eprintln(error) }
+        if !keep {
+            viewer.close()
+            if !errors.is_empty() {
+                failed = true
+                show_error(mut alerts, std.text.join(errors, "\n"))
+            }
+            break
+        }
+        // With the guest server an error can leave the window usable.
+        if !errors.is_empty() && viewer.session.len() > 0 && viewer.session[0].is_guest() {
+            show_error(mut alerts, std.text.join(errors, "\n"))
+        }
+    }
+    if failed { 1 } else { 0 }
 }
