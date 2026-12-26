@@ -1,42 +1,964 @@
-/// Prompts for the guest's own lock screen. Work package "unlock": port
-/// `src/unlock.rs` and `src/unlock/gliff.rs`. The gliff wire protocol belongs
-/// in `omcore/gliff.blood`.
+/// Prompts for the guest's own lock screen. Port of `src/unlock.rs` and the
+/// SSH half of `src/unlock/gliff.rs`; the protocol is in `omcore/gliff.blood`.
+///
+/// The password. Blood wipes what it owns: the buffer the field's text is
+/// copied into, and the key messages that spell it, both on every path. It
+/// cannot wipe the `NSString`s and field editor storage AppKit makes while the
+/// password is typed and read, the pipe to `ssh`, or `ssh`'s own memory. The
+/// password goes only over the mirror's standard input: never in arguments,
+/// the environment, logs or error texts.
 namespace client
 
 pub shareable extern service UnlockWidgets {
     @objc("setStringValue:")
-    fn set_secret(field: appkit.Obj, value: appkit.Obj);
+    fn set_text(field: appkit.Obj, value: appkit.Obj);
+    @objc("stringValue")
+    fn text(field: appkit.Obj) -> appkit.Obj;
+    @objc("length")
+    fn text_length(text: appkit.Obj) -> u64;
+    /// Copies into the caller's buffer, NUL terminated; false if it does not fit.
+    @objc("getCString:maxLength:encoding:")
+    fn copy_text(text: appkit.Obj, @ptr mut out: [u8], size: u64, encoding: u64) -> u8;
+    @objc("validateEditing")
+    fn validate_editing(field: appkit.Obj);
+    @objc("abortEditing")
+    fn abort_editing(field: appkit.Obj) -> u8;
+    @objc("canBecomeKeyWindow")
+    fn can_become_key(window: appkit.Obj) -> u8;
+    @objc("appearanceNamed:")
+    fn appearance(cls: appkit.Obj, name: appkit.Obj) -> appkit.Obj;
+    @objc("setAppearance:")
+    fn set_appearance(window: appkit.Obj, appearance: appkit.Obj);
+    @objc("setBackgroundColor:")
+    fn set_background(view: appkit.Obj, color: appkit.Obj);
+    @objc("setHasShadow:")
+    fn set_has_shadow(window: appkit.Obj, value: u8);
+    @objc("setMovableByWindowBackground:")
+    fn set_movable(window: appkit.Obj, value: u8);
+    @objc("labelWithString:")
+    fn label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("wrappingLabelWithString:")
+    fn wrapping_label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("setFrame:")
+    fn set_frame(view: appkit.Obj, move frame: appkit.Rect);
+    @objc("setFont:")
+    fn set_font(view: appkit.Obj, font: appkit.Obj);
+    @objc("setTextColor:")
+    fn set_text_color(view: appkit.Obj, color: appkit.Obj);
+    @objc("setLineBreakMode:")
+    fn set_line_break(view: appkit.Obj, mode: u64);
+    @objc("setDrawsBackground:")
+    fn set_draws_background(field: appkit.Obj, value: u8);
+    @objc("setPlaceholderString:")
+    fn set_placeholder(field: appkit.Obj, text: appkit.Obj);
+    @objc("setTarget:")
+    fn set_target(control: appkit.Obj, target: appkit.Obj);
+    @objc("setAction:")
+    fn set_action(control: appkit.Obj, action: appkit.Sel);
+    @objc("buttonWithTitle:target:action:")
+    fn button(cls: appkit.Obj, title: appkit.Obj, target: appkit.Obj, action: appkit.Sel) -> appkit.Obj;
+    @objc("setContentTintColor:")
+    fn set_tint(button: appkit.Obj, color: appkit.Obj);
+    @objc("setKeyEquivalent:")
+    fn set_key(button: appkit.Obj, key: appkit.Obj);
+    @objc("setEnabled:")
+    fn set_enabled(control: appkit.Obj, value: u8);
+    @objc("colorWithSRGBRed:green:blue:alpha:")
+    fn color(cls: appkit.Obj, red: f64, green: f64, blue: f64, alpha: f64) -> appkit.Obj;
+    @objc("fontWithName:size:")
+    fn named_font(cls: appkit.Obj, name: appkit.Obj, size: f64) -> Option<appkit.Obj>;
+    @objc("monospacedSystemFontOfSize:weight:")
+    fn mono_font(cls: appkit.Obj, size: f64, weight: f64) -> appkit.Obj;
+}
+
+priv const UNLOCK_POLL_NS: u64 = 1_000_000_000
+priv const UNLOCK_AUTH_POLL_NS: u64 = 200_000_000
+priv const UNLOCK_STALE_NS: u64 = 5_000_000_000
+priv const UNLOCK_AUTH_NS: u64 = 5_000_000_000
+priv const UNLOCK_RESPOND_NS: u64 = 12_000_000_000
+// A job cannot be interrupted, so each command gets a limit.
+priv const UNLOCK_PROBE_TIMEOUT_NS: u64 = 10_000_000_000
+priv const UNLOCK_LOCK_TIMEOUT_NS: u64 = 30_000_000_000
+/// How long quitting lets a lock command finish.
+priv const UNLOCK_QUIT_GRACE_NS: u64 = 3_000_000_000
+priv const UNLOCK_REPLY_LIMIT: u64 = 4096
+priv const UNLOCK_READ_SLICE_NS: u64 = 5_000_000
+
+priv const UNLOCK_TITLE: str = "Unlock Omarchy"
+priv const UNLOCK_PANEL: u32 = 0x1d1f29
+priv const UNLOCK_SELECTION: u32 = 0x272936
+priv const UNLOCK_TEXT: u32 = 0xb5bfe2
+priv const UNLOCK_MUTED: u32 = 0x969fc2
+priv const UNLOCK_GREEN: u32 = 0x9dbb61
+priv const NO_CONFIRM: str = "Could not confirm the lock. Try again."
+
+priv const UNLOCK_WAKE: str = "if command -v omarchy-brightness-display >/dev/null; then omarchy-brightness-display on >/dev/null; fi"
+
+// Every operation selects the same Hyprland instance as the user's desktop.
+priv const UNLOCK_HYPRLAND: str = "
+signature=$$(systemctl --user show-environment | sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p')
+if [ -n \"$$signature\" ]; then export HYPRLAND_INSTANCE_SIGNATURE=\"$$signature\"; fi
+"
+
+priv const UNLOCK_IS_LOCKED: str = "hyprctl -j locked | grep -Eq '\"locked\"[[:space:]]*:[[:space:]]*true'"
+
+/// Reports whether the session is locked. `wake` turns the display on first.
+pub fn lock_probe_command(wake: bool) -> str {
+    let before_check = if wake { "if $UNLOCK_IS_LOCKED; then $UNLOCK_WAKE; fi" } else { "" }
+    "if ! command -v hyprctl >/dev/null; then printf 'unsupported\\n'; exit; fi\n$UNLOCK_HYPRLAND\n$before_check\nexec hyprctl -j locked"
+}
+
+pub fn lock_command() -> str {
+    let script = "
+locker=$$(command -v omarchy-system-lock) ||
+    { echo 'Omarchy’s lock command is unavailable on this host.' >&2; exit 1; }
+systemd-run --user --quiet --wait --pipe --collect \"$$locker\" || exit
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if $UNLOCK_IS_LOCKED; then exit 0; fi
+    sleep 0.3
+done
+echo 'Omarchy did not confirm the lock.' >&2
+exit 1
+"
+    "$UNLOCK_HYPRLAND\n$script"
+}
+
+pub fn mirror_command() -> str {
+    let check = "
+command -v gliff-server >/dev/null || { echo 'Install gliff on Omarchy to unlock remotely.' >&2; exit 1; }
+state=$$(hyprctl -j locked) || exit
+printf '%s\\n' \"$$state\" | grep -Eq '\"locked\"[[:space:]]*:[[:space:]]*true' ||
+    { echo 'Omarchy is already unlocked.' >&2; exit 1; }
+"
+    let serve = "
+set -- gliff-server --stdio --low-bandwidth
+if [ -n \"$$HYPRLAND_INSTANCE_SIGNATURE\" ]; then set -- \"$$@\" --instance \"$$HYPRLAND_INSTANCE_SIGNATURE\"; fi
+exec \"$$@\"
+"
+    "$UNLOCK_HYPRLAND\n$check\n$UNLOCK_WAKE\n$serve"
+}
+
+/// The probe's reply: `.Some(locked)`, or `.None` for a host without Hyprland.
+pub struct LockState {
+    pub locked: Option<bool>
+}
+
+pub fn parse_lock_state(reply: str) -> Option<LockState> {
+    if reply.trim() == "unsupported" { return .Some(LockState { locked: .None }) }
+    let .Ok(state) = try std.json.Value.parse(reply) else { return .None }
+    let .Ok(value) = try state.get("locked") else { return .None }
+    match value.as_bool() {
+        .Some(locked) => .Some(LockState { locked: .Some(locked) })
+        .None => .None
+    }
+}
+
+// ---- the mirror's thread ----
+
+pub enum MirrorUpdate {
+    Geometry(omcore.Geometry)
+    Failed(str)
+}
+
+pub struct MirrorArgs {
+    pub argv: Vec<str>
+    pub updates: std.sync.Sink<MirrorUpdate>
+    /// Key messages to write. Closing the channel ends the mirror.
+    pub input: std.sync.Channel<std.bytes.Bytes>
+}
+
+pub fn run_mirror(move args: MirrorArgs) -> u8 needs { std.sys.Process, std.sys.Clock, appkit.Rt, appkit.App } {
+    let MirrorArgs { argv, updates, input } = args
+    let failure = try { mirror_child(move argv, updates, input)? } catch {
+        std.sys.IoError { .. } => "Gliff disconnected."
+        omcore.GliffError { message } => message
+    }
+    if !failure.is_empty() {
+        let _ = updates.send(.Failed(failure))
+        appkit.wake()
+    }
+    std.sync.Sink.release(move updates)
+    std.sync.Channel.close(input)
+    // Anything still queued spells a password.
+    loop {
+        match move input.try_recv() {
+            .Ok(keys) => {
+                let unsent = keys
+                unsent.zeroize()
+            }
+            .Err(_) => break
+        }
+    }
+    std.sync.Channel.release(move input)
+    0
+}
+
+/// "" when told to stop, else why the mirror ended.
+priv fn mirror_child(move argv: Vec<str>, updates: std.sync.Sink<MirrorUpdate>, input: std.sync.Channel<std.bytes.Bytes>) -> str
+    needs { std.sys.Process, std.sys.Clock, appkit.Rt, appkit.App }
+    fails { std.sys.IoError, omcore.GliffError }
+{
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let stopped = try { mirror_exchange(mut child, updates, input)? } catch {
+        std.sys.IoError { kind, path } => {
+            // SSH's last words explain a connection that could not be written to.
+            let detail = omcore.last_line(end_mirror_child(move child))
+            if !detail.is_empty() { return detail }
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+        omcore.GliffError { message } => {
+            child.abort()
+            fail omcore.GliffError { message: message }
+        }
+    }
+    if stopped {
+        child.abort()
+        return ""
+    }
+    let detail = omcore.last_line(end_mirror_child(move child))
+    if detail.is_empty() { "Gliff disconnected." } else { detail }
+}
+
+/// Ends a mirror whose pipes closed and returns the end of its stderr. The
+/// program may keep running, and the window waits for this thread when it
+/// closes, so it gets a short grace and is then killed.
+priv fn end_mirror_child(move child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Clock } {
+    std.sys.IoChild.close_stdin(mut child)
+    let _ = try std.sys.IoChild.wait_within(mut child, 500_000_000)
+    let detail = stderr_tail(mut child)
+    child.abort()
+    detail
+}
+
+/// True when told to stop, false at the end of the server's output.
+priv fn mirror_exchange(mut child: std.sys.IoChild, updates: std.sync.Sink<MirrorUpdate>, input: std.sync.Channel<std.bytes.Bytes>) -> bool
+    needs { std.sys.Clock, appkit.Rt, appkit.App }
+    fails { std.sys.IoError, omcore.GliffError }
+{
+    let receiver = omcore.new_gliff_receiver()
+    let chunk = std.bytes.Bytes.new()
+    let replies = std.bytes.Bytes.new()
+    let shown: Option<omcore.Geometry> = .None
+    omcore.gliff_hello(mut replies)
+    child.write_all(replies.view_of())?
+    replies.clear()
+    loop {
+        loop {
+            match move input.try_recv() {
+                .Ok(keys) => {
+                    let spelled = keys
+                    defer spelled.zeroize()
+                    child.write_all(spelled.view_of())?
+                }
+                .Err(.Closed) => return true
+                .Err(.Empty) => break
+            }
+        }
+        match try child.read_stdout_within(mut chunk, UNLOCK_READ_SLICE_NS) {
+            .Ok(n) => {
+                if n == 0 { return false }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut { continue }
+                fail e
+            }
+        }
+        let now = (std.sys.Clock.wall().ns / 1_000_000).to_u64()
+        let latest = receiver.feed(chunk.view_of(), now, mut replies)?
+        chunk.clear()
+        if !replies.is_empty() {
+            child.write_all(replies.view_of())?
+            replies.clear()
+        }
+        if latest.is_some() && latest != shown {
+            shown = latest
+            if latest is .Some(geometry) {
+                let _ = updates.send(.Geometry(geometry))
+                appkit.wake()
+            }
+        }
+    }
+}
+
+/// The main thread's end of a mirror.
+priv linear struct Mirror {
+    priv updates: std.sync.Channel<MirrorUpdate>
+    priv input: std.sync.Sink<std.bytes.Bytes>
+    priv thread: std.sys.Thread<u8>
+}
+
+priv fn start_mirror(move argv: Vec<str>) -> Option<Mirror>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Rt, appkit.App }
+{
+    let updates = std.sync.Channel.new<MirrorUpdate>(0)
+    let input = std.sync.Channel.new<std.bytes.Bytes>(4)
+    let sender = input.sink()
+    let args = MirrorArgs { argv: argv, updates: updates.sink(), input: input }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_mirror) {
+        .Ok(thread) => .Some(Mirror { updates: updates, input: sender, thread: thread })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let MirrorArgs { updates: out, input: queue, .. } = arg
+            std.sync.Sink.release(move out)
+            std.sync.Channel.release(move queue)
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move updates)
+            .None
+        }
+    }
+}
+
+priv fn Mirror.close(move m: Mirror) {
+    let Mirror { updates, input, thread } = m
+    std.sync.Sink.close(input)
+    std.sync.Sink.release(move input)
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move updates)
+}
+
+priv fn push_if_any(mut retired: Vec<Job>, move maybe: Option<Job>) {
+    match move maybe {
+        .Some(job) => retired.push_linear(job)
+        .None => {}
+    }
+}
+
+// ---- the window ----
+
+priv enum UnlockAttempt {
+    /// A password was entered before the first video frame.
+    WaitingForMirror
+    VerifyLock { started: u64 }
+    Authenticating { started: u64 }
+}
+
+/// The controls, for the smoke test.
+@derive(Copy)
+pub struct LockForm {
+    pub window: appkit.Obj
+    pub password: appkit.Obj
+    pub unlock: appkit.Obj
+    pub cancel: appkit.Obj
+    pub status: appkit.Obj
+}
+
+priv linear struct LockWindow {
+    priv form: LockForm
+    /// Receives the controls' actions.
+    priv target: appkit.Obj
+    priv mirror: Mirror
+    priv geometry: Option<omcore.Geometry>
+    priv attempt: Option<UnlockAttempt>
+    /// The entered password until it is sent or given up.
+    priv password: Vec<u8>
+    priv verify: Option<Job>
+    priv started: u64
+}
+
+priv fn unlock_color(rgb: u32) -> appkit.Obj needs { appkit.Rt, UnlockWidgets } {
+    let red = ((rgb >> 16) & 255).to_f64() / 255.0
+    let green = ((rgb >> 8) & 255).to_f64() / 255.0
+    let blue = (rgb & 255).to_f64() / 255.0
+    UnlockWidgets.color(appkit.class("NSColor"), red, green, blue, 1.0)
+}
+
+priv fn unlock_font(size: f64) -> appkit.Obj needs { appkit.Rt, UnlockWidgets } {
+    let name = appkit.string("Iosevka")
+    defer appkit.Rt.release(name)
+    UnlockWidgets.named_font(appkit.class("NSFont"), name, size) ?? UnlockWidgets.mono_font(appkit.class("NSFont"), size, 0.0)
+}
+
+priv fn put_text(field: appkit.Obj, text: str) needs { appkit.Rt, UnlockWidgets } {
+    let value = appkit.string(text)
+    UnlockWidgets.set_text(field, value)
+    appkit.Rt.release(value)
+}
+
+priv fn style(view: appkit.Obj, size: f64, rgb: u32) needs { appkit.Rt, UnlockWidgets } {
+    UnlockWidgets.set_font(view, unlock_font(size))
+    UnlockWidgets.set_text_color(view, unlock_color(rgb))
+}
+
+priv fn place(content: appkit.Obj, view: appkit.Obj, x: f64, y: f64, width: f64, height: f64)
+    needs { appkit.Window, UnlockWidgets }
+{
+    UnlockWidgets.set_frame(view, appkit.Rect { x: x, y: y, width: width, height: height })
+    appkit.Window.add_subview(content, view)
+}
+
+priv fn unlock_button(title: str, target: appkit.Obj, action: str, key: str) -> appkit.Obj
+    needs { appkit.Rt, UnlockWidgets }
+{
+    let name = appkit.string(title)
+    let equivalent = appkit.string(key)
+    let button = UnlockWidgets.button(appkit.class("NSButton"), name, target, appkit.selector(action))
+    UnlockWidgets.set_key(button, equivalent)
+    appkit.Rt.release(name)
+    appkit.Rt.release(equivalent)
+    button
+}
+
+priv fn build_form(host: str, target: appkit.Obj) -> LockForm needs { appkit.Ui, UnlockWidgets } {
+    // A borderless window takes no keys unless it says it can.
+    let methods = [appkit.Method { sel: "canBecomeKeyWindow", imp: appkit.Callbacks.yes().raw(), types: "B@:" }]
+    let cls = appkit.subclass("BloodUnlockWindow", "NSWindow", methods)
+    let frame = appkit.Rect { x: 0.0, y: 0.0, width: 340.0, height: 190.0 }
+    let window = appkit.Window.init_window(appkit.Rt.alloc(cls), frame, 0, 2, 0)
+    appkit.Window.set_released_when_closed(window, 0)
+    appkit.set_title(window, UNLOCK_TITLE)
+    let dark = appkit.string("NSAppearanceNameDarkAqua")
+    UnlockWidgets.set_appearance(window, UnlockWidgets.appearance(appkit.class("NSAppearance"), dark))
+    appkit.Rt.release(dark)
+    UnlockWidgets.set_background(window, unlock_color(UNLOCK_PANEL))
+    UnlockWidgets.set_has_shadow(window, 1)
+    UnlockWidgets.set_movable(window, 1)
+    appkit.Window.center(window)
+    let content = appkit.Window.content_view(window) ?? appkit.nil()
+
+    let title_text = appkit.string(UNLOCK_TITLE)
+    let title = UnlockWidgets.label(appkit.class("NSTextField"), title_text)
+    appkit.Rt.release(title_text)
+    style(title, 18.0, UNLOCK_TEXT)
+    place(content, title, 20.0, 144.0, 300.0, 24.0)
+
+    let host_text = appkit.string(host)
+    let host_label = UnlockWidgets.label(appkit.class("NSTextField"), host_text)
+    appkit.Rt.release(host_text)
+    style(host_label, 12.0, UNLOCK_MUTED)
+    // NSLineBreakByTruncatingMiddle
+    UnlockWidgets.set_line_break(host_label, 5)
+    place(content, host_label, 20.0, 122.0, 300.0, 18.0)
+
+    let field_frame = appkit.Rect { x: 20.0, y: 76.0, width: 300.0, height: 34.0 }
+    let password = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSSecureTextField")), field_frame)
+    style(password, 14.0, UNLOCK_TEXT)
+    UnlockWidgets.set_background(password, unlock_color(UNLOCK_SELECTION))
+    UnlockWidgets.set_draws_background(password, 1)
+    let placeholder = appkit.string("Linux password")
+    UnlockWidgets.set_placeholder(password, placeholder)
+    appkit.Rt.release(placeholder)
+    UnlockWidgets.set_target(password, target)
+    UnlockWidgets.set_action(password, appkit.selector("bloodAction:"))
+    appkit.Window.add_subview(content, password)
+    appkit.Rt.release(password)
+
+    let waiting = appkit.string("Connecting to Omarchy…")
+    let status = UnlockWidgets.wrapping_label(appkit.class("NSTextField"), waiting)
+    appkit.Rt.release(waiting)
+    style(status, 12.0, UNLOCK_MUTED)
+    place(content, status, 20.0, 40.0, 300.0, 32.0)
+
+    let cancel = unlock_button("Cancel", window, "orderOut:", "\u{1b}")
+    place(content, cancel, 179.0, 10.0, 70.0, 28.0)
+    let unlock = unlock_button("Unlock", target, "bloodAction:", "\r")
+    UnlockWidgets.set_tint(unlock, unlock_color(UNLOCK_GREEN))
+    place(content, unlock, 253.0, 10.0, 70.0, 28.0)
+
+    LockForm { window: window, password: password, unlock: unlock, cancel: cancel, status: status }
+}
+
+priv fn open_window(paths: omcore.Paths, host: omcore.Host) -> Option<LockWindow>
+    needs { appkit.Ui, UnlockWidgets, std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let argv = omcore.ssh_argv(paths, host, .Interactive, mirror_command())
+    let .Some(mirror) = start_mirror(move argv) else { return .None }
+    let target = appkit.Rt.new_object(appkit.delegate_class())
+    let form = build_form(host.name(), target)
+    let window = LockWindow {
+        form: form
+        target: target
+        mirror: mirror
+        geometry: .None
+        attempt: .None
+        password: Vec.new<u8>()
+        verify: .None
+        started: std.sys.Clock.now()
+    }
+    present_form(form)
+    let _ = appkit.Window.make_first_responder(form.window, form.password)
+    .Some(window)
+}
+
+priv fn present_form(form: LockForm) needs { appkit.Ui } {
+    appkit.Window.show(form.window, 0)
+    appkit.App.activate(appkit.application(), 1)
+}
+
+priv fn clear_field(field: appkit.Obj) needs { appkit.Rt, UnlockWidgets } {
+    let _ = UnlockWidgets.abort_editing(field)
+    put_text(field, "")
+}
+
+/// Moves the field's text into a buffer the caller wipes and empties the field.
+/// `.Some` of nothing for an empty field, `.None` for text that is not ASCII.
+priv fn take_password(field: appkit.Obj) -> Option<Vec<u8>> needs { appkit.Rt, UnlockWidgets } {
+    appkit.pooled() {
+        UnlockWidgets.validate_editing(field)
+        let text = UnlockWidgets.text(field)
+        let length = UnlockWidgets.text_length(text)
+        // One byte for the NUL: non-ASCII text needs more and fails.
+        let buffer = Vec.new<u8>()
+        for i in 0..length + 1 { buffer.push(0) }
+        // NSUTF8StringEncoding
+        let copied = UnlockWidgets.copy_text(text, mut buffer, length + 1, 4)
+        clear_field(field)
+        if copied == 0 {
+            buffer.zeroize()
+            .None
+        } else {
+            // Drops the NUL.
+            buffer.truncate_zeroize(length)
+            .Some(buffer)
+        }
+    }
+}
+
+priv fn LockWindow.visible(w: LockWindow) -> bool needs { appkit.Window } {
+    appkit.Window.is_visible(w.form.window) != 0
+}
+
+priv fn LockWindow.ready(mut w: LockWindow, message: str) needs { appkit.Ui, UnlockWidgets } {
+    w.password.zeroize()
+    w.attempt = .None
+    put_text(w.form.status, message)
+    UnlockWidgets.set_enabled(w.form.password, 1)
+    UnlockWidgets.set_enabled(w.form.unlock, 1)
+    let _ = appkit.Window.make_first_responder(w.form.window, w.form.password)
+}
+
+priv fn LockWindow.submit(mut w: LockWindow) needs { appkit.Ui, UnlockWidgets } {
+    match move take_password(w.form.password) {
+        .Some(entered) => {
+            let password = entered
+            if password.is_empty() {
+                w.ready("Enter your Linux password.")
+            } else if !omcore.can_type(password.view_of()) {
+                password.zeroize()
+                w.ready("Enter a password using printable ASCII.")
+            } else {
+                UnlockWidgets.set_enabled(w.form.password, 0)
+                UnlockWidgets.set_enabled(w.form.unlock, 0)
+                w.password = password
+                w.attempt = .Some(.WaitingForMirror)
+            }
+        }
+        .None => w.ready("Enter a password using printable ASCII.")
+    }
+}
+
+/// What a tick of the window came to.
+priv enum WindowState {
+    Open
+    Closed
+    Failed(str)
+}
+
+priv fn LockWindow.tick(mut w: LockWindow, paths: omcore.Paths, host: omcore.Host, mut retired: Vec<Job>) -> WindowState
+    needs { appkit.Ui, UnlockWidgets, std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    if !w.visible() { return .Closed }
+    let now = std.sys.Clock.now()
+    loop {
+        match move w.mirror.updates.try_recv() {
+            .Ok(update) => match move update {
+                .Geometry(geometry) => {
+                    if w.geometry.is_none() && w.attempt.is_none() { put_text(w.form.status, "") }
+                    w.geometry = .Some(geometry)
+                }
+                .Failed(message) => return .Failed(message.clone())
+            }
+            .Err(.Empty) => break
+            .Err(.Closed) => return .Failed("Gliff disconnected.")
+        }
+    }
+    if w.geometry.is_none() && now - w.started > UNLOCK_RESPOND_NS {
+        return .Failed("Omarchy’s lock screen did not respond. Reopen the unlock window.")
+    }
+    match w.attempt {
+        .Some(.WaitingForMirror) => {
+            if w.geometry.is_some() {
+                let argv = omcore.ssh_argv(paths, host, .Interactive, lock_probe_command(true))
+                match start_stoppable_job(move argv, UNLOCK_PROBE_TIMEOUT_NS, UNLOCK_REPLY_LIMIT, 0) {
+                    .Some(job) => {
+                        put_text(w.form.status, "Confirming Omarchy is locked…")
+                        put_job(mut w.verify, mut retired, job)
+                        w.attempt = .Some(.VerifyLock { started: now })
+                    }
+                    .None => w.ready(NO_CONFIRM)
+                }
+            }
+        }
+        .Some(.VerifyLock { started }) => {
+            let finished = match w.verify {
+                .Some(job) => job.done()
+                .None => true
+            }
+            if finished {
+                let state: Option<LockState> = match move w.verify.take() {
+                    .Some(job) => {
+                        let result = job.take()
+                        if result.ok { parse_lock_state(result.stdout) } else { .None }
+                    }
+                    .None => .None
+                }
+                match state {
+                    .Some(LockState { locked: .Some(true) }) => {
+                        if !w.send_password() {
+                            return .Failed("Could not send input to Omarchy. Reopen the unlock window.")
+                        }
+                        put_text(w.form.status, "Checking password…")
+                        w.attempt = .Some(.Authenticating { started: now })
+                    }
+                    .Some(LockState { locked: .Some(false) }) => return .Closed
+                    _ => w.ready(NO_CONFIRM)
+                }
+            } else if now - started >= UNLOCK_STALE_NS {
+                push_if_any(mut retired, w.verify.take())
+                w.ready(NO_CONFIRM)
+            }
+        }
+        .Some(.Authenticating { started }) => {
+            if now - started >= UNLOCK_AUTH_NS { w.ready("Omarchy is still locked. Try again.") }
+        }
+        .None => {}
+    }
+    .Open
+}
+
+/// Queues the click, the password and Enter, and wipes the password.
+priv fn LockWindow.send_password(mut w: LockWindow) -> bool {
+    let sent = match w.geometry {
+        .Some(geometry) => match move omcore.gliff_unlock(geometry, w.password.view_of()) {
+            .Some(keys) => match move w.mirror.input.try_send(keys) {
+                .Ok(_) => true
+                .Err(error) => {
+                    match move error {
+                        .Full { item } | .Closed { item } => {
+                            let unsent = item
+                            unsent.zeroize()
+                        }
+                    }
+                    false
+                }
+            }
+            .None => false
+        }
+        .None => false
+    }
+    w.password.zeroize()
+    sent
+}
+
+priv fn LockWindow.close(move w: LockWindow, mut retired: Vec<Job>) needs { appkit.Ui, UnlockWidgets } {
+    let LockWindow { form, target, mirror, password, verify, .. } = w
+    let secret = password
+    secret.zeroize()
+    clear_field(form.password)
+    appkit.Window.hide(form.window, 0)
+    appkit.Rt.release(form.window)
+    appkit.Rt.release(target)
+    push_if_any(mut retired, move verify)
+    mirror.close()
+}
+
+// ---- the prompt ----
+
+priv fn put_job(mut slot: Option<Job>, mut retired: Vec<Job>, move job: Job) {
+    match move std.mem.replace(mut slot, .Some(job)) {
+        .Some(old) => retired.push_linear(old)
+        .None => {}
+    }
+}
+
+priv fn put_window(mut slot: Option<LockWindow>, mut retired: Vec<Job>, move window: LockWindow) needs { appkit.Ui, UnlockWidgets } {
+    match move std.mem.replace(mut slot, .Some(window)) {
+        .Some(old) => old.close(mut retired)
+        .None => {}
+    }
 }
 
 pub linear struct LockPrompt {
+    priv host: Option<omcore.Host>
+    priv probe: Option<Job>
+    priv locking: Option<Job>
+    /// Commands nobody waits for, kept until their threads end.
+    priv retired: Vec<Job>
+    priv next_probe: u64
+    priv last_check: Option<u64>
+    priv locked: bool
+    priv supported: bool
+    priv prompted: bool
     priv requested: bool
+    priv window: Option<LockWindow>
 }
 
 pub fn new_lock_prompt() -> LockPrompt {
-    LockPrompt { requested: false }
+    LockPrompt {
+        host: .None
+        probe: .None
+        locking: .None
+        retired: Vec.new_linear<Job>()
+        next_probe: 0
+        last_check: .None
+        locked: false
+        supported: true
+        prompted: false
+        requested: false
+        window: .None
+    }
 }
 
 /// The user asked to unlock.
-pub fn LockPrompt.request(mut l: LockPrompt, mut out: Vec<Command>) {
-    out.push(.Report { message: "Unlock is not ported yet." })
+pub fn LockPrompt.request(mut l: LockPrompt, mut out: Vec<Command>) needs { Client } {
+    if l.resume() { return }
+    l.requested = true
 }
 
-/// Recheck after the app is reopened. True if the prompt is already showing.
-pub fn LockPrompt.resume(mut l: LockPrompt) -> bool needs { Client } { false }
+/// Recheck after the app is reopened, without treating an unlocked host as an
+/// error. True if the prompt is already showing.
+pub fn LockPrompt.resume(mut l: LockPrompt) -> bool needs { Client } {
+    l.requested = false
+    if l.form() is .Some(form) {
+        if appkit.Window.is_visible(form.window) != 0 {
+            present_form(form)
+            return true
+        }
+    }
+    l.next_probe = 0
+    l.supported = true
+    l.prompted = false
+    false
+}
 
-pub fn LockPrompt.is_visible(l: LockPrompt) -> bool needs { Client } { false }
+pub fn LockPrompt.form(l: LockPrompt) -> Option<LockForm> {
+    match l.window {
+        .Some(window) => .Some(window.form)
+        .None => .None
+    }
+}
 
-pub fn LockPrompt.dismiss(mut l: LockPrompt) needs { Client } {}
+/// Bytes of the password the window still holds, for the tests.
+pub fn LockPrompt.held_password_bytes(l: LockPrompt) -> u64 {
+    match l.window {
+        .Some(window) => window.password.len()
+        .None => 0
+    }
+}
+
+pub fn LockPrompt.is_visible(l: LockPrompt) -> bool needs { Client } {
+    match l.window {
+        .Some(window) => window.visible()
+        .None => false
+    }
+}
+
+pub fn LockPrompt.dismiss(mut l: LockPrompt) needs { Client } {
+    let requested = l.requested
+    l.requested = false
+    if l.close_window() || requested { l.prompted = true }
+}
+
+priv fn LockPrompt.close_window(mut l: LockPrompt) -> bool needs { Client } {
+    match move l.window.take() {
+        .Some(window) => {
+            window.close(mut l.retired)
+            true
+        }
+        .None => false
+    }
+}
+
+/// Starting over for another machine keeps only an unanswered request.
+priv fn LockPrompt.set_host(mut l: LockPrompt, move host: Option<omcore.Host>) needs { Client } {
+    let current: str = match l.host.clone() {
+        .Some(h) => h.name()
+        .None => ""
+    }
+    let next: str = match host.clone() {
+        .Some(h) => h.name()
+        .None => ""
+    }
+    if current == next { return }
+    let _ = l.close_window()
+    push_if_any(mut l.retired, l.probe.take())
+    push_if_any(mut l.retired, l.locking.take())
+    l.host = host
+    l.next_probe = 0
+    l.last_check = .None
+    l.locked = false
+    l.supported = true
+    l.prompted = false
+}
 
 pub fn LockPrompt.lock(mut l: LockPrompt, paths: omcore.Paths, host: omcore.Host, mut out: Vec<Command>) needs { Client } {
-    out.push(.Report { message: "Lock is not ported yet." })
+    l.set_host(.Some(host.clone()))
+    if l.locking.is_some() { return }
+    let argv = omcore.ssh_argv(paths, host, .Interactive, lock_command())
+    match start_stoppable_job(move argv, UNLOCK_LOCK_TIMEOUT_NS, UNLOCK_REPLY_LIMIT, UNLOCK_QUIT_GRACE_NS) {
+        .Some(job) => {
+            put_job(mut l.locking, mut l.retired, job)
+            l.prompted = l.is_visible()
+        }
+        .None => out.push(.Report { message: "Could not start the lock command." })
+    }
 }
 
-pub fn LockPrompt.handle(mut l: LockPrompt, event: appkit.Event, mut out: Vec<Command>) needs { Client } {}
+pub fn LockPrompt.handle(mut l: LockPrompt, event: appkit.Event, mut out: Vec<Command>) needs { Client } {
+    let .Action { sender } = event else { return }
+    match move l.window.take() {
+        .Some(window) => {
+            let form = window.form
+            // A second Return while a password is in flight does nothing.
+            if (sender == form.password || sender == form.unlock) && window.attempt.is_none() {
+                window.submit()
+            }
+            put_window(mut l.window, mut l.retired, window)
+        }
+        .None => {}
+    }
+}
+
+/// Removes finished commands nobody waited for.
+priv fn LockPrompt.reap(mut l: LockPrompt) {
+    let running = Vec.new_linear<Job>()
+    while l.retired.len() > 0 {
+        let job = l.retired.pop_linear() catch { std.NotFound { .. } => break }
+        if job.done() {
+            let _ = job.take()
+        } else {
+            running.push_linear(job)
+        }
+    }
+    while running.len() > 0 {
+        let job = running.pop_linear() catch { std.NotFound { .. } => break }
+        l.retired.push_linear(job)
+    }
+    running.drain_with({ move job => let _ = job.take() })
+}
+
+/// The answer to an explicit request is shown; a background check stays quiet.
+priv fn LockPrompt.answer(mut l: LockPrompt, message: str, mut out: Vec<Command>) -> bool {
+    if !l.requested { return false }
+    l.requested = false
+    out.push(.Report { message: message.clone() })
+    true
+}
 
 /// `host` is the selected machine while it is online.
-pub fn LockPrompt.tick(mut l: LockPrompt, paths: omcore.Paths, host: Option<omcore.Host>, mut out: Vec<Command>) needs { Client } {}
+pub fn LockPrompt.tick(mut l: LockPrompt, paths: omcore.Paths, host: Option<omcore.Host>, mut out: Vec<Command>) needs { Client } {
+    l.reap()
+    l.set_host(host.clone())
+    let .Some(machine) = l.host.clone() else {
+        let _ = l.answer("Configure an Omarchy host first.", mut out)
+        return
+    }
+    let now = std.sys.Clock.now()
+    let lock_done = match l.locking {
+        .Some(job) => job.done()
+        .None => false
+    }
+    if lock_done {
+        if l.locking.take() is .Some(job) {
+            let result = job.take()
+            if !result.ok {
+                out.push(.Report { message: result.error.clone() })
+                return
+            }
+            l.supported = true
+            l.next_probe = now
+        }
+    }
+    let probe_done = match l.probe {
+        .Some(job) => job.done()
+        .None => false
+    }
+    if probe_done {
+        if l.probe.take() is .Some(job) {
+            let result = job.take()
+            let state: Option<LockState> = if result.ok { parse_lock_state(result.stdout) } else { .None }
+            match state {
+                .Some(LockState { locked: .Some(locked) }) => {
+                    l.last_check = .Some(now)
+                    l.locked = locked
+                    if !locked {
+                        let _ = l.close_window()
+                        l.prompted = false
+                        if l.answer("Omarchy is already unlocked.", mut out) { return }
+                    }
+                }
+                .Some(LockState { locked: .None }) => {
+                    l.supported = false
+                    let _ = l.close_window()
+                    if l.answer("This host does not report Hyprland lock state.", mut out) { return }
+                }
+                .None => {
+                    let message: str = if result.error.is_empty() { "Hyprland did not report lock state." } else { result.error.clone() }
+                    if l.answer(message, mut out) { return }
+                }
+            }
+        }
+    }
+    if l.probe.is_none() && l.supported && now >= l.next_probe {
+        l.next_probe = now + UNLOCK_POLL_NS
+        let argv = omcore.ssh_argv(paths, machine, .Interactive, lock_probe_command(false))
+        match start_stoppable_job(move argv, UNLOCK_PROBE_TIMEOUT_NS, UNLOCK_REPLY_LIMIT, 0) {
+            .Some(job) => put_job(mut l.probe, mut l.retired, job)
+            .None => {
+                if l.answer("Could not check the lock state.", mut out) { return }
+            }
+        }
+    }
+    let fresh = match l.last_check {
+        .Some(at) => now - at < UNLOCK_STALE_NS
+        .None => false
+    }
+    if !fresh { let _ = l.close_window() }
+    match move l.window.take() {
+        .Some(window) => {
+            let state = window.tick(paths, machine, mut l.retired)
+            match move state {
+                .Open => {
+                    if window.attempt is .Some(.Authenticating { .. }) && now + UNLOCK_AUTH_POLL_NS < l.next_probe {
+                        l.next_probe = now + UNLOCK_AUTH_POLL_NS
+                    }
+                    put_window(mut l.window, mut l.retired, window)
+                    return
+                }
+                .Closed => window.close(mut l.retired)
+                .Failed(message) => {
+                    window.close(mut l.retired)
+                    out.push(.Report { message: message.clone() })
+                    return
+                }
+            }
+        }
+        .None => {}
+    }
+    if fresh && l.locked && !l.prompted && (!l.requested || l.probe.is_none()) {
+        l.prompted = true
+        l.requested = false
+        match open_window(paths, machine) {
+            .Some(window) => put_window(mut l.window, mut l.retired, window)
+            .None => out.push(.Report { message: "Could not open the unlock window." })
+        }
+    }
+}
 
 pub fn LockPrompt.close(move l: LockPrompt) needs { Client } {
-    let LockPrompt { .. } = l
+    let LockPrompt { probe, locking, retired, window, .. } = l
+    match move window {
+        .Some(open) => open.close(mut retired)
+        .None => {}
+    }
+    push_if_any(mut retired, move probe)
+    push_if_any(mut retired, move locking)
+    // All are told first, so that their graces run side by side.
+    let ending = Vec.new_linear<Job>()
+    while retired.len() > 0 {
+        let job = retired.pop_linear() catch { std.NotFound { .. } => break }
+        job.stop()
+        ending.push_linear(job)
+    }
+    retired.drain_with({ move job => let _ = job.take() })
+    ending.drain_with({ move job => let _ = job.take() })
 }

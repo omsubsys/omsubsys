@@ -14,6 +14,8 @@ pub struct JobResult {
 
 pub linear struct Job {
     priv thread: std.sys.Thread<JobResult>
+    /// Closing it asks a stoppable job to end.
+    priv quit: Option<std.sync.Sink<u8>>
 }
 
 pub struct JobArgs {
@@ -45,25 +47,141 @@ pub fn run_job(move args: JobArgs) -> JobResult needs { std.sys.Process } {
             }
             JobResult { ok: ok, stdout: std.sys.decode_utf8_lossy(output.stdout.clone()), error: error, exit: exit }
         }
-        .Err(e) => JobResult { ok: false, stdout: "", error: "$e", exit: .None }
+        .Err(e) => {
+            let error: str = if e.kind is .TimedOut { "Timed out." } else { "$e" }
+            JobResult { ok: false, stdout: "", error: error, exit: .None }
+        }
     }
 }
 
 pub fn start_job(move argv: Vec<str>, timeout_ns: u64, limit: u64) -> Option<Job> needs { std.sys.Process, std.sys.Threads } {
     let args = JobArgs { argv: argv, timeout_ns: timeout_ns, limit: limit }
     match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_job) {
-        .Ok(thread) => .Some(Job { thread: thread })
+        .Ok(thread) => .Some(Job { thread: thread, quit: .None })
         .Err(_) => .None
     }
 }
 
 /// A job whose thread does more than run one command.
-pub fn job_from_thread(move thread: std.sys.Thread<JobResult>) -> Job { Job { thread: thread } }
+pub fn job_from_thread(move thread: std.sys.Thread<JobResult>) -> Job { Job { thread: thread, quit: .None } }
 
 pub fn Job.done(j: Job) -> bool { j.thread.is_finished() }
 
 /// Blocks until the command ends.
 pub fn Job.take(move j: Job) -> JobResult {
-    let Job { thread } = j
-    std.sys.Thread.join(move thread)
+    let Job { thread, quit } = j
+    let result = std.sys.Thread.join(move thread)
+    release_quit(move quit)
+    result
+}
+
+priv fn release_quit(move quit: Option<std.sync.Sink<u8>>) {
+    match move quit {
+        .Some(sink) => std.sync.Sink.release(move sink)
+        .None => {}
+    }
+}
+
+/// Asks a job from `start_stoppable_job` to end. It gets its grace and is then
+/// killed; `take` still collects it. Other jobs run to their own time limit.
+pub fn Job.stop(mut j: Job) {
+    match move j.quit.take() {
+        .Some(sink) => {
+            std.sync.Sink.close(sink)
+            std.sync.Sink.release(move sink)
+        }
+        .None => {}
+    }
+}
+
+priv struct StopArgs {
+    pub argv: Vec<str>
+    pub timeout_ns: u64
+    pub limit: u64
+    pub grace_ns: u64
+    pub quit: std.sync.Channel<u8>
+}
+
+priv const STOP_SLICE_NS: u64 = 20_000_000
+
+/// Follows one child until it ends, its time is up or it is told to stop.
+priv fn follow(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, limit: u64, timeout_ns: u64, grace_ns: u64, quit: std.sync.Channel<u8>)
+    -> Result<u8, str> needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError }
+{
+    std.sys.IoChild.close_stdin(mut child)
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let stopping = false
+    let open = true
+    loop {
+        if !stopping && quit.try_recv() is .Err(.Closed) {
+            stopping = true
+            let end = std.sys.Clock.now() + grace_ns
+            if end < deadline { deadline = end }
+        }
+        if std.sys.Clock.now() >= deadline {
+            let why: str = if stopping { "Cancelled." } else { "Timed out." }
+            return .Err(why)
+        }
+        if open {
+            match try std.sys.IoChild.read_stdout_within(mut child, mut out, STOP_SLICE_NS) {
+                .Ok(n) => {
+                    if n == 0 { open = false }
+                }
+                .Err(e) => {
+                    if !(e.kind is .TimedOut) { fail e }
+                }
+            }
+            if out.len() > limit { return .Err("The reply was too large.") }
+        } else if std.sys.IoChild.wait_within(mut child, STOP_SLICE_NS)? is .Some(status) {
+            return match status {
+                .Code { code } => .Ok(code)
+                _ => .Err("The command was killed.")
+            }
+        }
+    }
+}
+
+priv fn run_stoppable(move args: StopArgs) -> JobResult needs { std.sys.Process, std.sys.Clock } {
+    let StopArgs { argv, timeout_ns, limit, grace_ns, quit } = args
+    let out = std.bytes.Bytes.new()
+    let result = match try std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) {
+        .Ok(child) => {
+            let followed = try follow(mut child, mut out, limit, timeout_ns, grace_ns, quit)
+            let said: str = if followed is .Ok(.Ok(_)) { stderr_tail(mut child) } else { "" }
+            child.abort()
+            match move followed {
+                .Ok(.Ok(code)) => JobResult {
+                    ok: code == 0
+                    stdout: std.sys.decode_utf8_lossy(out.view_of().to_vec())
+                    error: omcore.last_line(said)
+                    exit: .Some(code)
+                }
+                .Ok(.Err(why)) => JobResult { ok: false, stdout: "", error: why.clone(), exit: .None }
+                .Err(e) => JobResult { ok: false, stdout: "", error: "$e", exit: .None }
+            }
+        }
+        .Err(e) => JobResult { ok: false, stdout: "", error: "$e", exit: .None }
+    }
+    std.sync.Channel.release(move quit)
+    result
+}
+
+/// `start_job` for a command that quitting must not wait for. `grace_ns` is how
+/// long it may still run once stopped.
+pub fn start_stoppable_job(move argv: Vec<str>, timeout_ns: u64, limit: u64, grace_ns: u64) -> Option<Job>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let quit = std.sync.Channel.new<u8>(1)
+    let sink = quit.sink()
+    let args = StopArgs { argv: argv, timeout_ns: timeout_ns, limit: limit, grace_ns: grace_ns, quit: quit }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_stoppable) {
+        .Ok(thread) => .Some(Job { thread: thread, quit: .Some(sink) })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let StopArgs { quit: unused, .. } = arg
+            std.sync.Channel.release(move unused)
+            std.sync.Sink.release(move sink)
+            .None
+        }
+    }
 }

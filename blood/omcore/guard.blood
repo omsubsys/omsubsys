@@ -3,13 +3,33 @@
 namespace omcore
 
 /// The release executables are `omsubsys` in an app bundle and its Dock copies,
-/// `remote-viewer`. Every development and test build is named otherwise, and
-/// starts only with `OMSUBSYS_CONFIG` (or the older variable) naming its own
-/// target file.
-pub fn may_start(executable: str, override_set: bool) -> bool {
-    override_set || executable.ends_with("/Contents/MacOS/omsubsys") ||
-        executable.ends_with("/Contents/MacOS/remote-viewer")
+/// `remote-viewer`. Every development and test build is named otherwise.
+pub fn release_executable(executable: str) -> bool {
+    executable.ends_with("/Contents/MacOS/omsubsys") || executable.ends_with("/Contents/MacOS/remote-viewer")
 }
+
+/// Why the client must not start, or "". A development build, including a Dock
+/// copy one made (`development_copy`), needs a target file of its own
+/// (`target`, from `OMSUBSYS_CONFIG` or the older variable) and a `HOME` marked
+/// as scratch: Dock apps, locks, VM data and VM keys live under `HOME`, and the
+/// guest scripts find them there, whatever the target file is.
+pub fn start_refusal(executable: str, development_copy: bool, target: str, home: str, scratch_home: bool) -> str {
+    if release_executable(executable) && !development_copy {
+        ""
+    } else if target.is_empty() {
+        "This is a development build: set OMSUBSYS_CONFIG to a scratch target file."
+    } else if !scratch_home {
+        "This is a development build: set HOME to a scratch folder holding a file named $SCRATCH_MARKER."
+    } else if target.contains("/Library/Application Support/omarchy-launchpad/") && !target.starts_with("$home/") {
+        // `machines.json` sits beside the target file.
+        "This is a development build: OMSUBSYS_CONFIG names a file in a real profile."
+    } else {
+        ""
+    }
+}
+
+/// The file that marks a `HOME` as disposable.
+pub const SCRATCH_MARKER: str = ".omsubsys-test-home"
 
 /// Why the end-to-end runner must not start, or "". It needs every override,
 /// and a `HOME` that `scripts/test-blood` marked as disposable: locks, VM data,

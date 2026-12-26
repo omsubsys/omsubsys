@@ -1,0 +1,376 @@
+/// The part of gliff's protocol that unlocking needs: a mirror of the lock
+/// screen whose video is acknowledged and thrown away, and input. Port of
+/// `src/unlock/gliff.rs`; the messages are `gliff-proto`'s.
+///
+/// A frame is `u32 body_len, u32 payload_len` (little endian), a CBOR body
+/// `[variant, [fields..]]`, then the payload.
+///
+/// Key messages that spell a password are written byte by byte into a buffer
+/// sized in advance, so that wiping that one buffer wipes what this code made.
+namespace omcore
+
+pub const GLIFF_HEADER_LEN: u64 = 8
+pub const GLIFF_MAX_BODY: u64 = 1048576
+pub const GLIFF_MAX_PAYLOAD: u64 = 67108864
+pub const GLIFF_MAX_WIDTH: u64 = 1280
+pub const GLIFF_MAX_HEIGHT: u64 = 720
+
+priv const GLIFF_PROTOCOL: u64 = 1
+priv const CODEC_H264: u64 = 1
+priv const CHROMA_SINGLE420: u64 = 2
+priv const LEFT_BUTTON: u32 = 0x110
+priv const KEY_ESCAPE: u32 = 1
+priv const KEY_ENTER: u32 = 28
+priv const KEY_SHIFT: u32 = 42
+priv const KEY_SPACE: u32 = 57
+
+pub struct GliffError {
+    pub message: str
+}
+
+/// The mirrored output, as `StreamConfig` describes it.
+@derive(Copy, Eq)
+pub struct Geometry {
+    pub width: u32
+    pub height: u32
+    pub scale_milli: u32
+}
+
+/// What the client reads from the server. `Other` is any message it has no use
+/// for, including ones it does not know.
+pub enum GliffMessage {
+    HelloAck { version: u64, headless: bool }
+    StreamConfig { codec: u64, chroma: u64, width: u64, height: u64, scale_milli: u64 }
+    VideoFrame { frame_id: u64, data_len: u64, aux_len: u64 }
+    Ping { t: u64 }
+    Failure { message: str }
+    Other
+}
+
+priv fn push_frame(mut out: std.bytes.Bytes, body: [u8]) {
+    out.push_u32_le(body.len().to_u32())
+    out.push_u32_le(0)
+    out.push_bytes(body)
+}
+
+/// The mirror's first message: H.264 4:2:0 up to 1280 x 720, gliff's US keymap.
+pub fn gliff_hello(mut out: std.bytes.Bytes) {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(0)
+    e.array(3)
+    e.u64(GLIFF_PROTOCOL)
+    e.text("")
+    e.array(5)
+    e.array(1)
+    e.u64(CODEC_H264)
+    e.u64(GLIFF_MAX_WIDTH)
+    e.u64(GLIFF_MAX_HEIGHT)
+    e.array(1)
+    e.u64(CHROMA_SINGLE420)
+    e.array(0)
+    push_frame(mut out, e.view_of())
+}
+
+pub fn gliff_pong(mut out: std.bytes.Bytes, t: u64) {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(16)
+    e.array(1)
+    e.u64(t)
+    push_frame(mut out, e.view_of())
+}
+
+pub fn gliff_ack(mut out: std.bytes.Bytes, frame_id: u64, decoded_at_ms: u64) {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(6)
+    e.array(2)
+    e.u64(frame_id)
+    e.u64(decoded_at_ms)
+    push_frame(mut out, e.view_of())
+}
+
+priv fn push_motion(mut out: std.bytes.Bytes, x: f64, y: f64) {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(3)
+    e.array(2)
+    e.f64(x)
+    e.f64(y)
+    push_frame(mut out, e.view_of())
+}
+
+priv fn push_button(mut out: std.bytes.Bytes, button: u32, pressed: bool) {
+    let e = cbor.Encoder.new()
+    e.array(2)
+    e.u64(4)
+    e.array(2)
+    e.u64(button.to_u64())
+    e.bool(pressed)
+    push_frame(mut out, e.view_of())
+}
+
+/// `Key`, `[2, [keycode, pressed]]`, written in place: no temporary buffer ever
+/// holds the key. Key codes here are all below 256.
+priv fn push_key(mut out: std.bytes.Bytes, keycode: u32, pressed: bool) {
+    let short = keycode < 24
+    out.push_u32_le(if short { 5 } else { 6 })
+    out.push_u32_le(0)
+    out.push_byte(0x82)
+    out.push_byte(0x02)
+    out.push_byte(0x82)
+    if !short { out.push_byte(0x18) }
+    out.push_byte(keycode.to_u8())
+    out.push_byte(if pressed { 0xf5 } else { 0xf4 })
+}
+
+priv fn tap(mut out: std.bytes.Bytes, keycode: u32, shifted: bool) {
+    if shifted { push_key(mut out, KEY_SHIFT, true) }
+    push_key(mut out, keycode, true)
+    push_key(mut out, keycode, false)
+    if shifted { push_key(mut out, KEY_SHIFT, false) }
+}
+
+priv fn column(row: str, byte: u8) -> Option<u32> {
+    for i in 0..row.len() {
+        if row.byte(i) == byte { return .Some(i.to_u32()) }
+    }
+    .None
+}
+
+priv fn in_row(plain: str, shifted: str, start: u32, byte: u8) -> Option<(u32, bool)> {
+    if column(plain, byte) is .Some(at) { return .Some((start + at, false)) }
+    if column(shifted, byte) is .Some(at) { return .Some((start + at, true)) }
+    .None
+}
+
+/// The evdev key code on a US keyboard for a printable ASCII byte, and whether
+/// it needs Shift.
+pub fn us_key(byte: u8) -> Option<(u32, bool)> {
+    if byte == ' ' { return .Some((KEY_SPACE, false)) }
+    if in_row("1234567890-=", "!@#$$%^&*()_+", 2, byte) is .Some(found) { return .Some(found) }
+    if in_row("qwertyuiop[]", "QWERTYUIOP{}", 16, byte) is .Some(found) { return .Some(found) }
+    if in_row("asdfghjkl;'`", "ASDFGHJKL:\"~", 30, byte) is .Some(found) { return .Some(found) }
+    if in_row("\\", "|", 43, byte) is .Some(found) { return .Some(found) }
+    in_row("zxcvbnm,./", "ZXCVBNM<>?", 44, byte)
+}
+
+/// Whether every byte can be typed; an empty password cannot.
+pub fn can_type(password: [u8]) -> bool {
+    if password.is_empty() { return false }
+    for byte in password {
+        if us_key(byte).is_none() { return false }
+    }
+    true
+}
+
+/// Everything that unlocks: click the middle of the lock surface, where
+/// Omarchy's field is, press Escape to empty it, type the password and Enter.
+/// The result spells the password: the caller wipes it. `.None` when the
+/// password cannot be typed.
+pub fn gliff_unlock(geometry: Geometry, password: [u8]) -> Option<std.bytes.Bytes> {
+    if !can_type(password) { return .None }
+    // Never grows: a reallocation would leave the old copy behind.
+    let out = std.bytes.Bytes.with_capacity(256 + password.len() * 56)
+    let scale = geometry.scale_milli.to_f64() / 1000.0
+    push_motion(mut out, geometry.width.to_f64() / (2.0 * scale), geometry.height.to_f64() / (2.0 * scale))
+    push_button(mut out, LEFT_BUTTON, true)
+    push_button(mut out, LEFT_BUTTON, false)
+    tap(mut out, KEY_ESCAPE, false)
+    for byte in password {
+        if us_key(byte) is .Some(key) {
+            let (keycode, shifted) = key
+            tap(mut out, keycode, shifted)
+        }
+    }
+    tap(mut out, KEY_ENTER, false)
+    .Some(out)
+}
+
+priv fn gliff_invalid() -> GliffError {
+    GliffError { message: "Invalid Gliff message." }
+}
+
+/// The number of fields of a message, at least `wanted`: newer servers append.
+priv fn fields(mut d: cbor.Decoder, body: [u8], wanted: u64) -> () fails { cbor.Error, GliffError } {
+    let count = d.array(body)? ?? 0
+    if count < wanted { fail gliff_invalid() }
+}
+
+priv fn message_body(mut d: cbor.Decoder, body: [u8], variant: u64) -> GliffMessage fails { cbor.Error, GliffError } {
+    if variant == 0 {
+        fields(mut d, body, 4)?
+        let version = d.u64(body)?
+        fields(mut d, body, 2)?
+        let headless = d.bool(body)?
+        return .HelloAck { version: version, headless: headless }
+    }
+    if variant == 1 {
+        fields(mut d, body, 11)?
+        let codec = d.u64(body)?
+        let chroma = d.u64(body)?
+        if codec > 3 || chroma > 2 { fail gliff_invalid() }
+        // The pipeline is only for statistics.
+        d.skip(body)?
+        let width = d.u64(body)?
+        let height = d.u64(body)?
+        let scale = d.u64(body)?
+        return .StreamConfig { codec: codec, chroma: chroma, width: width, height: height, scale_milli: scale }
+    }
+    if variant == 2 {
+        fields(mut d, body, 6)?
+        let frame_id = d.u64(body)?
+        d.skip(body)?
+        d.skip(body)?
+        d.skip(body)?
+        let data_len = d.u64(body)?
+        let aux_len = d.u64(body)?
+        return .VideoFrame { frame_id: frame_id, data_len: data_len, aux_len: aux_len }
+    }
+    if variant == 9 {
+        fields(mut d, body, 2)?
+        let _ = d.u64(body)?
+        return .Failure { message: d.text(body)? }
+    }
+    if variant == 12 {
+        fields(mut d, body, 1)?
+        return .Ping { t: d.u64(body)? }
+    }
+    .Other
+}
+
+/// Decodes one server message body.
+pub fn gliff_decode(body: [u8]) -> GliffMessage fails { GliffError } {
+    let message = try {
+        let d = cbor.Decoder.standard(body)?
+        let outer = d.array(body)? ?? 0
+        if outer < 2 { fail gliff_invalid() }
+        let variant = d.u64(body)?
+        message_body(mut d, body, variant)?
+    } catch {
+        cbor.Error { .. } => fail gliff_invalid()
+        GliffError { .. } => fail gliff_invalid()
+    }
+    message
+}
+
+/// The reading half of the mirror. Bytes come in as they arrive; video payload
+/// is counted and dropped, never stored.
+pub struct GliffReceiver {
+    /// A header and body not yet complete.
+    priv input: std.bytes.Bytes
+    priv body_len: u64
+    priv payload_len: u64
+    /// Payload bytes still to drop.
+    priv skipping: u64
+    priv accepted: bool
+    priv stream: Option<Geometry>
+    /// The video frame whose payload is being dropped.
+    priv frame: Option<u64>
+}
+
+pub fn new_gliff_receiver() -> GliffReceiver {
+    GliffReceiver {
+        input: std.bytes.Bytes.new()
+        body_len: 0
+        payload_len: 0
+        skipping: 0
+        accepted: false
+        stream: .None
+        frame: .None
+    }
+}
+
+/// Bytes held between reads: never video.
+pub fn GliffReceiver.buffered(r: GliffReceiver) -> u64 {
+    r.input.len()
+}
+
+/// Takes the next bytes of the server's output. Replies are appended to
+/// `replies`; the result is the geometry of the newest video frame completed.
+pub fn GliffReceiver.feed(mut r: GliffReceiver, data: [u8], now_ms: u64, mut replies: std.bytes.Bytes) -> Option<Geometry>
+    fails { GliffError }
+{
+    let latest: Option<Geometry> = .None
+    let at: u64 = 0
+    loop {
+        if r.skipping > 0 {
+            let here = data.len() - at
+            let dropped = if r.skipping < here { r.skipping } else { here }
+            r.skipping -= dropped
+            at += dropped
+            if r.skipping > 0 { break }
+        }
+        if r.frame is .Some(frame_id) {
+            r.frame = .None
+            latest = r.stream
+            gliff_ack(mut replies, frame_id, now_ms)
+        }
+        let wanted = if r.input.len() < GLIFF_HEADER_LEN { GLIFF_HEADER_LEN } else { GLIFF_HEADER_LEN + r.body_len }
+        if r.input.len() < wanted {
+            let here = data.len() - at
+            let take = if wanted - r.input.len() < here { wanted - r.input.len() } else { here }
+            if take == 0 { break }
+            r.input.push_bytes(data[at..at + take])
+            at += take
+            if r.input.len() < wanted { break }
+        }
+        if wanted == GLIFF_HEADER_LEN {
+            let header = r.input.view_of()
+            r.body_len = header.load_u32_le(0).to_u64()
+            r.payload_len = header.load_u32_le(4).to_u64()
+            if r.body_len > GLIFF_MAX_BODY || r.payload_len > GLIFF_MAX_PAYLOAD {
+                fail GliffError { message: "Gliff sent a frame larger than the limit." }
+            }
+            if r.body_len > 0 { continue }
+        }
+        r.message(mut replies)?
+        r.input.clear()
+    }
+    latest
+}
+
+/// Acts on the complete body in `input`.
+priv fn GliffReceiver.message(mut r: GliffReceiver, mut replies: std.bytes.Bytes) fails { GliffError } {
+    r.skipping = r.payload_len
+    let body = r.input.view_of()[GLIFF_HEADER_LEN..r.input.len()]
+    let message = match try gliff_decode(body) {
+        .Ok(found) => found
+        .Err(e) => {
+            if !r.accepted { fail GliffError { message: "Gliff did not acknowledge the mirror." } }
+            fail e
+        }
+    }
+    match message {
+        .HelloAck { version, headless } => {
+            if r.accepted || version != GLIFF_PROTOCOL || headless {
+                fail GliffError { message: "Gliff did not start a compatible mirror." }
+            }
+            r.accepted = true
+        }
+        .Ping { t } => {
+            if !r.accepted { fail GliffError { message: "Gliff did not acknowledge the mirror." } }
+            gliff_pong(mut replies, t)
+        }
+        .StreamConfig { codec, chroma, width, height, scale_milli } => {
+            if !r.accepted { fail GliffError { message: "Gliff did not acknowledge the mirror." } }
+            if codec != CODEC_H264 || chroma != CHROMA_SINGLE420 || width == 0 || width > GLIFF_MAX_WIDTH ||
+                height == 0 || height > GLIFF_MAX_HEIGHT || scale_milli == 0 || scale_milli > 4294967295 {
+                fail GliffError { message: "Unsupported Gliff video configuration." }
+            }
+            r.stream = .Some(Geometry { width: width.to_u32(), height: height.to_u32(), scale_milli: scale_milli.to_u32() })
+        }
+        .VideoFrame { frame_id, data_len, aux_len } => {
+            if r.stream.is_none() { fail GliffError { message: "Gliff sent video before configuration." } }
+            if aux_len != 0 || data_len != r.payload_len || data_len == 0 {
+                fail GliffError { message: "Invalid Gliff video payload." }
+            }
+            r.frame = .Some(frame_id)
+        }
+        .Failure { message } => fail GliffError { message: message.clone() }
+        .Other => {
+            if !r.accepted { fail GliffError { message: "Gliff did not acknowledge the mirror." } }
+        }
+    }
+}

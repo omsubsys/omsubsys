@@ -1,0 +1,67 @@
+#!/bin/sh
+# Build the Blood client and assemble its app bundle, with the same Resources
+# as scripts/build-macos plus the scripts the Rust client compiles into itself
+# (Blood cannot embed files).
+#   scripts/build-blood              dist/omsubsys-blood.app, its own identifier
+#   scripts/build-blood --resources APP
+#                                    add the Resources to a built bundle and
+#                                    sign it again (test and lab bundles)
+# The executable must not be called omsubsys before the switch: only that name
+# (and a Dock copy's) may start without OMSUBSYS_CONFIG and use the real profile.
+# OMSUBSYS_LINUX_AGENTS names a directory of prebuilt Linux agents to bundle.
+set -eu
+cd "$(dirname "$0")/.."
+
+# The oldest macOS Blood 0.0.23 can build for.
+export MACOSX_DEPLOYMENT_TARGET=14.4
+
+add_resources() {
+    resources=$1/Contents/Resources
+    mkdir -p "$resources"
+    install -m 755 scripts/local-vm scripts/install-vm-runtime scripts/prepare-vm-disk \
+        scripts/vm-first-boot scripts/vm-first-boot-seed src/vm_run/run-headless.sh "$resources"
+    install -m 644 crates/omsubsys-core/src/remote/vm_apps.py crates/omsubsys-core/src/remote/icons.py \
+        crates/omsubsys-core/src/remote/install-linux.sh .github/guest-server-rev \
+        packaging/omarchy-icon.png "$resources"
+    if [ -n "${OMSUBSYS_LINUX_AGENTS:-}" ]; then
+        set -- x11-bridge-agent-aarch64 x11-bridge-agent-x86_64
+        for arch in aarch64 x86_64; do
+            server="omsubsys-server-$arch"
+            if [ -f "$OMSUBSYS_LINUX_AGENTS/$server" ]; then
+                (cd "$OMSUBSYS_LINUX_AGENTS" && shasum -a 256 -c "$server.sha256")
+                set -- "$@" "$server" "$server.sha256"
+            fi
+        done
+        COPYFILE_DISABLE=1 tar -C "$OMSUBSYS_LINUX_AGENTS" --no-xattrs \
+            -cf "$resources/linux-agents.tar" "$@"
+    else
+        rm -f "$resources/linux-agents.tar"
+    fi
+}
+
+sign() {
+    codesign --force --sign - "$1"
+    codesign --verify --strict "$1"
+}
+
+case "$#:${1:-}" in
+    0:) name=omsubsys-blood identifier=dev.omarchy.omsubsys.blood ;;
+    2:--resources)
+        [ -d "$2/Contents/MacOS" ] || { echo "$2 is not an app bundle." >&2; exit 1; }
+        add_resources "$2"
+        sign "$2"
+        exit ;;
+    *) echo 'Usage: scripts/build-blood [--resources APP]' >&2; exit 2 ;;
+esac
+
+. scripts/blood-env
+(cd blood && "$BLOOD" pkg fetch && "$BLOOD" build client.main --target macos-arm64 -o "dist/$name")
+app=dist/$name.app
+scripts/bundle-blood "blood/dist/$name" "$app" "$name" "$identifier"
+plist=$app/Contents/Info.plist
+plutil -replace LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$plist"
+version=$(awk -F ' *= *' '/^version *=/ { gsub(/^"|"$/, "", $2); print $2; exit }' Cargo.toml)
+plutil -replace CFBundleShortVersionString -string "$version" "$plist"
+add_resources "$app"
+sign "$app"
+echo "Built $app (local ad-hoc signature)."

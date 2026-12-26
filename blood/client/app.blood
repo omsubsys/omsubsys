@@ -29,6 +29,8 @@ pub linear struct Application {
     priv connection: omcore.Connection
     /// Show the launcher once it can be shown.
     priv show_pending: bool
+    /// `OMSUBSYS_DEV_RELOAD_FILE`: quit once it exists.
+    priv reload_file: Option<str>
 }
 
 /// Launches AppKit, shows the launcher and loads the selected machine.
@@ -52,6 +54,7 @@ pub fn start(regular: bool) -> Application needs { Client } {
         quit: false
         connection: .Checking
         show_pending: false
+        reload_file: std.sys.Env.var_non_empty("OMSUBSYS_DEV_RELOAD_FILE")
     }
     match try omcore.load_host(app.paths.target) {
         .Ok(host) => app.configure(.Some(host.clone()))
@@ -202,8 +205,13 @@ priv fn Application.run_commands(mut a: Application, move commands: Vec<Command>
 priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Client } {
     let .Some(host) = a.host.clone() else { return }
     if a.connection != .Online { return }
+    if omcore.lab_transport(a.paths).is_some() {
+        a.simulate_launch(app)
+        return
+    }
     if !a.in_process {
-        match open_in_dock(a.paths, host, app) {
+        let icon = a.launcher.icon(app.id)
+        match open_in_dock(a.paths, host, app, move icon) {
             .Opened => {
                 a.launcher.set_status("Opened ${app.name} viewer.")
                 return
@@ -230,6 +238,18 @@ priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Cli
     } else {
         a.report("Cannot start SSH.")
     }
+}
+
+/// The lab records the choice beside its target file and opens nothing.
+priv fn Application.simulate_launch(mut a: Application, app: omcore.App) needs { Client } {
+    let target = a.paths.target.clone()
+    let stem = if target.ends_with(".local") { target[0..target.len() - 6].clone() } else { target.clone() }
+    let written = try std.sys.Fs.write_atomic("$stem.launch", std.bytes.of_str("${app.id}\n").view_of())
+    if written.is_err() {
+        a.report("Cannot record the simulated launch.")
+        return
+    }
+    a.launcher.set_status("Simulated launch of ${app.name}.")
 }
 
 priv fn Application.run_command(mut a: Application, move command: Command, mut next: Vec<Command>) needs { Client } {
@@ -325,6 +345,9 @@ priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mu
 /// background threads reported.
 pub fn Application.step(mut a: Application) needs { Client } {
     appkit.run_once(IDLE_SECONDS)
+    if a.reload_file.clone() is .Some(path) {
+        if (try std.sys.Fs.exists(path)).ok() ?? false { a.quit = true }
+    }
     appkit.pooled() {
         let events = appkit.drain()
         let commands = Vec.new<Command>()
