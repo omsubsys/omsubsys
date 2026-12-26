@@ -6,6 +6,9 @@ const TEXT_TYPE: str = "public.utf8-plain-text"
 pub shareable extern service Pasteboard {
     @objc("generalPasteboard")
     fn general(cls: Obj) -> Obj;
+    fn env_value(name: std.ffi.CStr) -> Option<str> = "getenv";
+    @objc("pasteboardWithName:")
+    fn named(cls: Obj, name: Obj) -> Obj;
     @objc("pasteboardWithUniqueName")
     fn unique(cls: Obj) -> Obj;
     @objc("releaseGlobally")
@@ -20,8 +23,14 @@ pub shareable extern service Pasteboard {
     fn set_string(board: Obj, text: Obj, kind: Obj) -> u8;
 }
 
+/// The user's pasteboard, unless `OMSUBSYS_PASTEBOARD` names a private one:
+/// tests set it so they never touch what the user copied.
 pub fn general_pasteboard() -> Obj needs { Rt, Pasteboard } {
-    Pasteboard.general(class("NSPasteboard"))
+    let name = Pasteboard.env_value(c"OMSUBSYS_PASTEBOARD") ?? ""
+    if name.is_empty() { return Pasteboard.general(class("NSPasteboard")) }
+    let value = string(name)
+    defer Rt.release(value)
+    Pasteboard.named(class("NSPasteboard"), value)
 }
 
 /// A private pasteboard for tests; free it with `Pasteboard.release_globally`.
