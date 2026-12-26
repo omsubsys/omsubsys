@@ -79,18 +79,10 @@ Options:
 - **Starting from a pinned Dock icon.** A Dock app pinned from the trial does not
   start by itself: open applications from the trial's launcher.
 
-## Known faults in this build
+## Known fault in this build
 
-Fixes for these are written but not yet merged here, or are on their way. Note
-them only if you see something worse than described.
-
-- If the network drops again just as the launcher is reading the application
-  list, the list can stay empty until you press Refresh.
-- Text copied in a remote window is lost if the connection drops before you
-  switch away from that window.
-- A Dock application whose session ends while its menu is open stays until the
-  menu is closed.
-- A large window that animates, such as a video at 4K, can be slow to draw.
+A large window that animates, such as a video at 4K, can be slow to draw. Note
+it only if it freezes or does not recover.
 
 ## Checklist
 
@@ -136,11 +128,17 @@ if you cannot make it happen.
 
 ### Connection
 
+After a network drop the client tries again by itself, with longer pauses. It
+does not try again when the host refuses the login. It gives up, and says why,
+after 8 failed tries in one outage (about a minute or more), after losing a
+window 10 times in 5 minutes, or when a window closes 5 times in a row as soon
+as it is back.
+
 | # | Do | Expect | If not, write down |
 | --- | --- | --- | --- |
-| 17 | **[Flaky Wi-Fi]** Turn Wi-Fi off and on twice, then make five short drops | Each time the window says "Reconnecting" and carries on without opening duplicates. | Which drop failed, the window title, `client.log`. |
+| 17 | **[Flaky Wi-Fi]** Turn Wi-Fi off and on twice, then make five short drops, each well under a minute | Each time the window says "Reconnecting" and carries on without opening duplicates. The launcher's application list comes back by itself, without Refresh. | Which drop failed, the window title, `client.log`. |
 | 18 | **[Flaky Wi-Fi]** Hold Shift while the network drops; while a window reconnects, type in another Mac application | Shift is not stuck afterwards; the reconnecting window does not steal your typing. | Which key stuck, or where the typing went. |
-| 19 | **[Laptop lid]** Close the lid for over 5 minutes, then open it | Windows reconnect, or say plainly that the session ended. | How long it was closed and what each window showed. |
+| 19 | **[Laptop lid]** Close the lid for over 5 minutes, then open it | Windows reconnect, or say plainly why they could not. | How long it was closed and what each window showed. |
 
 ### Mac side
 
