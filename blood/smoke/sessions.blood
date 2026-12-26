@@ -418,8 +418,13 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
     if (try std.sys.write_text(outage, "")).is_err() { return false }
     let gone = wait_lost(mut a)
-    launch(mut a)
-    ok = check(a, a.launcher.message == "Reconnecting to ${fixture_app().name}…", "Open while reconnecting says so") && ok
+    let note = "Reconnecting to ${fixture_app().name}…"
+    let waiting = a.sessions.len() == 1 && a.sessions[0].status_note() == note
+    // The reachability probe may run during the outage. Then the host is offline,
+    // the list is empty and there is no Open to press.
+    if a.launcher.apps.len() > 0 { launch(mut a) }
+    let told = a.launcher.message == note || a.launcher.message == "Omarchy is offline."
+    ok = check(a, waiting && told, "Open while reconnecting says so (said '${a.launcher.message}')") && ok
     pump(mut a, 1_500_000_000)
     remove(outage)
     if !check(a, gone, "a lost network closes the window and keeps the session") { return false }
