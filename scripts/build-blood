@@ -49,10 +49,7 @@ case "$#:${1:-}" in
     1:--shipping)
         name=omsubsys
         identifier=$(plutil -extract CFBundleIdentifier raw packaging/Info.plist)
-        grep -Eqx '[0-9a-f]{40}' .github/guest-server-rev || {
-            echo '.github/guest-server-rev does not name a commit of omsubsys/server.' >&2
-            exit 1
-        } ;;
+        scripts/check-shipping ;;
     2:--resources)
         [ -d "$2/Contents/MacOS" ] || { echo "$2 is not an app bundle." >&2; exit 1; }
         add_resources "$2"

@@ -34,11 +34,15 @@ scripts/test-blood e2e          # list apps, open a window, resize, click, type,
 
 Docker builds on a shared Mac are memory and disk hungry: run one `e2e` at a time.
 
-The guest server scenarios need `OMSUBSYS_TEST_GUEST_SERVER`, an absolute path to a static Linux
-`omsubsys-server`. A run that skips a scenario says so and exits 3, unless `OMSUBSYS_ALLOW_SKIP=1`.
+`e2e` uses the Docker guest of `scripts/test-native`. It runs what a release ships:
+`scripts/build-guest-binaries` builds the agent at the pinned x11-bridge commit and the server at
+`.github/guest-server-rev`. `OMSUBSYS_TEST_BRIDGE_BINARY` and `OMSUBSYS_TEST_GUEST_SERVER` (absolute
+paths to static Linux binaries) replace them. A run that skips a scenario says so and exits 3, unless
+`OMSUBSYS_ALLOW_SKIP=1`.
 
-`e2e` uses the Docker guest of `scripts/test-native` and needs `../x11-bridge` or
-`OMSUBSYS_TEST_BRIDGE_BINARY`. To run the client by hand:
+`scripts/build-blood --shipping` refuses while any part is a stub ("not ported"), and when the pinned
+x11-bridge commit is not that repository's current `main`; `OMSUBSYS_ALLOW_STALE_BRIDGE=<pinned
+commit>` ships an older one in an emergency. To run the client by hand:
 
 ```sh
 . scripts/blood-env && (cd blood && "$BLOOD" build client.main -o dist/omsubsys-blood)

@@ -4,10 +4,11 @@
 #   scripts/test-blood e2e    build the smoke app and run it against a Docker
 #                             guest (shows windows and takes focus briefly)
 #   scripts/test-blood        both
-# The guest setup is scripts/test-native's; see there for the agent binary.
-# The guest server scenarios need OMSUBSYS_TEST_GUEST_SERVER, a static
-# omsubsys/server binary for Docker's architecture. A run that skips any
-# scenario exits 3; OMSUBSYS_ALLOW_SKIP=1 accepts an incomplete run.
+# The guest setup is scripts/test-native's. The guest runs the agent and server
+# that scripts/build-guest-binaries makes from the pinned commits, unless
+# OMSUBSYS_TEST_BRIDGE_BINARY or OMSUBSYS_TEST_GUEST_SERVER names another static
+# binary for Docker's architecture. A run that skips any scenario exits 3;
+# OMSUBSYS_ALLOW_SKIP=1 accepts an incomplete run.
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/blood-env
@@ -16,6 +17,7 @@ case $mode in unit|e2e|all) ;; *) echo "Usage: scripts/test-blood [unit|e2e|all]
 # A fresh machine has no package cache; this is offline once it has.
 (cd blood && "$BLOOD" pkg fetch >/dev/null)
 if [ "$mode" != e2e ]; then
+    scripts/test-check-shipping
     (cd blood && "$BLOOD" check && "$BLOOD" lint && "$BLOOD" test omcore --all-reaching && "$BLOOD" test client --all-reaching)
     # A command line action must run and exit, never open the app. The config
     # override and the alarm keep a regression away from the real profile.
@@ -51,10 +53,21 @@ if [ "$mode" != e2e ]; then
     echo 'ok: development builds refuse to start without their overrides'
 fi
 if [ "$mode" != unit ]; then
-    server=${OMSUBSYS_TEST_GUEST_SERVER:-}
-    if [ -n "$server" ] && { [ ! -f "$server" ] || [ "${server#/}" = "$server" ]; }; then
-        echo "OMSUBSYS_TEST_GUEST_SERVER must be an absolute path to a file: $server" >&2
-        exit 2
+    for given in "${OMSUBSYS_TEST_GUEST_SERVER:-}" "${OMSUBSYS_TEST_BRIDGE_BINARY:-}"; do
+        if [ -n "$given" ] && { [ ! -f "$given" ] || [ "${given#/}" = "$given" ]; }; then
+            echo "OMSUBSYS_TEST_GUEST_SERVER and OMSUBSYS_TEST_BRIDGE_BINARY must be absolute paths to files: $given" >&2
+            exit 2
+        fi
+    done
+    # The guest runs what a release ships: the pinned agent and server. A binary
+    # named by hand replaces one of them, and the run says so.
+    if [ -n "${OMSUBSYS_TEST_GUEST_SERVER:-}" ] || [ -n "${OMSUBSYS_TEST_BRIDGE_BINARY:-}" ]; then
+        echo "NOTE: not built here from the pins: ${OMSUBSYS_TEST_BRIDGE_BINARY:-} ${OMSUBSYS_TEST_GUEST_SERVER:-}" >&2
+    fi
+    if [ -z "${OMSUBSYS_TEST_GUEST_SERVER:-}" ] || [ -z "${OMSUBSYS_TEST_BRIDGE_BINARY:-}" ]; then
+        scripts/build-guest-binaries blood/dist/guest
+        export OMSUBSYS_TEST_BRIDGE_BINARY="${OMSUBSYS_TEST_BRIDGE_BINARY:-$PWD/blood/dist/guest/x11-bridge-agent}"
+        export OMSUBSYS_TEST_GUEST_SERVER="${OMSUBSYS_TEST_GUEST_SERVER:-$PWD/blood/dist/guest/omsubsys-server}"
     fi
     (cd blood && "$BLOOD" build smoke.main -o dist/blood-smoke)
     app=blood/dist/omsubsys-blood-smoke.app

@@ -2,6 +2,7 @@
 /// package "vm": port `install_linux_bundle` of
 /// `crates/omsubsys-core/src/remote.rs` with `remote/install-linux.sh`, and
 /// `install_agent` of `src/remote.rs`.
+/// Still a stub: not ported (`scripts/check-shipping` looks for these words).
 namespace client
 
 pub fn can_install_agent() -> bool needs { std.sys.Process, std.sys.Fs } {

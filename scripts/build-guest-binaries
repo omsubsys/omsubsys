@@ -1,0 +1,51 @@
+#!/bin/sh
+# Build the Linux agent and guest server that a release ships, from the pinned
+# commits, for Docker's own architecture:
+#   scripts/build-guest-binaries DIRECTORY   writes DIRECTORY/x11-bridge-agent
+#                                            and DIRECTORY/omsubsys-server
+# The agent is built at the x11-bridge commit the client pins, the server at
+# .github/guest-server-rev. OMSUBSYS_BRIDGE_REPOSITORY and
+# OMSUBSYS_SERVER_REPOSITORY name other places to fetch those commits from.
+set -eu
+cd "$(dirname "$0")/.."
+[ $# -eq 1 ] || { echo 'Usage: scripts/build-guest-binaries DIRECTORY' >&2; exit 2; }
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+
+bridge_rev=$(scripts/check-shipping --pin)
+server_rev=$(cat .github/guest-server-rev)
+printf '%s\n' "$server_rev" | grep -Eqx '[0-9a-f]{40}' ||
+    { echo '.github/guest-server-rev does not name a commit of omsubsys/server.' >&2; exit 1; }
+
+work=$(mktemp -d)
+container=
+cleanup() {
+    if [ -n "$container" ]; then docker rm -f "$container" >/dev/null; fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 1' INT TERM
+
+checkout() { # directory, repository, commit
+    git init -q "$1"
+    git -C "$1" fetch -q --depth 1 "$2" "$3"
+    git -C "$1" checkout -q FETCH_HEAD
+}
+
+extract() { # image, path in the image, destination
+    # The server image is from scratch: it needs a command to be created.
+    container=$(docker create "$1" /none)
+    docker cp "$container:$2" "$3"
+    docker rm "$container" >/dev/null
+    container=
+}
+
+echo "Building the agent from x11-bridge $bridge_rev..."
+checkout "$work/x11-bridge" "${OMSUBSYS_BRIDGE_REPOSITORY:-https://github.com/omsubsys/x11-bridge.git}" "$bridge_rev"
+docker build -q -t "omsubsys-pinned-agent:$bridge_rev" -f "$work/x11-bridge/scripts/Dockerfile.blood" "$work/x11-bridge" >/dev/null
+extract "omsubsys-pinned-agent:$bridge_rev" /usr/local/bin/x11-bridge-agent "$out/x11-bridge-agent"
+
+echo "Building the guest server from omsubsys/server $server_rev..."
+checkout "$work/server" "${OMSUBSYS_SERVER_REPOSITORY:-https://github.com/omsubsys/server.git}" "$server_rev"
+docker build -q -t "omsubsys-pinned-server:$server_rev" -f scripts/Dockerfile.guest-server "$work/server" >/dev/null
+extract "omsubsys-pinned-server:$server_rev" /omsubsys-server "$out/omsubsys-server"

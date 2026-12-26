@@ -1,6 +1,7 @@
 /// Plain-text clipboard exchange for one window. Work package "clipboard":
 /// port `crates/omsubsys-core/src/clipboard.rs` (and its tests) and the two
 /// pasteboard functions of `src/viewer.rs`. The signatures are fixed.
+/// Still a stub: not ported (`scripts/check-shipping` looks for these words).
 namespace client
 
 @derive(Copy)

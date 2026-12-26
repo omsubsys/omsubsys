@@ -1,0 +1,48 @@
+#!/bin/sh
+# What must hold before the released app may be built; `scripts/build-blood
+# --shipping` runs it.
+#   - No part of the client is still a stub. A stub says "not ported" in the
+#     message it shows or in a comment.
+#   - The x11-bridge commit the client is built with is the same everywhere and
+#     is the current main of x11-bridge. In an emergency,
+#     OMSUBSYS_ALLOW_STALE_BRIDGE=<the pinned commit> ships an older one.
+#   - .github/guest-server-rev names a commit.
+# `scripts/check-shipping --pin` only prints the pinned x11-bridge commit.
+set -eu
+cd "$(dirname "$0")/.."
+
+fail() { echo "Cannot build the released app: $*" >&2; exit 1; }
+
+pin_in() {
+    awk '/x11-bridge\.git/ { found = 1 } found && /(rev|commit):/ { split($0, part, "\""); print part[2]; exit }' "$1"
+}
+
+pin=$(pin_in blood/omcore/package.blood)
+printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{40}' || fail 'blood/omcore/package.blood names no x11-bridge commit.'
+for file in blood/client/package.blood blood/package.lock; do
+    [ "$(pin_in "$file")" = "$pin" ] || fail "$file does not pin x11-bridge at $pin, as blood/omcore/package.blood does."
+done
+if [ "${1:-}" = --pin ]; then
+    echo "$pin"
+    exit
+fi
+
+stubs=$(grep -rniE --include='*.blood' 'not (yet )?ported' blood/appkit blood/omcore blood/client) || true
+[ -z "$stubs" ] || fail "these parts are not ported:
+$stubs"
+
+head=$(git ls-remote https://github.com/omsubsys/x11-bridge.git refs/heads/main | cut -f1) || head=
+if [ "$head" != "$pin" ]; then
+    if [ "${OMSUBSYS_ALLOW_STALE_BRIDGE:-}" = "$pin" ]; then
+        echo "WARNING: shipping x11-bridge $pin, though its main is ${head:-unknown}." >&2
+    elif [ -z "$head" ]; then
+        fail "cannot read the current main of x11-bridge. To ship $pin anyway, set OMSUBSYS_ALLOW_STALE_BRIDGE=$pin."
+    else
+        fail "x11-bridge main is $head, but the client pins $pin.
+Update the pin in blood/omcore/package.blood, blood/client/package.blood and blood/package.lock together.
+To ship the older commit anyway, set OMSUBSYS_ALLOW_STALE_BRIDGE=$pin."
+    fi
+fi
+
+grep -Eqx '[0-9a-f]{40}' .github/guest-server-rev ||
+    fail '.github/guest-server-rev does not name a commit of omsubsys/server.'

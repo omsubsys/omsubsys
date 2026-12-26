@@ -1,0 +1,23 @@
+# The guest server as .github/workflows/release.yml builds it: omsubsys/server,
+# static, with the released Blood toolchain. The build context is a checkout of
+# that repository. Keep the version and checksums the same as the workflow's.
+FROM ubuntu:24.04 AS build
+RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates curl clang-16 binutils
+RUN set -eu; \
+    case "$(uname -m)" in \
+        x86_64) asset=x86_64; checksum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;; \
+        aarch64) asset=arm64; checksum=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;; \
+        *) exit 1 ;; \
+    esac; \
+    curl -fsSL --retry 3 -o /tmp/blood.tar.gz \
+        "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-$asset.tar.gz"; \
+    echo "$checksum  /tmp/blood.tar.gz" | sha256sum -c -; \
+    mkdir /opt/blood; tar -xzf /tmp/blood.tar.gz -C /opt/blood; rm /tmp/blood.tar.gz
+WORKDIR /src
+COPY . .
+RUN BLOOD_TOOLCHAIN=local BLOOD_CPU=generic BLOOD_CC="$PWD/tests/clang-static" /opt/blood/blood build -o /omsubsys-server \
+    && ! readelf -lW /omsubsys-server | grep -q INTERP \
+    && ! readelf -dW /omsubsys-server | grep -q NEEDED
+
+FROM scratch
+COPY --from=build /omsubsys-server /omsubsys-server
