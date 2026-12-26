@@ -331,6 +331,10 @@ test "only a cut connection is worth asking again" {
     assert !connection_cut(job_reply(JobResult { ok: true, stdout: "broken", error: "", exit: .Some(0u8) }))
     let refused = job_reply(JobResult { ok: false, stdout: "", error: "Too many authentication failures\nConnection closed by x", exit: .Some(255u8) })
     assert read_attempt(true, refused) is .Failed
+    // Sshd not up yet: the VM wait and the app list both go on.
+    let closed = job_reply(JobResult { ok: false, stdout: "", error: "ssh: connect to host 127.0.0.1 port 2222: Connection refused", exit: .Some(255u8) })
+    assert read_attempt(true, closed) is .Retry
+    assert connection_cut(closed)
 }
 
 fn lost(error: str, code: u8) -> bool {

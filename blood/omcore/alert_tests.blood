@@ -51,11 +51,20 @@ test "a refused account or host is never tried again" {
         "Received disconnect from 10.0.0.2 port 22:2: Too many authentication failures\nDisconnected from 10.0.0.2 port 22",
         "Received disconnect from 10.0.0.2: Too many authentication failures\nConnection closed by 10.0.0.2 port 22",
         "Host key verification failed.",
-        "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nConnection closed by 10.0.0.2 port 22",
-        "ssh: Could not resolve hostname studio: nodename nor servname provided, or not known"
+        "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nConnection closed by 10.0.0.2 port 22"
     ] {
         assert account_refused(said) && !connection_lost(said, 255)
     }
+}
+
+test "a machine that is not listening, or whose name is lost with the network, is no refusal" {
+    // Reconnecting gives up only on a refusal, so these keep being tried.
+    let closed = "ssh: connect to host studio port 22: Connection refused"
+    let unnamed = "ssh: Could not resolve hostname studio: nodename nor servname provided, or not known"
+    assert !account_refused(closed) && !account_refused(unnamed)
+    assert connection_lost(closed, 255)
+    // A list is not asked again for a name nothing has been connected to.
+    assert !connection_lost(unnamed, 255)
 }
 
 test "an alert shows the refusal, not what SSH said after it" {

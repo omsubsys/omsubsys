@@ -54,11 +54,12 @@ pub const CONTROL_CLOSED: str = "Guest server closed the control connection."
 
 priv fn refusal_line(line: str) -> bool {
     line.contains("Permission denied") || line.contains("uthentication") ||
-        line.contains("Host key verification failed") || line.contains("IDENTIFICATION HAS CHANGED") ||
-        line.contains("Could not resolve hostname")
+        line.contains("Host key verification failed") || line.contains("IDENTIFICATION HAS CHANGED")
 }
 
-/// Whether SSH said that the account or the host is refused. Trying again cannot
+priv const UNKNOWN_HOST: str = "Could not resolve hostname"
+
+/// Whether SSH said that the account or the host key is refused. Trying again cannot
 /// change that, and every try counts against the account, which can lock it.
 pub fn account_refused(text: str) -> bool {
     for line in text.lines() {
@@ -70,7 +71,9 @@ pub fn account_refused(text: str) -> bool {
 /// Whether a command that ended with `code` lost its connection, was turned away
 /// by a machine that is not listening or ran out of time: what may be tried again.
 pub fn connection_lost(text: str, code: i32) -> bool {
-    if account_refused(text) { return false }
+    // A name that does not resolve is most likely wrong, when nothing was
+    // connected to it. A reconnect has been, and there it is the network.
+    if account_refused(text) || text.contains(UNKNOWN_HOST) { return false }
     let quiet = true
     let relay_ended = false
     for line in text.lines() {
@@ -99,7 +102,7 @@ pub fn alert_text(text: str) -> str {
         let line = line.trim()
         if line.is_empty() { continue }
         if is_chatter(line) { continue }
-        if first.is_empty() { first = line.clone() } else if !refusal_line(last) { last = line.clone() }
+        if first.is_empty() { first = line.clone() } else if !refusal_line(last) && !last.contains(UNKNOWN_HOST) { last = line.clone() }
     }
     // Chatter is better than nothing.
     if first.is_empty() {
