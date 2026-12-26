@@ -1,6 +1,190 @@
-/// Work package "dock": bundle creation, badge, relaunch.
+/// Work package "dock": bundle creation, badge, update in place, relaunch. It
+/// works in the run's scratch directory and never opens a bundle, so the user's
+/// Dock and Launch Services are not touched.
 namespace smoke
 
+/// A solid red 64 x 64 PNG.
+priv fn red_png() -> Vec<u8> {
+    [137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 64, 0, 0, 0, 64, 8, 6, 0, 0, 0,
+        170, 105, 113, 222, 0, 0, 0, 98, 73, 68, 65, 84, 120, 218, 237, 208, 49, 17, 0, 0, 8, 0, 161, 239, 95,
+        90, 115, 120, 50, 80, 128, 166, 230, 179, 4, 8, 16, 32, 64, 128, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 1,
+        2, 4, 8, 16, 32, 64, 128, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 1, 2, 4,
+        8, 16, 32, 64, 128, 0, 1, 2, 4, 8, 16, 32, 64, 128, 0, 1, 2, 4, 8, 16, 32, 64, 128, 128, 251, 22, 67,
+        136, 225, 210, 60, 31, 46, 77, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]
+}
+
+priv fn output(move argv: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    match try std.sys.run_bytes(command, 65536) {
+        .Ok(done) => if done.status == (.Code { code: 0 }) {
+            .Some(std.sys.decode_utf8_lossy(done.stdout))
+        } else {
+            .None
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn le32(data: [u8], at: u64) -> u64 {
+    data[at].to_u64() | (data[at + 1].to_u64() << 8) | (data[at + 2].to_u64() << 16) | (data[at + 3].to_u64() << 24)
+}
+
+/// Whether the pixel `x` from the left and `y` from the top of a BMP that
+/// `sips` wrote from a 256 pixel icon is pure red.
+priv fn red_at(bmp: Vec<u8>, x: u64, y: u64) -> bool {
+    let data = bmp.view_of()
+    let pixel = le32(data, 10)
+    let bytes = (data[28].to_u64()) / 8
+    let row = (256 * bytes + 3) / 4 * 4
+    // A negative height means the rows run from the top.
+    let line = if data[25] & 128 != 0 { y } else { 255 - y }
+    let at = pixel + line * row + x * bytes
+    data[at + 2] > 200 && data[at + 1] < 60 && data[at] < 60
+}
+
+/// The Dock icon has `icon`'s colour everywhere but under the badge, which is
+/// the 88 pixel square 8 pixels in from the lower right corner. The logo is
+/// mostly transparent, so count what it covers.
+priv fn badged(bundle: str, scratch: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let bmp = "$scratch/icon.bmp"
+    if output(["/usr/bin/sips", "-s", "format", "bmp", "$bundle/Contents/Resources/App.icns", "--out", bmp.clone()]).is_none() {
+        return false
+    }
+    let .Ok(data) = try std.sys.Fs.read(bmp) else { return false }
+    let inside: u64 = 0
+    let outside: u64 = 0
+    for y in 0u64..256 {
+        for x in 0u64..256 {
+            if !red_at(data, x, y) {
+                if x >= 160 && x < 248 && y >= 160 && y < 248 { inside += 1 } else { outside += 1 }
+            }
+        }
+    }
+    inside > 500 && outside == 0
+}
+
+priv fn inode(path: str) -> u64 needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => stat.inode
+        .Err(_) => 0
+    }
+}
+
+priv fn same_bytes(path: str, want: Vec<u8>) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.read(path) {
+        .Ok(found) => std.bytes.eq(found.view_of(), want.view_of())
+        .Err(_) => false
+    }
+}
+
+/// The names in `directory`, or nothing when it cannot be listed.
+priv fn names(directory: str) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    match try std.sys.Fs.list(directory) {
+        .Ok(entries) => {
+            for entry in entries {
+                out.push(entry.name)
+                out.push(" ")
+            }
+        }
+        .Err(_) => {}
+    }
+    out
+}
+
+priv fn made(
+    root: str, source: client.DockSource, host: omcore.Host, app: omcore.App, move icon: Option<Vec<u8>>,
+) -> str needs { client.Client } {
+    let prepared = try { client.prepare_dock_app(root, source, host, app, move icon)? } catch {
+        client.DockError { message } => return "error: $message"
+        std.sys.IoError { path, .. } => return "error: cannot use $path"
+    }
+    prepared
+}
+
+priv fn check(passed: bool, name: str) -> bool needs { std.sys.Stdio } {
+    if passed { step_passed(name) } else { std.sys.Stdio.eprintln("FAIL $name") }
+    passed
+}
+
 fn dock_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
-    true
+    let target = a.paths.target.clone()
+    let slash: u64 = 0
+    for i in 0..target.len() {
+        if target.byte(i) == '/' { slash = i }
+    }
+    // The directory of the run's scratch target file.
+    let scratch = target[0..slash].clone()
+    let root = "$scratch/Remote Apps"
+    let .Ok(executable) = try std.sys.Process.self_path() else { return false }
+    let source = client.DockSource { executable: executable.clone(), marker: client.guest_marker(target) }
+    let .Ok(host) = try omcore.parse_host("omsubsys-fixture") else { return false }
+    let other = omcore.App { id: "omsubsys-fixture.desktop", name: "Fixture & Editor" }
+    let renamed = omcore.App { id: "omsubsys-fixture.desktop", name: "Renamed <Fixture>" }
+    let id = client.bundle_id(host, other)
+    let bundle = "$root/$id.app"
+    let resources = "$bundle/Contents/Resources"
+    let viewer = "$bundle/Contents/MacOS/remote-viewer"
+    let fallback: Vec<u8> = (try std.sys.Fs.read(client.resource("omarchy-icon.png") ?? "")).ok() ?? []
+
+    let first = made(root, source, host, other, .None)
+    let ok = check(first == bundle && names(root) == "$id.app " && !fallback.is_empty() &&
+        same_bytes("$resources/App.png", fallback) && client.resource("vm_apps.py").is_some() &&
+        same_bytes("$resources/vm_apps.py", (try std.sys.Fs.read(client.resource("vm_apps.py") ?? "")).ok() ?? []) &&
+        ((try std.sys.Fs.read("$resources/App.icns")).ok() ?? []).len() > 8 &&
+        output(["/usr/bin/codesign", "--verify", "--strict", bundle.clone()]).is_some() &&
+        output(["/usr/bin/plutil", "-extract", "CFBundleIdentifier", "raw", "$bundle/Contents/Info.plist"]) == .Some("$id\n"),
+        "a Dock app is a signed bundle with the client, its resources and the fallback icon ($first)")
+    if !ok { return false }
+
+    let before = inode(viewer)
+    let again = made(root, source, host, other, .None)
+    let ok = check(again == bundle && inode(viewer) == before, "an unchanged Dock app is left alone")
+    if !ok { return false }
+
+    let updated = made(root, source, host, renamed, .Some(red_png()))
+    let shown = appkit.to_str(Probe.display_name(Probe.file_manager(appkit.class("NSFileManager")), appkit.string(bundle)))
+    let ok = check(updated == bundle && names(root) == "$id.app " && inode(viewer) != before && shown == renamed.name &&
+        same_bytes("$resources/App.png", red_png()) && badged(bundle, scratch) &&
+        output(["/usr/bin/codesign", "--verify", "--strict", bundle.clone()]).is_some(),
+        "a rename and a new icon update the same bundle, badged, shown as '$shown'")
+    if !ok { return false }
+
+    // Without an icon from the host, the one it has stays.
+    let kept = made(root, source, host, other, .None)
+    let ok = check(kept == bundle && same_bytes("$resources/App.png", red_png()) && badged(bundle, scratch),
+        "the saved icon survives an update without one")
+    if !ok { return false }
+
+    let entry = client.read_dock_entry(bundle)
+    let reads = match entry {
+        .Ok(found) => found.host.name() == "omsubsys-fixture" && found.app.id == other.id && found.app.name == other.name
+        .Err(_) => false
+    }
+    if !check(reads, "the bundle names the machine and application to open") { return false }
+
+    let argv = client.open_argv(executable, bundle)
+    let shipped = client.open_argv("/Applications/omsubsys.app/Contents/MacOS/omsubsys", bundle)
+    let ok = check(argv.contains("--env") && argv.contains("OMSUBSYS_CONFIG=$target") && shipped.len() == 2,
+        "a development build hands its overrides to the viewer")
+    if !ok { return false }
+
+    // A source without the bundled icon fails part way: nothing is left behind.
+    let broken = "$scratch/broken.app/Contents"
+    let _ = try std.sys.Fs.make_dir_all("$broken/MacOS")
+    let _ = try std.sys.Fs.make_dir_all("$broken/Resources")
+    let _ = try std.sys.write_text("$broken/MacOS/client", "#!/bin/sh\n")
+    let inner = inode(viewer)
+    let failed = made(root, client.DockSource { executable: "$broken/MacOS/client", marker: "" }, host, renamed, .None)
+    let ok = check(failed.starts_with("error: ") && inode(viewer) == inner && names(root) == "$id.app ",
+        "a failed update keeps the installed app and no staging directory ($failed)")
+    if !ok { return false }
+
+    // A stored pair that does not match the identifier is never overwritten.
+    let forged = client.encode_dock_metadata(client.DockMetadata { host: "another", id: other.id.clone(), name: "x", revision: "x" })
+    let _ = try std.sys.write_text("$resources/desktop-entry.json", forged)
+    let collision = made(root, source, host, other, .None)
+    check(collision == "error: Remote app bundle ID collision" && inode(viewer) == inner,
+        "an identifier collision is refused")
 }

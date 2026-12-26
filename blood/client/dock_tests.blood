@@ -1,0 +1,52 @@
+namespace client
+
+fn identifier(host: str, id: str) -> str {
+    let parsed = try omcore.parse_host(host)
+    match parsed {
+        .Ok(found) => bundle_id(found, omcore.App { id: id.clone(), name: "unused" })
+        .Err(e) => e.message
+    }
+}
+
+// Taken from `bundle_id` in src/dock_apps.rs, compiled on its own.
+test "bundle identifiers match the Rust client's" {
+    let prefix = "dev.app-omarchy-launchpad.viewer."
+    assert identifier("studio", "omsubsys-fixture.desktop") == "${prefix}fafa913d2fc4d768"
+    assert identifier("omsubsys-fixture", "omsubsys-fixture.desktop") == "${prefix}b24b62295388ca6f"
+    assert identifier("user@backup", "org.gnome.Calculator.desktop") == "${prefix}867e57ead2ee2204"
+    assert identifier("vm://omarchy:2222", "chromium.desktop") == "${prefix}176d0f132d0a13f7"
+    assert identifier("studio", "Éditeur & Co.desktop") == "${prefix}1281cc9d673e977c"
+    assert identifier("a", "") == "${prefix}089be207b544f1e4"
+    assert identifier("studio", "b.desktop") == "${prefix}903f2b73fa38b87b"
+}
+
+// Written by the Rust `prepare`, byte for byte.
+priv const RUST_METADATA: str = "[\"studio\",\"org.example.Edit.desktop\",\"Éditeur \\\"Pro\\\" & Co \\\\ <x>\",\"3:16777233:68429399:1579320:1798276862:150444127\"]"
+
+test "reads and writes the Rust client's bundle metadata" {
+    match try parse_dock_metadata(RUST_METADATA) {
+        .Ok(saved) => {
+            assert saved.host == "studio"
+            assert saved.id == "org.example.Edit.desktop"
+            assert saved.name == "Éditeur \"Pro\" & Co \\ <x>"
+            assert saved.revision == "3:16777233:68429399:1579320:1798276862:150444127"
+            assert encode_dock_metadata(saved) == RUST_METADATA
+        }
+        .Err(_) => assert false
+    }
+    for broken in ["", "{}", "[\"a\",\"b\",\"c\"]", "[\"a\",\"b\",\"c\",4]"] {
+        assert (try parse_dock_metadata(broken)).is_err()
+    }
+}
+
+// As `Path::with_extension` names it in the Rust client.
+test "the guest server marker sits beside the target file" {
+    provide { std.sys.SystemFs } {
+        assert guest_marker("/a.b/omarchy-launchpad.local") == "/a.b/omarchy-launchpad.guest-server"
+        assert guest_marker("/a.b/target") == "/a.b/target.guest-server"
+        assert guest_marker("/a/.hidden") == "/a/.hidden.guest-server"
+        let relative = guest_marker("t.local")
+        assert relative.starts_with("/")
+        assert relative.ends_with("/t.guest-server")
+    }
+}
