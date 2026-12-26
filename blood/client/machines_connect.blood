@@ -1,0 +1,573 @@
+/// Checking, installing and connecting to the selected machine. Port of
+/// `src/machines/connect.rs` and the `Catalogue` of
+/// `crates/omsubsys-core/src/remote.rs`.
+namespace client
+
+priv const CONNECT_SECOND_NS: u64 = 1_000_000_000
+priv const CONNECT_INSTALL_NS: u64 = 600_000_000_000
+priv const MISSING_AGENT: str = "Use Set up access in Manage Machines to install the bridge agent."
+
+@derive(Copy, Eq)
+pub enum Stage {
+    Checking
+    Installing
+    PreparingVm
+    WaitingForDesktop
+}
+
+/// The one operation under way. The vector matching `stage` holds its work.
+pub linear struct Pending {
+    pub host: omcore.Host
+    pub stage: Stage
+    pub started: u64
+    pub check: Vec<CatalogueCheck>
+    pub install: Vec<Job>
+    pub provision: Vec<Provision>
+    pub desktop: Vec<DesktopWait>
+}
+
+pub fn new_pending(move host: omcore.Host, stage: Stage, started: u64) -> Pending {
+    Pending {
+        host: host
+        stage: stage
+        started: started
+        check: Vec.new_linear<CatalogueCheck>()
+        install: Vec.new_linear<Job>()
+        provision: Vec.new_linear<Provision>()
+        desktop: Vec.new_linear<DesktopWait>()
+    }
+}
+
+pub fn Pending.close(move p: Pending) {
+    let Pending { check, install, provision, desktop, .. } = p
+    check.drain_with({ move c => c.close() })
+    install.drain_with({ move j =>
+        let _ = j.take()
+    })
+    provision.drain_with({ move p => p.close() })
+    desktop.drain_with({ move d => d.close() })
+}
+
+/// Reads a machine's apps. A VM that is still starting is asked again each
+/// second, for up to a minute; anything else gets one try and 30 seconds.
+pub linear struct CatalogueCheck {
+    priv host: omcore.Host
+    priv guest: bool
+    priv started: u64
+    priv next_attempt: u64
+    priv job: Vec<Job>
+    priv waiting_for_vm: bool
+}
+
+pub struct CatalogueAnswer {
+    pub apps: Vec<omcore.App>
+    /// "" when the apps were read.
+    pub error: str
+}
+
+priv fn refused(error: str) -> Option<CatalogueAnswer> {
+    .Some(CatalogueAnswer { apps: Vec.new<omcore.App>(), error: error.clone() })
+}
+
+priv fn catalogue_ns(host: omcore.Host) -> u64 {
+    if host is .LocalVm { .. } { 60 * CONNECT_SECOND_NS } else { 30 * CONNECT_SECOND_NS }
+}
+
+priv fn catalogue_job(paths: omcore.Paths, host: omcore.Host, guest: bool, timeout_ns: u64) -> Option<Job>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
+{
+    if guest { return start_guest_catalogue(paths, host) }
+    let vm = host is .LocalVm { .. }
+    let argv = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", ["list"]))
+    start_job(move argv, timeout_ns, omcore.CATALOGUE_LIMIT)
+}
+
+/// `.None` when the command could not be started.
+pub fn check_catalogue(paths: omcore.Paths, host: omcore.Host) -> Option<CatalogueCheck>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
+{
+    let guest = guest_mode(paths)
+    let now = std.sys.Clock.now()
+    let job = Vec.new_linear<Job>()
+    let started = catalogue_job(paths, host, guest, catalogue_ns(host))
+    let failed = started.is_none()
+    if (move started) is .Some(first) { job.push_linear(first) }
+    let check = CatalogueCheck {
+        host: host.clone()
+        guest: guest
+        started: now
+        next_attempt: now
+        job: job
+        waiting_for_vm: false
+    }
+    if failed {
+        check.close()
+        return .None
+    }
+    .Some(check)
+}
+
+/// `.Some` once: the apps, or why they could not be read.
+pub fn CatalogueCheck.poll(mut c: CatalogueCheck, paths: omcore.Paths, mut retired: Vec<Job>) -> Option<CatalogueAnswer>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Stdio }
+{
+    let now = std.sys.Clock.now()
+    let vm = c.host is .LocalVm { .. }
+    let limit = catalogue_ns(c.host)
+    if now - c.started >= limit {
+        while c.job.len() > 0 {
+            retired.push_linear(c.job.pop_linear() catch { std.NotFound { .. } => break })
+        }
+        return refused(if vm && c.waiting_for_vm {
+            "Timed out waiting for Omarchy's SSH service and desktop. Sign in to Omarchy if needed and try again."
+        } else {
+            "Timed out reading desktop apps."
+        })
+    }
+    if c.job.len() == 0 {
+        if now >= c.next_attempt {
+            let started = catalogue_job(paths, c.host, c.guest, limit - (now - c.started))
+            if (move started) is .Some(job) { c.job.push_linear(job) }
+            else { return refused("Cannot start SSH.") }
+        }
+        return .None
+    }
+    if !c.job[0].done() { return .None }
+    let job = c.job.pop_linear() catch { std.NotFound { .. } => return .None }
+    let result = job.take()
+    if !result.ok && vm && omcore.vm_is_starting(result.exit, result.error) {
+        if !c.waiting_for_vm {
+            std.sys.Stdio.eprintln("[vm-connect] Waiting for SSH and Xwayland on ${c.host.name()}.")
+        }
+        c.waiting_for_vm = true
+        c.next_attempt = now + CONNECT_SECOND_NS
+        return .None
+    }
+    if c.waiting_for_vm {
+        let outcome: str = if result.ok { "ready" } else { "failed" }
+        std.sys.Stdio.eprintln("[vm-connect] Catalogue $outcome on ${c.host.name()} after ${(now - c.started) / CONNECT_SECOND_NS}s.")
+    }
+    if !result.ok { return refused(result.error) }
+    match try omcore.parse_catalogue(result.stdout) {
+        .Ok(apps) => if apps.len() == 0 {
+            refused("No desktop apps found. Log in to Omarchy and try again.")
+        } else {
+            .Some(CatalogueAnswer { apps: apps.clone(), error: "" })
+        }
+        .Err(e) => refused(e.message)
+    }
+}
+
+/// Blocks until the command under way ends, within its own time limit.
+pub fn CatalogueCheck.close(move c: CatalogueCheck) {
+    let CatalogueCheck { job, .. } = c
+    job.drain_with({ move j =>
+        let _ = j.take()
+    })
+}
+
+/// Waits on a thread for a new VM's desktop.
+priv linear struct DesktopWait {
+    pub worker: std.sys.Thread<str>
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv linear struct DesktopArgs {
+    pub paths: omcore.Paths
+    pub host: omcore.Host
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn wait_desktop(move args: DesktopArgs) -> str needs { std.sys.Process, std.sys.Clock } {
+    let DesktopArgs { paths, host, cancel } = args
+    let error: str = try {
+        omcore.wait_for_vm_desktop(paths, host, cancel)?
+        ""
+    } catch {
+        omcore.Invalid { message } => message.clone()
+    }
+    std.sync.Shared.release_atomic(move cancel)
+    error
+}
+
+priv fn DesktopWait.close(move d: DesktopWait) {
+    let DesktopWait { worker, cancel } = d
+    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+    let _ = std.sys.Thread.join(move worker)
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+priv fn start_desktop_wait(paths: omcore.Paths, host: omcore.Host) -> Option<DesktopWait>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let args = DesktopArgs { paths: paths.clone(), host: host.clone(), cancel: std.sync.Shared.share(cancel) }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, wait_desktop) {
+        .Ok(worker) => .Some(DesktopWait { worker: worker, cancel: cancel })
+        .Err(failed) => {
+            let std.sys.Thread.SpawnError { arg, .. } = failed
+            let DesktopArgs { cancel: shared, .. } = arg
+            std.sync.Shared.release_atomic(move shared)
+            std.sync.Shared.release_atomic(move cancel)
+            .None
+        }
+    }
+}
+
+/// The machine to connect to. An edited guest username is checked and saved.
+pub fn Machines.selected_host(mut m: Machines) -> (Option<omcore.Host>, str) needs { Client } {
+    let row = MachineWidgets.selected(m.controls.table)
+    let .Some(machine) = m.selected() else { return (.None, "Select a machine first.") }
+    if machine.connection is .Vm { workspace, user, port, unattended, specs } {
+        MachineWidgets.validate_editing(m.controls.input)
+        let entered = field_text(m.controls.input)
+        let host = match try omcore.vm_host(entered, port) {
+            .Ok(host) => host.clone()
+            .Err(e) => return (.None, e.message.clone())
+        }
+        if host is .LocalVm { user: account, .. } {
+            if user != account {
+                let saved = Vec.new<omcore.Machine>()
+                for i in 0..m.saved.len() {
+                    let one = m.saved[i].clone()
+                    if i.to_i64() == row {
+                        one.connection = .Vm { workspace: workspace.clone(), user: account.clone(), port: port, unattended: unattended, specs: specs }
+                    }
+                    saved.push(one)
+                }
+                let failure = m.store(move saved)
+                if !failure.is_empty() { return (.None, failure) }
+                m.reload_rows()
+            }
+        }
+        return (.Some(host.clone()), "")
+    }
+    match try machine.host() {
+        .Ok(host) => (.Some(host.clone()), "")
+        .Err(e) => (.None, e.message.clone())
+    }
+}
+
+/// A double click on a saved machine.
+pub fn Machines.connect_clicked(mut m: Machines) needs { Client } {
+    let row = MachineWidgets.clicked(m.controls.table)
+    if row >= 0 && !m.busy() && m.editing == .Nothing {
+        m.select(row.to_u64())
+        m.connect(false)
+    }
+}
+
+pub fn Machines.connect(mut m: Machines, install: bool) needs { Client } {
+    if m.busy() || m.confirming { return }
+    if m.selected() is .Some(machine) {
+        if m.vm_state(machine) is .Some(state) {
+            if state == .Stopped {
+                m.show_selected_details()
+                return
+            }
+            if state == .Starting {
+                if !m.details { m.show_selected_details() }
+                return
+            }
+        }
+    }
+    let install = install || match m.selected_vm_port() {
+        .Some(port) => m.needs_repair(port)
+        .None => false
+    }
+    let (found, problem) = m.selected_host()
+    let error: str = problem.clone()
+    let action: str = ""
+    if found.clone() is .Some(host) {
+        let pending = new_pending(host.clone(), if install { .Installing } else { .Checking }, std.sys.Clock.now())
+        if install {
+            let started = install_agent(m.paths, host)
+            if (move started) is .Some(job) { pending.install.push_linear(job) }
+            else { error = "Cannot start SSH." }
+        } else {
+            let started = check_catalogue(m.paths, host)
+            if (move started) is .Some(check) { pending.check.push_linear(check) }
+            else { error = "Cannot start SSH." }
+        }
+        if error.is_empty() {
+            let guest = guest_mode(m.paths)
+            action = if install && guest {
+                "Installing the bridge agent and guest server on ${host.name()}…"
+            } else if install {
+                "Installing the bridge agent on ${host.name()}…"
+            } else {
+                "Connecting to ${host.name()}…"
+            }
+            m.pending.push_linear(pending)
+        } else {
+            pending.close()
+        }
+    }
+    m.details = true
+    if error.is_empty() {
+        m.message(action)
+        m.update_controls()
+    } else {
+        m.update_controls()
+        m.error(error)
+    }
+}
+
+/// Polls connection checks and VMs; a finished connection emits `Connected`.
+pub fn Machines.tick(mut m: Machines, mut out: Vec<Command>) needs { Client } {
+    m.reap()
+    if MachineWidgets.selected(m.controls.table) != m.selection { m.selection_changed() }
+    m.poll_runtime()
+    if m.vms.len() > 0 { m.poll_vms() }
+    if !m.busy() { return }
+    let pending = m.pending.pop_linear() catch { std.NotFound { .. } => return }
+    match pending.stage {
+        .Checking => m.poll_check(move pending, mut out)
+        .Installing => m.poll_install(move pending)
+        .PreparingVm => m.poll_provision(move pending)
+        .WaitingForDesktop => m.poll_desktop(move pending)
+    }
+}
+
+/// Joins the retired jobs that have ended.
+priv fn Machines.reap(mut m: Machines) {
+    let running = Vec.new_linear<Job>()
+    while m.retired.len() > 0 {
+        let job = m.retired.pop_linear() catch { std.NotFound { .. } => break }
+        if job.done() {
+            let _ = job.take()
+        } else {
+            running.push_linear(job)
+        }
+    }
+    while running.len() > 0 {
+        m.retired.push_linear(running.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    running.drain_with({ move j =>
+        let _ = j.take()
+    })
+}
+
+priv fn Machines.poll_check(mut m: Machines, move pending: Pending, mut out: Vec<Command>) needs { Client } {
+    if pending.check.len() == 0 {
+        m.failed(move pending, "Cannot start SSH.")
+        return
+    }
+    let check = pending.check.pop_linear() catch { std.NotFound { .. } => return m.failed(move pending, "Cannot start SSH.") }
+    let answer = check.poll(m.paths, mut m.retired)
+    if (move answer) is .Some(found) {
+        check.close()
+        let host = pending.host.clone()
+        let error: str = found.error.clone()
+        if error.is_empty() {
+            try { omcore.save_host(m.paths.target, host)? } catch {
+                std.sys.IoError { kind, .. } => error = "Could not select this machine. $kind"
+            }
+        }
+        if !error.is_empty() {
+            m.failed(move pending, error)
+            return
+        }
+        pending.close()
+        if host is .LocalVm { port, user, .. } {
+            m.verify(port, user)
+        }
+        m.update_controls()
+        m.message("Connected to ${host.name()}. Found ${found.apps.len()} desktop apps.")
+        out.push(.Connected { host: host.clone(), apps: found.apps.clone() })
+    } else {
+        pending.check.push_linear(check)
+        m.pending.push_linear(pending)
+    }
+}
+
+priv fn Machines.poll_install(mut m: Machines, move pending: Pending) needs { Client } {
+    let expired = std.sys.Clock.now() - pending.started >= CONNECT_INSTALL_NS
+    if pending.install.len() == 0 {
+        m.failed(move pending, "Cannot start SSH.")
+        return
+    }
+    if !pending.install[0].done() {
+        if !expired {
+            m.pending.push_linear(pending)
+            return
+        }
+        // The job ends by its own time limit.
+        while pending.install.len() > 0 {
+            m.retired.push_linear(pending.install.pop_linear() catch { std.NotFound { .. } => break })
+        }
+        m.failed(move pending, "Timed out installing the bridge agent.")
+        return
+    }
+    let job = pending.install.pop_linear() catch { std.NotFound { .. } => return m.failed(move pending, "Cannot start SSH.") }
+    let result = job.take()
+    if !result.ok {
+        let error: str = if expired { "Timed out installing the bridge agent." } else { result.error.clone() }
+        m.failed(move pending, error)
+        return
+    }
+    let started = check_catalogue(m.paths, pending.host)
+    if (move started) is .Some(check) {
+        pending.check.push_linear(check)
+        pending.stage = .Checking
+        m.pending.push_linear(pending)
+        m.message("Bridge agent installed. Checking desktop apps…")
+        m.update_controls()
+    } else {
+        m.failed(move pending, "Cannot start SSH.")
+    }
+}
+
+priv fn Machines.poll_provision(mut m: Machines, move pending: Pending) needs { Client } {
+    if pending.provision.len() == 0 {
+        m.failed(move pending, "VM preparation stopped unexpectedly.")
+        return
+    }
+    let provision = pending.provision.pop_linear() catch {
+        std.NotFound { .. } => return m.failed(move pending, "VM preparation stopped unexpectedly.")
+    }
+    if provision.progress() is .Some(line) { m.message(line) }
+    let ready = provision.result()
+    if (move ready) is .Some(done) {
+        provision.close()
+        if !done.error.is_empty() {
+            m.failed(move pending, done.error.clone())
+            return
+        }
+        let host = pending.host.clone()
+        let .LocalVm { port, .. } = host else {
+            m.failed(move pending, "Select a VM first.")
+            return
+        }
+        let error = m.run_vm(done.helper, done.name, done.workspace, port, m.specs_of(host))
+        if !error.is_empty() {
+            m.failed(move pending, error)
+            return
+        }
+        let started = start_desktop_wait(m.paths, host)
+        if (move started) is .Some(wait) {
+            pending.desktop.push_linear(wait)
+            pending.stage = .WaitingForDesktop
+            m.pending.push_linear(pending)
+            m.message("Waiting for the Omarchy desktop. First boot can take a few minutes.")
+            m.update_controls()
+        } else {
+            m.failed(move pending, "Could not check the Omarchy desktop.")
+        }
+    } else {
+        pending.provision.push_linear(provision)
+        m.pending.push_linear(pending)
+    }
+}
+
+priv fn Machines.poll_desktop(mut m: Machines, move pending: Pending) needs { Client } {
+    if pending.desktop.len() == 0 {
+        m.failed(move pending, "Could not check the Omarchy desktop.")
+        return
+    }
+    if !pending.desktop[0].worker.is_finished() {
+        m.pending.push_linear(pending)
+        return
+    }
+    let wait = pending.desktop.pop_linear() catch {
+        std.NotFound { .. } => return m.failed(move pending, "Could not check the Omarchy desktop.")
+    }
+    let DesktopWait { worker, cancel } = wait
+    let error = std.sys.Thread.join(move worker)
+    std.sync.Shared.release_atomic(move cancel)
+    if !error.is_empty() {
+        m.failed(move pending, error)
+        return
+    }
+    let started = install_agent(m.paths, pending.host)
+    if (move started) is .Some(job) {
+        pending.install.push_linear(job)
+        pending.stage = .Installing
+        pending.started = std.sys.Clock.now()
+        m.pending.push_linear(pending)
+        m.message("Installing the bridge agent…")
+        m.update_controls()
+    } else {
+        m.failed(move pending, "Cannot start SSH.")
+    }
+}
+
+/// Ends the operation and says what went wrong and what to try.
+priv fn Machines.failed(mut m: Machines, move pending: Pending, error: str) needs { Client } {
+    let host = pending.host.clone()
+    let stage = pending.stage
+    pending.close()
+    let error: str = error.clone()
+    let vm = host is .LocalVm { .. }
+    let port: u16 = match host.clone() {
+        .LocalVm { port, .. } => port
+        .Ssh(_) => 0
+    }
+    if vm {
+        m.forget_access(port)
+        let unattended = match m.selected() {
+            .Some(machine) => match machine.connection {
+                .Vm { unattended, .. } => unattended
+                .Remote { .. } => false
+            }
+            .None => false
+        }
+        if unattended && (stage == .Installing || error.contains(MISSING_AGENT) ||
+            error.contains("Install the guest server using Set up access"))
+        {
+            if !m.needs_repair(port) { m.repair.push(port) }
+            error = error.replace(MISSING_AGENT, "The VM is missing its bridge agent.")
+        }
+    }
+    m.update_controls()
+    let setup_needed = match m.selected() {
+        .Some(machine) => m.setup_needed(machine)
+        .None => false
+    }
+    let help: str = if stage == .PreparingVm {
+        " Click Start VM to retry."
+    } else if stage == .WaitingForDesktop {
+        " Wait for Omarchy to finish starting, then click Connect."
+    } else if vm && m.needs_repair(port) {
+        " Click Retry agent setup to reinstall the bridge agent and connect."
+    } else if vm && setup_needed {
+        " Check that Omarchy is running. If SSH access is missing, choose Set up access."
+    } else if vm {
+        " Check that Omarchy is running and its SSH port is reachable, then click Connect to retry."
+    } else {
+        " Check SSH key login and host trust in Terminal."
+    }
+    std.sys.Stdio.eprintln("omsubsys: Connect to ${host.name()} failed. $error")
+    m.error("$error$help")
+}
+
+pub fn Machines.needs_repair(m: Machines, port: u16) -> bool {
+    for i in 0..m.repair.len() {
+        if m.repair[i] == port { return true }
+    }
+    false
+}
+
+pub fn Machines.verified_as(m: Machines, port: u16, user: str) -> bool {
+    for i in 0..m.verified.len() {
+        if m.verified[i].port == port { return m.verified[i].user == user }
+    }
+    false
+}
+
+priv fn Machines.verify(mut m: Machines, port: u16, user: str) {
+    m.forget_access(port)
+    m.forget_repair(port)
+    m.verified.push(Access { port: port, user: user.clone() })
+}
+
+/// What the busy screen is doing.
+pub fn Machines.phase(m: Machines) -> str {
+    if m.pending.len() == 0 { return "Starting your VM" }
+    match m.pending[0].stage {
+        .PreparingVm => "Preparing your VM"
+        .WaitingForDesktop => "Starting Omarchy"
+        .Installing => "Setting up app access"
+        .Checking => "Loading desktop apps"
+    }
+}

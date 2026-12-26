@@ -1,0 +1,339 @@
+/// Builds the Manage Machines window and its controls. Port of
+/// `src/machines/build.rs` and the panel of `src/launcher.rs`.
+namespace client
+
+/// The controls, made once and shown or moved by `update_controls`.
+@derive(Copy)
+pub struct Controls {
+    pub table: appkit.Obj
+    pub scroll: appkit.Obj
+    pub menu: appkit.Obj
+    pub manage_item: appkit.Obj
+    pub title: appkit.Obj
+    pub subtitle: appkit.Obj
+    pub local_heading: appkit.Obj
+    pub local_text: appkit.Obj
+    pub ssh_heading: appkit.Obj
+    pub ssh_text: appkit.Obj
+    pub local_box: appkit.Obj
+    pub ssh_box: appkit.Obj
+    pub footer_rule: appkit.Obj
+    pub vm_identity: appkit.Obj
+    pub vm_summary: appkit.Obj
+    pub vm_options: appkit.Obj
+    pub operation_title: appkit.Obj
+    pub input_label: appkit.Obj
+    pub user_label: appkit.Obj
+    pub password_label: appkit.Obj
+    pub input: appkit.Obj
+    pub guest_user: appkit.Obj
+    pub guest_password: appkit.Obj
+    /// CPUs, memory GiB and disk GiB for a new VM, with the value under each.
+    pub specs: [appkit.Obj; 3]
+    pub spec_values: [appkit.Obj; 3]
+    pub hint: appkit.Obj
+    pub feedback: appkit.Obj
+    pub vm_status: appkit.Obj
+    pub progress: appkit.Obj
+    pub add_remote: appkit.Obj
+    pub create_vm: appkit.Obj
+    pub save: appkit.Obj
+    pub cancel: appkit.Obj
+    pub open_vm: appkit.Obj
+    pub setup_vm: appkit.Obj
+    pub install: appkit.Obj
+    pub connect: appkit.Obj
+    pub remove: appkit.Obj
+    pub back: appkit.Obj
+    pub details_button: appkit.Obj
+    pub close: appkit.Obj
+}
+
+@c_fn("blood_machines_cancel")
+pub fn machines_cancel_imp(this: appkit.Obj, cmd: appkit.Sel, sender: appkit.Obj) {
+    provide { appkit.Window } { appkit.Window.hide(this, 0) }
+}
+
+/// A borderless window that still takes keys, and closes on Escape.
+priv fn panel_class() -> appkit.Obj needs { appkit.Rt, appkit.Callbacks, MachineWidgets } {
+    appkit.subclass("BloodMachinesPanel", "NSWindow", [
+        appkit.Method { sel: "canBecomeKeyWindow", imp: appkit.Callbacks.yes().raw(), types: "B@:" }
+        appkit.Method { sel: "cancelOperation:", imp: MachineWidgets.cancel_callback().raw(), types: "v@:@" }
+    ])
+}
+
+priv fn rect(x: f64, y: f64, width: f64, height: f64) -> appkit.Rect {
+    appkit.Rect { x: x, y: y, width: width, height: height }
+}
+
+priv fn named(view: appkit.Obj, name: str) needs { appkit.Rt, MachineWidgets } {
+    let text = appkit.string(name)
+    MachineWidgets.set_accessibility(view, text)
+    appkit.Rt.release(text)
+}
+
+priv fn label(view: appkit.Obj, y: f64, height: f64) -> appkit.Obj needs { appkit.Ui, MachineWidgets } {
+    let empty = appkit.string("")
+    let label = MachineWidgets.wrapping_label(appkit.class("NSTextField"), empty)
+    appkit.Rt.release(empty)
+    MachineWidgets.place(label, rect(20.0, y, 584.0, height))
+    MachineWidgets.set_text_color(label, color(MACHINE_MUTED))
+    MachineWidgets.set_font(label, MachineWidgets.system_font(appkit.class("NSFont"), 13.0))
+    appkit.Window.add_subview(view, label)
+    label
+}
+
+priv fn heading(label: appkit.Obj, size: f64) needs { appkit.Rt, MachineWidgets } {
+    MachineWidgets.set_font(label, MachineWidgets.weighted_font(appkit.class("NSFont"), size, 0.3))
+    MachineWidgets.set_text_color(label, color(MACHINE_HEADING))
+}
+
+priv fn button(view: appkit.Obj, delegate: appkit.Obj, title: str, x: f64, y: f64, width: f64) -> appkit.Obj
+    needs { appkit.Ui, MachineWidgets }
+{
+    let text = appkit.string(title)
+    let button = MachineWidgets.button(appkit.class("NSButton"), text, delegate, appkit.selector("bloodAction:"))
+    appkit.Rt.release(text)
+    MachineWidgets.place(button, rect(x, y, width, 28.0))
+    MachineWidgets.set_bordered(button, 0)
+    MachineWidgets.set_font(button, MachineWidgets.system_font(appkit.class("NSFont"), 13.0))
+    MachineWidgets.set_tint(button, color(MACHINE_MUTED))
+    appkit.Window.add_subview(view, button)
+    button
+}
+
+priv fn colored_box(view: appkit.Obj, fill: u32, radius: f64) -> appkit.Obj needs { appkit.Ui, MachineWidgets } {
+    let box = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSBox")), rect(0.0, 0.0, 0.0, 0.0))
+    // NSBoxCustom, NSNoTitle
+    MachineWidgets.set_box_type(box, 4)
+    MachineWidgets.set_title_position(box, 0)
+    MachineWidgets.set_border_width(box, 0.0)
+    MachineWidgets.set_corner_radius(box, radius)
+    MachineWidgets.set_fill_color(box, color(fill))
+    appkit.Window.add_subview(view, box)
+    box
+}
+
+priv fn field(view: appkit.Obj, move frame: appkit.Rect, secure: bool) -> appkit.Obj needs { appkit.Ui, MachineWidgets } {
+    let field = if secure {
+        appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSSecureTextField")), frame)
+    } else {
+        let empty = appkit.string("")
+        let made = MachineWidgets.text_field(appkit.class("NSTextField"), empty)
+        appkit.Rt.release(empty)
+        MachineWidgets.place(made, frame)
+        made
+    }
+    MachineWidgets.set_bezeled(field, 1)
+    MachineWidgets.set_font(field, mono(13.0))
+    MachineWidgets.set_text_color(field, color(MACHINE_TEXT))
+    appkit.Window.add_subview(view, field)
+    field
+}
+
+priv fn panel() -> (appkit.Obj, appkit.Obj) needs { appkit.Ui, MachineWidgets } {
+    let frame = rect(0.0, 0.0, 520.0, 540.0)
+    // Borderless, buffered.
+    let window = appkit.Window.init_window(appkit.Rt.alloc(panel_class()), frame, 0, 2, 0)
+    appkit.Window.set_released_when_closed(window, 0)
+    appkit.set_title(window, "Manage Machines")
+    let dark = appkit.string("NSAppearanceNameDarkAqua")
+    MachineWidgets.set_appearance(window, MachineWidgets.appearance(appkit.class("NSAppearance"), dark))
+    appkit.Rt.release(dark)
+    MachineWidgets.set_background(window, color(MACHINE_PANEL))
+    MachineWidgets.set_has_shadow(window, 1)
+    MachineWidgets.set_movable(window, 1)
+    appkit.Window.center(window)
+    let content = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSView")), rect(0.0, 0.0, 520.0, 540.0))
+    appkit.Window.set_content_view(window, content)
+    let border = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSBox")), rect(0.0, 0.0, 520.0, 540.0))
+    // Width and height sizable.
+    appkit.Window.set_autoresizing(border, 18)
+    MachineWidgets.set_box_type(border, 4)
+    MachineWidgets.set_title_position(border, 0)
+    MachineWidgets.set_corner_radius(border, 0.0)
+    MachineWidgets.set_border_width(border, 2.0)
+    MachineWidgets.set_border_color(border, color(MACHINE_BORDER))
+    MachineWidgets.set_fill_color(border, color(MACHINE_PANEL))
+    appkit.Window.add_subview(content, border)
+    (window, content)
+}
+
+priv fn table(view: appkit.Obj, delegate: appkit.Obj, source: appkit.Obj) -> (appkit.Obj, appkit.Obj, appkit.Obj, appkit.Obj)
+    needs { appkit.Ui, MachineWidgets }
+{
+    let scroll = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSScrollView")), rect(20.0, 166.0, 584.0, 204.0))
+    MachineWidgets.set_vertical_scroller(scroll, 1)
+    MachineWidgets.set_autohides(scroll, 1)
+    // Overlay
+    MachineWidgets.set_scroller_style(scroll, 1)
+    MachineWidgets.set_draws_background(scroll, 1)
+    MachineWidgets.set_background(scroll, color(MACHINE_PANEL))
+    let table = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTableView")), rect(0.0, 0.0, 464.0, 232.0))
+    // Plain
+    MachineWidgets.set_table_style(table, 4)
+    MachineWidgets.set_alternating(table, 0)
+    MachineWidgets.set_background(table, color(MACHINE_PANEL))
+    MachineWidgets.set_spacing(table, appkit.Size { width: 0.0, height: 2.0 })
+    MachineWidgets.set_row_height(table, 62.0)
+    MachineWidgets.set_header(table, 0)
+    named(table, "Saved machines")
+    let identifier = appkit.string("machine")
+    let column = MachineWidgets.new_column(appkit.Rt.alloc(appkit.class("NSTableColumn")), identifier)
+    appkit.Rt.release(identifier)
+    MachineWidgets.set_column_width(column, 464.0)
+    MachineWidgets.add_table_column(table, column)
+    MachineWidgets.set_source(table, source)
+    appkit.App.set_delegate(table, source)
+    MachineWidgets.set_target(table, delegate)
+    MachineWidgets.set_double(table, appkit.selector("bloodAction:"))
+    let menu = appkit.Rt.new_object(appkit.class("NSMenu"))
+    let title = appkit.string("Manage machine…")
+    let empty = appkit.string("")
+    let item = MachineWidgets.menu_item(appkit.Rt.alloc(appkit.class("NSMenuItem")), title, appkit.selector("bloodAction:"), empty)
+    appkit.Rt.release(title)
+    appkit.Rt.release(empty)
+    MachineWidgets.set_target(item, delegate)
+    MachineWidgets.add_item(menu, item)
+    MachineWidgets.set_menu(table, menu)
+    MachineWidgets.set_document(scroll, table)
+    appkit.Window.add_subview(view, scroll)
+    (scroll, table, menu, item)
+}
+
+pub fn build_machines(delegate: appkit.Obj, source: appkit.Obj) -> (appkit.Obj, Controls) needs { appkit.Ui, MachineWidgets } {
+    let (window, view) = panel()
+    let local_box = colored_box(view, MACHINE_SELECTION, 9.0)
+    let ssh_box = colored_box(view, MACHINE_SELECTION, 9.0)
+    let footer_rule = colored_box(view, MACHINE_RULE, 0.0)
+    let (scroll, table, menu, manage_item) = table(view, delegate, source)
+
+    let text = appkit.string("MACHINES")
+    let title = MachineWidgets.plain_label(appkit.class("NSTextField"), text)
+    appkit.Rt.release(text)
+    MachineWidgets.set_font(title, MachineWidgets.weighted_font(appkit.class("NSFont"), 27.0, 0.35))
+    MachineWidgets.set_text_color(title, color(MACHINE_HEADING))
+    MachineWidgets.place(title, rect(155.0, 418.0, 440.0, 24.0))
+    appkit.Window.add_subview(view, title)
+    let back = button(view, delegate, "‹ MACHINES", 20.0, 420.0, 115.0)
+    let add_remote = button(view, delegate, "+ SSH", 350.0, 420.0, 70.0)
+    let local_heading = label(view, 0.0, 20.0)
+    let local_text = label(view, 0.0, 36.0)
+    let ssh_heading = label(view, 0.0, 20.0)
+    let ssh_text = label(view, 0.0, 36.0)
+    heading(local_heading, 15.0)
+    heading(ssh_heading, 15.0)
+    let create_vm = button(view, delegate, "+ VM", 422.0, 420.0, 72.0)
+    let remove = button(view, delegate, "Remove", 502.0, 420.0, 102.0)
+    let hint = label(view, 119.0, 36.0)
+    let input = field(view, rect(20.0, 87.0, 244.0, 24.0), false)
+    let guest_user = field(view, rect(20.0, 53.0, 244.0, 24.0), false)
+    let placeholder = appkit.string("Guest username")
+    MachineWidgets.set_placeholder(guest_user, placeholder)
+    appkit.Rt.release(placeholder)
+    named(guest_user, "Guest username")
+    let guest_password = field(view, rect(270.0, 53.0, 244.0, 24.0), true)
+    named(guest_password, "Guest password")
+    set_tip(guest_password, "Use your guest password when installing apps. Leave it blank to generate one.")
+    let specs = [slider(view, delegate, "CPUs"), slider(view, delegate, "Memory GiB"), slider(view, delegate, "Disk GiB")]
+    let spec_values = [spec_value(view), spec_value(view), spec_value(view)]
+    let save = button(view, delegate, "Save Machine", 440.0, 85.0, 164.0)
+    let cancel = button(view, delegate, "Cancel", 340.0, 85.0, 94.0)
+    let open_vm = button(view, delegate, "Start VM", 270.0, 85.0, 96.0)
+    let setup_vm = button(view, delegate, "Set up access…", 371.0, 85.0, 126.0)
+    let install = button(view, delegate, "Install agent", 372.0, 85.0, 125.0)
+    let connect = button(view, delegate, "Connect", 502.0, 85.0, 102.0)
+    MachineWidgets.set_bordered(open_vm, 1)
+    MachineWidgets.set_bordered(connect, 1)
+    MachineWidgets.set_bordered(cancel, 1)
+    MachineWidgets.set_bordered(save, 1)
+    MachineWidgets.clear_tint(save, 0)
+    let feedback = label(view, 10.0, 63.0)
+    MachineWidgets.set_font(feedback, MachineWidgets.system_font(appkit.class("NSFont"), 12.0))
+    let vm_identity = label(view, 0.0, 24.0)
+    heading(vm_identity, 16.0)
+    let vm_summary = label(view, 0.0, 26.0)
+    MachineWidgets.set_font(vm_summary, mono(12.0))
+    MachineWidgets.set_text_color(vm_summary, color(MACHINE_TEXT))
+    let vm_options = button(view, delegate, "Customize settings", 0.0, 0.0, 150.0)
+    let operation_title = label(view, 0.0, 24.0)
+    heading(operation_title, 17.0)
+    let vm_status = label(view, 0.0, 40.0)
+    MachineWidgets.set_text_color(vm_status, color(MACHINE_TEXT))
+    let progress = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSProgressIndicator")), rect(28.0, 68.0, 464.0, 14.0))
+    MachineWidgets.set_indeterminate(progress, 1)
+    MachineWidgets.set_displayed_when_stopped(progress, 0)
+    MachineWidgets.set_hidden(progress, 1)
+    named(progress, "Machine operation in progress")
+    appkit.Window.add_subview(view, progress)
+    let details_button = button(view, delegate, "Details…", 28.0, 24.0, 216.0)
+    let subtitle = label(view, 408.0, 48.0)
+    let input_label = label(view, 0.0, 18.0)
+    let user_label = label(view, 0.0, 18.0)
+    let password_label = label(view, 0.0, 18.0)
+    let close = button(view, delegate, "×", 464.0, 492.0, 28.0)
+    MachineWidgets.set_font(close, mono(18.0))
+    set_tip(close, "Close machines")
+    named(close, "Close machines")
+
+    (window, Controls {
+        table: table
+        scroll: scroll
+        menu: menu
+        manage_item: manage_item
+        title: title
+        subtitle: subtitle
+        local_heading: local_heading
+        local_text: local_text
+        ssh_heading: ssh_heading
+        ssh_text: ssh_text
+        local_box: local_box
+        ssh_box: ssh_box
+        footer_rule: footer_rule
+        vm_identity: vm_identity
+        vm_summary: vm_summary
+        vm_options: vm_options
+        operation_title: operation_title
+        input_label: input_label
+        user_label: user_label
+        password_label: password_label
+        input: input
+        guest_user: guest_user
+        guest_password: guest_password
+        specs: specs
+        spec_values: spec_values
+        hint: hint
+        feedback: feedback
+        vm_status: vm_status
+        progress: progress
+        add_remote: add_remote
+        create_vm: create_vm
+        save: save
+        cancel: cancel
+        open_vm: open_vm
+        setup_vm: setup_vm
+        install: install
+        connect: connect
+        remove: remove
+        back: back
+        details_button: details_button
+        close: close
+    })
+}
+
+priv fn slider(view: appkit.Obj, delegate: appkit.Obj, name: str) -> appkit.Obj needs { appkit.Ui, MachineWidgets } {
+    let slider = MachineWidgets.slider(appkit.class("NSSlider"), 1.0, 0.0, 1.0, delegate, appkit.selector("bloodAction:"))
+    named(slider, name)
+    appkit.Window.add_subview(view, slider)
+    slider
+}
+
+priv fn spec_value(view: appkit.Obj) -> appkit.Obj needs { appkit.Ui, MachineWidgets } {
+    let empty = appkit.string("")
+    let value = MachineWidgets.plain_label(appkit.class("NSTextField"), empty)
+    appkit.Rt.release(empty)
+    MachineWidgets.set_font(value, mono(11.0))
+    MachineWidgets.set_text_color(value, color(MACHINE_TEXT))
+    appkit.Window.add_subview(view, value)
+    value
+}
