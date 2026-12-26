@@ -147,7 +147,8 @@ priv fn run_stoppable(move args: StopArgs) -> JobResult needs { std.sys.Process,
     let result = match try std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) {
         .Ok(child) => {
             let followed = try follow(mut child, mut out, limit, timeout_ns, grace_ns, quit)
-            let said: str = if followed is .Ok(.Ok(_)) { stderr_tail(mut child) } else { "" }
+            let heard = std.bytes.Bytes.new()
+            let said: str = if followed is .Ok(.Ok(_)) { stderr_tail(mut child, mut heard) } else { "" }
             child.abort()
             match move followed {
                 .Ok(.Ok(code)) => JobResult {

@@ -111,27 +111,64 @@ test "stream commands quote the server path and check the handle" {
     assert (try guest_stream_command(telnet, "g-1")).is_err()
 }
 
-test "failures are forgotten only after the window has worked for a while" {
-    let broken = Health { since: 0, failures: 3 }
-    let first = observe_health(broken, 1000, true, HEALTHY_NS)
-    assert first.since == 1000 && first.failures == 3
-    let early = observe_health(first.clone(), 1000 + HEALTHY_NS - 1, true, HEALTHY_NS)
-    assert early.since == 1000 && early.failures == 3
-    assert observe_health(early.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).failures == 0
-    // A window that stops working starts its wait again.
-    let lost = observe_health(early.clone(), 2000, false, HEALTHY_NS)
-    assert lost.since == 0 && lost.failures == 3
-    assert observe_health(lost.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).failures == 3
-    assert HEALTHY_NS == 30_000_000_000
+priv fn fail_times(start: Retries, drew: bool, times: u32) -> (Retries, u64, u32) {
+    let retries = start
+    let waited: u64 = 0
+    let granted: u32 = 0
+    for _ in 0..times {
+        let (next, pause) = after_failure(retries, drew, RECONNECT_ATTEMPTS)
+        retries = next
+        if pause is .Some(seconds) {
+            waited += seconds
+            granted += 1
+        }
+    }
+    (retries, waited, granted)
 }
 
-test "reconnection backs off and gives up" {
-    assert reconnect_delay(1, true, "") == .Some(1u64)
-    assert reconnect_delay(4, true, "bridge_timeout") == .Some(4u64)
-    assert reconnect_delay(5, true, "").is_none()
-    assert reconnect_delay(1, false, "").is_none()
-    assert reconnect_delay(1, true, "stale_handle").is_none()
-    assert reconnect_delay(1, true, "restarted").is_none()
+test "an outage gets about a minute of growing pauses" {
+    let fresh = Retries { since: 0, drops: 0, attempts: 0 }
+    let (spent, waited, granted) = fail_times(fresh, false, 20)
+    assert granted == RECONNECT_ATTEMPTS && waited == 55
+    assert reconnect_pause(1) == 1 && reconnect_pause(2) == 2 && reconnect_pause(3) == 4
+    assert reconnect_pause(4) == 8 && reconnect_pause(5) == 10 && reconnect_pause(50) == 10
+    assert spent.drops == 0
+}
+
+test "attempts and drops are counted apart" {
+    let drawn = observe_window(Retries { since: 0, drops: 0, attempts: 5 }, 1000, true, HEALTHY_NS)
+    assert drawn.since == 1000 && drawn.attempts == 0
+    // Two outages in a row, each spending attempts, leave one drop each.
+    let (first, pause) = after_failure(drawn, true, RECONNECT_ATTEMPTS)
+    assert first.drops == 1 && first.attempts == 0 && pause == .Some(1)
+    let (tried, _, granted) = fail_times(first, false, 4)
+    assert granted == 4 && tried.drops == 1 && tried.attempts == 4
+    let back = observe_window(tried, 9000, true, HEALTHY_NS)
+    assert back.attempts == 0 && back.drops == 1
+    let (second, again) = after_failure(back, true, RECONNECT_ATTEMPTS)
+    assert second.drops == 2 && again == .Some(1)
+}
+
+test "drops are forgotten only after the window has worked for a while" {
+    let dropped = Retries { since: 0, drops: 3, attempts: 0 }
+    let first = observe_window(dropped, 1000, true, HEALTHY_NS)
+    let early = observe_window(first.clone(), 1000 + HEALTHY_NS - 1, true, HEALTHY_NS)
+    assert early.since == 1000 && early.drops == 3
+    assert observe_window(early.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).drops == 0
+    // A window that stops drawing starts its wait again.
+    let lost = observe_window(early.clone(), 2000, false, HEALTHY_NS)
+    assert lost.since == 0 && lost.drops == 3
+    assert observe_window(lost.clone(), 1000 + HEALTHY_NS, true, HEALTHY_NS).drops == 3
+    // A stream that draws once and dies is given up.
+    let flapping = Retries { since: 0, drops: 0, attempts: 0 }
+    let (ended, _, granted) = fail_times(flapping, true, 10)
+    assert granted == DROP_LIMIT && ended.drops == 10
+    assert HEALTHY_NS == 30_000_000_000 && DROP_LIMIT == 4
+}
+
+test "a window that never attached, is stale or is another server's is not retried" {
+    assert may_reconnect(true, "") && may_reconnect(true, "busy")
+    assert !may_reconnect(false, "") && !may_reconnect(true, "stale_handle") && !may_reconnect(true, "restarted")
 }
 
 test "requests are single bounded lines" {

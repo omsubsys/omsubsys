@@ -1,0 +1,18 @@
+namespace omcore
+
+/// `ssh -G` prints what it parsed and connects to nothing. Unquoted, a path
+/// with two spaces comes back with one.
+test "ssh reads the known hosts path as one file whatever HOME holds" {
+    provide { std.sys.SystemProcess } {
+        let home = "/var/empty/a  b \"c\" %d"
+        let paths = Paths { target: "$home/target", directory: home.clone(), vm_ssh: "$home/.ssh/seams-vm", fixture_ssh_config: .None }
+        let argv = ssh_argv(paths, parse_host("vm://guest:2222")?, .Interactive, "true")
+        let shown: Vec<str> = [argv[0].clone(), "-G"]
+        for i in 1..argv.len() { shown.push(argv[i].clone()) }
+        let command = std.sys.argv_command(shown)
+        command.stdout = .Capture
+        command.stderr = .Capture
+        let output = std.sys.Process.run(command)?
+        assert output.stdout.contains("\nuserknownhostsfile $home/.ssh/seams-vm/known_hosts\n")
+    }
+}

@@ -28,10 +28,7 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std
                 return 0u8
             }
             // The lab is a regular app so that accessibility tools can see it.
-            let application = start(omcore.lab_transport(paths).is_some())
-            while !application.quit {
-                application.step()
-            }
+            let application = new_menu_ticker().run(start(omcore.lab_transport(paths).is_some()))
             application.shutdown()
             lock.release()
             0u8

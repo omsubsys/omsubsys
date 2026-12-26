@@ -1,0 +1,97 @@
+#!/bin/bash
+# One real local VM with the Blood client, kept apart from the real profile.
+#
+#   scripts/trial-vm [--check] LINUX_AGENT [TRIAL_DIR]
+#
+# LINUX_AGENT is a static ARM64 Linux x11-bridge-agent. Everything the client
+# writes (profile, keys, runtime, image, disk) goes under TRIAL_DIR, by default
+# ~/omsubsys-vm-trial. --check only says whether the setup is safe. Undo: remove
+# the VM in Manage Machines, quit, then delete TRIAL_DIR.
+set -euo pipefail
+
+fail() { echo "trial-vm: $*" >&2; exit 1; }
+
+check_only=
+if [[ ${1:-} == --check ]]; then check_only=1; shift; fi
+[[ $# -ge 1 && $# -le 2 ]] || fail 'usage: scripts/trial-vm [--check] LINUX_AGENT [TRIAL_DIR]'
+agent=$1
+trial=${2:-$HOME/omsubsys-vm-trial}
+[[ $(id -u) != 0 ]] || fail 'do not run this as root'
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+
+# The trial folder. Everything under it is disposable, so it must be its own.
+[[ $trial == /* ]] || fail 'give the trial folder as an absolute path'
+[[ $trial != *[[:space:]\"\'\\%\$]* ]] || fail "the trial folder path must have no spaces or quotes: $trial"
+[[ $trial != */../* && $trial != */.. ]] || fail 'the trial folder path must not contain ..'
+trial=${trial%/}
+[[ -n $trial && ! -L $trial ]] || fail 'the trial folder must not be / or a link'
+if [[ -d $trial ]]; then trial=$(cd "$trial" && pwd -P); fi
+real_home=$(cd "$HOME" && pwd -P)
+case $trial/ in
+    "$real_home/" | "$real_home/Library/"* | "$real_home/.ssh/"* | "$real_home/.config/"*)
+        fail "the trial folder must not be your home folder or inside your settings: $trial" ;;
+esac
+case $real_home/ in
+    "$trial/"*) fail "the trial folder must not contain your home folder: $trial" ;;
+esac
+if [[ -e $trial && ! -f $trial/.omsubsys-vm-trial ]]; then
+    [[ -d $trial && -z $(ls -A "$trial") ]] || fail "$trial exists and this script did not make it"
+fi
+# ssh reads your real SSH config whatever HOME says, so no remote machines.
+profile="$trial/home/Library/Application Support/omarchy-launchpad/machines.json"
+if [[ -f $profile ]] && grep -Eq '"kind"[[:space:]]*:[[:space:]]*"remote"' "$profile"; then
+    fail 'the trial profile has a remote machine; remove it in Manage Machines or delete the trial folder'
+fi
+
+[[ -f $agent ]] || fail "no Linux agent at $agent"
+# An ELF file for machine 183 (AArch64).
+header=$(head -c 20 "$agent" | od -An -tx1 | tr -d ' \n')
+[[ $header == 7f454c46* && ${header:36:4} == b700 ]] || fail 'the agent is not an ARM64 Linux program'
+
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || fail 'a local VM needs an Apple silicon Mac'
+[[ $(sw_vers -productVersion | cut -d. -f1) -ge 15 ]] || fail 'a local VM needs macOS 15 or later'
+command -v docker >/dev/null || fail 'install and start Docker Desktop'
+# Read before HOME changes: the trial HOME has no Docker settings.
+DOCKER_HOST=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
+export DOCKER_HOST
+[[ $DOCKER_HOST == unix:///* ]] || fail 'select a local Docker Engine context'
+docker info >/dev/null 2>&1 || fail 'start Docker Desktop'
+
+if [[ -n $check_only ]]; then
+    echo "trial-vm: safe to run with $trial"
+    exit 0
+fi
+
+mkdir -p "$trial/home" "$trial/agent"
+: > "$trial/.omsubsys-vm-trial"
+cd "$repo"
+. scripts/blood-env
+(cd blood && "$BLOOD" build client.main -o dist/omsubsys-blood)
+app="$repo/blood/dist/omsubsys-blood.app"
+scripts/bundle-blood blood/dist/omsubsys-blood "$app" omsubsys-blood dev.omarchy.omsubsys.blood
+# A development build ships no agents.
+cp "$agent" "$trial/agent/x11-bridge-agent-aarch64"
+COPYFILE_DISABLE=1 tar --no-xattrs -cf "$app/Contents/Resources/linux-agents.tar" \
+    -C "$trial/agent" x11-bridge-agent-aarch64
+codesign --force --sign - "$app"
+
+cat <<NOTES
+
+Trial folder: $trial
+In Manage Machines choose "Create an Omarchy VM", enter a username, leave the
+password blank, then "Create and start VM".
+
+  * Expect large downloads (the runtime and the Omarchy image).
+  * You do not need "Set up access..." for a VM created here. If you do use it,
+    the Terminal script it opens uses the trial folder too.
+  * Add no remote machines: ssh would use your real SSH settings.
+  * While the VM runs, the guest shares your Mac clipboard.
+
+NOTES
+
+# The executable itself, never "open": only this passes the environment on.
+export HOME="$trial/home"
+export OMSUBSYS_CONFIG="$trial/target.local"
+export OMSUBSYS_PASTEBOARD=dev.omarchy.omsubsys.trial
+unset OMARCHY_LAUNCHPAD_CONFIG OMSUBSYS_FIXTURE_SSH_CONFIG
+exec "$app/Contents/MacOS/omsubsys-blood"

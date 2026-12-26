@@ -166,6 +166,12 @@ pub fn Launcher.icon(l: Launcher, id: str) -> Option<Vec<u8>> {
 /// Shows fetched icons without moving the selection.
 pub fn Launcher.apply_icons(mut l: Launcher, icons: [omcore.Icon]) needs { appkit.Ui, appkit.Graphics, Widgets } {
     for icon in icons {
+        // As Rust does, decode only what a listed application will show.
+        let listed = false
+        for app in l.apps {
+            if app.id == icon.id { listed = true }
+        }
+        if !listed { continue }
         let .Some(data) = appkit.Graphics.cf_data(0, icon.png.view_of()) else { continue }
         if Widgets.image_with_data(appkit.Rt.alloc(appkit.class("NSImage")), data) is .Some(image) {
             let id = appkit.string(icon.id)

@@ -140,7 +140,26 @@ priv fn search_and_keys(mut a: client.Application) -> bool needs { client.Client
         .None => false
     }
     let kept = a.launcher.selection().map({ move app => app.id.clone() }) ?? ""
-    expect(a, real && kept == "code.desktop" && blue > 0.36 && blue < 0.4, "an icon replaces the placeholder and the selected row stays green")
+    if !expect(a, real && kept == "code.desktop" && blue > 0.36 && blue < 0.4, "an icon replaces the placeholder and the selected row stays green") { return false }
+
+    let other: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new<u8>()
+    a.launcher.apply_icons([omcore.Icon { id: "unlisted.desktop", png: other }])
+    expect(a, a.launcher.icon("unlisted.desktop").is_none() && a.launcher.icon("code.desktop").is_some(), "an icon for an unlisted application is skipped")
+}
+
+/// A catalogue that cannot be read is reported to the controller.
+priv fn failure_report(mut a: client.Application, host: omcore.Host) -> bool needs { client.Client } {
+    let broken = omcore.Paths {
+        target: a.paths.target.clone()
+        directory: a.paths.directory.clone()
+        vm_ssh: a.paths.vm_ssh.clone()
+        fixture_ssh_config: .Some("/var/empty/no-such-config")
+    }
+    a.launcher.load_apps(broken, host)
+    let said: str = ""
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    while said.is_empty() && std.sys.Clock.now() < deadline { said = pumped(mut a) }
+    expect(a, said.starts_with("report ") && said.len() > 8, "a failed catalogue is reported with its reason")
 }
 
 priv fn buttons(mut a: client.Application, host: omcore.Host) -> bool needs { client.Client, Probe } {
@@ -167,5 +186,5 @@ priv fn buttons(mut a: client.Application, host: omcore.Host) -> bool needs { cl
 
 fn launcher_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
     let .Some(host) = a.host.clone() else { return false }
-    typing_during_load(mut a, host) && search_and_keys(mut a) && buttons(mut a, host)
+    typing_during_load(mut a, host) && search_and_keys(mut a) && failure_report(mut a, host) && buttons(mut a, host)
 }

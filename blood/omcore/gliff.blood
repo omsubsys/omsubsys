@@ -113,7 +113,7 @@ priv fn push_button(mut out: std.bytes.Bytes, button: u32, pressed: bool) {
 
 /// `Key`, `[2, [keycode, pressed]]`, written in place: no temporary buffer ever
 /// holds the key. Key codes here are all below 256.
-priv fn push_key(mut out: std.bytes.Bytes, keycode: u32, pressed: bool) {
+priv fn push_key_event(mut out: std.bytes.Bytes, keycode: u32, pressed: bool) {
     let short = keycode < 24
     out.push_u32_le(if short { 5 } else { 6 })
     out.push_u32_le(0)
@@ -126,10 +126,10 @@ priv fn push_key(mut out: std.bytes.Bytes, keycode: u32, pressed: bool) {
 }
 
 priv fn tap(mut out: std.bytes.Bytes, keycode: u32, shifted: bool) {
-    if shifted { push_key(mut out, KEY_SHIFT, true) }
-    push_key(mut out, keycode, true)
-    push_key(mut out, keycode, false)
-    if shifted { push_key(mut out, KEY_SHIFT, false) }
+    if shifted { push_key_event(mut out, KEY_SHIFT, true) }
+    push_key_event(mut out, keycode, true)
+    push_key_event(mut out, keycode, false)
+    if shifted { push_key_event(mut out, KEY_SHIFT, false) }
 }
 
 priv fn column(row: str, byte: u8) -> Option<u32> {

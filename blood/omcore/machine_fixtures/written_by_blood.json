@@ -1,0 +1,22 @@
+[
+  {
+    "name": "a",
+    "kind": "remote",
+    "destination": "h",
+    "colour": "red",
+    "nested": {"x":[1,2.50,null]}
+  },
+  {
+    "name": "b",
+    "kind": "vm",
+    "workspace": null,
+    "user": "u",
+    "port": 22,
+    "unattended": false,
+    "specs": {
+      "cpus": 2,
+      "gpus": "\u00e9"
+    },
+    "gpu": true
+  }
+]
