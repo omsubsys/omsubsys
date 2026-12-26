@@ -59,7 +59,7 @@ pub fn prepare_vm(move request: VmRequest, move password: Vec<u8>) -> Provision
 }
 
 /// `prepare_vm` with the programs to run; `refused` reports without running any.
-priv fn start_provision(move tools: omcore.VmTools, move request: VmRequest, move password: Vec<u8>, refused: str) -> Provision
+pub fn start_provision(move tools: omcore.VmTools, move request: VmRequest, move password: Vec<u8>, refused: str) -> Provision
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random }
 {
     let p = Provision {
