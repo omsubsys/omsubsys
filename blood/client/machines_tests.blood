@@ -1,0 +1,69 @@
+/// The parts of Manage Machines that need no window.
+namespace client
+
+priv fn called(name: str) -> omcore.Machine {
+    omcore.Machine { name: name.clone(), connection: .Remote { destination: "host" } }
+}
+
+test "a new VM takes the first free default name" {
+    assert default_vm_name([]) == "Omarchy"
+    assert default_vm_name([called("Omarchy")]) == "Omarchy 2"
+    assert default_vm_name([called("Omarchy"), called("Omarchy 2"), called("Omarchy 4")]) == "Omarchy 3"
+    assert default_vm_name([called("studio")]) == "Omarchy"
+}
+
+test "accepts the guest usernames Linux does" {
+    for name in ["tester", "_svc", "a-b_9", "abcdefghijklmnopqrstuvwxyzabcde"] {
+        assert valid_guest_username(name)
+    }
+    for name in ["", "root", "Root", "9a", "-a", "a b", "a.b", "abcdefghijklmnopqrstuvwxyzabcdef"] {
+        assert !valid_guest_username(name)
+    }
+}
+
+test "reads the reserved SSH ports, leaving out what is not one" {
+    let ports = reserved_ports("2222,2240,,x,70000,12a,0,65535")
+    assert ports.len() == 3
+    assert ports[0] == 2222 && ports[1] == 2240 && ports[2] == 65535
+    assert reserved_ports("").len() == 0
+}
+
+test "a guest password is one line of at most 256 bytes" {
+    let exact: str = ""
+    for _ in 0..256 { exact.push("x") }
+    let long: str = exact.clone()
+    long.push("x")
+    assert valid_guest_password(std.bytes.of_str(exact))
+    assert !valid_guest_password(std.bytes.of_str(long))
+    assert valid_guest_password([])
+    assert !valid_guest_password(std.bytes.of_str("a\nb"))
+    assert !valid_guest_password(std.bytes.of_str("a\rb"))
+}
+
+test "local VMs need Apple silicon and macOS 15" {
+    assert supported_system("arm64\n15.0\n")
+    assert supported_system("arm64\n27.2.0\n")
+    assert !supported_system("arm64\n14.6\n")
+    assert !supported_system("x86_64\n15.1\n")
+    assert !supported_system("")
+}
+
+test "reads the free space df reports" {
+    let report = "Filesystem 1024-blocks      Used Available Capacity Mounted on\n/dev/disk3s5  482344960 418000000  36700160    92%    /System/Volumes/Data\n"
+    assert available_kib(report) == .Some(36700160)
+    assert available_kib("") == .None
+}
+
+test "keeps the machine list beside the target file" {
+    assert with_extension("/a/omarchy-launchpad.local", "machines.json") == "/a/omarchy-launchpad.machines.json"
+    assert with_extension("/a.b/target", "machines.json") == "/a.b/target.machines.json"
+    assert with_extension("/a/.hidden", "machines.json") == "/a/.hidden.machines.json"
+}
+
+test "the setup script quotes everything and removes itself" {
+    let environment = ["HOME=/tmp/scratch's home", "OMSUBSYS_CONFIG=/tmp/a b/launchpad.local"]
+    let script = vm_setup_script("/A B/it's/local-vm", "tester", 2222, "/Apps/omsubsys.app/x", environment[0..environment.len()])
+    assert script.starts_with("#!/bin/bash\nrm -f -- \"$$0\"\nrmdir -- \"$$(dirname -- \"$$0\")\"\nexport 'HOME=/tmp/scratch'\\''s home'\nexport 'OMSUBSYS_CONFIG=/tmp/a b/launchpad.local'\n/bin/bash ")
+    assert script.contains("/bin/bash '/A B/it'\\''s/local-vm' provision 'tester' 2222 '/Apps/omsubsys.app/x'\n")
+    assert script.ends_with("exit \"$$result\"\n")
+}

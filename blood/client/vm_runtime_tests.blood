@@ -1,0 +1,223 @@
+/// The runtime is a stub script; nothing virtual starts. Every wait is bounded,
+/// and every stub ends by itself.
+namespace client
+
+/// Run from `blood/`; the launcher is the Rust client's, unchanged.
+priv const HEADLESS: str = "../src/vm_run/run-headless.sh"
+
+priv const STUB_LAUNCHER: str = "#!/bin/bash\nset -eu\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\n[[ $$script_dir == */Resources/scripts ]]\n[[ $$OMARCHY_PRODUCT_NAME == Development ]]\n[[ $$OMARCHY_QEMU_GPU_PORT_FORWARDS == tcp:32222:22 ]]\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\n[[ \"$${args[*]}\" == \"-device virtio-gpu-pci,id=omarchy-gpu,max_outputs=1 -display none\" ]]\ncd \"$$OMARCHY_QEMU_GPU_STATE_ROOT\"\nBODY\n"
+
+priv const READY_BODY: str = "trap 'touch shutdown; exit 0' TERM\necho \"[qemu-gpu] Ready. QMP: test\" >&2\nfor _ in {1..200}; do sleep 0.1; done\nexit 9"
+
+/// A guest that takes three seconds to power off, and says so on stderr
+/// throughout, as a real runtime does.
+priv const SLOW_BODY: str = "trap 'echo powering off >&2; sleep 3; echo off >&2; touch shutdown; exit 0' TERM\necho starts >> starts\necho \"[qemu-gpu] Ready. QMP: test\" >&2\nfor _ in {1..200}; do sleep 0.1; done\nexit 9"
+
+priv fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, omcore.Invalid } {
+    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let dir = "$base/omsubsys-test-${omcore.token()?}"
+    std.sys.Fs.create_dir_mode(dir, 0o700)?
+    std.sys.Fs.resolve(dir)?
+}
+
+/// A stub runtime under `root`; returns its helper.
+priv fn runtime(root: str, body: str) -> str needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    std.sys.Fs.make_dir_all("$root/Runtime/Contents/MacOS")?
+    std.sys.Fs.make_dir_all("$root/Runtime/Contents/Resources/scripts")?
+    std.sys.Fs.make_dir_all("$root/Development guest/shell")?
+    let launcher = STUB_LAUNCHER.replace("BODY", body)
+    std.sys.Fs.write("$root/Runtime/Contents/Resources/scripts/run-qemu-gpu.sh", std.bytes.of_str(launcher))?
+    "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+}
+
+priv fn start_stub(root: str, helper: str) -> VmRun needs { std.sys.Process, std.sys.Fs } fails { omcore.Invalid } {
+    let storage = "$root/Development guest"
+    let argv = omcore.launch_argv(HEADLESS, helper, "Development", storage, 32222, omcore.VmSpecs {})
+    launch_vm(move argv, omcore.runtime_lock(storage), omcore.disk_image(storage), "$storage/runtime.log")?
+}
+
+/// Polls until `message`, the exit, or eight seconds; returns whether it exited.
+priv fn poll_until(mut run: VmRun, message: str) -> bool needs { std.sys.Stdio, std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + 8_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let (_, exited) = run.poll()
+        if exited { return true }
+        if run.message == message { return false }
+        std.sys.Clock.sleep(std.time.millis(10))
+    }
+    false
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.exists(path)).ok() ?? false }
+
+priv fn text_at(path: str) -> str needs { std.sys.Fs } {
+    let read: Option<str> = try std.sys.Fs.read_text(path)
+    read ?? ""
+}
+
+test "starts headless, and stopping closes the pipe without waiting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = scratch()?
+        let helper = runtime(root, READY_BODY)?
+        let run = start_stub(root, helper)?
+        let exited = poll_until(mut run, "VM started.")
+        let ready = run.ready
+        let early = there("$root/Development guest/shutdown")
+        // A later child must not hold the runtime's stdin open.
+        let other = start_job(["/bin/sleep", "3"], 10_000_000_000, 64)
+        let began = std.sys.Clock.now()
+        run.stop()
+        let asked = std.sys.Clock.now() - began
+        let gone = poll_until(mut run, "")
+        let waited = std.sys.Clock.now() - began
+        let message = run.message.clone()
+        let failure = run.failure()
+        run.detach()
+        match move other {
+            .Some(job) => { let _ = job.take() }
+            .None => {}
+        }
+        assert !exited && ready
+        assert !early
+        assert asked < 500_000_000
+        assert gone && waited < 2_000_000_000
+        assert message == "VM stopped." && failure == ""
+        assert there("$root/Development guest/shutdown")
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a slow guest is never killed, and its disk stays until it is off" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = scratch()?
+        let storage = "$root/Development guest"
+        let helper = runtime(root, SLOW_BODY)?
+        let run = start_stub(root, helper)?
+        let _ = poll_until(mut run, "VM started.")
+        run.stop()
+        let busy: str = try {
+            omcore.remove_stopped(storage)?
+            ""
+        } catch {
+            omcore.Invalid { message } => message
+        }
+        // Quitting: the app lets go while the guest is still powering off.
+        run.detach()
+        let off_at_detach = there("$storage/shutdown")
+
+        // The next launch waits for it, then boots.
+        let next = start_stub(root, helper)?
+        let _ = poll_until(mut next, "Waiting for the VM to finish shutting down…")
+        let waiting = next.message.clone()
+        let starts_while_waiting = text_at("$storage/starts")
+        let _ = poll_until(mut next, "VM started.")
+        let ready = next.ready
+        let off_before_boot = there("$storage/shutdown")
+        let starts = text_at("$storage/starts")
+        next.stop()
+        let gone = poll_until(mut next, "")
+        next.detach()
+        let removed = try omcore.remove_stopped(storage)
+
+        assert busy == "Could not remove the VM disk. The VM is still shutting down."
+        assert !off_at_detach
+        assert waiting == "Waiting for the VM to finish shutting down…"
+        assert starts_while_waiting == "starts\n"
+        assert ready && off_before_boot
+        assert starts == "starts\nstarts\n"
+        assert gone && removed.is_ok() && !there(storage)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a disk another program has open is not booted or removed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = scratch()?
+        let storage = "$root/Development guest"
+        let helper = runtime(root, READY_BODY)?
+        std.sys.Fs.write(omcore.disk_image(storage), std.bytes.of_str("disk"))?
+        // Holds it open the way a runtime without our lock would.
+        let command = std.sys.command("/bin/sh")
+        std.sys.arg(mut command, "-c")
+        std.sys.arg(mut command, "exec 3<\"$$1\"; sleep 6 &")
+        std.sys.arg(mut command, "hold")
+        std.sys.arg(mut command, omcore.disk_image(storage))
+        command.stdout = .Null
+        command.stderr = .Null
+        let _ = std.sys.Process.run_status(command)?
+        let busy: str = try {
+            omcore.remove_stopped(storage)?
+            ""
+        } catch {
+            omcore.Invalid { message } => message
+        }
+        let run = start_stub(root, helper)?
+        let _ = poll_until(mut run, "Waiting for the VM to finish shutting down…")
+        let waiting = run.message.clone()
+        // Cancelling the wait starts nothing, and ends while the disk is held.
+        let began = std.sys.Clock.now()
+        run.stop()
+        let gone = poll_until(mut run, "")
+        let waited = std.sys.Clock.now() - began
+        let failure = run.failure()
+        run.detach()
+        assert busy == "Could not remove the VM disk. The VM is still shutting down."
+        assert waiting == "Waiting for the VM to finish shutting down…"
+        assert gone && failure == ""
+        assert waited < 2_000_000_000
+        assert !there("$storage/shutdown")
+        assert there(omcore.disk_image(storage))
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// Prints the session it runs in: getsid(2), system call 310 on macOS.
+priv const SESSION: str = "/usr/bin/perl -e 'print syscall(310, 0)'"
+
+test "the runtime has its own session, so what ends the app spares it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = scratch()?
+        let helper = runtime(root, "$SESSION > session\n$READY_BODY")?
+        let command = std.sys.command("/bin/sh")
+        std.sys.arg(mut command, "-c")
+        std.sys.arg(mut command, SESSION)
+        command.stdout = .Capture
+        let ours = std.sys.Process.run_status(command)?.stdout.trim().clone()
+        let run = start_stub(root, helper)?
+        let _ = poll_until(mut run, "VM started.")
+        let theirs: str = text_at("$root/Development guest/session").trim().clone()
+        run.stop()
+        let gone = poll_until(mut run, "")
+        run.detach()
+        assert gone
+        assert !theirs.is_empty() && theirs != ours
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "reports why the runtime stopped" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let endings = [
+            ("exit 0", "VM stopped.", "")
+            ("exit 7", "Omarchy stopped unexpectedly. Try starting the VM again.", "exit status: 7")
+            ("echo 'run-qemu-gpu: Not enough disk space.' >&2; exit 1", "Not enough disk space.", "Not enough disk space.")
+        ]
+        for i in 0..endings.len() {
+            let (body, message, why) = endings[i]
+            let root = scratch()?
+            let helper = runtime(root, body)?
+            let run = start_stub(root, helper)?
+            let exited = poll_until(mut run, "")
+            let text = run.message.clone()
+            let failure = run.failure()
+            let ready = run.ready
+            run.detach()
+            assert exited && !ready
+            assert text == message
+            assert failure == why
+            let _ = try std.sys.Fs.remove_tree(root)
+        }
+    }
+}

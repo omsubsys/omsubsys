@@ -1,41 +1,801 @@
-/// Manage Machines. Work package "machines": port `src/machines.rs`,
-/// `src/machines/*.rs` and `src/machine_store.rs`. It may add files named
-/// `machines_*.blood`.
+/// Manage Machines: the saved machines, adding and removing them, and
+/// connecting. Port of `src/machines.rs`; the window is in `machines_build.blood`
+/// and `machines_layout.blood`, the work in `machines_connect.blood`,
+/// `machines_vm.blood` and `machines_form.blood`.
 namespace client
 
 pub shareable extern service MachineWidgets {
-    @objc("makeKeyAndOrderFront:")
-    fn make_key(window: appkit.Obj, sender: u64);
+    @objc("wrappingLabelWithString:")
+    fn wrapping_label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("labelWithString:")
+    fn plain_label(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("textFieldWithString:")
+    fn text_field(cls: appkit.Obj, text: appkit.Obj) -> appkit.Obj;
+    @objc("buttonWithTitle:target:action:")
+    fn button(cls: appkit.Obj, title: appkit.Obj, target: appkit.Obj, action: appkit.Sel) -> appkit.Obj;
+    @objc("sliderWithValue:minValue:maxValue:target:action:")
+    fn slider(cls: appkit.Obj, value: f64, min: f64, max: f64, target: appkit.Obj, action: appkit.Sel) -> appkit.Obj;
+    @objc("setFrame:")
+    fn place(view: appkit.Obj, move frame: appkit.Rect);
+    @objc("frame")
+    fn frame_of(view: appkit.Obj) -> appkit.Rect;
+    @objc("setTextColor:")
+    fn set_text_color(view: appkit.Obj, color: appkit.Obj);
+    @objc("setFont:")
+    fn set_font(view: appkit.Obj, font: appkit.Obj);
+    @objc("systemFontOfSize:")
+    fn system_font(cls: appkit.Obj, size: f64) -> appkit.Obj;
+    @objc("systemFontOfSize:weight:")
+    fn weighted_font(cls: appkit.Obj, size: f64, weight: f64) -> appkit.Obj;
+    @objc("fontWithName:size:")
+    fn named_font(cls: appkit.Obj, name: appkit.Obj, size: f64) -> Option<appkit.Obj>;
+    @objc("monospacedSystemFontOfSize:weight:")
+    fn mono_font(cls: appkit.Obj, size: f64, weight: f64) -> appkit.Obj;
+    @objc("colorWithSRGBRed:green:blue:alpha:")
+    fn srgb(cls: appkit.Obj, red: f64, green: f64, blue: f64, alpha: f64) -> appkit.Obj;
+    @objc("systemRedColor")
+    fn system_red(cls: appkit.Obj) -> appkit.Obj;
+    @objc("setStringValue:")
+    fn set_text(field: appkit.Obj, value: appkit.Obj);
+    @objc("stringValue")
+    fn text_of(field: appkit.Obj) -> appkit.Obj;
+    @objc("setToolTip:")
+    fn set_tool_tip(view: appkit.Obj, text: appkit.Obj);
+    @objc("toolTip")
+    fn tool_tip(view: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setHidden:")
+    fn set_hidden(view: appkit.Obj, value: u8);
+    @objc("isHidden")
+    fn is_hidden(view: appkit.Obj) -> u8;
+    @objc("setEnabled:")
+    fn set_enabled(control: appkit.Obj, value: u8);
+    @objc("isEnabled")
+    fn is_enabled(control: appkit.Obj) -> u8;
+    @objc("setBezeled:")
+    fn set_bezeled(field: appkit.Obj, value: u8);
+    @objc("setBordered:")
+    fn set_bordered(button: appkit.Obj, value: u8);
+    @objc("isBordered")
+    fn is_bordered(button: appkit.Obj) -> u8;
+    @objc("setContentTintColor:")
+    fn set_tint(button: appkit.Obj, color: appkit.Obj);
+    @objc("setContentTintColor:")
+    fn clear_tint(button: appkit.Obj, color: u64);
+    @objc("setTitle:")
+    fn set_label(button: appkit.Obj, title: appkit.Obj);
+    @objc("title")
+    fn label_of(button: appkit.Obj) -> appkit.Obj;
+    @objc("setKeyEquivalent:")
+    fn set_key(button: appkit.Obj, key: appkit.Obj);
+    @objc("keyEquivalent")
+    fn key_of(button: appkit.Obj) -> appkit.Obj;
+    @objc("performClick:")
+    fn click(button: appkit.Obj, sender: u64);
+    @objc("setTarget:")
+    fn set_target(control: appkit.Obj, target: appkit.Obj);
+    @objc("setBoxType:")
+    fn set_box_type(box: appkit.Obj, kind: u64);
+    @objc("setTitlePosition:")
+    fn set_title_position(box: appkit.Obj, position: u64);
+    @objc("setBorderWidth:")
+    fn set_border_width(box: appkit.Obj, width: f64);
+    @objc("setCornerRadius:")
+    fn set_corner_radius(box: appkit.Obj, radius: f64);
+    @objc("setFillColor:")
+    fn set_fill_color(box: appkit.Obj, color: appkit.Obj);
+    @objc("setBorderColor:")
+    fn set_border_color(box: appkit.Obj, color: appkit.Obj);
+    @objc("setLineBreakMode:")
+    fn set_line_break(field: appkit.Obj, mode: u64);
+    @objc("setPlaceholderString:")
+    fn set_placeholder(field: appkit.Obj, text: appkit.Obj);
+    @objc("setAccessibilityLabel:")
+    fn set_accessibility(view: appkit.Obj, text: appkit.Obj);
+    @objc("accessibilityLabel")
+    fn accessibility(view: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setMinValue:")
+    fn set_min(slider: appkit.Obj, value: f64);
+    @objc("setMaxValue:")
+    fn set_max(slider: appkit.Obj, value: f64);
+    @objc("setDoubleValue:")
+    fn set_number(slider: appkit.Obj, value: f64);
+    @objc("doubleValue")
+    fn number_of(slider: appkit.Obj) -> f64;
+    @objc("validateEditing")
+    fn validate_editing(field: appkit.Obj);
+    @objc("currentEditor")
+    fn editor(field: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("setIndeterminate:")
+    fn set_indeterminate(bar: appkit.Obj, value: u8);
+    @objc("setDisplayedWhenStopped:")
+    fn set_displayed_when_stopped(bar: appkit.Obj, value: u8);
+    @objc("startAnimation:")
+    fn start_animation(bar: appkit.Obj, sender: u64);
+    @objc("stopAnimation:")
+    fn stop_animation(bar: appkit.Obj, sender: u64);
+    @objc("recalculateKeyViewLoop")
+    fn recalculate_key_loop(window: appkit.Obj);
+    @objc("appearanceNamed:")
+    fn appearance(cls: appkit.Obj, name: appkit.Obj) -> appkit.Obj;
+    @objc("setAppearance:")
+    fn set_appearance(window: appkit.Obj, appearance: appkit.Obj);
+    @objc("setBackgroundColor:")
+    fn set_background(view: appkit.Obj, color: appkit.Obj);
+    @objc("setHasShadow:")
+    fn set_has_shadow(window: appkit.Obj, value: u8);
+    @objc("setMovableByWindowBackground:")
+    fn set_movable(window: appkit.Obj, value: u8);
+    @objc("setDrawsBackground:")
+    fn set_draws_background(scroll: appkit.Obj, value: u8);
+    @objc("setAutohidesScrollers:")
+    fn set_autohides(scroll: appkit.Obj, value: u8);
+    @objc("setScrollerStyle:")
+    fn set_scroller_style(scroll: appkit.Obj, style: u64);
+    @objc("setHasVerticalScroller:")
+    fn set_vertical_scroller(scroll: appkit.Obj, value: u8);
+    @objc("setDocumentView:")
+    fn set_document(scroll: appkit.Obj, view: appkit.Obj);
+    @objc("setStyle:")
+    fn set_table_style(table: appkit.Obj, style: u64);
+    @objc("setUsesAlternatingRowBackgroundColors:")
+    fn set_alternating(table: appkit.Obj, value: u8);
+    @objc("setIntercellSpacing:")
+    fn set_spacing(table: appkit.Obj, move size: appkit.Size);
+    @objc("setRowHeight:")
+    fn set_row_height(table: appkit.Obj, height: f64);
+    @objc("setHeaderView:")
+    fn set_header(table: appkit.Obj, view: u64);
+    @objc("initWithIdentifier:")
+    fn new_column(column: appkit.Obj, identifier: appkit.Obj) -> appkit.Obj;
+    @objc("addTableColumn:")
+    fn add_table_column(table: appkit.Obj, column: appkit.Obj);
+    @objc("setWidth:")
+    fn set_column_width(column: appkit.Obj, width: f64);
+    @objc("numberOfColumns")
+    fn columns(table: appkit.Obj) -> i64;
+    @objc("setDataSource:")
+    fn set_source(table: appkit.Obj, source: appkit.Obj);
+    @objc("setDoubleAction:")
+    fn set_double(table: appkit.Obj, action: appkit.Sel);
+    @objc("setMenu:")
+    fn set_menu(view: appkit.Obj, menu: appkit.Obj);
+    @objc("initWithTitle:action:keyEquivalent:")
+    fn menu_item(item: appkit.Obj, title: appkit.Obj, action: appkit.Sel, key: appkit.Obj) -> appkit.Obj;
+    @objc("addItem:")
+    fn add_item(menu: appkit.Obj, item: appkit.Obj);
+    @objc("performActionForItemAtIndex:")
+    fn perform_item(menu: appkit.Obj, index: i64);
+    @objc("reloadData")
+    fn reload(table: appkit.Obj);
+    @objc("selectedRow")
+    fn selected(table: appkit.Obj) -> i64;
+    @objc("clickedRow")
+    fn clicked(table: appkit.Obj) -> i64;
+    @objc("numberOfRows")
+    fn row_count(table: appkit.Obj) -> i64;
+    @objc("indexSetWithIndex:")
+    fn index_set_of(cls: appkit.Obj, index: u64) -> appkit.Obj;
+    @objc("selectRowIndexes:byExtendingSelection:")
+    fn select_indexes(table: appkit.Obj, rows: appkit.Obj, extending: u8);
+    @objc("scrollRowToVisible:")
+    fn scroll_to(table: appkit.Obj, row: i64);
+    @objc("autorelease")
+    fn autorelease(o: appkit.Obj) -> appkit.Obj;
+    @objc("setFill")
+    fn set_fill(color: appkit.Obj);
+    fn fill_rect(move rect: appkit.Rect) = "NSRectFill";
+    @objc("performKeyEquivalent:")
+    fn key_equivalent(window: appkit.Obj, event: appkit.Obj) -> u8;
+    @objc("setString:")
+    fn set_editor_text(editor: appkit.Obj, text: appkit.Obj);
+    @objc("processInfo")
+    fn process_info(cls: appkit.Obj) -> appkit.Obj;
+    @objc("physicalMemory")
+    fn physical_memory(info: appkit.Obj) -> u64;
+    @objc("activeProcessorCount")
+    fn processor_count(info: appkit.Obj) -> u64;
+    fn user_name() -> appkit.Obj = "NSUserName";
+    fn keyboard_source() -> Option<appkit.Obj> = "TISCopyCurrentKeyboardLayoutInputSource";
+    fn source_property(source: appkit.Obj, key: appkit.Obj) -> Option<appkit.Obj> = "TISGetInputSourceProperty";
+    @c_symbol("blood_machines_cell")
+    fn cell_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj, appkit.Obj, i64) -> appkit.Obj>;
+    @c_symbol("blood_machines_row_view")
+    fn row_view_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj, i64) -> appkit.Obj>;
+    @c_symbol("blood_machines_draw_selection")
+    fn draw_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, move appkit.Rect) -> ()>;
+    @c_symbol("blood_machines_cancel")
+    fn cancel_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
+}
+
+/// What the form is adding.
+@derive(Copy, Eq)
+pub enum Editing {
+    Nothing
+    Remote
+    Vm
+}
+
+/// What the window shows of one machine's VM.
+@derive(Copy, Eq)
+pub enum VmState {
+    External
+    Stopped
+    Starting
+    Running
+    ShuttingDown
+}
+
+/// A VM this process runs.
+pub linear struct VmEntry {
+    pub port: u16
+    pub run: VmRun
+}
+
+/// A guest account that answered in this session.
+pub struct Access {
+    pub port: u16
+    pub user: str
 }
 
 pub linear struct Machines {
+    pub paths: omcore.Paths
+    /// The saved profiles' file, beside the selected target.
+    priv path: str
+    /// Where VM disks and the runtime are kept.
+    pub vm_data: str
+    /// Whether this Mac can run a VM.
+    pub supported: bool
+    /// The programs VM setup runs; tests replace them.
+    pub tools: omcore.VmTools
+    /// What opens the access setup script; tests replace it.
+    pub opener: Vec<str>
+    pub window: appkit.Obj
+    pub controls: Controls
     priv delegate: appkit.Obj
+    /// The table's data source and delegate; holds the row views.
+    priv source: appkit.Obj
+    pub saved: Vec<omcore.Machine>
+    priv active: Option<omcore.Host>
+    pub details: bool
+    pub confirming: bool
+    pub editing: Editing
+    priv editing_options: bool
+    priv selection: i64
+    /// Why the saved machines cannot be read; "" when they can.
+    pub load_error: str
+    priv pending: Vec<Pending>
+    priv vms: Vec<VmEntry>
+    /// Ports whose machine is removed once its runtime has exited.
+    /// Machines whose removal waits for their runtime to exit.
+    priv removing: Vec<omcore.Machine>
+    priv verified: Vec<Access>
+    priv repair: Vec<u16>
+    priv runtime: Vec<RuntimePreparation>
 }
 
 pub fn new_machines(paths: omcore.Paths, delegate: appkit.Obj) -> Machines needs { Client } {
-    Machines { delegate: delegate }
+    let path = with_extension(paths.target, "machines.json")
+    let load_error: str = ""
+    let saved: Vec<omcore.Machine> = match try omcore.load_machines(path) {
+        .Ok(machines) => machines.clone()
+        .Err(e) => {
+            load_error = e.message.clone()
+            Vec.new<omcore.Machine>()
+        }
+    }
+    let source = appkit.Rt.new_object(machine_table_class())
+    let (window, controls) = build_machines(delegate, source)
+    let install = bundled("install-vm-runtime", "scripts/install-vm-runtime") ?? ""
+    let disk = bundled("prepare-vm-disk", "scripts/prepare-vm-disk") ?? ""
+    let m = Machines {
+        paths: paths.clone()
+        path: path
+        vm_data: paths.directory.clone()
+        supported: vm_supported()
+        tools: omcore.vm_tools(install, disk)
+        opener: ["/usr/bin/open", "-a", TERMINAL_APP]
+        window: window
+        controls: controls
+        delegate: delegate
+        source: source
+        saved: saved
+        active: .None
+        details: false
+        confirming: false
+        editing: .Nothing
+        editing_options: false
+        selection: -1
+        load_error: load_error
+        pending: Vec.new_linear<Pending>()
+        vms: Vec.new_linear<VmEntry>()
+        removing: Vec.new<omcore.Machine>()
+        verified: Vec.new<Access>()
+        repair: Vec.new<u16>()
+        runtime: Vec.new_linear<RuntimePreparation>()
+    }
+    m.reload_rows()
+    m.update_controls()
+    if !m.load_error.is_empty() { m.error(m.load_error) }
+    m
+}
+
+/// `path` with its extension replaced, as Rust's `Path::with_extension`.
+pub fn with_extension(path: str, extension: str) -> str {
+    let end = path.len()
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { end = path.len() }
+        // A leading dot names a hidden file, not an extension.
+        if path.byte(i) == '.' && i > 0 && path.byte(i - 1) != '/' { end = i }
+    }
+    "${path[0..end]}.$extension"
 }
 
 pub fn Machines.present(mut m: Machines, mut out: Vec<Command>) needs { Client } {
-    out.push(.Report { message: "Manage Machines is not ported yet." })
+    let rows = MachineWidgets.row_count(m.controls.table)
+    if MachineWidgets.selected(m.controls.table) < 0 && m.editing == .Nothing && rows > 0 {
+        let row: u64 = 0
+        if m.active.clone() is .Some(host) {
+            for i in 0..m.saved.len() {
+                if m.saved[i].matches(host) {
+                    row = i
+                    break
+                }
+            }
+        }
+        m.select(row)
+    }
+    appkit.Window.show(m.window, 0)
+    if MachineWidgets.row_count(m.controls.table) == 0 && m.editing == .Nothing {
+        let c = m.controls
+        let primary = if enabled(c.create_vm) { c.create_vm } else { c.add_remote }
+        if enabled(primary) { m.focus(primary) }
+    }
+    appkit.App.activate(appkit.application(), 1)
 }
 
-pub fn Machines.dismiss(mut m: Machines) needs { Client } {}
+pub fn Machines.dismiss(mut m: Machines) needs { Client } {
+    appkit.Window.hide(m.window, 0)
+}
 
 /// The launcher's machine changed; `.None` after removal.
-pub fn Machines.set_current(mut m: Machines, host: Option<omcore.Host>) needs { Client } {}
+pub fn Machines.set_current(mut m: Machines, host: Option<omcore.Host>) needs { Client } {
+    let connected = match m.selected() {
+        .Some(machine) => match host.clone() {
+            .Some(host) => machine.matches(host)
+            .None => false
+        }
+        .None => false
+    }
+    let feedback = field_text(m.controls.feedback)
+    if host.clone() is .Some(host) {
+        if m.load_error.is_empty() && !m.saved.any({ machine => machine.matches(host) }) {
+            m.saved.push(omcore.Machine.from_host(host))
+            try { omcore.save_machines(m.path, m.saved.view_of())? } catch {
+                omcore.Invalid { message } => m.message(message)
+            }
+        }
+    }
+    m.active = host.clone()
+    m.reload_rows()
+    if connected && feedback.starts_with("Connected to ") {
+        set_field(m.controls.feedback, feedback)
+        set_tip(m.controls.feedback, feedback)
+    }
+}
 
 /// The saved profile's name, if it has one.
-pub fn Machines.display_name(m: Machines, host: omcore.Host) -> Option<str> { .None }
+pub fn Machines.display_name(m: Machines, host: omcore.Host) -> Option<str> {
+    for i in 0..m.saved.len() {
+        if m.saved[i].matches(host) { return .Some(m.saved[i].name.clone()) }
+    }
+    .None
+}
 
-pub fn Machines.guest_password_file(m: Machines, host: omcore.Host) -> Option<str> needs { Client } { .None }
+pub fn Machines.guest_password_file(m: Machines, host: omcore.Host) -> Option<str> needs { Client } {
+    for i in 0..m.saved.len() {
+        if m.saved[i].matches(host) { return m.saved[i].guest_password_file("${m.vm_data}/VMs") }
+    }
+    .None
+}
 
-pub fn Machines.handle(mut m: Machines, event: appkit.Event, mut out: Vec<Command>) needs { Client } {}
+/// Buttons, the table and the sliders arrive as actions from their senders.
+pub fn Machines.handle(mut m: Machines, event: appkit.Event, mut out: Vec<Command>) needs { Client } {
+    let .Action { sender } = event else { return }
+    let c = m.controls
+    if sender == c.close {
+        m.dismiss()
+    } else if sender == c.back {
+        m.show_list()
+    } else if sender == c.add_remote {
+        m.begin_add(.Remote)
+    } else if sender == c.create_vm {
+        m.begin_add(.Vm)
+    } else if sender == c.save {
+        m.save_new()
+    } else if sender == c.cancel {
+        m.cancel_remove()
+    } else if sender == c.remove {
+        if m.request_remove() { out.push(.Deselected) }
+    } else if sender == c.open_vm {
+        m.open_selected_vm()
+    } else if sender == c.setup_vm {
+        m.setup_selected_vm()
+    } else if sender == c.install {
+        m.connect(true)
+    } else if sender == c.connect {
+        m.connect(false)
+    } else if sender == c.table {
+        m.connect_clicked()
+    } else if sender == c.manage_item {
+        m.show_details()
+    } else if sender == c.details_button {
+        m.show_selected_details()
+    } else if sender == c.vm_options {
+        m.toggle_vm_options()
+    } else if sender == c.specs[0] || sender == c.specs[1] || sender == c.specs[2] {
+        m.show_spec_values()
+    }
+}
 
-/// Polls connection checks and VMs; a finished connection emits `Connected`.
-pub fn Machines.tick(mut m: Machines, mut out: Vec<Command>) needs { Client } {}
-
-/// Stops owned VMs and closes the window.
+/// Closes the window. Owned VMs are told to stop and shut down on their own, so
+/// quitting never waits for a guest.
 pub fn Machines.close(move m: Machines) needs { Client } {
-    let Machines { .. } = m
+    let Machines { window, source, pending, vms, runtime, .. } = m
+    appkit.Window.hide(window, 0)
+    pending.drain_with({ move p => p.close() })
+    runtime.drain_with({ move r => r.close() })
+    vms.drain_with({ move v =>
+        let VmEntry { run, .. } = v
+        run.detach()
+    })
+    appkit.Window.close(window)
+    // The source stays: AppKit may still ask it about the closed table.
+    let _ = source
+}
+
+pub fn Machines.selected(m: Machines) -> Option<omcore.Machine> needs { MachineWidgets } {
+    let row = MachineWidgets.selected(m.controls.table)
+    if row < 0 { return .None }
+    m.saved.get_cloned(row.to_u64())
+}
+
+pub fn Machines.select(mut m: Machines, row: u64) needs { Client } {
+    MachineWidgets.select_indexes(m.controls.table, MachineWidgets.index_set_of(appkit.class("NSIndexSet"), row), 0)
+    MachineWidgets.scroll_to(m.controls.table, row.to_i64())
+    m.selection_changed()
+}
+
+pub fn Machines.reload_rows(mut m: Machines) needs { Client } {
+    let last = MachineWidgets.selected(m.controls.table)
+    rebuild_rows(m.source, m.saved.view_of(), m.active)
+    MachineWidgets.reload(m.controls.table)
+    if last >= 0 && last < MachineWidgets.row_count(m.controls.table) { m.select(last.to_u64()) }
+}
+
+pub fn Machines.selection_changed(mut m: Machines) needs { Client } {
+    m.confirming = false
+    m.message(m.load_error)
+    m.selection = MachineWidgets.selected(m.controls.table)
+    m.editing = .Nothing
+    set_field(m.controls.guest_password, "")
+    if m.selected() is .Some(machine) {
+        if machine.connection is .Vm { user, port, .. } {
+            let suggestion: str = if user.is_empty() { mac_guest_username() } else { user.clone() }
+            m.set_input("Guest username", suggestion)
+            if m.vm_message(port) is .Some(message) {
+                m.message(message)
+            } else if m.queued(port) {
+                m.message("Preparing the Omarchy runtime…")
+            }
+        }
+    }
+    m.update_controls()
+}
+
+pub fn Machines.set_input(mut m: Machines, label: str, value: str) needs { Client } {
+    let name = appkit.string(label)
+    MachineWidgets.set_placeholder(m.controls.input, name)
+    MachineWidgets.set_accessibility(m.controls.input, name)
+    appkit.Rt.release(name)
+    set_field(m.controls.input, value)
+}
+
+/// The line under the controls; a pending removal keeps its warning.
+pub fn Machines.message(mut m: Machines, value: str) needs { Client } {
+    if m.confirming { return }
+    MachineWidgets.set_text_color(m.controls.feedback, machine_color(MACHINE_MUTED))
+    set_field(m.controls.feedback, value)
+    set_tip(m.controls.feedback, value)
+}
+
+pub fn Machines.error(mut m: Machines, value: str) needs { Client } {
+    m.message(value)
+    MachineWidgets.set_text_color(m.controls.feedback, machine_color(0xf1b39f))
+}
+
+/// Replaces the saved list, unless the file could not be read.
+pub fn Machines.store(mut m: Machines, move saved: Vec<omcore.Machine>) -> str needs { Client } {
+    if !m.load_error.is_empty() { return m.load_error.clone() }
+    try { omcore.save_machines(m.path, saved.view_of())? } catch {
+        omcore.Invalid { message } => return message.clone()
+    }
+    m.saved = saved
+    ""
+}
+
+/// The first press asks, the second removes. True when the current machine went.
+pub fn Machines.request_remove(mut m: Machines) -> bool needs { Client } {
+    if m.pending.len() > 0 || m.editing != .Nothing || !m.details || !m.load_error.is_empty() { return false }
+    let .Some(machine) = m.selected() else { return false }
+    if m.confirming {
+        m.confirming = false
+        let removed_current = m.remove_selected()
+        m.update_controls()
+        return removed_current
+    }
+    let question: str = match machine.connection {
+        .Vm { workspace, .. } => if workspace.is_empty() {
+            "Remove this machine from omsubsys’s saved machines?"
+        } else {
+            "Removing this VM will permanently delete its disk and all data on it."
+        }
+        .Remote { .. } => "Remove this machine from omsubsys’s saved machines?"
+    }
+    m.message(question)
+    m.confirming = true
+    m.update_controls()
+    m.focus(m.controls.cancel)
+    false
+}
+
+pub fn Machines.cancel_remove(mut m: Machines) needs { Client } {
+    if !m.confirming { return }
+    m.confirming = false
+    m.message("")
+    m.update_controls()
+    m.focus(m.controls.remove)
+}
+
+pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
+    let row = MachineWidgets.selected(m.controls.table)
+    if m.editing != .Nothing || m.pending.len() > 0 || !m.load_error.is_empty() || row < 0 || row.to_u64() >= m.saved.len() {
+        return false
+    }
+    let row = row.to_u64()
+    if m.disk_is_shared(row) {
+        m.message(SHARED_DISK)
+        return false
+    }
+    if m.saved[row].connection is .Vm { port, .. } {
+        m.forget_access(port)
+        m.forget_repair(port)
+        m.unqueue(port)
+        // The disk stays until the runtime using it has exited; `poll_vms`
+        // finishes the removal then.
+        if m.stop_vm(port) {
+            let identity = m.saved[row].identity_id()
+            if !m.removing.any({ waiting => waiting.identity_id() == identity }) {
+                m.removing.push(m.saved[row].clone())
+            }
+            if m.vm_message(port) is .Some(message) { m.message(message) }
+            return false
+        }
+    }
+    m.delete_machine(row)
+}
+
+/// True while a removal waits for the runtime on `port`.
+pub fn Machines.removal_waits(m: Machines, port: u16) -> bool {
+    m.removing.any({ waiting => vm_port(waiting) == .Some(port) })
+}
+
+/// Finishes the removals that waited for the VM on `port` to shut down. True
+/// when the current machine went. Each machine is found again by its identity,
+/// not by the port, which a hand-edited file can give to two of them.
+pub fn Machines.finish_removal(mut m: Machines, port: u16, failure: str) -> bool needs { Client } {
+    let waiting = Vec.new<omcore.Machine>()
+    for i in 0..m.removing.len() {
+        if vm_port(m.removing[i]) == .Some(port) { waiting.push(m.removing[i].clone()) }
+    }
+    m.removing.retain({ other => vm_port(other) != .Some(port) })
+    let deselected = false
+    for i in 0..waiting.len() {
+        let identity = waiting[i].identity_id()
+        let found = Vec.new<u64>()
+        for row in 0..m.saved.len() {
+            if m.saved[row].identity_id() == identity { found.push(row) }
+        }
+        if found.len() == 0 { continue }
+        if !failure.is_empty() {
+            m.error("Could not stop the VM before removing its disk. $failure")
+        } else if found.len() > 1 {
+            m.message(SHARED_DISK)
+        } else if m.delete_machine(found[0]) {
+            deselected = true
+        }
+    }
+    deselected
+}
+
+priv const SHARED_DISK: str = "Two saved VMs use the same disk, so neither was removed. Correct the saved machines file first."
+
+priv fn vm_port(machine: omcore.Machine) -> Option<u16> {
+    match machine.connection {
+        .Vm { port, .. } => .Some(port)
+        .Remote { .. } => .None
+    }
+}
+
+priv fn vm_disk(machine: omcore.Machine) -> str {
+    match machine.connection {
+        // The workspace names the disk's directory.
+        .Vm { workspace, .. } => workspace.clone()
+        .Remote { .. } => ""
+    }
+}
+
+/// Another saved VM names the disk of the one in `row`. Case is ignored, as
+/// macOS ignores it in file names.
+priv fn Machines.disk_is_shared(m: Machines, row: u64) -> bool {
+    let disk = vm_disk(m.saved[row])
+    if disk.is_empty() { return false }
+    for i in 0..m.saved.len() {
+        if i != row && std.text.eq_ignore_ascii_case(vm_disk(m.saved[i]), disk) { return true }
+    }
+    false
+}
+
+/// Deletes the machine in `row`, its disk included. True when it was current.
+/// Another selected machine, or a form being filled in, stays as it is.
+priv fn Machines.delete_machine(mut m: Machines, row: u64) -> bool needs { Client } {
+    if m.disk_is_shared(row) {
+        m.message(SHARED_DISK)
+        return false
+    }
+    let saved = Vec.new<omcore.Machine>()
+    for i in 0..m.saved.len() {
+        if i != row { saved.push(m.saved[i].clone()) }
+    }
+    let removed = m.saved[row].clone()
+    let was_current = match m.active.clone() {
+        .Some(host) => removed.matches(host)
+        .None => false
+    }
+    let selected = MachineWidgets.selected(m.controls.table)
+    let elsewhere = m.editing != .Nothing || (selected >= 0 && selected.to_u64() != row)
+    if removed.connection is .Vm { .. } {
+        try { removed.remove_vm_storage("${m.vm_data}/VMs")? } catch {
+            omcore.Invalid { message } => {
+                m.message(message)
+                return false
+            }
+        }
+    }
+    let previous: Option<str> = try { m.clear_target(removed)? } catch {
+        std.sys.IoError { kind, .. } => {
+            m.message("Could not clear the selected machine. $kind")
+            return false
+        }
+    }
+    let failure = m.store(move saved)
+    if !failure.is_empty() {
+        if previous is .Some(text) {
+            try { omcore.write_private(m.paths.target, std.bytes.of_str(text))? } catch {
+                std.sys.IoError { kind, .. } => {
+                    m.message("$failure Could not restore the selected machine. $kind")
+                    return false
+                }
+            }
+        }
+        m.message(failure)
+        return false
+    }
+    if !elsewhere { m.details = false }
+    rebuild_rows(m.source, m.saved.view_of(), m.active)
+    MachineWidgets.reload(m.controls.table)
+    let count = MachineWidgets.row_count(m.controls.table)
+    if elsewhere {
+        if selected >= 0 {
+            // The rows below the removed one moved up by one.
+            let index = selected.to_u64()
+            let next = if index > row { index - 1 } else { index }
+            MachineWidgets.select_indexes(m.controls.table, MachineWidgets.index_set_of(appkit.class("NSIndexSet"), next), 0)
+        }
+        m.selection = MachineWidgets.selected(m.controls.table)
+        m.update_controls()
+    } else if count > 0 {
+        m.select(std.num.min(row, count.to_u64() - 1))
+    } else {
+        m.selection_changed()
+    }
+    m.message("Removed ${removed.name}.")
+    if !elsewhere { m.focus(m.controls.table) }
+    was_current
+}
+
+/// Empties the target file when it names `removed`, keeping the file so a
+/// checkout's configuration stays in use. Returns what it held.
+pub fn Machines.clear_target(m: Machines, removed: omcore.Machine) -> Option<str>
+    needs { Client }
+    fails { std.sys.IoError }
+{
+    let previous: str = try { std.sys.Fs.read_text(m.paths.target)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .NotFound { return .None }
+            fail std.sys.io(kind, path)
+        }
+        std.Malformed { .. } => return .None
+    }
+    let names_it = match try omcore.parse_host(previous) {
+        .Ok(host) => removed.matches(host)
+        .Err(_) => false
+    }
+    if !names_it { return .None }
+    omcore.write_private(m.paths.target, std.bytes.of_str(""))?
+    .Some(previous)
+}
+
+/// "Manage machine…" on the table's menu.
+pub fn Machines.show_details(mut m: Machines) needs { Client } {
+    let row = MachineWidgets.clicked(m.controls.table)
+    if m.pending.len() == 0 && m.editing == .Nothing && row >= 0 { m.select(row.to_u64()) }
+    m.show_selected_details()
+}
+
+pub fn Machines.show_selected_details(mut m: Machines) needs { Client } {
+    if m.selected().is_none() || m.pending.len() > 0 || m.editing != .Nothing { return }
+    m.selection_changed()
+    m.details = true
+    m.update_controls()
+    let c = m.controls
+    let primary = if hidden(c.open_vm) { c.connect } else { c.open_vm }
+    if enabled(primary) { m.focus(primary) } else { m.focus(c.back) }
+}
+
+pub fn Machines.show_list(mut m: Machines) needs { Client } {
+    if m.pending.len() > 0 { return }
+    if m.confirming {
+        m.cancel_remove()
+        return
+    }
+    m.cancel_add()
+    let c = m.controls
+    if MachineWidgets.row_count(c.table) == 0 {
+        m.focus(if enabled(c.create_vm) { c.create_vm } else { c.add_remote })
+    } else {
+        m.focus(c.table)
+    }
+}
+
+pub fn Machines.focus(m: Machines, view: appkit.Obj) needs { appkit.Window } {
+    let _ = appkit.Window.make_first_responder(m.window, view)
+}
+
+pub fn Machines.busy(m: Machines) -> bool { m.pending.len() > 0 }
+
+/// Waits without blocking AppKit callbacks: the port of a VM being run.
+pub fn Machines.running(m: Machines, port: u16) -> bool {
+    for i in 0..m.vms.len() {
+        if m.vms[i].port == port { return true }
+    }
+    false
+}
+
+pub fn Machines.vm_message(m: Machines, port: u16) -> Option<str> {
+    for i in 0..m.vms.len() {
+        if m.vms[i].port == port { return .Some(m.vms[i].run.message.clone()) }
+    }
+    .None
+}
+
+pub fn Machines.forget_access(mut m: Machines, port: u16) {
+    m.verified.retain({ access => access.port != port })
+}
+
+pub fn Machines.forget_repair(mut m: Machines, port: u16) {
+    let kept = Vec.new<u16>()
+    for i in 0..m.repair.len() {
+        if m.repair[i] != port { kept.push(m.repair[i]) }
+    }
+    m.repair = kept
 }

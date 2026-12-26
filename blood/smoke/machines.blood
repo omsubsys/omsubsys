@@ -1,6 +1,882 @@
-/// Work package "machines": add, connect, remove, saved profiles.
+/// Work package "machines": the Rust client's Manage Machines and VM connect
+/// scenarios, plus a refused host key and the application's remove path. The
+/// window runs against stub SSH and runtime scripts, and real SSH only to the
+/// disposable guest on 127.0.0.1. No alert can be reached.
 namespace smoke
 
+priv const MANAGE_PATIENCE_NS: u64 = 30_000_000_000
+
+/// A window of its own over a scratch directory, and what it asked for.
+priv linear struct Bench {
+    pub root: str
+    pub m: client.Machines
+    pub connected: Vec<str>
+    pub apps: Vec<omcore.App>
+    pub deselected: u64
+    pub failures: u64
+}
+
+priv fn machines_expect(mut b: Bench, ok: bool, name: str) needs { client.Client, Probe } {
+    if ok { return }
+    b.failures += 1
+    let feedback = client.field_text(b.m.controls.feedback)
+    std.sys.Stdio.eprintln("FAIL machines: $name (feedback: $feedback)")
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(text))? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot write $path: $kind")
+    }
+}
+
+priv fn make_dir(path: str) needs { std.sys.Fs, std.sys.Stdio } {
+    try { std.sys.Fs.make_dir_all(path)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot create $path: $kind")
+    }
+}
+
+priv fn read(path: str) -> str needs { std.sys.Fs } {
+    try { std.sys.Fs.read_text(path)? } catch {
+        std.sys.IoError { .. } => "<missing>"
+        std.Malformed { .. } => "<not text>"
+    }
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+/// `config` is what SSH is given: a config file, or `transport:<script>`.
+priv fn bench(root: str, config: str, saved: [omcore.Machine]) -> Bench needs { client.Client, Probe } {
+    make_dir(root)
+    let paths = omcore.Paths {
+        target: "$root/launchpad.local"
+        directory: root.clone()
+        vm_ssh: "$root/keys"
+        fixture_ssh_config: .Some(config.clone())
+    }
+    if saved.len() > 0 {
+        try { omcore.save_machines("$root/launchpad.machines.json", saved)? } catch {
+            omcore.Invalid { message } => std.sys.Stdio.eprintln(message)
+        }
+    }
+    let m = client.new_machines(paths, appkit.Rt.new_object(appkit.delegate_class()))
+    m.vm_data = root.clone()
+    Bench {
+        root: root.clone()
+        m: m
+        connected: Vec.new<str>()
+        apps: Vec.new<omcore.App>()
+        deselected: 0
+        failures: 0
+    }
+}
+
+priv fn finish(move b: Bench) -> u64 needs { client.Client, Probe } {
+    let Bench { m, failures, .. } = b
+    m.close()
+    failures
+}
+
+/// One turn of a main loop that only this window is in.
+priv fn turn(mut b: Bench) needs { client.Client, Probe } {
+    appkit.run_once(0.01)
+    appkit.pooled() {
+        let commands = Vec.new<client.Command>()
+        for event in appkit.drain() { b.m.handle(event, mut commands) }
+        b.m.tick(mut commands)
+        for command in commands {
+            match command.clone() {
+                .Connected { host, apps } => {
+                    b.connected.push(host.name())
+                    b.apps = apps.clone()
+                }
+                .Deselected => b.deselected += 1
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn machines_settle(mut b: Bench) needs { client.Client, Probe } {
+    for _ in 0..5 { turn(mut b) }
+}
+
+priv fn click(mut b: Bench, button: appkit.Obj) needs { client.Client, Probe } {
+    client.MachineWidgets.click(button, 0)
+    machines_settle(mut b)
+}
+
+/// Turns the loop until `view`'s text holds `fragment`.
+priv fn wait_text(mut b: Bench, view: appkit.Obj, fragment: str) -> bool needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while !client.field_text(view).contains(fragment) && std.sys.Clock.now() < until { turn(mut b) }
+    client.field_text(view).contains(fragment)
+}
+
+priv fn shows(view: appkit.Obj, fragment: str) -> bool needs { client.Client, Probe } {
+    !client.hidden(view) && client.field_text(view).contains(fragment)
+}
+
+priv fn button_title(button: appkit.Obj) -> str needs { client.Client } {
+    appkit.to_str(client.MachineWidgets.label_of(button)).clone()
+}
+
+priv fn button_key(button: appkit.Obj) -> str needs { client.Client } {
+    appkit.to_str(client.MachineWidgets.key_of(button)).clone()
+}
+
+priv fn row_count(b: Bench) -> i64 needs { client.Client } {
+    client.MachineWidgets.row_count(b.m.controls.table)
+}
+
+priv fn height_of(b: Bench) -> f64 needs { client.Client } {
+    match appkit.Window.content_view(b.m.window) {
+        .Some(view) => appkit.Window.bounds(view).height
+        .None => 0.0
+    }
+}
+
+priv fn focus_on(b: Bench, view: appkit.Obj) -> bool needs { client.Client } {
+    client.MachineWidgets.editor(view).is_some()
+}
+
+/// No visible text may lie over a visible button.
+priv fn overlap_free(mut b: Bench, screen: str) needs { client.Client, Probe } {
+    let c = b.m.controls
+    let labels = [c.title, c.subtitle, c.local_heading, c.local_text, c.ssh_heading, c.ssh_text,
+        c.vm_identity, c.vm_summary, c.operation_title, c.input_label, c.user_label, c.password_label,
+        c.input, c.guest_user, c.guest_password, c.spec_values[0], c.spec_values[1], c.spec_values[2],
+        c.hint, c.feedback, c.vm_status]
+    let buttons = [c.add_remote, c.create_vm, c.save, c.cancel, c.open_vm, c.setup_vm, c.install,
+        c.connect, c.remove, c.back, c.details_button, c.close, c.vm_options]
+    for label in labels {
+        if client.hidden(label) || client.field_text(label).is_empty() { continue }
+        let a = client.MachineWidgets.frame_of(label)
+        for button in buttons {
+            if client.hidden(button) { continue }
+            let other = client.MachineWidgets.frame_of(button)
+            let over = a.x < other.x + other.width && other.x < a.x + a.width &&
+                a.y < other.y + other.height && other.y < a.y + a.height
+            if over {
+                machines_expect(mut b, false, "$screen: \"${client.field_text(label)}\" overlaps \"${button_title(button)}\"")
+            }
+        }
+    }
+}
+
+priv fn type_into(mut b: Bench, field: appkit.Obj, value: str) needs { client.Client, Probe } {
+    let text = appkit.string(value)
+    match client.MachineWidgets.editor(field) {
+        .Some(editor) => client.MachineWidgets.set_editor_text(editor, text)
+        .None => client.MachineWidgets.set_text(field, text)
+    }
+    appkit.Rt.release(text)
+}
+
+priv fn press_return(mut b: Bench) -> bool needs { client.Client, Probe } {
+    let key = appkit.string("\r")
+    let event = Probe.key_event(appkit.class("NSEvent"), 10, appkit.Point { x: 0.0, y: 0.0 }, 0, 0.0,
+        appkit.Window.number(b.m.window), 0, key, key, 0, 36)
+    let handled = client.MachineWidgets.key_equivalent(b.m.window, event) != 0
+    appkit.Rt.release(key)
+    machines_settle(mut b)
+    handled
+}
+
+priv fn saved_addresses(b: Bench) -> str needs { std.sys.Fs } {
+    let out: str = ""
+    try {
+        let machines = omcore.load_machines("${b.root}/launchpad.machines.json")?
+        for i in 0..machines.len() { out.push("${machines[i].address()};") }
+    } catch {
+        omcore.Invalid { message } => out = message.clone()
+    }
+    out
+}
+
+/// The runtime's own script, as the Rust test writes it, except that it takes
+/// until the file `off` exists to shut down and leaves `gone` when it has.
+priv const STUB_QEMU: str = "#!/bin/bash\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\ntrap 'for i in {1..400}; do [ -e \"$$script_dir/off\" ] && break; sleep 0.05; done; : > \"$$script_dir/gone\"; exit 0' TERM\necho '[qemu-gpu] Ready. fixture' >&2\nfor i in {1..1200}; do sleep 0.1; done\n"
+
+/// Writes the stub runtime under `root`; returns its scripts directory.
+priv fn stub_runtime(root: str) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let scripts = "$root/Runtime/Contents/Resources/scripts"
+    make_dir("$root/Runtime/Contents/MacOS")
+    make_dir(scripts)
+    put("$root/Runtime/Contents/MacOS/omarchy-vm-helper", "")
+    put("$scripts/run-qemu-gpu.sh", STUB_QEMU)
+    scripts
+}
+
+/// Turns the loop for `ns`.
+priv fn turn_for(mut b: Bench, ns: u64) needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + ns
+    while std.sys.Clock.now() < until { turn(mut b) }
+}
+
+/// TEST_MANAGE_MACHINES: a saved VM, two SSH machines and the new VM form.
+/// SSH is denied by its config, so no saved alias reaches a network.
+priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/manage"
+    make_dir(root)
+    put("$root/ssh_config", "Host *\n    ProxyCommand /usr/bin/false\n")
+    let vm: Option<omcore.Machine> = .None
+    try {
+        vm = .Some(omcore.create_vm("Saved VM", omcore.VmSpecs {}, [], [], omcore.token()?)?)
+    } catch {
+        omcore.Invalid { message } => std.sys.Stdio.eprintln(message)
+    }
+    let .Some(made) = vm else { return 1 }
+    let machine = made.clone()
+    let port: u16 = 0
+    if machine.connection is .Vm { workspace, port: free, unattended, specs, .. } {
+        port = free
+        machine.connection = .Vm { workspace: workspace.clone(), user: "omarchy", port: free, unattended: unattended, specs: specs }
+    }
+    let directory: str = ""
+    try { directory = machine.vm_storage("$root/VMs")? } catch {
+        omcore.Invalid { message } => std.sys.Stdio.eprintln(message)
+    }
+    make_dir("$directory/shell")
+    let disk = "$directory/shell/disk.img"
+    put(disk, "guest data")
+
+    let saved = Vec.new<omcore.Machine>()
+    saved.push(machine)
+    let b = bench(root, "$root/ssh_config", saved.view_of())
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    let c = b.m.controls
+
+    machines_expect(mut b, appkit.Window.is_visible(b.m.window) != 0, "the window opens")
+    machines_expect(mut b, client.MachineWidgets.columns(c.table) == 1, "one column")
+    machines_expect(mut b, !client.hidden(c.scroll), "the list shows")
+    machines_expect(mut b, !client.hidden(c.add_remote) && !client.hidden(c.create_vm), "add buttons show")
+    machines_expect(mut b, client.hidden(c.remove), "no removal from the list")
+    machines_expect(mut b, client.hidden(c.connect), "a stopped VM needs to start first")
+    machines_expect(mut b, !client.hidden(c.open_vm), "Start VM shows")
+    let start_frame = client.MachineWidgets.frame_of(c.open_vm)
+    let create_frame = client.MachineWidgets.frame_of(c.create_vm)
+    machines_expect(mut b, start_frame.x == create_frame.x && start_frame.width == create_frame.width, "Start VM lines up with Create VM")
+    if client.enabled(c.create_vm) {
+        machines_expect(mut b, button_key(c.open_vm) == "\r", "Return starts the VM")
+    }
+    overlap_free(mut b, "list")
+
+    click(mut b, c.details_button)
+    machines_expect(mut b, client.hidden(c.scroll) && !client.hidden(c.back) && !client.hidden(c.remove), "details")
+    machines_expect(mut b, client.hidden(c.setup_vm), "no access setup for our own VM")
+    machines_expect(mut b, shows(c.input_label, "Guest username"), "the username field")
+    machines_expect(mut b, shows(c.vm_status, "VM status: Stopped") && shows(c.vm_status, "Access: Automatic setup"), "stopped status")
+    overlap_free(mut b, "stopped details")
+
+    // Start the VM with a runtime that installs when told to.
+    let scripts = stub_runtime(root)
+    let started = false
+    put("$root/install-vm-runtime", "while [ ! -e '$root/release' ]; do sleep 0.05; done\necho \"$$1/Contents/MacOS/omarchy-vm-helper\"\n")
+    b.m.tools = omcore.vm_tools("$root/install-vm-runtime", "$root/prepare-vm-disk")
+    if client.enabled(c.open_vm) {
+        click(mut b, c.open_vm)
+        machines_expect(mut b, !client.hidden(c.progress), "progress shows")
+        machines_expect(mut b, client.hidden(c.input_label), "the form is out of the way")
+        machines_expect(mut b, shows(c.vm_status, "VM status: Starting"), "starting status")
+        machines_expect(mut b, shows(c.operation_title, "Starting your VM"), "starting phase")
+        machines_expect(mut b, !client.enabled(c.open_vm) && client.hidden(c.connect), "no second start")
+        // No overlap check here, as in the Rust test: the two-line status's
+        // frame reaches under the button's, though their text does not meet.
+        put("$root/release", "")
+        machines_expect(mut b, wait_text(mut b, c.vm_status, "VM status: Running"), "the runtime reports ready")
+        machines_expect(mut b, client.hidden(c.open_vm) && client.enabled(c.connect) && client.hidden(c.progress), "running controls")
+        overlap_free(mut b, "running")
+        started = true
+    } else {
+        std.sys.Stdio.eprintln("skip machines: starting a VM needs Apple silicon and macOS 15")
+    }
+
+    click(mut b, c.remove)
+    machines_expect(mut b, row_count(b) == 1 && exists(disk), "removal asks first")
+    machines_expect(mut b, client.hidden(c.input_label), "the question replaces the form")
+    machines_expect(mut b, shows(c.feedback, "permanently delete its disk"), "disk warning")
+    machines_expect(mut b, !client.hidden(c.cancel) && button_key(c.cancel) == "\r" && button_key(c.remove).is_empty(), "Return cancels")
+    machines_expect(mut b, client.hidden(c.open_vm) && client.hidden(c.connect), "no other action while asking")
+    overlap_free(mut b, "confirming")
+    machines_expect(mut b, press_return(mut b), "Return is handled")
+    machines_expect(mut b, client.hidden(c.scroll) && client.hidden(c.cancel) && exists(disk), "Cancel returns to the details")
+
+    click(mut b, c.back)
+    machines_expect(mut b, !client.hidden(c.scroll), "back to the list")
+    client.MachineWidgets.perform_item(c.menu, 0)
+    machines_settle(mut b)
+    machines_expect(mut b, client.hidden(c.scroll), "the table menu opens the details")
+    click(mut b, c.remove)
+    click(mut b, c.remove)
+    if started {
+        // The runtime holds on to its disk until `off` exists.
+        turn_for(mut b, 1_000_000_000)
+        machines_expect(mut b, shows(c.vm_status, "VM status: Shutting down"), "shutting down status")
+        machines_expect(mut b, shows(c.operation_title, "Shutting down your VM") && !client.hidden(c.progress), "shutting down phase")
+        machines_expect(mut b, button_title(c.open_vm) == "Shutting down…" && !client.enabled(c.open_vm), "no start while shutting down")
+        machines_expect(mut b, client.hidden(c.connect) && client.hidden(c.remove), "no other action while shutting down")
+        machines_expect(mut b, exists(disk) && row_count(b) == 1 && b.m.running(port), "nothing is removed while the runtime lives")
+        put("$scripts/off", "")
+        let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+        while row_count(b) > 0 && std.sys.Clock.now() < until { turn(mut b) }
+        machines_expect(mut b, exists("$scripts/gone"), "the runtime shut down on its own")
+        machines_settle(mut b)
+    }
+    machines_expect(mut b, row_count(b) == 0 && client.hidden(c.scroll) && client.hidden(c.connect), "the VM is gone")
+    machines_expect(mut b, height_of(b) == 356.0, "the empty window is 356 high")
+    machines_expect(mut b, !client.hidden(c.add_remote) && !client.hidden(c.create_vm), "setup choices show")
+    machines_expect(mut b, !exists(directory), "removing a VM deletes its disk files")
+    machines_expect(mut b, !b.m.running(port), "and stops it")
+    machines_expect(mut b, b.deselected == 0, "removing a machine that is not current keeps the selection")
+    overlap_free(mut b, "empty")
+
+    for destination in ["studio", "user@backup"] {
+        click(mut b, c.add_remote)
+        machines_expect(mut b, !client.hidden(c.save) && button_key(c.save) == "\r", "Return saves")
+        machines_expect(mut b, shows(c.input_label, "SSH destination"), "destination label")
+        machines_expect(mut b, focus_on(b, c.input), "Add Remote focuses the input")
+        type_into(mut b, c.input, destination)
+        machines_expect(mut b, client.hidden(c.scroll) && client.hidden(c.add_remote) && client.hidden(c.connect) && !client.hidden(c.back), "the remote form")
+        overlap_free(mut b, "add remote")
+        click(mut b, c.save)
+        machines_expect(mut b, client.hidden(c.input_label) && !client.hidden(c.connect), "saved")
+        machines_expect(mut b, shows(c.feedback, "SSH machine saved. Connect to load its apps."), "saved message")
+        click(mut b, c.back)
+        machines_expect(mut b, !client.hidden(c.scroll) && !client.hidden(c.connect) && client.enabled(c.connect), "listed")
+        overlap_free(mut b, "after adding")
+    }
+    machines_expect(mut b, row_count(b) == 2 && saved_addresses(b) == "studio;user@backup;", "both saved")
+
+    // The same destination again selects it.
+    click(mut b, c.add_remote)
+    type_into(mut b, c.input, "studio")
+    click(mut b, c.save)
+    machines_expect(mut b, row_count(b) == 2 && shows(c.feedback, "already saved"), "a duplicate is not added")
+    click(mut b, c.back)
+    click(mut b, c.add_remote)
+    type_into(mut b, c.input, "two words")
+    click(mut b, c.save)
+    machines_expect(mut b, row_count(b) == 2 && shows(c.feedback, "Enter an SSH alias or user@host."), "a bad destination is refused")
+    click(mut b, c.back)
+
+    // A connection that cannot be made saves no target.
+    b.m.select(0)
+    click(mut b, c.connect)
+    machines_expect(mut b, wait_text(mut b, c.feedback, "Check SSH key login and host trust in Terminal."), "a failed connection says what to check")
+    machines_expect(mut b, b.connected.len() == 0 && !exists("$root/launchpad.local"), "and selects nothing")
+    overlap_free(mut b, "failed connection")
+
+    // `backup` is selected on disk and on screen; removing it leaves studio.
+    put("$root/launchpad.local", "studio\n")
+    b.m.set_current(.Some(.Ssh("studio")))
+    b.m.select(1)
+    click(mut b, c.details_button)
+    machines_expect(mut b, client.enabled(c.remove), "removal is allowed")
+    click(mut b, c.remove)
+    click(mut b, c.remove)
+    machines_expect(mut b, row_count(b) == 1 && !client.hidden(c.scroll), "removal returns to the list")
+    machines_expect(mut b, client.hidden(c.remove), "without Remove")
+    machines_expect(mut b, saved_addresses(b) == "studio;" && read("$root/launchpad.local") == "studio\n", "the current machine stays")
+    machines_expect(mut b, client.MachineWidgets.selected(c.table) == 0 && b.deselected == 0, "and is selected")
+    overlap_free(mut b, "one left")
+
+    click(mut b, c.details_button)
+    click(mut b, c.remove)
+    click(mut b, c.remove)
+    machines_expect(mut b, row_count(b) == 0 && !client.enabled(c.remove), "the last machine is gone")
+    machines_expect(mut b, saved_addresses(b).is_empty() && read("$root/launchpad.local").is_empty(), "the target is emptied, not deleted")
+    machines_expect(mut b, b.deselected == 1, "removing the current machine deselects it")
+    b.m.set_current(.None)
+    machines_settle(mut b)
+    machines_expect(mut b, row_count(b) == 0, "and stays gone")
+
+    if client.enabled(c.create_vm) {
+        new_vm_form(mut b)
+    } else {
+        std.sys.Stdio.eprintln("skip machines: the new VM form needs Apple silicon and macOS 15")
+    }
+    finish(move b)
+}
+
+priv fn new_vm_form(mut b: Bench) needs { client.Client, Probe } {
+    let c = b.m.controls
+    machines_expect(mut b, button_title(c.create_vm) == "Set up Omarchy" && client.MachineWidgets.is_bordered(c.create_vm) != 0 && button_key(c.create_vm) == "\r", "first-run setup button")
+    click(mut b, c.create_vm)
+    machines_expect(mut b, client.field_text(c.input) == "Omarchy", "default name")
+    machines_expect(mut b, !client.hidden(c.save) && button_title(c.save) == "Create and start VM" && client.MachineWidgets.is_bordered(c.save) != 0 && button_key(c.save) == "\r", "create button")
+    machines_expect(mut b, client.hidden(c.scroll) && height_of(b) == 364.0, "review screen")
+    machines_expect(mut b, shows(c.subtitle, "Start Docker Desktop") && shows(c.vm_summary, "GiB memory"), "review text")
+    machines_expect(mut b, client.hidden(c.input) && client.hidden(c.input_label), "advanced fields start collapsed")
+    overlap_free(mut b, "new VM")
+    click(mut b, c.vm_options)
+    machines_expect(mut b, height_of(b) == 540.0 && !client.hidden(c.guest_password), "advanced settings")
+    machines_expect(mut b, shows(c.input_label, "VM name") && shows(c.user_label, "Guest username") && shows(c.password_label, "Guest password (optional)"), "advanced labels")
+    overlap_free(mut b, "advanced")
+    type_into(mut b, c.guest_password, "discard-me")
+    type_into(mut b, c.input, "Test VM")
+    click(mut b, c.vm_options)
+    machines_expect(mut b, shows(c.vm_identity, "Test VM") && client.hidden(c.guest_password) && client.hidden(c.password_label), "collapsed again")
+    click(mut b, c.vm_options)
+    machines_expect(mut b, client.field_text(c.guest_password) == "discard-me" && client.field_text(c.input) == "Test VM", "values are kept")
+    machines_expect(mut b, button_title(c.back) == "‹ Setup", "back to setup")
+    click(mut b, c.back)
+    machines_expect(mut b, client.hidden(c.scroll) && height_of(b) == 356.0 && client.field_text(c.guest_password).is_empty(), "cancelling forgets the password")
+
+    // Refused input opens the field at fault and saves nothing.
+    click(mut b, c.create_vm)
+    machines_expect(mut b, client.field_text(c.input) == "Omarchy", "default name again")
+    type_into(mut b, c.guest_user, "Root")
+    click(mut b, c.save)
+    machines_expect(mut b, height_of(b) == 540.0 && shows(c.feedback, "Enter a Linux guest username"), "a bad username is refused")
+    type_into(mut b, c.guest_user, "tester")
+    let long: str = ""
+    for _ in 0..257 { long.push("x") }
+    type_into(mut b, c.guest_password, long)
+    click(mut b, c.save)
+    machines_expect(mut b, shows(c.feedback, "Enter a guest password on one line, up to 256 bytes."), "a long password is refused")
+    machines_expect(mut b, saved_addresses(b).is_empty(), "nothing saved")
+
+    // Docker is checked first; its stub fails, so no image or disk is touched.
+    put("${b.root}/prepare-vm-disk", "echo 'start Docker' >&2\nexit 1\n")
+    type_into(mut b, c.guest_password, "secret")
+    click(mut b, c.save)
+    machines_expect(mut b, saved_addresses(b).starts_with("tester@127.0.0.1:"), "the VM is saved")
+    machines_expect(mut b, client.field_text(c.guest_password).is_empty(), "the password field is cleared")
+    machines_expect(mut b, wait_text(mut b, c.feedback, "Click Start VM to retry."), "a failed setup offers a retry")
+    machines_expect(mut b, shows(c.feedback, "Docker is unavailable for automatic VM setup."), "and says why")
+    machines_expect(mut b, !client.hidden(c.open_vm) && client.enabled(c.open_vm), "Start VM retries")
+    overlap_free(mut b, "failed setup")
+}
+
+/// The lab's SSH, as `tests/native/transport.sh` answers.
+priv fn transport(root: str) -> str {
+    "state=$$(cat '$root/vm-state')\ncase \"$$1\" in\n  true) exit 0 ;;\n  *\"list\"*)\n    printf 'attempt\\n' >> '$root/attempts'\n    case \"$$state\" in\n      denied) echo 'Permission denied (publickey).' >&2; exit 255 ;;\n      booting) echo 'Connection timed out during banner exchange' >&2; exit 255 ;;\n      starting-desktop) echo 'Omarchy Xwayland is not ready.' >&2; exit 75 ;;\n      missing-agent) echo 'Use Set up access in Manage Machines to install the bridge agent.' >&2; exit 1 ;;\n      empty) exit 0 ;;\n    esac\n    printf 'calc.desktop\\tCalculator\\n' ;;\n  'set --'*)\n    cat > '$root/uploaded'\n    [ \"$$state\" = broken-install ] && { echo 'No space left on device.' >&2; exit 1; }\n    echo ready > '$root/vm-state' ;;\n  *) exit 1 ;;\nesac\n"
+}
+
+priv fn attempts(b: Bench) -> u64 needs { std.sys.Fs } {
+    let text = read("${b.root}/attempts")
+    let count: u64 = 0
+    for i in 0..text.len() {
+        if text.byte(i) == '\n' { count += 1 }
+    }
+    count
+}
+
+/// Waits for `expected` catalogue requests while the window stays busy.
+priv fn wait_attempts(mut b: Bench, expected: u64) needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    let c = b.m.controls
+    let quiet = true
+    while attempts(b) < expected && std.sys.Clock.now() < until {
+        turn(mut b)
+        if client.enabled(c.connect) && !client.hidden(c.connect) { quiet = false }
+        if !client.field_text(c.feedback).starts_with("Connecting to") { quiet = false }
+    }
+    machines_expect(mut b, attempts(b) >= expected, "a starting VM is asked again")
+    machines_expect(mut b, quiet && b.connected.len() == 0 && !exists("${b.root}/launchpad.local"), "without reporting a failure")
+}
+
+priv fn saved_vm(unattended: bool) -> Vec<omcore.Machine> {
+    let out = Vec.new<omcore.Machine>()
+    out.push(omcore.Machine {
+        name: "Omarchy VM (2222)"
+        connection: .Vm { workspace: "", user: "omarchy", port: 2222, unattended: unattended, specs: omcore.VmSpecs {} }
+    })
+    out
+}
+
+/// Quitting with a VM running returns at once and leaves the runtime to shut
+/// its guest down.
+priv fn quit_with_vm(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/quit"
+    make_dir("$root/storage")
+    let scripts = stub_runtime(root)
+    let b = bench(root, "$root/ssh_config", Vec.new<omcore.Machine>().view_of())
+    let port: u16 = 2299
+    let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+    let error = b.m.run_vm(helper, "Quit VM", "$root/storage", port, omcore.VmSpecs {})
+    machines_expect(mut b, error.is_empty(), "the stub runtime starts: $error")
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while b.m.vm_message(port) != .Some("VM started.") && std.sys.Clock.now() < until { turn(mut b) }
+    machines_expect(mut b, b.m.vm_message(port) == .Some("VM started."), "and reports ready")
+
+    let before = std.sys.Clock.now()
+    let failures = finish(move b)
+    if std.sys.Clock.now() - before > 5_000_000_000 || exists("$scripts/gone") {
+        std.sys.Stdio.eprintln("FAIL machines: quitting does not wait for the runtime")
+        failures += 1
+    }
+    put("$scripts/off", "")
+    let gone = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while !exists("$scripts/gone") && std.sys.Clock.now() < gone { appkit.run_once(0.01) }
+    if !exists("$scripts/gone") {
+        std.sys.Stdio.eprintln("FAIL machines: the runtime shuts down after quitting")
+        failures += 1
+    }
+    failures
+}
+
+priv fn vm_in(workspace: str, port: u16) -> omcore.Machine {
+    omcore.Machine {
+        name: "VM ${workspace[0..1].clone()}"
+        connection: .Vm { workspace: workspace.clone(), user: "omarchy", port: port, unattended: false, specs: omcore.VmSpecs {} }
+    }
+}
+
+priv fn remove_row(mut b: Bench, row: u64) needs { client.Client, Probe } {
+    let c = b.m.controls
+    b.m.select(row)
+    click(mut b, c.details_button)
+    click(mut b, c.remove)
+    click(mut b, c.remove)
+}
+
+/// Only a hand-edited file gives two VMs one port or one disk. Removing one of
+/// them must not delete the other's disk.
+priv fn duplicated_vms(base: str) -> u64 needs { client.Client, Probe } {
+    let first = "0123456789abcdef0123456789abcdef"
+    let second = "fedcba9876543210fedcba9876543210"
+    let port: u16 = 2301
+
+    // One port: the second machine goes, although the first is found first.
+    let root = "$base/one-port"
+    for workspace in [first.clone(), second.clone()] {
+        make_dir("$root/VMs/$workspace/shell")
+        put("$root/VMs/$workspace/shell/disk.img", "disk")
+    }
+    let scripts = stub_runtime(root)
+    let b = bench(root, "$root/ssh_config", [vm_in(first.clone(), port), vm_in(second.clone(), port)])
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+    let error = b.m.run_vm(helper, "VM", "$root/VMs/$second", port, omcore.VmSpecs {})
+    machines_expect(mut b, error.is_empty(), "the stub runtime starts: $error")
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while b.m.vm_message(port) != .Some("VM started.") && std.sys.Clock.now() < until { turn(mut b) }
+    remove_row(mut b, 1)
+    machines_expect(mut b, row_count(b) == 2, "removal waits for the runtime")
+    put("$scripts/off", "")
+    until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while row_count(b) > 1 && std.sys.Clock.now() < until { turn(mut b) }
+    let saved = read("$root/launchpad.machines.json")
+    machines_expect(mut b, saved.contains(first) && !saved.contains(second), "the chosen machine is removed")
+    machines_expect(mut b, exists("$root/VMs/$first/shell/disk.img") && !exists("$root/VMs/$second"), "and only its disk")
+    let failures = finish(move b)
+
+    // One disk, the workspace spelt two ways: neither is removed.
+    let root = "$base/one-disk"
+    make_dir("$root/VMs/$first/shell")
+    put("$root/VMs/$first/shell/disk.img", "disk")
+    let upper = "0123456789ABCDEF0123456789ABCDEF"
+    let b = bench(root, "$root/ssh_config", [vm_in(first.clone(), 2302), vm_in(upper, 2303)])
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    for row in [0u64, 1] {
+        remove_row(mut b, row)
+        machines_expect(mut b, shows(b.m.controls.feedback, "use the same disk"), "a shared disk is refused")
+        let back = b.m.controls.back
+        click(mut b, back)
+    }
+    machines_expect(mut b, row_count(b) == 2 && exists("$root/VMs/$first/shell/disk.img"), "nothing is removed")
+    failures + finish(move b)
+}
+
+/// Quitting during a catalogue check does not wait for a command that never
+/// answers.
+priv fn quit_during_check(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/hanging"
+    make_dir(root)
+    put("$root/transport.sh", "touch '$root/asked'\nexec sleep 20\n")
+    let studio = omcore.Machine { name: "studio", connection: .Remote { destination: "studio" } }
+    let b = bench(root, "transport:$root/transport.sh", [studio])
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+
+    // The guest password is read whole, however many bytes it takes.
+    let typed = "p\u{e9}\u{20ac}\u{1f511} word"
+    client.set_field(b.m.controls.guest_password, typed)
+    let read = client.read_secret(b.m.controls.guest_password)
+    let whole = if (move read) is .Some(secret) {
+        let same = std.bytes.eq(secret.view_of(), std.bytes.of_str(typed))
+        omcore.wipe(mut secret)
+        same
+    } else {
+        false
+    }
+    machines_expect(mut b, whole, "a password outside ASCII is read whole")
+    client.set_field(b.m.controls.guest_password, "")
+
+    b.m.select(0)
+    let connect = b.m.controls.connect
+    click(mut b, connect)
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while !exists("$root/asked") && std.sys.Clock.now() < until { turn(mut b) }
+    machines_expect(mut b, exists("$root/asked") && b.m.busy(), "the check is under way")
+    let before = std.sys.Clock.now()
+    let failures = finish(move b)
+    let took = (std.sys.Clock.now() - before) / 1_000_000
+    if took >= 2_000 {
+        std.sys.Stdio.eprintln("FAIL machines: quitting does not wait for the catalogue (${took} ms)")
+        failures += 1
+    }
+    failures
+}
+
+/// TEST_VM_CONNECT: access failures are reported at once, a VM that is still
+/// starting is waited for, and the apps it answers with are passed on once.
+priv fn vm_connect(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/connect"
+    make_dir(root)
+    put("$root/transport.sh", transport(root))
+    put("$root/vm-state", "missing-agent")
+    let b = bench(root, "transport:$root/transport.sh", saved_vm(false).view_of())
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    let c = b.m.controls
+
+    // "Set up access…" hands Terminal a script; the stub keeps a copy of it.
+    put("$root/open.sh", "cp \"$$1\" '$root/setup.command'\nrm -f \"$$1\"\nrmdir \"$$(dirname \"$$1\")\"\n")
+    b.m.opener = ["/bin/sh", "$root/open.sh"]
+    click(mut b, c.details_button)
+    click(mut b, c.setup_vm)
+    let home = std.sys.Env.var("HOME") ?? ""
+    let setup = read("$root/setup.command")
+    machines_expect(mut b, setup.contains("\nexport 'HOME=$home'\n"), "the setup script keeps this process's HOME")
+    machines_expect(mut b, setup.contains("\nexport 'OMSUBSYS_PASTEBOARD="), "and its pasteboard")
+    click(mut b, c.back)
+
+    let asked: u64 = 0
+    for pair in [("missing-agent", "install the bridge agent"), ("denied", "Permission denied"), ("empty", "No desktop apps found.")] {
+        let (state, message) = pair
+        put("$root/vm-state", state)
+        machines_expect(mut b, client.enabled(c.connect), "Connect is offered")
+        click(mut b, c.connect)
+        machines_expect(mut b, wait_text(mut b, c.feedback, message), "$state is reported")
+        asked += 1
+        machines_expect(mut b, attempts(b) == asked, "$state is not retried")
+        machines_expect(mut b, !exists("$root/launchpad.local"), "$state selects nothing")
+        machines_expect(mut b, shows(c.feedback, "choose Set up access"), "$state suggests access setup")
+    }
+    put("$root/vm-state", "booting")
+    click(mut b, c.connect)
+    wait_attempts(mut b, asked + 3)
+    overlap_free(mut b, "connecting")
+    put("$root/vm-state", "starting-desktop")
+    wait_attempts(mut b, asked + 5)
+    put("$root/vm-state", "ready")
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while b.connected.len() == 0 && std.sys.Clock.now() < until { turn(mut b) }
+    machines_settle(mut b)
+    machines_expect(mut b, b.connected.len() == 1 && b.connected[0] == "vm://omarchy:2222", "Connected names the VM")
+    machines_expect(mut b, b.apps.len() == 1 && b.apps[0].id == "calc.desktop", "with its apps")
+    machines_expect(mut b, read("$root/launchpad.local") == "vm://omarchy:2222\n", "and the target is saved")
+    machines_expect(mut b, attempts(b) == asked + 6, "the successful catalogue is reused")
+    machines_expect(mut b, shows(c.feedback, "Connected to vm://omarchy:2222. Found 1 desktop apps."), "connected message")
+    b.m.set_current(.Some(.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }))
+    machines_settle(mut b)
+    machines_expect(mut b, shows(c.feedback, "Connected to "), "the message survives the reload")
+    finish(move b)
+}
+
+/// A VM this client set up, whose agent is missing, is repaired in one press.
+/// The stub archive stands in for the release's Linux agents.
+priv fn repair(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/repair"
+    make_dir(root)
+    put("$root/transport.sh", transport(root))
+    put("$root/vm-state", "missing-agent")
+    let b = bench(root, "transport:$root/transport.sh", saved_vm(true).view_of())
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    let c = b.m.controls
+    click(mut b, c.connect)
+    machines_expect(mut b, wait_text(mut b, c.feedback, "The VM is missing its bridge agent."), "a missing agent is named")
+    machines_expect(mut b, button_title(c.connect) == "Retry agent setup", "the button offers the repair")
+    put("$root/vm-state", "broken-install")
+    click(mut b, c.connect)
+    machines_expect(mut b, wait_text(mut b, c.feedback, "No space left on device. Click Retry agent setup"), "a failed install is reported")
+    machines_expect(mut b, b.connected.len() == 0, "and selects nothing")
+    put("$root/vm-state", "missing-agent")
+    click(mut b, c.connect)
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    while b.connected.len() == 0 && std.sys.Clock.now() < until { turn(mut b) }
+    machines_settle(mut b)
+    machines_expect(mut b, read("$root/uploaded").contains("stub agents"), "the agents were uploaded")
+    machines_expect(mut b, b.connected.len() == 1, "then the apps load")
+    machines_expect(mut b, button_title(c.connect) == "Connect", "and the repair is forgotten")
+    finish(move b)
+}
+
+/// A saved list that cannot be read is shown and never written over.
+priv fn unreadable(base: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/unreadable"
+    make_dir(root)
+    put("$root/launchpad.machines.json", "not json")
+    put("$root/ssh_config", "Host *\n    ProxyCommand /usr/bin/false\n")
+    let b = bench(root, "$root/ssh_config", [])
+    b.m.present(mut Vec.new<client.Command>())
+    b.m.set_current(.Some(.Ssh("studio")))
+    machines_settle(mut b)
+    let c = b.m.controls
+    machines_expect(mut b, shows(c.feedback, "Could not read saved machines."), "the load error shows")
+    machines_expect(mut b, !client.enabled(c.add_remote) && !client.enabled(c.create_vm), "nothing can be added")
+    machines_expect(mut b, read("$root/launchpad.machines.json") == "not json", "the file is left alone")
+    finish(move b)
+}
+
+/// Real SSH to the guest with the wrong key pinned: refused, and the pinned
+/// key is not replaced. Also a VM destination with a changed key.
+priv fn host_keys(base: str, config: str) -> u64 needs { client.Client, Probe } {
+    let root = "$base/keys-test"
+    make_dir("$root/keys")
+    for name in ["wrong", "keys/client"] {
+        let argv: Vec<str> = ["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "$root/$name"]
+        if client.start_job(move argv, 20_000_000_000, 4096) is .Some(job) {
+            let _ = job.take()
+        }
+    }
+    let lines = read(config).split("\n")
+    let port: str = ""
+    for i in 0..lines.len() {
+        let words = lines[i].trim().split(" ")
+        if words.len() == 2 && words[0] == "Port" { port = words[1].clone() }
+    }
+    let key = read("$root/wrong.pub").split(" ")
+    let pinned: str = "[127.0.0.1]:$port ${key.get_cloned(0) ?? ""} ${key.get_cloned(1) ?? ""}\n"
+    put("$root/known_hosts", pinned)
+    put("$root/keys/known_hosts", pinned)
+    let changed: str = ""
+    for i in 0..lines.len() {
+        changed.push(if lines[i].trim().starts_with("UserKnownHostsFile") {
+            "    UserKnownHostsFile \"$root/known_hosts\""
+        } else {
+            lines[i].clone()
+        })
+        changed.push("\n")
+    }
+    put("$root/ssh_config", changed)
+
+    let saved = Vec.new<omcore.Machine>()
+    saved.push(omcore.Machine.from_host(.Ssh("omsubsys-fixture")))
+    let parsed = std.num.parse_u64(port) ?? 0
+    saved.push(omcore.Machine {
+        name: "Changed VM"
+        connection: .Vm { workspace: "", user: "bridge", port: parsed.to_u16(), unattended: false, specs: omcore.VmSpecs {} }
+    })
+    let b = bench(root, "$root/ssh_config", saved.view_of())
+    b.m.present(mut Vec.new<client.Command>())
+    machines_settle(mut b)
+    let c = b.m.controls
+    machines_expect(mut b, parsed != 0 && changed.contains("$root/known_hosts"), "the fixture config was rewritten")
+    for row in 0..2 {
+        b.m.select(row)
+        machines_settle(mut b)
+        click(mut b, c.connect)
+        machines_expect(mut b, wait_text(mut b, c.feedback, "Host key verification failed."), "row $row: the changed key is refused")
+        machines_expect(mut b, b.connected.len() == 0 && !exists("$root/launchpad.local"), "row $row: nothing is selected")
+        machines_expect(mut b, read("$root/known_hosts") == pinned && read("$root/keys/known_hosts") == pinned, "row $row: the pinned key is kept")
+    }
+    finish(move b)
+}
+
+/// Steps the application until `done` of its machine matches `want`.
+priv fn wait_host(mut a: client.Application, want: str) -> bool needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
+    loop {
+        let now: str = match a.host.clone() {
+            .Some(host) => host.name()
+            .None => ""
+        }
+        if now == want { return true }
+        if std.sys.Clock.now() >= until { return false }
+        a.step()
+    }
+}
+
+priv fn press(mut a: client.Application, button: appkit.Obj) needs { client.Client, Probe } {
+    client.MachineWidgets.click(button, 0)
+    for _ in 0..3 { a.step() }
+}
+
+/// The application removes its current machine and takes a new connection.
+priv fn application_path(mut a: client.Application) -> u64 needs { client.Client, Probe } {
+    let failures: u64 = 0
+    let c = a.machines.controls
+    let name: str = match a.host.clone() {
+        .Some(host) => host.name()
+        .None => ""
+    }
+    a.machines.present(mut Vec.new<client.Command>())
+    a.step()
+    // Earlier scenarios select other machines, which stay saved.
+    let selected: str = match a.machines.selected() {
+        .Some(machine) => machine.name.clone()
+        .None => ""
+    }
+    if name != "omsubsys-fixture" || selected != name {
+        std.sys.Stdio.eprintln("FAIL machines: the guest is the current, selected machine (got $name, $selected)")
+        return 1
+    }
+    press(mut a, c.details_button)
+    press(mut a, c.remove)
+    press(mut a, c.remove)
+    if !wait_host(mut a, "") || !read(a.paths.target).is_empty() || a.launcher.apps.len() != 0 {
+        std.sys.Stdio.eprintln("FAIL machines: the application drops a removed machine (${client.field_text(c.feedback)})")
+        failures += 1
+    }
+    press(mut a, c.add_remote)
+    let text = appkit.string(name)
+    match client.MachineWidgets.editor(c.input) {
+        .Some(editor) => client.MachineWidgets.set_editor_text(editor, text)
+        .None => client.MachineWidgets.set_text(c.input, text)
+    }
+    appkit.Rt.release(text)
+    press(mut a, c.save)
+    press(mut a, c.connect)
+    if !wait_host(mut a, name) || read(a.paths.target) != "$name\n" || a.launcher.apps.len() == 0 ||
+        appkit.Window.is_visible(a.machines.window) != 0
+    {
+        std.sys.Stdio.eprintln("FAIL machines: a connection selects the machine and closes the window (${client.field_text(c.feedback)})")
+        failures += 1
+    }
+    failures
+}
+
+/// Where the running app looks for its bundled Linux agents.
+priv fn agents_path() -> str needs { std.sys.Process } {
+    match try std.sys.Process.self_path() {
+        .Ok(path) => "${omcore.directory_of(omcore.directory_of(path))}/Resources/linux-agents.tar"
+        .Err(_) => ""
+    }
+}
+
 fn machines_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
-    true
+    let base = "${std.sys.Env.var("HOME") ?? "/var/empty"}/machines"
+    let config = std.sys.Env.var("OMSUBSYS_FIXTURE_SSH_CONFIG") ?? ""
+    let agents = agents_path()
+    if agents.is_empty() || exists(agents) {
+        std.sys.Stdio.eprintln("FAIL machines: the smoke app must not bundle Linux agents")
+        return false
+    }
+    // Adding and removing through the real application comes first: the
+    // windows below share its event queue.
+    let failures = application_path(mut a)
+    make_dir(omcore.directory_of(agents))
+    put(agents, "stub agents\n")
+    failures += manage(base)
+    failures += quit_with_vm(base)
+    failures += duplicated_vms(base)
+    failures += quit_during_check(base)
+    failures += vm_connect(base)
+    failures += repair(base)
+    failures += unreadable(base)
+    failures += host_keys(base, config)
+    try { std.sys.Fs.remove(agents)? } catch {
+        std.sys.IoError { kind, .. } => std.sys.Stdio.eprintln("cannot remove the stub agents: $kind")
+    }
+    if failures == 0 { step_passed("manage machines: add, remove, VM setup and connect, refused host keys") }
+    failures == 0
 }

@@ -1,0 +1,303 @@
+/// The form that adds a machine: an SSH destination, or a new VM's name, guest
+/// account and size. Port of `src/machines/vm_form.rs`.
+namespace client
+
+pub fn Machines.begin_add(mut m: Machines, kind: Editing) needs { Client } {
+    if m.busy() || !m.load_error.is_empty() || kind == .Nothing { return }
+    m.details = true
+    m.confirming = false
+    m.editing = kind
+    m.editing_options = false
+    if kind == .Remote {
+        m.set_input("SSH alias or user@host", "")
+    } else {
+        m.set_input("VM name", default_vm_name(m.saved.view_of()))
+        set_field(m.controls.guest_user, mac_guest_username())
+        set_field(m.controls.guest_password, "")
+        let ranges = detect_host_specs("${m.vm_data}/VMs").ranges()
+        for i in 0..3 {
+            if ranges.get_cloned(i) is .Some(range) {
+                let slider = m.controls.specs[i]
+                MachineWidgets.set_min(slider, range.min.to_f64())
+                MachineWidgets.set_max(slider, range.max.to_f64())
+                MachineWidgets.set_number(slider, range.suggested.to_f64())
+                set_tip(slider, "Suggested for this Mac: ${range.suggested}")
+            }
+        }
+        m.show_spec_values()
+    }
+    m.message("")
+    m.update_controls()
+    m.focus(if kind == .Vm { m.controls.save } else { m.controls.input })
+}
+
+pub fn Machines.toggle_vm_options(mut m: Machines) needs { Client } {
+    if m.editing != .Vm { return }
+    MachineWidgets.validate_editing(m.controls.input)
+    MachineWidgets.validate_editing(m.controls.guest_user)
+    MachineWidgets.validate_editing(m.controls.guest_password)
+    m.editing_options = !m.editing_options
+    m.update_controls()
+}
+
+pub fn Machines.cancel_add(mut m: Machines) needs { Client } {
+    m.details = false
+    m.message("")
+    m.selection_changed()
+}
+
+priv fn Machines.spec_numbers(m: Machines) -> [u32; 3] needs { MachineWidgets } {
+    let c = m.controls
+    [rounded(c.specs[0]), rounded(c.specs[1]), rounded(c.specs[2])]
+}
+
+priv fn rounded(slider: appkit.Obj) -> u32 needs { MachineWidgets } {
+    (MachineWidgets.number_of(slider) + 0.5).to_u32()
+}
+
+pub fn Machines.show_spec_values(mut m: Machines) needs { Client } {
+    let numbers = m.spec_numbers()
+    let cpus = numbers[0]
+    let memory = numbers[1]
+    let disk = numbers[2]
+    set_field(m.controls.vm_summary, "$cpus CPUs  /  $memory GiB memory  /  $disk GiB disk")
+    set_field(m.controls.spec_values[0], "$cpus CPUs")
+    set_field(m.controls.spec_values[1], "$memory GiB memory")
+    set_field(m.controls.spec_values[2], "$disk GiB disk")
+}
+
+/// Shows the advanced settings with `field` focused and why it was refused.
+priv fn Machines.reject(mut m: Machines, field: appkit.Obj, why: str) needs { Client } {
+    m.editing_options = true
+    m.update_controls()
+    m.focus(field)
+    m.error(why)
+}
+
+/// "Save Machine" and "Create and start VM".
+pub fn Machines.save_new(mut m: Machines) needs { Client } {
+    let kind = m.editing
+    if kind == .Nothing { return }
+    if kind == .Vm && omcore.lab_transport(m.paths).is_some() {
+        m.error("VM provisioning is disabled in omsubsys Lab.")
+        return
+    }
+    MachineWidgets.validate_editing(m.controls.input)
+    let value = field_text(m.controls.input)
+    if kind == .Remote {
+        m.save_remote(value)
+        return
+    }
+    MachineWidgets.validate_editing(m.controls.guest_user)
+    MachineWidgets.validate_editing(m.controls.guest_password)
+    let user = field_text(m.controls.guest_user)
+    let numbers = m.spec_numbers()
+    let cpus = numbers[0]
+    let memory = numbers[1]
+    let disk = numbers[2]
+    let specs = omcore.VmSpecs { cpus: .Some(cpus), memory_gib: .Some(memory), disk_gib: .Some(disk) }
+    if !valid_guest_username(user) {
+        m.reject(m.controls.guest_user, "Enter a Linux guest username starting with a lowercase letter or underscore.")
+        return
+    }
+    // Never through `field_text`: that makes copies nothing wipes.
+    let .Some(password) = read_secret(m.controls.guest_password) else {
+        m.reject(m.controls.guest_password, "Enter a guest password on one line, up to 256 bytes.")
+        return
+    }
+    if !valid_guest_password(password.view_of()) {
+        omcore.wipe(mut password)
+        m.reject(m.controls.guest_password, "Enter a guest password on one line, up to 256 bytes.")
+        return
+    }
+    let ports = Vec.new<u16>()
+    for i in 0..m.saved.len() {
+        if m.saved[i].connection is .Vm { port, .. } {
+            if m.running(port) { ports.push(port) }
+        }
+    }
+    // Ports that belong to VMs this profile does not hold, as in a trial.
+    for port in reserved_ports(std.sys.Env.var("OMSUBSYS_RESERVED_VM_PORTS") ?? "") { ports.push(port) }
+    let created: Option<omcore.Machine> = .None
+    let error: str = try {
+        let workspace = omcore.token()?
+        created = .Some(omcore.create_vm(value, specs, m.saved.view_of(), ports.view_of(), workspace)?)
+        ""
+    } catch {
+        omcore.Invalid { message } => message.clone()
+    }
+    if (move created) is .Some(made) {
+        let machine = made.clone()
+        if machine.connection is .Vm { workspace, port, unattended, specs: sizes, .. } {
+            machine.connection = .Vm { workspace: workspace.clone(), user: user.clone(), port: port, unattended: unattended, specs: sizes }
+        }
+        error = m.append(machine.clone())
+        if error.is_empty() {
+            m.prepare_new_vm(move machine, move password)
+            return
+        }
+    }
+    omcore.wipe(mut password)
+    m.error(error)
+}
+
+priv fn Machines.save_remote(mut m: Machines, value: str) needs { Client } {
+    let found: Option<omcore.Host> = match try omcore.parse_host(value) {
+        .Ok(host) => .Some(host.clone())
+        .Err(_) => .None
+    }
+    let .Some(host) = found else {
+        m.error("Enter an SSH alias or user@host.")
+        return
+    }
+    if !(host is .Ssh(_)) {
+        m.error("Enter an SSH alias or user@host.")
+        return
+    }
+    for i in 0..m.saved.len() {
+        if m.saved[i].matches(host) {
+            m.select(i)
+            m.message("This SSH machine is already saved. Connect to load its apps.")
+            m.focus(m.controls.connect)
+            return
+        }
+    }
+    let error = m.append(omcore.Machine.from_host(host))
+    if !error.is_empty() {
+        m.error(error)
+        return
+    }
+    m.message("SSH machine saved. Connect to load its apps.")
+    m.focus(m.controls.connect)
+}
+
+/// Saves `machine` at the end of the list and selects it.
+priv fn Machines.append(mut m: Machines, move machine: omcore.Machine) -> str needs { Client } {
+    let saved = Vec.new<omcore.Machine>()
+    for i in 0..m.saved.len() { saved.push(m.saved[i].clone()) }
+    saved.push(machine)
+    let failure = m.store(move saved)
+    if !failure.is_empty() { return failure }
+    rebuild_rows(m.source, m.saved.view_of(), m.active)
+    MachineWidgets.reload(m.controls.table)
+    m.select(MachineWidgets.row_count(m.controls.table).to_u64() - 1)
+    ""
+}
+
+/// The ports in a comma-separated list; anything else in it is left out.
+pub fn reserved_ports(list: str) -> Vec<u16> {
+    let ports = Vec.new<u16>()
+    let number: u64 = 0
+    let digits = true
+    for i in 0..list.len() + 1 {
+        if i == list.len() || list.byte(i) == ',' {
+            if digits && number > 0 && number < 65536 { ports.push(number.to_u16()) }
+            number = 0
+            digits = true
+        } else if list.byte(i) >= '0' && list.byte(i) <= '9' && number < 65536 {
+            number = number * 10 + (list.byte(i) - '0').to_u64()
+        } else {
+            digits = false
+        }
+    }
+    ports
+}
+
+pub fn default_vm_name(saved: [omcore.Machine]) -> str {
+    let name: str = "Omarchy"
+    let number: u64 = 1
+    loop {
+        let used = false
+        for i in 0..saved.len() {
+            if saved[i].name == name { used = true }
+        }
+        if !used { return name }
+        number += 1
+        name = "Omarchy $number"
+    }
+}
+
+/// The Mac account's short name, when Linux would accept it.
+pub fn mac_guest_username() -> str needs { appkit.Rt, MachineWidgets } {
+    let name = appkit.to_str(MachineWidgets.user_name()).clone()
+    if valid_guest_username(name) { name } else { "omarchy" }
+}
+
+pub fn valid_guest_username(name: str) -> bool {
+    if name.is_empty() || name.len() > 31 || name == "root" { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        let lower = b >= 'a' && b <= 'z'
+        if !(lower || b == '_' || (i > 0 && ((b >= '0' && b <= '9') || b == '-'))) { return false }
+    }
+    true
+}
+
+pub fn valid_guest_password(password: [u8]) -> bool {
+    if password.len() > 256 { return false }
+    for i in 0..password.len() {
+        if password[i] == '\r' || password[i] == '\n' || password[i] == 0 { return false }
+    }
+    true
+}
+
+/// The name of the Mac's keyboard layout, to suggest to the guest.
+pub fn mac_keyboard_layout() -> Option<str> needs { appkit.Rt, MachineWidgets } {
+    let source = MachineWidgets.keyboard_source()?
+    let id = input_property(source, "TISPropertyInputSourceID")
+    let layout: Option<str> = if id == "com.apple.keylayout.ABC" || id == "com.apple.keylayout.US" {
+        .Some("English (US)")
+    } else if id == "com.apple.keylayout.British" {
+        .Some("English (UK)")
+    } else {
+        let name = input_property(source, "TISPropertyLocalizedName")
+        if name.is_empty() { .None } else { .Some(name) }
+    }
+    appkit.Rt.release(source)
+    layout
+}
+
+priv fn input_property(source: appkit.Obj, name: str) -> str needs { appkit.Rt, MachineWidgets } {
+    let key = appkit.string(name)
+    let value = MachineWidgets.source_property(source, key)
+    appkit.Rt.release(key)
+    appkit.to_str(value ?? appkit.nil()).clone()
+}
+
+/// What this Mac has: CPUs, memory and the free disk where VMs are kept.
+pub fn detect_host_specs(vm_root: str) -> omcore.HostSpecs needs { appkit.Rt, MachineWidgets, std.sys.Fs, std.sys.Process } {
+    let info = MachineWidgets.process_info(appkit.class("NSProcessInfo"))
+    let memory = MachineWidgets.physical_memory(info)
+    let cpus = MachineWidgets.processor_count(info)
+    let directory: str = vm_root.clone()
+    while !directory.is_empty() && !((try std.sys.Fs.exists(directory)).ok() ?? false) {
+        directory = omcore.directory_of(directory)
+    }
+    // 256 GiB when `df` cannot say.
+    let free_kib: u64 = 268435456
+    if !directory.is_empty() {
+        let command = std.sys.argv_command(["/bin/df", "-Pk", directory.clone()])
+        command.stdout = .Capture
+        std.sys.timeout(mut command, 10_000_000_000)
+        if (try std.sys.run_bytes(command, 65536)).ok() is .Some(output) {
+            if available_kib(std.sys.decode_utf8_lossy(output.stdout.clone())) is .Some(kib) { free_kib = kib }
+        }
+    }
+    omcore.HostSpecs {
+        cpus: cpus.to_u32()
+        memory_gib: (memory >> 30).to_u32()
+        free_disk_gib: (free_kib >> 20).to_u32()
+    }
+}
+
+/// The available column of `df -Pk`.
+pub fn available_kib(report: str) -> Option<u64> {
+    let line = report.split("\n").get_cloned(1)?
+    let column: u64 = 0
+    for part in line.split(" ") {
+        if part.is_empty() { continue }
+        if column == 3 { return (try std.num.parse_u64(part)).ok() }
+        column += 1
+    }
+    .None
+}

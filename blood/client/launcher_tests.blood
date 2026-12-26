@@ -107,3 +107,87 @@ test "a guest server reply is retried by its SSH exit code while a VM starts" {
     let listed = job_reply(JobResult { ok: true, stdout: "calc.desktop\tCalculator\n", error: "", exit: .Some(0u8) })
     assert read_attempt(true, listed) is .Ready
 }
+
+test "a command that never reads its input still times out and cancels" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        // Far more than a pipe holds.
+        let input = Vec.new<u8>()
+        for _ in 0..1_048_576u64 { input.push(10u8) }
+        let started = std.sys.Clock.now()
+        match move start_fetch(["/bin/sleep", "20"], input.clone(), 16, 300_000_000) {
+            .Some(fetch) => assert fetch.take().broken == "Timed out."
+            .None => assert false
+        }
+        match move start_fetch(["/bin/sleep", "20"], input, 16, 30_000_000_000) {
+            .Some(fetch) => {
+                fetch.cancel()
+                assert fetch.take().broken == "Cancelled."
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "a guest catalogue request ends when cancelled" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        match move start_guest_request(["/bin/sleep", "20"], "") {
+            .Some(request) => {
+                request.cancel()
+                assert !request.take().ok
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+    }
+}
+
+/// Polls until the request answers, for at most five seconds.
+fn answer(mut c: Catalogue) -> Option<Attempt>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until {
+        if c.poll() is .Some(outcome) { return .Some(outcome.clone()) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+fn vm_paths(root: str) -> omcore.Paths {
+    omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .None }
+}
+
+test "a catalogue request tries again while the VM starts" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let script = "test -e $root/booted && { printf 'calc.desktop\\tCalculator\\n'; exit 0; }; : > $root/booted; echo 'Connection refused' >&2; exit 255"
+        let host = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+        let started = std.sys.Clock.now()
+        let request = catalogue_of(vm_paths(root), host, ["/bin/sh", "-c", script.clone()], catalogue_clock(true, started))
+        let outcome = answer(mut request)
+        assert outcome is .Some(.Ready(_))
+        assert request.clock.waiting_for_vm && std.sys.Clock.now() - started >= 1_000_000_000
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a catalogue request that runs out of time says so once and stops" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+        let host = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+        let now = std.sys.Clock.now()
+        // Most of the VM's minute has gone by.
+        let clock = CatalogueClock { vm: true, started: now - 59_700_000_000, next_attempt: now, waiting_for_vm: true }
+        let request = catalogue_of(vm_paths("/var/empty"), host, ["/bin/sleep", "20"], clock)
+        let message: str = match answer(mut request) {
+            .Some(.Failed(why)) => why.clone()
+            _ => ""
+        }
+        assert message.starts_with("Timed out waiting for Omarchy")
+        assert request.poll().is_none()
+        request.close()
+        assert std.sys.Clock.now() - now < 3_000_000_000
+    }
+}

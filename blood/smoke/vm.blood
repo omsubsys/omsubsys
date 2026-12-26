@@ -1,6 +1,158 @@
-/// Work package "vm": setup with a stub runtime, agent install.
+/// The VM package end to end, without a VM: a stub runtime is started and
+/// stopped through the bundled launcher, and the agent install runs against the
+/// Docker guest the way it runs against a VM, pinned host key included.
 namespace smoke
 
+/// Records that it ran and was asked to stop; it ends by itself in any case.
+priv const STUB_LAUNCHER: str = "#!/bin/bash\nset -eu\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\ncd \"$$OMARCHY_QEMU_GPU_STATE_ROOT\"\ntrap 'touch shutdown; exit 0' TERM\necho '[qemu-gpu] Ready.' >&2\nfor _ in {1..300}; do sleep 0.1; done\n"
+
+/// Where the guest installs, so the other scenarios keep their own agent.
+priv const GUEST_HOME: str = "/tmp/omsubsys-vm-smoke"
+
+priv fn vm_runtime_runs(root: str) -> str
+    needs { client.Client }
+    fails { std.sys.IoError, omcore.Invalid }
+{
+    let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+    let scripts = "$root/Runtime/Contents/Resources/scripts"
+    std.sys.Fs.make_dir_all("$root/Runtime/Contents/MacOS")?
+    std.sys.Fs.make_dir_all(scripts)?
+    std.sys.Fs.make_dir_all("$root/workspace")?
+    std.sys.Fs.write("$scripts/run-qemu-gpu.sh", std.bytes.of_str(STUB_LAUNCHER))?
+    let run = client.start_vm(helper, "Development", "$root/workspace", 32222, omcore.VmSpecs {})?
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while !run.ready && std.sys.Clock.now() < deadline {
+        let (_, exited) = run.poll()
+        if exited { break }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let ready = run.ready
+    let message = run.message.clone()
+    run.stop()
+    let exited = false
+    let limit = std.sys.Clock.now() + 10_000_000_000
+    while !exited && std.sys.Clock.now() < limit {
+        let (_, gone) = run.poll()
+        exited = gone
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    let failure = run.failure()
+    run.detach()
+    if !ready { return "the runtime did not report ready: $message" }
+    if !exited { return "the runtime did not exit after its pipe closed" }
+    if !failure.is_empty() { return failure }
+    if !std.sys.Fs.exists("$root/workspace/shutdown")? { return "the runtime was not asked to stop" }
+    ""
+}
+
+/// The quoted or bare value of `key` in the guest's SSH config.
+priv fn fixture_value(config: str, key: str) -> str {
+    for line in config.lines() {
+        let text = line.trim()
+        if text.starts_with("$key ") {
+            let first = key.len() + 1
+            let last = text.len()
+            // The guest setup quotes its paths.
+            if text.byte(first) == '"' {
+                first += 1
+                last -= 1
+            }
+            return text[first..last].clone()
+        }
+    }
+    ""
+}
+
+priv fn vm_ran(move argv: Vec<str>) -> client.JobResult needs { client.Client } {
+    match move client.start_job(move argv, 30_000_000_000, 65536) {
+        .Some(job) => job.take()
+        .None => client.JobResult { ok: false, stdout: "", error: "no thread", exit: .None }
+    }
+}
+
+priv fn pin(keys: str, port: u16, public: str) needs { client.Client } fails { omcore.Invalid } {
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let pinned = try omcore.pin_host_key(omcore.vm_tools("", ""), keys, port, public, cancel)
+    std.sync.Shared.release_atomic(move cancel)
+    if pinned is .Err(e) { fail e }
+}
+
+priv fn vm_install_is_pinned(root: str) -> str
+    needs { client.Client }
+    fails { std.sys.IoError, std.Malformed, omcore.Invalid }
+{
+    let config = std.sys.Fs.read_text(std.sys.Env.var("OMSUBSYS_FIXTURE_SSH_CONFIG") ?? "")?
+    let port = fixture_value(config, "Port")
+    let keys = "$root/keys"
+    std.sys.Fs.create_dir_mode(keys, 0o700)?
+    omcore.write_private("$keys/client", std.sys.Fs.read(fixture_value(config, "IdentityFile"))?.view_of())?
+    let host = omcore.parse_host("vm://bridge:$port")?
+    let .LocalVm { port: number, .. } = host else { return "the guest has no port" }
+    let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: keys.clone(), fixture_ssh_config: .None }
+
+    // Agents for both architectures; the install only copies them.
+    for name in ["x11-bridge-agent-aarch64", "x11-bridge-agent-x86_64"] {
+        std.sys.Fs.write("$root/$name", std.bytes.of_str("stub agent\n"))?
+    }
+    let packed = vm_ran(["/usr/bin/tar", "-cf", "$root/agents.tar", "-C", root.clone(), "x11-bridge-agent-aarch64", "x11-bridge-agent-x86_64"])
+    if !packed.ok { return "could not pack the agents: ${packed.error}" }
+    let script_path = client.bundled("install-linux.sh", "crates/omsubsys-core/src/remote/install-linux.sh") ?? ""
+    let body = std.sys.Fs.read_text(script_path)?
+    let script = "\nHOME=$GUEST_HOME\n$body"
+    let install = omcore.install_agent_argv(paths, host, "$root/agents.tar", script, "")
+    let installed = omcore.ssh_argv(paths, host, .Interactive, "cat $GUEST_HOME/.local/bin/x11-bridge-agent")
+
+    // Another key pinned for this port: ssh must refuse, and nothing may
+    // replace the pin.
+    let other = vm_ran(["/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", "$root/other"])
+    if !other.ok { return "could not generate a key: ${other.error}" }
+    let fields = std.sys.Fs.read_text("$root/other.pub")?.split(" ")
+    pin(keys, number, "${fields.get_cloned(0) ?? ""} ${fields.get_cloned(1) ?? ""}")?
+    let stale = std.sys.Fs.read_text("$keys/known_hosts")?
+    let refused = vm_ran(install.clone())
+    if refused.ok { return "a changed host key was accepted" }
+    if !refused.error.contains("Host key verification failed") { return "refused for another reason: ${refused.error}" }
+    if std.sys.Fs.read_text("$keys/known_hosts")? != stale { return "the refused pin was replaced" }
+
+    let known = std.sys.Fs.read_text(fixture_value(config, "UserKnownHostsFile"))?
+    let real = known.trim().split(" ")
+    pin(keys, number, "${real.get_cloned(1) ?? ""} ${real.get_cloned(2) ?? ""}")?
+    if vm_ran(installed.clone()).ok { return "the refused install reached the guest" }
+    let accepted = vm_ran(move install)
+    if !accepted.ok { return "the install failed: ${accepted.error}" }
+    let agent = vm_ran(move installed)
+    if agent.stdout != "stub agent\n" { return "the agent was not installed: ${agent.error}" }
+    ""
+}
+
+priv fn vm_step(name: str, problem: str) -> bool needs { client.Client } {
+    if problem.is_empty() {
+        std.sys.Stdio.eprintln("ok   $name")
+        true
+    } else {
+        std.sys.Stdio.eprintln("FAIL $name ($problem)")
+        false
+    }
+}
+
 fn vm_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
-    true
+    // Under the disposable HOME the runner was given.
+    let root = "${std.sys.Env.var("HOME") ?? ""}/vm"
+    let made = try std.sys.Fs.make_dir_all(root)
+    if made.is_err() { return vm_step("the VM scenario has a directory", root) }
+    let runtime: str = try {
+        vm_runtime_runs(root)?
+    } catch {
+        std.sys.IoError { kind, path } => "$path: $kind"
+        omcore.Invalid { message } => message
+    }
+    if !vm_step("a stub VM starts and stops with its pipe", runtime) { return false }
+    let install: str = try {
+        vm_install_is_pinned(root)?
+    } catch {
+        std.sys.IoError { kind, path } => "$path: $kind"
+        std.Malformed { .. } => "a file was not UTF-8 text"
+        omcore.Invalid { message } => message
+    }
+    vm_step("the agent installs only over the pinned host key", install)
 }

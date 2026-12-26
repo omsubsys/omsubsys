@@ -127,16 +127,19 @@ priv const IMPOSTOR: str = "python3 -c 'import ctypes as c, os, time; x=c.CDLL(\
 
 /// The guest server restarts, the app closes and something else looks just like
 /// it. Nothing must attach to that window or type into it.
-priv fn impostor_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, old: appkit.Obj) -> bool
+priv fn impostor_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool
     needs { client.Client, Probe }
 {
     a.error = ""
     let _ = guest(paths, host, "rm -f /tmp/impostor.input; DISPLAY=:9 $IMPOSTOR >/tmp/impostor.log 2>&1 &")
     let until = std.sys.Clock.now() + PATIENCE_NS
     let attached = false
+    // The window is kept, so a new stream is what follows having had none.
+    let lost = false
     while a.sessions.len() > 0 && std.sys.Clock.now() < until {
         a.step()
-        if a.sessions.len() > 0 && a.sessions[0].viewers.len() == 1 && a.sessions[0].viewers[0].window != old {
+        if a.sessions.len() > 0 && a.sessions[0].viewers.len() == 0 { lost = true }
+        if lost && a.sessions.len() > 0 && a.sessions[0].viewers.len() == 1 {
             // A user would now be typing into it.
             attached = true
             let window = a.sessions[0].viewers[0].window
@@ -258,15 +261,67 @@ priv fn flapping_part(mut a: client.Application, paths: omcore.Paths, host: omco
     for i in 0..4u64 {
         if !cut_and_return(mut a, paths, host) { return check(a, false, "cut ${i + 1} of 4 reconnects") }
     }
+    // Minimised, it still counts as working.
+    Probe.perform(a.sessions[0].viewers[0].window, appkit.selector("miniaturize:"), appkit.application())
     pump(mut a, 10_000_000_000)
     if !cut_and_return(mut a, paths, host) { return check(a, false, "a window that worked for a while gets new attempts") }
     let _ = check(a, true, "a window that worked for a while gets new attempts")
+    let minimised = client.SessionWidgets.is_miniaturized(a.sessions[0].viewers[0].window) != 0
+    if !check(a, minimised, "a minimised window comes back minimised") { return false }
     for i in 0..3u64 {
         if !cut_and_return(mut a, paths, host) { return check(a, false, "quick cut ${i + 2} reconnects") }
     }
     let back = cut_and_return(mut a, paths, host)
     let ended = wait_ended(mut a)
     check(a, !back && ended && !a.error.is_empty(), "a window that keeps failing is given up, though each attempt drew")
+}
+
+/// Cuts the network for `ns`: the connections die and new ones fail.
+priv fn cut_off(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str, ns: u64) -> bool
+    needs { client.Client, Probe }
+{
+    let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    pump(mut a, ns)
+    let waiting = a.sessions.len() == 1 && a.sessions[0].reconnecting_window().is_some()
+    remove(outage)
+    waiting
+}
+
+/// Outages a user really has: two close together, one of half a minute, and one
+/// they give up on.
+priv fn outage_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    pump(mut a, 500_000_000)
+    a.error = ""
+    launch(mut a)
+    if wait_drawn(mut a, appkit.nil()).is_none() { return check(a, false, "the app opens before the outages") }
+    for round in 0..2u64 {
+        let waiting = cut_off(mut a, paths, host, outage, 5_000_000_000)
+        let back = wait_drawn(mut a, appkit.nil()).is_some()
+        if !check(a, waiting && back, "outage ${round + 1} of two, 5 s each and seconds apart, is survived") { return false }
+        pump(mut a, 1_000_000_000)
+    }
+    let waiting = cut_off(mut a, paths, host, outage, 30_000_000_000)
+    let back = wait_drawn(mut a, appkit.nil()).is_some()
+    let same = back && a.sessions[0].reconnecting_window().is_none() && copies(paths, host) == "1" && a.error.is_empty()
+    if !check(a, waiting && same, "a 30 s outage is waited out behind a Reconnecting window") { return false }
+    pump(mut a, 1_000_000_000)
+
+    let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    let shown = wait_lost(mut a) && a.sessions[0].reconnecting_window().is_some()
+    if shown {
+        if a.sessions[0].reconnecting_window() is .Some(window) {
+            Probe.perform(window, appkit.selector("performClose:"), appkit.application())
+        }
+    }
+    let ended = wait_ended(mut a)
+    remove(outage)
+    check(a, shown && ended && a.error.is_empty() && copies(paths, host) == "1", "closing the Reconnecting window gives up, leaving the app running")
 }
 
 priv fn cut_and_return(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool needs { client.Client, Probe } {
@@ -347,10 +402,10 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     if !stopped { return false }
     kill_fixture(paths, host)
     launch(mut a)
-    let .Some(again) = wait_shown(mut a, RED) else { return check(a, false, "it opens again after a restart") }
+    if wait_shown(mut a, RED).is_none() { return check(a, false, "it opens again after a restart") }
     // Long enough for the control connection to have seen the window.
     pump(mut a, 3_500_000_000)
-    if !impostor_part(mut a, paths, host, again.window) { return false }
+    if !impostor_part(mut a, paths, host) { return false }
     kill_fixture(paths, host)
     keep_server(paths, host, name)
     launch(mut a)
@@ -363,15 +418,20 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
     if (try std.sys.write_text(outage, "")).is_err() { return false }
     let gone = wait_lost(mut a)
-    launch(mut a)
-    ok = check(a, a.launcher.message == "Reconnecting to ${fixture_app().name}…", "Open while reconnecting says so") && ok
+    let note = "Reconnecting to ${fixture_app().name}…"
+    let waiting = a.sessions.len() == 1 && a.sessions[0].status_note() == note
+    // The reachability probe may run during the outage. Then the host is offline,
+    // the list is empty and there is no Open to press.
+    if a.launcher.apps.len() > 0 { launch(mut a) }
+    let told = a.launcher.message == note || a.launcher.message == "Omarchy is offline."
+    ok = check(a, waiting && told, "Open while reconnecting says so (said '${a.launcher.message}')") && ok
     pump(mut a, 1_500_000_000)
     remove(outage)
     if !check(a, gone, "a lost network closes the window and keeps the session") { return false }
-    let .Some(back) = wait_new_window(mut a, restarted.window, GREEN) else {
+    let .Some(back) = wait_shown(mut a, GREEN) else {
         return check(a, false, "the window returns with the network")
     }
-    if !check(a, a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1", "the window returns with the network") {
+    if !check(a, back.window == restarted.window && a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1", "the window returns with the network") {
         return false
     }
     pump(mut a, 500_000_000)
@@ -407,17 +467,19 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
 
     if !quitting_part(mut a, paths, host) { return false }
 
-    // An outage longer than four attempts gives up, and says why.
+    // An outage longer than its attempts gives up, and says why.
     launch(mut a)
     if !check(a, wait_shown(mut a, RED).is_some(), "the app opens again") { return false }
     let _ = guest(paths, host, "(sleep 0.5; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
     if (try std.sys.write_text(outage, "")).is_err() { return false }
+    // `omcore.RECONNECT_ATTEMPTS`, shortened: pauses of 1 s, then 1, 2 and 4 s.
+    a.sessions[0].attempt_limit = 3
     let started = std.sys.Clock.now()
     let gave_up = wait_ended(mut a)
     let waited = (std.sys.Clock.now() - started) / 1_000_000_000
     remove(outage)
-    ok = check(a, gave_up && !a.error.is_empty() && waited >= 10, "a long outage gives up after four attempts (${waited}s)") && ok
-    ok && gave_up && waited >= 10 && copies(paths, host) == "1"
+    ok = check(a, gave_up && !a.error.is_empty() && waited >= 7, "a long outage gives up when its attempts are spent (${waited}s)") && ok
+    ok && gave_up && waited >= 7 && copies(paths, host) == "1"
 }
 
 /// Prints "down" or "up" for Shift as the guest's X server has it. XTEST input
@@ -555,6 +617,132 @@ priv fn many_viewers_part(mut a: client.Application, paths: omcore.Paths, host: 
     all && closed && again
 }
 
+/// Session `i`'s window once it has drawn.
+priv fn wait_drawn_at(mut a: client.Application, i: u64) -> Option<appkit.Obj> needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until && a.sessions.len() > i {
+        a.step()
+        if a.sessions.len() > i && a.sessions[i].viewers.len() == 1 && a.sessions[i].viewers[0].frames > 0 {
+            return .Some(a.sessions[i].viewers[0].window)
+        }
+    }
+    .None
+}
+
+priv fn is_key(window: appkit.Obj) -> bool needs { Probe } { Probe.is_key(window) != 0 }
+
+/// Whether `front` is above `back`. Ordering a window front changes this even
+/// while the app is in the background, where no window can be key.
+priv fn above(front: appkit.Obj, back: appkit.Obj) -> bool needs { appkit.Rt, appkit.App, Probe } {
+    let windows = Probe.ordered_windows(appkit.application())
+    for i in 0..appkit.Rt.count(windows) {
+        let window = appkit.Rt.object_at(windows, i)
+        if window == front { return true }
+        if window == back { return false }
+    }
+    false
+}
+
+/// Cuts one of the two viewers' streams and keeps it from reconnecting until the
+/// outage file is removed. The newer stream has the higher process id.
+priv fn drop_one(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, server: str, outage: str, which: str, i: u64) -> bool
+    needs { client.Client, Probe }
+{
+    let _ = guest(paths, host, "(sleep 0.5; pkill $which -f '^[^ ]*$server stream ') >/dev/null 2>&1 &")
+    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.sessions.len() == 2 && a.sessions[i].viewers.len() > 0 && std.sys.Clock.now() < until { a.step() }
+    a.sessions.len() == 2 && a.sessions[i].viewers.len() == 0 && a.sessions[1 - i].viewers.len() == 1
+}
+
+/// Types Shift into the Mac's key window, or into `expected` when the app cannot
+/// have one, and says whether that was `expected` and the guest got it. `outage`
+/// is removed before asking the guest.
+priv fn typing_arrives(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, expected: appkit.Obj, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    let window = Probe.key_window(appkit.application()) ?? expected
+    shift(window, true)
+    pump(mut a, 700_000_000)
+    remove(outage)
+    let state = guest(paths, host, SHIFT_STATE)
+    shift(window, false)
+    pump(mut a, 300_000_000)
+    window == expected && state == "down"
+}
+
+/// One connection drops while the user types in the other window, then in the
+/// window that drops, then in another Mac app.
+priv fn two_viewers_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, server: str, outage: str) -> bool
+    needs { client.Client, Probe }
+{
+    end_sessions(mut a)
+    kill_fixture(paths, host)
+    pump(mut a, 500_000_000)
+    a.error = ""
+    launch(mut a)
+    let .Some(one) = wait_drawn_at(mut a, 0) else { return check(a, false, "the first of two windows opens") }
+    let .Some(session) = client.start_session_in(paths, host.clone(), fixture_app(), true) else { return false }
+    a.sessions.push_linear(session)
+    let .Some(two) = wait_drawn_at(mut a, 1) else { return check(a, false, "the second window opens") }
+    pump(mut a, 3_500_000_000)
+    // Away from the centre, where a new window would be put.
+    Probe.set_origin(two, appkit.Point { x: 40.0, y: 60.0 })
+    pump(mut a, 500_000_000)
+    let place = client.SessionWidgets.screen_frame(two)
+
+    appkit.Window.show(one, 0)
+    appkit.App.activate(appkit.application(), 1)
+    pump(mut a, 500_000_000)
+    if !focus(mut a, paths, host) { return check(a, false, "the guest window takes focus") }
+    // Only the app in front has a key window. With the screen locked, or someone
+    // using another app, only the window order can be checked. `scripts/test-blood`
+    // reports a "skip" line as an incomplete run.
+    let keys = is_key(one)
+    if !keys {
+        std.sys.Stdio.eprintln("skip sessions: key window checks (the screen is locked or another app is in front, so this app cannot be activated)")
+    }
+
+    if !drop_one(mut a, paths, host, server, outage, "-n", 1) { return check(a, false, "one of two connections drops") }
+    let title = appkit.to_str(Probe.window_title(two))
+    let marked = a.sessions[1].reconnecting_window() == .Some(two) && title.starts_with("Reconnecting to ")
+    let stayed = (!keys || (is_key(one) && !is_key(two))) && above(one, two) && client.SessionWidgets.screen_frame(two) == place
+    let typed = typing_arrives(mut a, paths, host, one, outage)
+    if !check(a, marked && stayed && typed, "a dropped window keeps its place and takes no keys from the other (marked=$marked stayed=$stayed typed=$typed)") {
+        return false
+    }
+    let back = wait_drawn_at(mut a, 1) == .Some(two)
+    let quiet = (!keys || (is_key(one) && !is_key(two))) && above(one, two) && client.SessionWidgets.screen_frame(two) == place && copies(paths, host) == "1"
+    if !check(a, back && quiet, "it returns to the same place without taking the keyboard (back=$back quiet=$quiet)") { return false }
+
+    // Now the user is in the window that drops.
+    pump(mut a, 3_500_000_000)
+    if !drop_one(mut a, paths, host, server, outage, "-o", 0) { return check(a, false, "the window in use drops") }
+    let held = !keys || is_key(one)
+    remove(outage)
+    let returned = wait_drawn_at(mut a, 0) == .Some(one)
+    let kept = !keys || is_key(one)
+    if !check(a, held && returned && kept && above(one, two), "the window in use stays in front across a reconnect") { return false }
+    pump(mut a, 500_000_000)
+    if !focus(mut a, paths, host) { return check(a, false, "the guest window takes focus again") }
+    if !check(a, typing_arrives(mut a, paths, host, one, outage), "typing reaches the guest after it") { return false }
+
+    // And now in another app.
+    pump(mut a, 3_500_000_000)
+    Probe.deactivate(appkit.application())
+    pump(mut a, 1_000_000_000)
+    let away = Probe.is_active(appkit.application()) == 0
+    // `two` goes behind, where a window that ordered itself front would show.
+    appkit.Window.order_front(one, 0)
+    if !drop_one(mut a, paths, host, server, outage, "-o", 1) { return check(a, false, "a connection drops with the app in the background") }
+    let silent = Probe.is_active(appkit.application()) == 0
+    remove(outage)
+    let again = wait_drawn_at(mut a, 1) == .Some(two)
+    pump(mut a, 500_000_000)
+    let stayed_away = Probe.is_active(appkit.application()) == 0 && above(one, two)
+    check(a, away && silent && again && stayed_away, "a reconnect does not bring the app or its window forward (away=$away silent=$silent back=$again after=$stayed_away)")
+}
+
 priv fn remove(path: str) needs { std.sys.Fs, std.sys.Stdio } {
     try {
         std.sys.Fs.remove(path)?
@@ -586,6 +774,12 @@ fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, P
         }
         let released = held_key_part(mut a, paths, host, outage)
         let flapping = flapping_part(mut a, paths, host)
+        let outages = outage_part(mut a, paths, host, outage)
+        let two = if client.guest_revision() is .Some(revision) {
+            two_viewers_part(mut a, paths, host, omcore.guest_server_name(revision), outage)
+        } else {
+            false
+        }
         end_sessions(mut a)
         kill_fixture(paths, host)
         pump(mut a, 500_000_000)
@@ -596,7 +790,7 @@ fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, P
         }
         end_sessions(mut a)
         kill_fixture(paths, host)
-        passed = released && flapping && many
+        passed = released && flapping && outages && two && many
     }
     remove(omcore.guest_marker(paths))
     a.error = ""

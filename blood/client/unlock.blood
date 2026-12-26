@@ -225,7 +225,8 @@ priv fn mirror_child(move argv: Vec<str>, updates: std.sync.Sink<MirrorUpdate>, 
 priv fn end_mirror_child(move child: std.sys.IoChild) -> str needs { std.sys.Process, std.sys.Clock } {
     std.sys.IoChild.close_stdin(mut child)
     let _ = try std.sys.IoChild.wait_within(mut child, 500_000_000)
-    let detail = stderr_tail(mut child)
+    let heard = std.bytes.Bytes.new()
+    let detail = stderr_tail(mut child, mut heard)
     child.abort()
     detail
 }
@@ -489,28 +490,36 @@ priv fn clear_field(field: appkit.Obj) needs { appkit.Rt, UnlockWidgets } {
     put_text(field, "")
 }
 
-/// Moves the field's text into a buffer the caller wipes and empties the field.
-/// `.Some` of nothing for an empty field, `.None` for text that is not ASCII.
-priv fn take_password(field: appkit.Obj) -> Option<Vec<u8>> needs { appkit.Rt, UnlockWidgets } {
+/// The field's text as UTF-8, copied once into a buffer the caller wipes.
+/// `.Some` of nothing for an empty field.
+pub fn read_secret(field: appkit.Obj) -> Option<Vec<u8>> needs { appkit.Rt, UnlockWidgets } {
     appkit.pooled() {
         UnlockWidgets.validate_editing(field)
         let text = UnlockWidgets.text(field)
-        let length = UnlockWidgets.text_length(text)
-        // One byte for the NUL: non-ASCII text needs more and fails.
+        // A UTF-16 unit takes at most three bytes; one more holds the NUL. The
+        // buffer has its whole size before the password goes into it.
+        let size = UnlockWidgets.text_length(text) * 3 + 1
         let buffer = Vec.new<u8>()
-        for i in 0..length + 1 { buffer.push(0) }
+        for i in 0..size { buffer.push(0) }
         // NSUTF8StringEncoding
-        let copied = UnlockWidgets.copy_text(text, mut buffer, length + 1, 4)
-        clear_field(field)
-        if copied == 0 {
+        if UnlockWidgets.copy_text(text, mut buffer, size, 4) == 0 {
             buffer.zeroize()
             .None
         } else {
+            let length: u64 = 0
+            while length < size && buffer[length] != 0 { length += 1 }
             // Drops the NUL.
             buffer.truncate_zeroize(length)
             .Some(buffer)
         }
     }
+}
+
+/// `read_secret`, emptying the field.
+priv fn take_password(field: appkit.Obj) -> Option<Vec<u8>> needs { appkit.Rt, UnlockWidgets } {
+    let password = read_secret(field)
+    clear_field(field)
+    password
 }
 
 priv fn LockWindow.visible(w: LockWindow) -> bool needs { appkit.Window } {

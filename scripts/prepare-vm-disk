@@ -13,6 +13,16 @@ if [[ $# == 1 && $1 == --check ]]; then
     docker --host "$endpoint" info --format '{{.OSType}}' | grep -qx linux || fail 'start a local Linux Docker Engine to prepare the guest disk'
     exit 0
 fi
+# Killing this script's docker client leaves its privileged container running.
+# A caller that may cancel names the container and stops that one afterwards,
+# twice in case the daemon was still creating it.
+if [[ $# == 2 && $1 == --stop ]]; then
+    [[ $2 =~ ^omsubsys-seed-[0-9a-f]{32}$ ]] || fail 'not a seeding container of this client'
+    docker --host "$endpoint" rm -f "$2" >/dev/null 2>&1 || true
+    sleep 1
+    docker --host "$endpoint" rm -f "$2" >/dev/null 2>&1 || true
+    exit 0
+fi
 image=debian:bookworm-slim@sha256:e67eeead736ff7bbe258ef088bff683635c561b1fcfefad0806c1df4ab49ce0e
 [[ $# == 3 ]] || fail 'expected DISK USER CLIENT_PUBLIC_KEY_FILE'
 disk=$1
@@ -34,5 +44,5 @@ pkg=xorg-xdpyinfo-1.4.0-1-aarch64.pkg.tar.xz
 curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 90 --retry 2 "https://arm-mirror.omarchy.org/aarch64/extra/$pkg" -o "$temp/$pkg"
 curl --proto '=https' --proto-redir '=https' -fsSL --connect-timeout 10 --max-time 90 --retry 2 "https://arm-mirror.omarchy.org/aarch64/extra/$pkg.sig" -o "$temp/$pkg.sig"
 (cd "$temp" && echo "a4b3efcf10cb04ca1a9c359c21c9437d6693f17e96fd97e397997dd5ed0483a4  $pkg" | shasum -a 256 -c - >&2)
-docker --host "$endpoint" run --rm -i --privileged --network none --platform linux/arm64 \
+docker --host "$endpoint" run --rm -i ${OMSUBSYS_SEED_CONTAINER:+--name "$OMSUBSYS_SEED_CONTAINER"} --privileged --network none --platform linux/arm64 \
     -v "$disk:/disk" -v "$temp:/input:ro" "$image" bash /input/vm-first-boot-seed "$owner" "$pkg"

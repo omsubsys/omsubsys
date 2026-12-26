@@ -1,0 +1,1062 @@
+/// Local VMs without their UI: the runtime install, the shared factory image,
+/// the private disk, its SSH identity and the agent upload. Port of
+/// `src/vm_run.rs`, `src/vm_run/provision.rs` and `install_linux_bundle` of
+/// `crates/omsubsys-core/src/remote.rs`.
+namespace omcore
+
+priv const FACTORY_DIRECTORY: str = "shell-factory"
+priv const RANGE_BYTES: u64 = 67108864
+priv const DESKTOP_CHECK: str = "timeout 5s systemd-run --user --pipe --wait --quiet xdpyinfo >/dev/null 2>&1"
+
+/// Removes the runtime's own variables from the environment, adds the
+/// `KEY=VALUE` arguments before `--` and runs the rest.
+priv const RUNTIME_ENVIRONMENT: str = "for v in \"$${!OMARCHY_@}\" \"$${!TRYOMARCHY_@}\" \"$${!SDL_@}\"; do [[ -z $$v ]] || unset \"$$v\"; done\nwhile [[ $$1 != -- ]]; do export \"$$1\"; shift; done; shift\nexec \"$$@\""
+
+/// The programs and scripts VM setup runs. Tests replace them with stubs.
+pub struct VmTools {
+    pub curl: str
+    pub shasum: str
+    pub ssh_keygen: str
+    /// `scripts/install-vm-runtime`.
+    pub install_runtime: str
+    /// `scripts/prepare-vm-disk`.
+    pub prepare_disk: str
+}
+
+/// The system programs, with the two scripts where the caller found them.
+pub fn vm_tools(install_runtime: str, prepare_disk: str) -> VmTools {
+    VmTools {
+        curl: "/usr/bin/curl"
+        shasum: "/usr/bin/shasum"
+        ssh_keygen: "/usr/bin/ssh-keygen"
+        install_runtime: install_runtime.clone()
+        prepare_disk: prepare_disk.clone()
+    }
+}
+
+/// What a running setup reports.
+pub enum VmStep {
+    Text { line: str }
+    /// Image bytes that arrived, out of `total`.
+    Received { bytes: u64, total: u64 }
+}
+
+pub fn download_line(done: u64, total: u64) -> str {
+    let megabyte: u64 = 1048576
+    "Downloading the Omarchy image… ${done / megabyte} of ${total / megabyte} MB (${done * 100 / std.num.max(total, 1)}%)"
+}
+
+/// The runtime launcher's command line: `run-headless.sh` around the runtime's
+/// own script, with its stdin as the VM's lifetime.
+pub fn launch_argv(headless: str, helper: str, name: str, storage: str, port: u16, specs: VmSpecs) -> Vec<str> {
+    let env: Vec<str> = [
+        "OMARCHY_PRODUCT_NAME=$name"
+        "OMARCHY_QEMU_GPU_STATE_ROOT=$storage"
+        "OMARCHY_QEMU_GPU_PORT_FORWARDS=tcp:$port:22"
+        "OMARCHY_QEMU_GPU_IMMERSIVE=0"
+        "OMARCHY_QEMU_GPU_BRIDGES=clipboard battery timezone"
+    ]
+    for pair in specs.environment() { env.push(pair.clone()) }
+    let scripts = "${directory_of(helper)}/../Resources/scripts"
+    runtime_argv(env.view_of(), ["/bin/bash", headless.clone(), scripts])
+}
+
+priv fn runtime_argv(env: [str], program: [str]) -> Vec<str> {
+    let argv: Vec<str> = ["/bin/bash", "-c", RUNTIME_ENVIRONMENT, "omsubsys-runtime"]
+    for pair in env { argv.push(pair.clone()) }
+    argv.push("--")
+    for word in program { argv.push(word.clone()) }
+    argv
+}
+
+pub fn directory_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { end = i }
+    }
+    path[0..end].clone()
+}
+
+// Running a command that a closing app can interrupt.
+
+priv struct Ran {
+    pub ok: bool
+    pub stdout: str
+    pub stderr: str
+}
+
+priv fn cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    cancel.with({ flag => std.sync.Atomic.load(flag, .SeqCst) })
+}
+
+priv fn interrupted() -> Invalid { Invalid { message: "VM setup was interrupted." } }
+
+/// The last non-blank line of stderr added to `failure`.
+priv fn describe(failure: str, stderr: str) -> str {
+    let detail = last_line(stderr)
+    if detail.is_empty() { failure.clone() } else { "$failure $detail" }
+}
+
+/// TERM to the process group `$1`, then KILL for whatever of it is left three
+/// seconds later. The whole group is watched: `lockf`, which leads the runtime
+/// install, exits at once, long before the script's cleanup is done.
+priv const END_GROUP: str = "kill -TERM -\"$$1\" 2>/dev/null\nfor i in $$(/usr/bin/seq 30); do\n    kill -0 -\"$$1\" 2>/dev/null || exit 0\n    sleep 0.1\ndone\nkill -KILL -\"$$1\" 2>/dev/null\n"
+
+/// Ends a setup script and what it started, so that its cleanup traps run.
+/// Waits at most about 1.5 s, as quitting waits for this; a longer cleanup is
+/// left to finish, or to be killed, after the app has gone. Never for a VM.
+priv fn interrupt(move child: std.sys.IoChild) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/sh")
+    std.sys.arg(mut command, "-c")
+    std.sys.arg(mut command, END_GROUP)
+    std.sys.arg(mut command, "end-group")
+    // The child leads a process group of its own.
+    std.sys.arg(mut command, "${child.pid()}")
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let .Ok(helper) = try std.sys.spawn_io(command, options) else {
+        child.abort()
+        return
+    }
+    let ended = false
+    for _ in 0..30 {
+        // Reaped at once, or the leader would still count as part of the group.
+        let _ = try child.try_wait()
+        if (try helper.wait_within(50_000_000)).ok() is .Some(status) {
+            if status.is_some() {
+                ended = true
+                break
+            }
+        }
+    }
+    if ended {
+        child.abort()
+        let _ = try helper.close()
+    } else {
+        disown(move helper)
+        disown(move child)
+    }
+}
+
+/// Lets a child run on, without waiting for it or killing it.
+priv fn disown(move child: std.sys.IoChild) needs { std.sys.Process } {
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(failed) => {
+            let std.sys.IoDetachError { child: kept, .. } = failed
+            kept.abort()
+        }
+    }
+}
+
+/// Runs `argv`, writing `input` to it. Fails only if it could not run or was
+/// interrupted; the caller judges `ok`.
+priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.Atomic<bool>>, failure: str) -> Ran
+    needs { std.sys.Process }
+    fails { Invalid }
+{
+    if cancelled(cancel) { fail interrupted() }
+    let command = std.sys.argv_command(argv)
+    let options = std.sys.SpawnOptions.piped()
+    // Its own process group, so interrupting also stops what a script started.
+    options.own_group = true
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail Invalid { message: "$failure $kind" }
+    }
+    // A command may exit before reading; its own error then matters more.
+    let sent = if input.len() == 0 { true } else { (try child.write_all(input)).is_ok() }
+    child.close_stdin()
+    loop {
+        if cancelled(cancel) {
+            interrupt(move child)
+            fail interrupted()
+        }
+        match try child.wait_within(100_000_000) {
+            .Ok(status) => if status.is_some() { break }
+            .Err(_) => break
+        }
+    }
+    match try child.close() {
+        .Ok(output) => {
+            let ok = output.status == .Code { code: 0 }
+            if ok && !sent { fail Invalid { message: "$failure The command did not read its input." } }
+            Ran { ok: ok, stdout: output.stdout.clone(), stderr: output.stderr.clone() }
+        }
+        .Err(e) => fail Invalid { message: "$failure ${e.kind}" }
+    }
+}
+
+/// Runs `argv` until it ends, `cancel` is set or `timeout_ns` passed. Returns
+/// "" or why it did not succeed; `expired` is the answer for the timeout.
+pub fn run_until(argv: Vec<str>, timeout_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>, expired: str) -> str
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let command = std.sys.argv_command(argv)
+    let options = std.sys.SpawnOptions.piped()
+    options.own_group = true
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => return "$kind"
+    }
+    child.close_stdin()
+    let deadline = std.sys.Clock.now() + timeout_ns
+    loop {
+        let late = std.sys.Clock.now() >= deadline
+        if cancelled(cancel) || late {
+            interrupt(move child)
+            return if late { expired.clone() } else { "Interrupted." }
+        }
+        match try child.wait_within(100_000_000) {
+            .Ok(status) => if status.is_some() { break }
+            .Err(_) => break
+        }
+    }
+    match try child.close() {
+        .Ok(output) => if output.status == (.Code { code: 0 }) {
+            ""
+        } else {
+            let detail = last_line(output.stderr)
+            if detail.is_empty() { "The command failed." } else { detail.clone() }
+        }
+        .Err(e) => "${e.kind}"
+    }
+}
+
+priv fn completed(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.Atomic<bool>>, failure: str) -> str
+    needs { std.sys.Process }
+    fails { Invalid }
+{
+    let ran = run_tool(argv, input, cancel, failure)?
+    if !ran.ok { fail Invalid { message: describe(failure, ran.stderr) } }
+    ran.stdout.clone()
+}
+
+// Private directories and locks.
+
+/// Creates `dir` if needed and keeps it to its owner.
+priv fn owner_only(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let command = std.sys.command("/bin/chmod")
+    std.sys.arg(mut command, "700")
+    std.sys.arg(mut command, dir)
+    let _ = std.sys.Process.run_status(command)?
+}
+
+/// Takes the lock file at `path`; `.None` when another holder has it. The file
+/// is never removed, so two processes cannot lock different files of one name.
+priv fn try_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    owner_only(directory_of(path))?
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => .Some(fd)
+        .Err(e) => {
+            std.sys.Fs.close(move fd)?
+            if !(e.kind is .WouldBlock) { fail std.sys.io(e.kind, path) }
+            .None
+        }
+    }
+}
+
+priv fn unlock(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+/// Held by a VM's runtime for as long as any of its processes lives.
+pub fn runtime_lock(workspace: str) -> str { "$workspace/.runtime.lock" }
+
+pub fn disk_image(workspace: str) -> str { "$workspace/shell/disk.img" }
+
+/// Whether a process has the disk open, which covers a runtime that takes no
+/// lock, such as the Rust client's. Not being able to tell counts as open.
+priv fn disk_is_open(disk: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if exists_link(disk).is_none() { return false }
+    let command = std.sys.command("/usr/sbin/lsof")
+    for arg in ["-w", "-t", "--"] { std.sys.arg(mut command, arg) }
+    std.sys.arg(mut command, disk)
+    command.stdout = .Capture
+    command.stderr = .Capture
+    match try std.sys.Process.run_status(command) {
+        .Ok(output) => !(output.status == (.Code { code: 1 }))
+        .Err(_) => true
+    }
+}
+
+/// Removes a VM workspace while holding its runtime lock, so no runtime can
+/// start on the disk meanwhile.
+pub fn remove_stopped(workspace: str) needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let opened = try { try_lock(runtime_lock(workspace))? } catch {
+        std.sys.IoError { kind, .. } => fail Invalid { message: "Could not remove the VM disk. $kind" }
+    }
+    let alive = "Could not remove the VM disk. The VM is still shutting down."
+    let .Some(lock) = opened else { fail Invalid { message: alive } }
+    let result = try {
+        if disk_is_open(disk_image(workspace)) { fail Invalid { message: alive } }
+        try { std.sys.Fs.remove_tree(workspace)? } catch {
+            std.sys.IoError { kind, .. } => fail Invalid { message: "Could not remove the VM disk. $kind" }
+        }
+    }
+    unlock(move lock)
+    if result is .Err(e) { fail e }
+}
+
+priv fn exists_link(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    (try std.sys.Fs.lstat(path)).ok()
+}
+
+priv fn io_invalid(what: str, kind: std.sys.IoKind) -> Invalid {
+    Invalid { message: "$what $kind" }
+}
+
+// The factory image.
+
+pub struct FactoryManifest {
+    /// The runtime's `Resources/guest`.
+    pub guest: str
+    pub digest: str
+    pub bytes: u64
+}
+
+pub fn is_digest(digest: str) -> bool {
+    if digest.len() != 64 { return false }
+    for i in 0..digest.len() {
+        let b = digest.byte(i)
+        if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')) { return false }
+    }
+    true
+}
+
+priv fn text_at(node: Option<std.json.DocNode>) -> str {
+    if node is .Some(n) { n.as_str() ?? "" } else { "" }
+}
+
+priv fn number_at(node: Option<std.json.DocNode>) -> u64 {
+    if node is .Some(n) { n.as_u64() ?? 0 } else { 0 }
+}
+
+pub fn factory_manifest(helper: str) -> FactoryManifest needs { std.sys.Fs } fails { Invalid } {
+    let guest = "${directory_of(helper)}/../Resources/guest"
+    let path = "$guest/factory.json"
+    let text = std.sys.Fs.read_text(path) catch {
+        _ => fail Invalid { message: "Cannot read the Omarchy runtime's factory.json." }
+    }
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail Invalid { message: "Invalid JSON in the Omarchy runtime." }
+    }
+    let root = doc.root()
+    let digest: str = ""
+    let bytes: u64 = 0
+    if root.get("disk") is .Some(disk) {
+        digest = text_at(disk.get("sha256"))
+        bytes = number_at(disk.get("bytes"))
+    }
+    if !is_digest(digest) { fail Invalid { message: "Invalid factory image digest" } }
+    if bytes == 0 { fail Invalid { message: "Invalid factory image size" } }
+    FactoryManifest { guest: guest, digest: digest, bytes: bytes }
+}
+
+/// The lock on the shared cache, held while the image is filled in.
+pub linear struct Factory {
+    priv lock: std.os.Fd
+    /// The image is already in the shared cache.
+    pub cached: bool
+}
+
+pub fn Factory.release(move f: Factory) needs { std.sys.Fs } {
+    let Factory { lock, .. } = f
+    unlock(move lock)
+}
+
+/// Try Omarchy 1.4.1 drops the factory cache environment override in run mode,
+/// but its downloader and disk launcher both use this workspace path, so it is
+/// linked to one cache beside the workspaces. `.None` while another VM holds it.
+pub fn prepare_factory(helper: str, workspace: str) -> Option<Factory>
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Invalid }
+{
+    let root = directory_of(workspace)
+    let opened = try { try_lock("$root/.factory.lock")? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot lock the shared Omarchy image.", kind)
+    }
+    let .Some(lock) = opened else { return .None }
+    let prepared = try link_factory(helper, root, workspace)
+    match move prepared {
+        .Ok(cached) => .Some(Factory { lock: lock, cached: cached })
+        .Err(e) => {
+            unlock(move lock)
+            fail e
+        }
+    }
+}
+
+priv fn link_factory(helper: str, root: str, workspace: str) -> bool needs { std.sys.Fs } fails { Invalid } {
+    let manifest = factory_manifest(helper)?
+    try { share_factory(manifest, root, workspace)? } catch {
+        std.sys.IoError { kind, path } => fail Invalid { message: "Cannot prepare the shared Omarchy image. $path: $kind" }
+        Invalid { message } => fail Invalid { message: message }
+    }
+}
+
+priv fn workspace_name(name: str) -> bool {
+    name.len() == 32 && valid_vm_workspace(name)
+}
+
+priv fn share_factory(manifest: FactoryManifest, root: str, workspace: str) -> bool
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Invalid }
+{
+    let cache = "$root/$FACTORY_DIRECTORY"
+    std.sys.Fs.make_dir_all(cache)?
+    let image = "${manifest.digest}.img"
+    let cached_image = "$cache/$image"
+    if !std.sys.Fs.exists(cached_image)? {
+        for entry in std.sys.Fs.list(root)? {
+            if !(entry.kind is .Dir) || !workspace_name(entry.name) { continue }
+            let source = "$root/${entry.name}/$FACTORY_DIRECTORY"
+            let local_cache = if exists_link(source) is .Some(stat) { stat.kind is .Dir } else { false }
+            if !local_cache { continue }
+            let candidate = "$source/$image"
+            let complete = if exists_link(candidate) is .Some(stat) {
+                stat.kind is .File && stat.len == manifest.bytes
+            } else {
+                false
+            }
+            if complete {
+                std.sys.Fs.link_os(std.path.OsPath.from_str(candidate), std.path.OsPath.from_str(cached_image))?
+                break
+            }
+        }
+    }
+    let cached = if exists_link(cached_image) is .Some(stat) { stat.kind is .File } else { false }
+    let local = "$workspace/$FACTORY_DIRECTORY"
+    let legacy = "$workspace/shell-factory.legacy"
+    let target = "../$FACTORY_DIRECTORY"
+    match try std.sys.Fs.lstat(local) {
+        .Ok(stat) => {
+            if stat.kind is .Dir {
+                // Keep the old cache intact and seed the shared download from
+                // it when this VM was created before sharing was introduced.
+                std.sys.Fs.rename(local, legacy)?
+            } else if stat.kind is .Symlink && std.sys.Fs.read_link(local)? == target {
+                return cached
+            } else {
+                fail Invalid { message: "Invalid VM factory cache path" }
+            }
+        }
+        .Err(e) => if !(e.kind is .NotFound) { fail std.sys.io(e.kind, local) }
+    }
+    if !cached {
+        for suffix in [".zst", ".zst.download"] {
+            let name = "$image$suffix"
+            let source = "$legacy/$name"
+            let destination = "$cache/$name"
+            let movable = if exists_link(source) is .Some(stat) { stat.kind is .File } else { false }
+            if !std.sys.Fs.exists(destination)? && movable {
+                std.sys.Fs.rename(source, destination)?
+            }
+        }
+    }
+    std.sys.Fs.symlink(target, local)?
+    cached
+}
+
+// Download.
+
+@derive(Eq)
+pub struct ImageFile {
+    pub bytes: u64
+    pub sha256: str
+}
+
+pub struct ImagePart {
+    pub url: str
+    pub image: ImageFile
+}
+
+pub struct Download {
+    pub image: ImageFile
+    pub parts: Vec<ImagePart>
+}
+
+priv fn image_file(node: std.json.DocNode) -> ImageFile {
+    ImageFile { bytes: number_at(node.get("bytes")), sha256: text_at(node.get("sha256")) }
+}
+
+priv fn invalid_manifest() -> Invalid { Invalid { message: "Invalid Omarchy factory download manifest." } }
+
+/// The runtime's `download.json`, checked against the factory digest.
+pub fn parse_download(text: str, digest: str) -> Download fails { Invalid } {
+    let doc = try { std.json.Doc.parse(text)? } catch {
+        std.json.Bad { .. } => fail invalid_manifest()
+    }
+    let root = doc.root()
+    let .Some(image_node) = root.get("image") else { fail invalid_manifest() }
+    let .Some(list) = root.get("parts") else { fail invalid_manifest() }
+    if !list.is_array() { fail invalid_manifest() }
+    let image = image_file(image_node)
+    let parts = Vec.new<ImagePart>()
+    let total: u64 = 0
+    let items = list.elems()
+    loop {
+        let .Some(item) = items.next(list) else { break }
+        let part = ImagePart { url: text_at(item.get("url")), image: image_file(item) }
+        if part.image.bytes == 0 || !is_digest(part.image.sha256) || !part.url.starts_with("https://") ||
+            parts.len() == 64 || part.image.bytes > image.bytes {
+            fail invalid_manifest()
+        }
+        total += part.image.bytes
+        parts.push(part.clone())
+    }
+    if number_at(root.get("format")) != 1 || text_at(root.get("kind")) != "try-omarchy-factory-download" ||
+        text_at(root.get("identity")) != digest || !is_digest(image.sha256) || parts.len() == 0 ||
+        total != image.bytes {
+        fail invalid_manifest()
+    }
+    Download { image: image, parts: parts }
+}
+
+priv fn matches_image(shasum: str, path: str, image: ImageFile, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Invalid }
+{
+    let sized = if exists_link(path) is .Some(stat) { stat.kind is .File && stat.len == image.bytes } else { false }
+    if !sized { return false }
+    let output = completed([shasum.clone(), "-a", "256", path.clone()], [], cancel, "Could not verify the Omarchy image.")?
+    output.starts_with("${image.sha256} ")
+}
+
+/// Appends `from` to `to`, creating `to`. Stops between blocks on `cancel`, as
+/// joining the parts copies gigabytes.
+priv fn append_file(from: str, to: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Invalid }
+{
+    let input = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move input)
+    let output = std.sys.Fs.open(to, .Append)?
+    defer std.sys.Fs.close_quiet(move output)
+    let buffer = std.bytes.Bytes.with_capacity(1048576)
+    loop {
+        if cancelled(cancel) { fail interrupted() }
+        buffer.clear()
+        if std.sys.Fs.read_some(input, mut buffer)? == 0 { break }
+        std.sys.Fs.write_all(output, buffer.view_of())?
+    }
+}
+
+/// Appends the `count` numbered files under `parts` to `joined`.
+priv fn join_parts(parts: str, count: u64, joined: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Invalid }
+{
+    for index in 0..count { append_file("$parts/$index", joined, cancel)? }
+}
+
+priv fn file_length(path: str) -> u64 needs { std.sys.Fs } {
+    if exists_link(path) is .Some(stat) { stat.len } else { 0 }
+}
+
+/// One part's download. A linear sink and handle travel with it to a thread.
+priv linear struct PartJob {
+    pub curl: str
+    pub shasum: str
+    pub path: str
+    pub url: str
+    pub bytes: u64
+    pub sha256: str
+    pub total: u64
+    pub progress: std.sync.Sink<VmStep>
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn received(progress: std.sync.Sink<VmStep>, bytes: u64, total: u64) {
+    let _ = progress.try_send(.Received { bytes: bytes, total: total })
+}
+
+priv fn run_part(move job: PartJob) -> str needs { std.sys.Fs, std.sys.Process } {
+    let PartJob { curl, shasum, path, url, bytes, sha256, total, progress, cancel } = job
+    let image = ImageFile { bytes: bytes, sha256: sha256 }
+    let result: str = try {
+        download_part(curl, shasum, path, url, image, total, progress, cancel)?
+        ""
+    } catch {
+        Invalid { message } => message
+        std.sys.IoError { kind, .. } => "$kind"
+    }
+    std.sync.Sink.release(move progress)
+    std.sync.Shared.release_atomic(move cancel)
+    result
+}
+
+/// Completed ranges stay on disk, so a stalled transfer retries only its
+/// current range. The signed manifest authenticates each complete part.
+priv fn download_part(curl: str, shasum: str, path: str, url: str, image: ImageFile, total: u64,
+    progress: std.sync.Sink<VmStep>, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process }
+    fails { std.sys.IoError, Invalid }
+{
+    if matches_image(shasum, path, image, cancel)? {
+        received(progress, image.bytes, total)
+        return
+    }
+    let created = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .ReadWriteCreate, 0o600)?
+    defer std.sys.Fs.close_quiet(move created)
+    let offset = std.sys.Fs.size(created)?
+    if offset >= image.bytes {
+        std.sys.Fs.truncate(created, 0)?
+        offset = 0
+    }
+    received(progress, offset, total)
+    let chunk = "$path.chunk"
+    while offset < image.bytes {
+        let size = std.num.min(image.bytes - offset, RANGE_BYTES)
+        let end = offset + size - 1
+        let response = completed([
+            curl.clone(), "--proto", "=https", "--proto-redir", "=https", "--fail", "--silent", "--show-error"
+            "--location", "--retry", "2", "--connect-timeout", "15", "--max-time", "120", "--write-out"
+            "%{http_code}", "--range", "$offset-$end", "--max-filesize", "$size", "--output", chunk.clone(), url.clone()
+        ], [], cancel, "Could not download the Omarchy factory image.")?
+        if response != "206" || file_length(chunk) != size {
+            fail Invalid { message: "The image server returned an incomplete byte range." }
+        }
+        append_file(chunk, path, cancel)?
+        std.sys.Fs.remove(chunk)?
+        offset += size
+        received(progress, size, total)
+    }
+    if !matches_image(shasum, path, image, cancel)? {
+        std.sys.Fs.remove(path)?
+        fail Invalid { message: "The downloaded data failed verification." }
+    }
+}
+
+priv fn log_line(progress: std.sync.Sink<VmStep>, line: str) {
+    let _ = progress.try_send(.Text { line: line.clone() })
+}
+
+/// The verified compressed image in `cache`, downloading what is missing, four
+/// parts at a time.
+pub fn download_factory(tools: VmTools, guest: str, cache: str, digest: str, progress: std.sync.Sink<VmStep>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads }
+    fails { Invalid }
+{
+    let text = std.sys.Fs.read_text("$guest/download.json") catch {
+        _ => fail Invalid { message: "Cannot read the Omarchy download manifest." }
+    }
+    let download = parse_download(text, digest)?
+    let image = "$cache/$digest.img.zst"
+    log_line(progress, "Checking for a downloaded Omarchy image…")
+    if matches_image(tools.shasum, image, download.image, cancel)? { return image }
+    let parts = "$cache/.$digest.parts"
+    try { std.sys.Fs.make_dir_all(parts)? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot create the download directory.", kind)
+    }
+    let total = download.image.bytes
+    received(progress, 0, total)
+    let failure: str = ""
+    let first: u64 = 0
+    while first < download.parts.len() && failure.is_empty() {
+        let workers = Vec.new_linear<std.sys.Thread<str>>()
+        for index in first..std.num.min(first + 4, download.parts.len()) {
+            let part = download.parts[index].clone()
+            let job = PartJob {
+                curl: tools.curl.clone()
+                shasum: tools.shasum.clone()
+                path: "$parts/$index"
+                url: part.url.clone()
+                bytes: part.image.bytes
+                sha256: part.image.sha256.clone()
+                total: total
+                progress: std.sync.Sink.share(progress)
+                cancel: std.sync.Shared.share(cancel)
+            }
+            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, run_part) {
+                .Ok(worker) => workers.push_linear(worker)
+                .Err(refused) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = refused
+                    let PartJob { progress, cancel, .. } = arg
+                    std.sync.Sink.release(move progress)
+                    std.sync.Shared.release_atomic(move cancel)
+                    failure = "Factory download worker stopped."
+                }
+            }
+        }
+        let offset: u64 = 0
+        while workers.len() > 0 {
+            let worker = workers.pop_linear() catch { std.NotFound { .. } => break }
+            let error = std.sys.Thread.join(move worker)
+            // Popped last first; report the lowest numbered part.
+            let index = std.num.min(first + 4, download.parts.len()) - offset
+            offset += 1
+            if !error.is_empty() { failure = "Omarchy image part $index. $error" }
+        }
+        workers.drain_with({ move worker =>
+            let _ = std.sys.Thread.join(move worker)
+        })
+        first += 4
+    }
+    if !failure.is_empty() { fail Invalid { message: failure } }
+    let joined = "$parts/joined"
+    try {
+        std.sys.Fs.write(joined, Vec.new<u8>())?
+        join_parts(parts, download.parts.len(), joined, cancel)?
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot assemble the Omarchy image.", kind)
+        Invalid { message } => fail Invalid { message: message }
+    }
+    log_line(progress, "Verifying the Omarchy image…")
+    if !matches_image(tools.shasum, joined, download.image, cancel)? {
+        fail Invalid { message: "The Omarchy factory image failed verification." }
+    }
+    try { std.sys.Fs.rename(joined, image)? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot keep the Omarchy image.", kind)
+    }
+    remove_quietly(parts)
+    image
+}
+
+// The runtime.
+
+/// Installs or verifies the signed runtime under `cache` and returns its helper.
+pub fn install_vm_runtime(tools: VmTools, cache: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Invalid }
+{
+    let failure = "Could not prepare the Omarchy runtime."
+    let ran = run_tool(["/bin/sh", tools.install_runtime.clone(), cache.clone()], [], cancel, failure)?
+    if !ran.ok {
+        let detail = last_line(ran.stderr)
+        fail Invalid { message: if detail.is_empty() { failure.clone() } else { detail } }
+    }
+    let end = ran.stdout.len()
+    while end > 0 && ran.stdout.byte(end - 1) == '\n' { end -= 1 }
+    let helper = ran.stdout[0..end].clone()
+    let found = if (try std.sys.Fs.lstat(helper)).ok() is .Some(stat) { stat.kind is .File } else { false }
+    if !found { fail Invalid { message: "Could not find the cached Omarchy runtime." } }
+    helper
+}
+
+/// Fails unless a local Linux Docker Engine can seed the disk.
+pub fn check_docker(tools: VmTools, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Process }
+    fails { Invalid }
+{
+    let _ = completed(["/bin/bash", tools.prepare_disk.clone(), "--check"], [], cancel,
+        "Docker is unavailable for automatic VM setup.")?
+}
+
+// SSH identity.
+
+priv fn lock_keys(keys: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Process } fails { Invalid } {
+    let opened = try { try_lock("$keys/.launchpad.lock")? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot lock the VM SSH keys.", kind)
+    }
+    let .Some(lock) = opened else {
+        fail Invalid { message: "Another operation is configuring VM SSH access." }
+    }
+    lock
+}
+
+/// The client key for local VMs, generated once. Returns the public key's path.
+pub fn ensure_client_key(tools: VmTools, keys: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Invalid }
+{
+    let lock = lock_keys(keys)?
+    let result = try create_client_key(tools, keys, cancel)
+    unlock(move lock)
+    match result {
+        .Ok(public) => public.clone()
+        .Err(e) => fail e
+    }
+}
+
+priv fn create_client_key(tools: VmTools, keys: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Fs, std.sys.Process }
+    fails { Invalid }
+{
+    let private = "$keys/client"
+    let present = if (try std.sys.Fs.lstat(private)).ok() is .Some(stat) { !(stat.kind is .Dir) } else { false }
+    if !present {
+        let _ = completed([tools.ssh_keygen.clone(), "-q", "-t", "ed25519", "-N", "", "-C", "seams-local-vm", "-f", private.clone()],
+            [], cancel, "Could not generate the omsubsys SSH key.")?
+    }
+    let public = "$keys/client.pub"
+    let key = completed([tools.ssh_keygen.clone(), "-y", "-P", "", "-f", private.clone()], [], cancel,
+        "Could not read the omsubsys SSH public key.")?
+    try { write_private(public, std.bytes.of_str(key).view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot save the omsubsys SSH public key.", kind)
+    }
+    public
+}
+
+/// The base64 key of an `ssh-ed25519` public key line.
+pub fn parse_host_key(public: str) -> str fails { Invalid } {
+    let fields = Vec.new<str>()
+    let word = std.bytes.Bytes.new()
+    for i in 0..=public.len() {
+        let b: u8 = if i < public.len() { public.byte(i) } else { ' ' }
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12 {
+            if !word.is_empty() {
+                fields.push(word.to_str() ?? "")
+                word.clear()
+            }
+        } else {
+            word.push_byte(b)
+        }
+    }
+    if fields.len() != 2 || fields[0] != "ssh-ed25519" {
+        fail Invalid { message: "The VM setup did not return an ED25519 host key." }
+    }
+    let key = fields[1].clone()
+    for i in 0..key.len() {
+        let b = key.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '+' || b == '/' || b == '=') {
+            fail Invalid { message: "The VM setup returned an invalid SSH host key." }
+        }
+    }
+    key
+}
+
+/// Pins the key read from a freshly seeded disk for `[127.0.0.1]:port`, the
+/// only time an entry is replaced: a connection that meets another key is
+/// refused by `ssh`. Every other line of `known_hosts` is kept.
+pub fn pin_host_key(tools: VmTools, keys: str, port: u16, public: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Invalid }
+{
+    let key = parse_host_key(public)?
+    let lock = lock_keys(keys)?
+    let result = try replace_pin(tools, keys, port, key, cancel)
+    unlock(move lock)
+    if result is .Err(e) { fail e }
+}
+
+priv fn replace_pin(tools: VmTools, keys: str, port: u16, key: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Invalid }
+{
+    let address = "[127.0.0.1]:$port"
+    let known = "$keys/known_hosts"
+    let stage = private_directory(keys)?
+    let result = try {
+        let candidate = "$stage/known_hosts"
+        let old = read_or_empty(known)?
+        write_or_fail(candidate, old.view_of())?
+        let _ = completed([tools.ssh_keygen.clone(), "-R", address.clone(), "-f", candidate.clone()], [], cancel,
+            "Could not replace the VM's previous SSH host key.")?
+        let entries = read_or_empty(candidate)?
+        if entries.len() > 0 && entries[entries.len() - 1] != '\n' { entries.push('\n') }
+        for byte in std.bytes.of_str("$address ssh-ed25519 $key\n") { entries.push(byte) }
+        write_or_fail(known, entries.view_of())?
+    }
+    remove_quietly(stage)
+    if result is .Err(e) { fail e }
+}
+
+priv fn read_or_empty(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Invalid } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if !(kind is .NotFound) { fail io_invalid("Cannot read the VM's known hosts.", kind) }
+            Vec.new<u8>()
+        }
+    }
+}
+
+priv fn write_or_fail(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Invalid } {
+    try { write_private(path, bytes)? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot save the VM SSH files.", kind)
+    }
+}
+
+priv fn private_directory(parent: str) -> str needs { std.sys.Fs, std.sys.Random } fails { Invalid } {
+    let stage = "$parent/.prepare-${token()?}"
+    try { std.sys.Fs.create_dir_mode(stage, 0o700)? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot create a private directory.", kind)
+    }
+    stage
+}
+
+// The disk.
+
+/// What a new VM's disk is made from. The password may be empty, in which case
+/// one is generated and saved in the workspace for its owner.
+pub struct DiskRequest {
+    pub helper: str
+    /// `Paths.vm_ssh`.
+    pub keys: str
+    pub workspace: str
+    pub user: str
+    pub port: u16
+}
+
+/// Overwrites a password buffer.
+pub fn wipe(mut secret: Vec<u8>) {
+    for byte in mut secret { byte = 0 }
+}
+
+/// Creates a private, unbooted disk and pins its SSH identity. `password` is
+/// wiped before this returns.
+pub fn prepare_disk(tools: VmTools, request: DiskRequest, mut password: Vec<u8>, progress: std.sync.Sink<VmStep>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Random }
+    fails { Invalid }
+{
+    let result = try seed_disk(tools, request, mut password, progress, cancel)
+    wipe(mut password)
+    if result is .Err(e) { fail e }
+}
+
+priv fn seed_disk(tools: VmTools, request: DiskRequest, mut password: Vec<u8>, progress: std.sync.Sink<VmStep>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Random }
+    fails { Invalid }
+{
+    let client = ensure_client_key(tools, request.keys, cancel)?
+    log_line(progress, "Checking the shared Omarchy image…")
+    let factory = wait_for_factory(request.helper, request.workspace, progress, cancel)?
+    let shell = "${request.workspace}/shell"
+    let fresh = exists_link(shell).is_none()
+    let stage: str = ""
+    let cached = factory.cached
+    let made = try {
+        if !fresh { fail Invalid { message: "Automatic setup requires a fresh VM disk." } }
+        stage = private_directory(request.workspace)?
+        create_disk(tools, request, stage, cached, progress, cancel)?
+    }
+    // The shared image is free once this disk has been cloned from it.
+    factory.release()
+    let result = try {
+        if made is .Err(e) { fail e }
+        configure_guest(tools, request, "$stage/shell", client, mut password, progress, cancel)?
+    }
+    if !stage.is_empty() { remove_quietly(stage) }
+    if result is .Err(e) { fail e }
+}
+
+/// Takes the shared cache, waiting up to half an hour for another VM.
+priv fn wait_for_factory(helper: str, workspace: str, progress: std.sync.Sink<VmStep>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Factory
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { Invalid }
+{
+    let deadline = std.sys.Clock.now() + 1_800_000_000_000
+    loop {
+        match move prepare_factory(helper, workspace)? {
+            .Some(factory) => return factory
+            .None => {}
+        }
+        if std.sys.Clock.now() >= deadline { fail Invalid { message: "Timed out waiting for the shared Omarchy image." } }
+        if cancelled(cancel) { fail interrupted() }
+        log_line(progress, "Waiting for another VM to finish the shared Omarchy image…")
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+}
+
+priv fn create_disk(tools: VmTools, request: DiskRequest, stage: str, cached: bool, progress: std.sync.Sink<VmStep>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads }
+    fails { Invalid }
+{
+    let cache: str = try {
+        let cache = std.sys.Fs.resolve("${request.workspace}/$FACTORY_DIRECTORY")?
+        std.sys.Fs.symlink(cache, "$stage/$FACTORY_DIRECTORY")?
+        cache
+    } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot reach the shared Omarchy image.", kind)
+    }
+    let manifest = factory_manifest(request.helper)?
+    let env: Vec<str> = ["OMARCHY_QEMU_GPU_DRY_RUN=1", "OMARCHY_QEMU_GPU_STATE_ROOT=$stage"]
+    if !cached {
+        let image = download_factory(tools, manifest.guest, cache, manifest.digest, progress, cancel)?
+        env.push("OMARCHY_QEMU_GPU_FACTORY_IMAGE=$image")
+    }
+    log_line(progress, "Creating the VM disk…")
+    let launcher = "${manifest.guest}/../scripts/run-qemu-gpu.sh"
+    let _ = completed(runtime_argv(env.view_of(), [launcher]), [], cancel, "Could not create the Omarchy VM disk.")?
+}
+
+/// Removes the seeding container of an interrupted setup, and only that one.
+/// It runs on its own: quitting must not wait for the Docker daemon.
+priv fn stop_container(tools: VmTools, name: str) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/bash")
+    std.sys.arg(mut command, tools.prepare_disk)
+    std.sys.arg(mut command, "--stop")
+    std.sys.arg(mut command, name)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let .Ok(child) = try std.sys.spawn_io(command, options) else { return }
+    disown(move child)
+}
+
+priv fn configure_guest(tools: VmTools, request: DiskRequest, staged: str, client: str, mut password: Vec<u8>,
+    progress: std.sync.Sink<VmStep>, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { Invalid }
+{
+    if password.len() == 0 {
+        for byte in std.bytes.of_str(token()?) { password.push(byte) }
+        password.push('\n')
+        try { write_private("$staged/guest-password", password.view_of())? } catch {
+            std.sys.IoError { kind, .. } => fail io_invalid("Could not save the generated guest password.", kind)
+        }
+    } else {
+        password.push('\n')
+    }
+    log_line(progress, "Configuring the guest account and SSH access…")
+    let container = "omsubsys-seed-${token()?}"
+    let seeded = try completed(["/usr/bin/env", "OMSUBSYS_SEED_CONTAINER=$container", "/bin/bash", tools.prepare_disk.clone(),
+        "$staged/disk.img", request.user.clone(), client.clone()],
+        password.view_of(), cancel, "Could not configure the Omarchy guest.")
+    wipe(mut password)
+    let public: str = match move seeded {
+        .Ok(output) => output.clone()
+        .Err(e) => {
+            if cancelled(cancel) { stop_container(tools, container) }
+            fail e
+        }
+    }
+    pin_host_key(tools, request.keys, request.port, public, cancel)?
+    try { std.sys.Fs.rename(staged, "${request.workspace}/shell")? } catch {
+        std.sys.IoError { kind, .. } => fail io_invalid("Cannot keep the new VM disk.", kind)
+    }
+}
+
+// The desktop and the agent.
+
+/// Waits up to ten minutes for the guest's X server to answer.
+pub fn wait_for_vm_desktop(paths: Paths, host: Host, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { Invalid }
+{
+    let argv = ssh_argv(paths, host, .Interactive, DESKTOP_CHECK)
+    let deadline = std.sys.Clock.now() + 600_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let ran = try run_tool(argv, [], cancel, "Could not check the Omarchy desktop.")
+        if ran is .Ok(result) {
+            if result.ok { return }
+        }
+        for _ in 0..20 {
+            if cancelled(cancel) { fail interrupted() }
+            std.sys.Clock.sleep(std.time.millis(100))
+        }
+    }
+    fail Invalid { message: "Timed out waiting for the Omarchy desktop." }
+}
+
+/// Uploads the Linux agents to `host` and installs the one for its CPU.
+/// `script` is the text of `remote/install-linux.sh`; `server` is the guest
+/// server revision to install with it, or "".
+pub fn install_agent_argv(paths: Paths, host: Host, archive: str, script: str, server: str) -> Vec<str> {
+    let remote: str = "set --"
+    push_shell_arg(mut remote, server)
+    remote.push(script)
+    let argv: Vec<str> = ["/bin/sh", "-c", "archive=$$1; shift; exec \"$$@\" < \"$$archive\"", "install-agent", archive.clone()]
+    for word in ssh_argv(paths, host, .Interactive, remote) { argv.push(word.clone()) }
+    argv
+}

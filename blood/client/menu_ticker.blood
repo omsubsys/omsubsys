@@ -1,0 +1,176 @@
+/// Keeps the application running while a menu is open. AppKit tracks a menu in
+/// a nested run loop inside `sendEvent`, so the main loop does not come round;
+/// Rust ticks from a timer there. A timer callback holds no state, so while the
+/// main loop waits, the application is parked in a box whose id the timer has.
+/// Owned by work package "shell".
+namespace client
+
+priv const TICK_SECONDS: f64 = 0.0166
+
+pub shareable extern service MenuTicking {
+    @objc("timerWithTimeInterval:target:selector:userInfo:repeats:")
+    fn menu_timer(cls: appkit.Obj, interval: f64, target: appkit.Obj, selector: appkit.Sel, info: appkit.Obj, repeats: u8) -> appkit.Obj;
+    @objc("mainRunLoop")
+    fn main_run_loop(cls: appkit.Obj) -> appkit.Obj;
+    @objc("addTimer:forMode:")
+    fn add_timer(run_loop: appkit.Obj, timer: appkit.Obj, mode: appkit.Obj);
+    @objc("runMode:beforeDate:")
+    fn run_mode(run_loop: appkit.Obj, mode: appkit.Obj, date: appkit.Obj) -> u8;
+    @objc("userInfo")
+    fn user_info(timer: appkit.Obj) -> appkit.Obj;
+    @objc("numberWithUnsignedLongLong:")
+    fn box_number(cls: appkit.Obj, value: u64) -> appkit.Obj;
+    @objc("unsignedLongLongValue")
+    fn number_value(number: appkit.Obj) -> u64;
+    @objc("cancelTracking")
+    fn cancel_tracking(menu: appkit.Obj);
+    @objc("mainMenu")
+    fn main_menu(app: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("invalidate")
+    fn invalidate(timer: appkit.Obj);
+
+    @c_symbol("blood_menu_tick")
+    fn menu_tick_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
+    @c_symbol("blood_viewer_tick")
+    fn viewer_tick_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, appkit.Obj) -> ()>;
+}
+
+pub linear struct MenuTicker {
+    /// The box the application is parked in; empty while the main loop has it.
+    priv slot: u64
+    priv timer: appkit.Obj
+}
+
+priv const TRACKING_MODE: str = "NSEventTrackingRunLoopMode"
+
+pub fn new_menu_ticker() -> MenuTicker needs { Client } {
+    let slot: u64 = match std.hot.try_box_new(Option<Application>.None) {
+        .Ok(id) => id
+        .Err(back) => {
+            empty(move back)
+            0
+        }
+    }
+    let method = appkit.Method { sel: "bloodMenuTick:", imp: MenuTicking.menu_tick_callback().raw(), types: "v@:@" }
+    let timer = tracking_timer("BloodMenuTicker", method, slot)
+    MenuTicker { slot: slot, timer: timer }
+}
+
+/// A timer that calls `method`, with `slot` as its `userInfo`, while AppKit
+/// tracks a menu or a live resize. The method is on a new class, `class_name`.
+pub fn tracking_timer(class_name: str, move method: appkit.Method, slot: u64) -> appkit.Obj needs { Client } {
+    let selector = method.sel.clone()
+    let cls = appkit.subclass(class_name, "NSObject", [method])
+    let target = appkit.Rt.new_object(cls)
+    let number = MenuTicking.box_number(appkit.class("NSNumber"), slot)
+    let timer = MenuTicking.menu_timer(appkit.class("NSTimer"), TICK_SECONDS, target, appkit.selector(selector), number, 1)
+    let mode = appkit.string(TRACKING_MODE)
+    MenuTicking.add_timer(MenuTicking.main_run_loop(appkit.class("NSRunLoop")), timer, mode)
+    appkit.Rt.release(mode)
+    // The timer retains its target.
+    appkit.Rt.release(target)
+    timer
+}
+
+/// Runs the run loop as an open menu does, for `ns`. For tests.
+pub fn run_tracking(ns: u64) needs { Client } {
+    appkit.pooled() {
+        let run_loop = MenuTicking.main_run_loop(appkit.class("NSRunLoop"))
+        let mode = appkit.string(TRACKING_MODE)
+        let until = std.sys.Clock.now() + ns
+        while std.sys.Clock.now() < until {
+            let soon = appkit.App.date_after(appkit.class("NSDate"), 0.05)
+            let _ = MenuTicking.run_mode(run_loop, mode, soon)
+        }
+        appkit.Rt.release(mode)
+    }
+}
+
+/// Disposes of a box's content where nothing should be parked.
+priv fn empty(move parked: Option<Application>) needs { Client } {
+    match move parked {
+        .Some(a) => a.shutdown()
+        .None => {}
+    }
+}
+
+priv fn MenuTicker.park(t: MenuTicker, move a: Application) needs { Client } {
+    empty(std.hot.box_take<Option<Application>>(t.slot))
+    std.hot.box_put(t.slot, Option<Application>.Some(a))
+}
+
+priv fn MenuTicker.unpark(t: MenuTicker) -> Application {
+    let parked: Option<Application> = std.hot.box_take<Option<Application>>(t.slot)
+    std.hot.box_put(t.slot, Option<Application>.None)
+    // Only `park` fills the box, and the timer puts back what it takes.
+    match move parked {
+        .Some(a) => a
+        .None => unparked_twice()
+    }
+}
+
+priv fn unparked_twice() -> Application {
+    assert false
+    unparked_twice()
+}
+
+/// One turn of the main loop, with the timer able to run the application while
+/// AppKit is dispatching an event.
+pub fn MenuTicker.step(t: MenuTicker, move a: Application) -> Application needs { Client } {
+    t.park(move a)
+    appkit.run_once(0.05)
+    let back = t.unpark()
+    if !back.quit { back.turn() }
+    back
+}
+
+/// Runs the run loop as an open menu does, for `ns`. For tests: a real menu
+/// needs an unlocked screen.
+pub fn MenuTicker.track(t: MenuTicker, move a: Application, ns: u64) -> Application needs { Client } {
+    t.park(move a)
+    run_tracking(ns)
+    t.unpark()
+}
+
+pub fn MenuTicker.close(move t: MenuTicker) needs { Client } {
+    let MenuTicker { slot, timer } = t
+    MenuTicking.invalidate(timer)
+    let parked: Option<Application> = std.hot.box_take<Option<Application>>(slot)
+    empty(move parked)
+}
+
+/// Steps the application until it quits.
+pub fn MenuTicker.run(move t: MenuTicker, move a: Application) -> Application needs { Client } {
+    let done = loop (app: Application = a) {
+        if app.quit { break app }
+        continue(t.step(move app))
+    }
+    t.close()
+    done
+}
+
+@c_fn("blood_menu_tick")
+pub fn menu_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
+    provide { Services, std.sys.Host, std.sys.Threads.Live } {
+        appkit.pooled() {
+            let slot = MenuTicking.number_value(MenuTicking.user_info(timer))
+            // Absent while the main loop, or an outer tick, has it.
+            if std.hot.try_box_take<Option<Application>>(slot) is .Some(parked) {
+                match move parked {
+                    .Some(a) => {
+                        if !a.quit { a.turn() }
+                        // Quitting must not wait for the menu to be closed.
+                        if a.quit {
+                            MenuTicking.cancel_tracking(a.status_menu.menu)
+                            if MenuTicking.main_menu(appkit.application()) is .Some(bar) {
+                                MenuTicking.cancel_tracking(bar)
+                            }
+                        }
+                        std.hot.box_put(slot, Option<Application>.Some(a))
+                    }
+                    .None => std.hot.box_put(slot, Option<Application>.None)
+                }
+            }
+        }
+    }
+}

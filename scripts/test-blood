@@ -20,7 +20,8 @@ if [ "$mode" != e2e ]; then
     scripts/test-check-shipping
     (cd blood && "$BLOOD" check && "$BLOOD" lint && "$BLOOD" test omcore --all-reaching && "$BLOOD" test client --all-reaching)
     # A command line action must run and exit, never open the app. The config
-    # override and the alarm keep a regression away from the real profile.
+    # override, a scratch HOME and the alarm keep a regression away from the
+    # real profile.
     (cd blood && "$BLOOD" build client.main -o dist/omsubsys-blood)
     scratch=$(mktemp -d)
     trap 'rm -rf "$scratch"' EXIT

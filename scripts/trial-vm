@@ -1,0 +1,99 @@
+#!/bin/bash
+# One real local VM with the Blood client, kept apart from the real profile.
+#
+#   scripts/trial-vm [--check] LINUX_AGENT [TRIAL_DIR]
+#
+# LINUX_AGENT is a static ARM64 Linux x11-bridge-agent. Everything the client
+# writes (profile, keys, runtime, image, disk) goes under TRIAL_DIR, by default
+# ~/omsubsys-vm-trial. --check only says whether the setup is safe. Undo: remove
+# the VM in Manage Machines, quit, then delete TRIAL_DIR.
+set -euo pipefail
+
+fail() { echo "trial-vm: $*" >&2; exit 1; }
+
+check_only=
+if [[ ${1:-} == --check ]]; then check_only=1; shift; fi
+[[ $# -ge 1 && $# -le 2 ]] || fail 'usage: scripts/trial-vm [--check] LINUX_AGENT [TRIAL_DIR]'
+agent=$1
+trial=${2:-$HOME/omsubsys-vm-trial}
+[[ $(id -u) != 0 ]] || fail 'do not run this as root'
+repo=$(cd "$(dirname "$0")/.." && pwd -P)
+
+# The trial folder. Everything under it is disposable, so it must be its own.
+# shellcheck source=scripts/trial-common
+. "$repo/scripts/trial-common"
+trial=$(trial_folder "$trial" .omsubsys-vm-trial) || exit 1
+# ssh reads your real SSH config whatever HOME says, so no remote machines.
+profile="$trial/target.machines.json"
+if [[ -f $profile ]] && grep -Eq '"kind"[[:space:]]*:[[:space:]]*"remote"' "$profile"; then
+    fail 'the trial profile has a remote machine; remove it in Manage Machines or delete the trial folder'
+fi
+
+[[ -f $agent ]] || fail "no Linux agent at $agent"
+# An ELF file for machine 183 (AArch64).
+header=$(head -c 20 "$agent" | od -An -tx1 | tr -d ' \n')
+[[ $header == 7f454c46* && ${header:36:4} == b700 ]] || fail 'the agent is not an ARM64 Linux program'
+
+[[ $(uname -s) == Darwin && $(uname -m) == arm64 ]] || fail 'a local VM needs an Apple silicon Mac'
+[[ $(sw_vers -productVersion | cut -d. -f1) -ge 15 ]] || fail 'a local VM needs macOS 15 or later'
+command -v docker >/dev/null || fail 'install and start Docker Desktop'
+# Read before HOME changes: the trial HOME has no Docker settings.
+DOCKER_HOST=${DOCKER_HOST:-$(docker context inspect --format '{{.Endpoints.docker.Host}}')}
+export DOCKER_HOST
+[[ $DOCKER_HOST == unix:///* ]] || fail 'select a local Docker Engine context'
+docker info >/dev/null 2>&1 || fail 'start Docker Desktop'
+
+# A new trial VM must not take the SSH port of a VM you already have: that one
+# may be stopped now. 2222 is what a VM set up by hand uses.
+reserved=2222
+for file in "$HOME/Library/Application Support/omarchy-launchpad/"*machines.json; do
+    [[ -f $file ]] || continue
+    for port in $(grep -Eo '"port"[[:space:]]*:[[:space:]]*[0-9]+' "$file" | grep -Eo '[0-9]+$'); do
+        reserved=$reserved,$port
+    done
+done
+
+if [[ -n $check_only ]]; then
+    echo "trial-vm: safe to run with $trial"
+    exit 0
+fi
+
+mkdir -p "$trial/home" "$trial/agent"
+: > "$trial/.omsubsys-vm-trial"
+# A development build starts only with a HOME marked as scratch.
+: > "$trial/home/.omsubsys-test-home"
+cd "$repo"
+. scripts/blood-env
+(cd blood && "$BLOOD" build client.main -o dist/omsubsys-blood)
+app="$repo/blood/dist/omsubsys-blood.app"
+scripts/bundle-blood blood/dist/omsubsys-blood "$app" omsubsys-blood dev.omarchy.omsubsys.blood
+# A development build ships no agents.
+cp "$agent" "$trial/agent/x11-bridge-agent-aarch64"
+COPYFILE_DISABLE=1 tar --no-xattrs -cf "$app/Contents/Resources/linux-agents.tar" \
+    -C "$trial/agent" x11-bridge-agent-aarch64
+# "Set up access..." runs this script; beside the bundled agent it needs no
+# x11-bridge checkout.
+install -m 755 scripts/local-vm "$app/Contents/Resources/local-vm"
+codesign --force --sign - "$app"
+
+cat <<NOTES
+
+Trial folder: $trial
+In Manage Machines choose "Create an Omarchy VM", enter a username, leave the
+password blank, then "Create and start VM".
+
+  * Expect large downloads (the runtime and the Omarchy image).
+  * You do not need "Set up access..." for a VM created here. If you do use it,
+    the Terminal script it opens uses the trial folder too.
+  * Add no remote machines: ssh would use your real SSH settings.
+  * While the VM runs, the guest shares your Mac clipboard.
+
+NOTES
+
+# The executable itself, never "open": only this passes the environment on.
+export HOME="$trial/home"
+export OMSUBSYS_CONFIG="$trial/target.local"
+export OMSUBSYS_PASTEBOARD=dev.omarchy.omsubsys.trial
+export OMSUBSYS_RESERVED_VM_PORTS="$reserved"
+unset OMARCHY_LAUNCHPAD_CONFIG OMSUBSYS_FIXTURE_SSH_CONFIG OMSUBSYS_FIXTURE_TRANSPORT
+exec "$app/Contents/MacOS/omsubsys-blood"

@@ -1,19 +1,33 @@
-/// Plain-text clipboard exchange for one window. Work package "clipboard":
-/// port `crates/omsubsys-core/src/clipboard.rs` (and its tests) and the two
-/// pasteboard functions of `src/viewer.rs`. The signatures are fixed.
-/// Still a stub: not ported (`scripts/check-shipping` looks for these words).
+/// Plain-text clipboard exchange for one window: the state of
+/// `omcore/clipboard.blood` and the two pasteboard functions of `src/viewer.rs`.
 namespace client
 
-@derive(Copy)
-pub struct ClipboardSync {}
+pub struct ClipboardSync {
+    priv state: omcore.ClipboardState = omcore.ClipboardState {}
+}
 
 /// The window gained focus: the local text to send to the guest, if it changed.
 pub fn ClipboardSync.offer(mut s: ClipboardSync) -> Option<str> needs { appkit.Ui, appkit.Pasteboard } {
-    .None
+    appkit.pooled() {
+        let board = appkit.general_pasteboard()
+        if !s.state.focus(appkit.Pasteboard.change_count(board)) { return .None }
+        appkit.read_text(board)
+    }
 }
 
 /// The guest copied `text`; it is written when the window loses focus.
-pub fn ClipboardSync.receive(mut s: ClipboardSync, move text: str) {}
+pub fn ClipboardSync.receive(mut s: ClipboardSync, move text: str) {
+    s.state.receive(move text)
+}
 
 /// The window lost focus: write pending guest text to the Mac pasteboard.
-pub fn ClipboardSync.deliver(mut s: ClipboardSync) needs { appkit.Ui, appkit.Pasteboard } {}
+pub fn ClipboardSync.deliver(mut s: ClipboardSync) needs { appkit.Ui, appkit.Pasteboard } {
+    if s.state.remote.is_none() { return }
+    appkit.pooled() {
+        let board = appkit.general_pasteboard()
+        if s.state.take_remote(appkit.read_text(board)) is .Some(text) {
+            let _ = appkit.write_text(board, text)
+            s.state.written(appkit.Pasteboard.change_count(board))
+        }
+    }
+}

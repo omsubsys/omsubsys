@@ -39,7 +39,8 @@ priv fn outage(mut a: client.Application, path: str, scratch: omcore.Paths) -> b
     let _ = try std.sys.Fs.remove_tree(path)
     let back = until_state(mut a, "●  Running") && reloaded(mut a)
     settle(mut a)
-    expect(a, back && enabled(a.status_menu.open), "it recovers and reloads the catalogue")
+    if !expect(a, back && enabled(a.status_menu.open), "it recovers and reloads the catalogue") { return false }
+    expect(a, !a.launcher.is_visible(), "the second launch made while offline does not pop up later")
 }
 
 priv fn wake_by_second_instance(mut a: client.Application, scratch: omcore.Paths) -> bool needs { client.Client } {
@@ -66,13 +67,14 @@ priv fn select_target(mut a: client.Application, text: str) needs { client.Clien
     a.step()
 }
 
-/// Asks to install apps where the controller must not explain how: its alert
-/// blocks, so this would hang rather than fail.
+/// Asks to install apps where the controller must not explain how.
 priv fn install_is_ignored(mut a: client.Application) -> bool needs { client.Client } {
+    // An error left by an earlier step is not this request's.
+    a.error = ""
     a.launcher.set_install_available(true)
     client.Widgets.perform_click(a.launcher.views.install, 0)
     settle(mut a)
-    a.error.is_empty()
+    a.error.is_empty() && a.install_prompt.is_none()
 }
 
 /// Refresh rereads the selected target; the install prompt is for an online VM.
@@ -94,10 +96,135 @@ priv fn refresh_and_install(mut a: client.Application) -> bool needs { client.Cl
     let title = appkit.to_str(client.StatusWidgets.item_title(a.status_menu.open))
     if !expect(a, unset && title == "Set Up omsubsys…", "Refresh of an unusable target closes the launcher and says why") { return false }
 
+    a.launcher.hide()
+    a.machines.dismiss()
+    a.open_first_window()
+    settle(mut a)
+    if !expect(a, !a.launcher.is_visible(), "with no machine selected the launcher stays closed") { return false }
+    let title = client.field_text(a.machines.controls.title)
+    let manager = appkit.Window.is_visible(a.machines.window) != 0 && !title.is_empty()
+    if !expect(a, manager, "with no machine selected Manage Machines opens") { return false }
+    a.machines.dismiss()
+
     a.error = ""
     select_target(mut a, "omsubsys-fixture")
     let back = until_state(mut a, "●  Running") && reloaded(mut a)
     expect(a, back && a.error.is_empty(), "Refresh of the old target brings its catalogue back")
+}
+
+/// A stub stands for osascript and records what it was given.
+priv fn lost_window(mut a: client.Application, scratch: str) -> bool needs { client.Client } {
+    let script = "$scratch/notify"
+    let heard = "$scratch/heard"
+    let body = "#!/bin/sh\nprintf '%s|' \"$$@\" >> '$heard'\n"
+    let written = try std.sys.Fs.write_atomic(script, std.bytes.of_str(body).view_of())
+    let marked = try std.sys.run_bytes(std.sys.argv_command(["/bin/chmod", "700", script.clone()]), 64)
+    if written.is_err() || marked.is_err() { return expect(a, false, "the notification stub is written") }
+    let real = a.notifier.clone()
+    a.notifier = script.clone()
+
+    a.launcher.present()
+    a.window_lost("Shown", "gone")
+    let quiet = a.pending_notices() == 0
+    a.launcher.hide()
+    a.window_lost("Calc", "it said \"quit\"")
+    let posted = a.pending_notices() == 1
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    while a.pending_notices() > 0 && std.sys.Clock.now() < deadline { a.step() }
+    a.notifier = real
+    let collected = a.pending_notices() == 0
+    let told: str = std.sys.Fs.read_text(heard) ?? ""
+    let right = told.ends_with("--|it said \"quit\"|omsubsys: Calc|")
+    expect(a, quiet && posted && right && collected, "a window lost with the launcher hidden posts one notification, then lets go of it")
+}
+
+/// The instructions for a VM, opened past the guard, which needs an online one.
+priv fn install_prompt(mut a: client.Application, path: str) -> bool needs { client.Client } {
+    if !expect(a, until_state(mut a, "●  Running"), "the machine is running before the prompt") { return false }
+    a.show_install_prompt(.Some("/var/empty/no-password-file"))
+    let .Some(first) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens") }
+    a.show_install_prompt(.None)
+    let same = a.install_prompt.clone().map({ move p => p.window }) == .Some(first.window)
+    if !expect(a, same && appkit.Window.is_visible(first.window) != 0, "the install prompt opens once, without holding the loop") { return false }
+
+    client.Widgets.perform_click(first.cancel, 0)
+    settle(mut a)
+    let cancelled = a.install_prompt.is_none() && appkit.Window.is_visible(first.window) == 0
+    if !expect(a, cancelled && a.error.is_empty(), "Cancel closes the install prompt") { return false }
+
+    a.show_install_prompt(.Some("/var/empty/no-password-file"))
+    let .Some(second) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens again") }
+    let .Some((reveal, _)) = second.password.clone() else { return expect(a, false, "it offers the password file") }
+    client.Widgets.perform_click(reveal, 0)
+    settle(mut a)
+    let told = a.error == "Could not show the guest password file in Finder."
+    if !expect(a, told && a.install_prompt.is_none(), "a password file that cannot be shown is reported") { return false }
+    a.error = ""
+
+    // The loop keeps probing while it is open; losing the machine closes it.
+    a.show_install_prompt(.None)
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())
+    let offline = until_state(mut a, "●  Offline")
+    let closed = a.install_prompt.is_none()
+    let _ = try std.sys.Fs.remove_tree(path)
+    let back = until_state(mut a, "●  Running") && reloaded(mut a)
+    expect(a, offline && closed && back, "probing carries on behind the install prompt, and offline closes it")
+}
+
+/// The prompt belongs to the machine it was opened for: choosing another closes
+/// it, and its buttons must not answer for the new one.
+priv fn install_prompt_machine_change(mut a: client.Application) -> bool needs { client.Client } {
+    a.show_install_prompt(.Some("/var/empty/no-password-file"))
+    let .Some(old) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens before the machine changes") }
+    let .Some((reveal, _)) = old.password.clone() else { return expect(a, false, "it offers the password file") }
+    // Kept alive past the alert, to click them afterwards.
+    let _ = appkit.Rt.retain_raw(old.terminal)
+    let _ = appkit.Rt.retain_raw(old.cancel)
+    let _ = appkit.Rt.retain_raw(reveal)
+
+    select_target(mut a, "vm://omarchy:2222")
+    let gone = a.install_prompt.is_none() && appkit.Window.is_visible(old.window) == 0
+    let closed_ok = expect(a, gone, "changing the machine closes the install prompt") && old_buttons_do_nothing(mut a, old.terminal, old.cancel, reveal)
+    appkit.Rt.release(old.terminal)
+    appkit.Rt.release(old.cancel)
+    appkit.Rt.release(reveal)
+    if !closed_ok { return false }
+
+    select_target(mut a, "omsubsys-fixture")
+    let back = until_state(mut a, "●  Running") && reloaded(mut a)
+    expect(a, back, "the old machine comes back after the prompt test")
+}
+
+priv fn old_buttons_do_nothing(mut a: client.Application, terminal: appkit.Obj, cancel: appkit.Obj, reveal: appkit.Obj) -> bool needs { client.Client } {
+    // The new machine goes offline, which would close a prompt opened before
+    // the probe says so.
+    if !expect(a, until_state(mut a, "●  Offline"), "the new machine is found offline") { return false }
+    // A prompt for the new machine, which the old buttons must leave alone.
+    a.show_install_prompt(.None)
+    let .Some(new) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens for the new machine") }
+    settle(mut a)
+    a.error = ""
+
+    // First show that a click on a detached button still arrives.
+    let _ = appkit.drain()
+    client.Widgets.perform_click(reveal, 0)
+    let delivered = false
+    for event in appkit.drain() {
+        if event is .Action { sender } {
+            if sender == reveal { delivered = true }
+        }
+    }
+    if !expect(a, delivered, "a click on the old prompt's button still arrives") { return false }
+
+    client.Widgets.perform_click(reveal, 0)
+    client.Widgets.perform_click(cancel, 0)
+    client.Widgets.perform_click(terminal, 0)
+    settle(mut a)
+    let same = a.install_prompt.clone().map({ move p => p.window }) == .Some(new.window)
+    let untouched = same && a.error.is_empty()
+    client.Widgets.perform_click(new.cancel, 0)
+    settle(mut a)
+    expect(a, untouched && a.install_prompt.is_none(), "the old prompt's buttons do nothing")
 }
 
 priv fn command_line(a: client.Application) -> bool needs { client.Client } {
@@ -134,7 +261,70 @@ fn shell_scenario(mut a: client.Application) -> bool needs { client.Client, Prob
         return false
     }
     let passed = outage(mut a, path, scratch) && refresh_and_install(mut a) &&
+        install_prompt(mut a, path) && install_prompt_machine_change(mut a) &&
+        lost_window(mut a, scratch.directory) &&
         wake_by_second_instance(mut a, scratch) && command_line(a)
     lock.release()
     passed
+}
+
+/// Runs the loop as an open menu does, where only the menu timer can move the
+/// application, until the status menu shows `state`.
+fn menu_tracking_scenario(move a: client.Application) -> (client.Application, bool) needs { client.Client, Probe } {
+    let .Some(path) = std.sys.Env.var("OMSUBSYS_FIXTURE_OUTAGE") else { return (a, false) }
+    if !until_state(mut a, "●  Running") { return (a, expect(a, false, "the machine is running before the menu opens")) }
+    let ticker = client.new_menu_ticker()
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())
+    let offline: client.Application = tracked(ticker, move a, "●  Offline")
+    let saw_offline = menu_state(offline) == "●  Offline"
+    let _ = try std.sys.Fs.remove_tree(path)
+    let back: client.Application = tracked(ticker, move offline, "●  Running")
+    let saw_back = menu_state(back) == "●  Running"
+    let live = expect(back, saw_offline && saw_back, "probing and the status menu carry on while a menu is tracking")
+    let (finished, quit) = quit_while_tracking(ticker, move back, path)
+    (finished, live && quit)
+}
+
+/// A menu that only records being told to stop, standing for an open one.
+@c_fn("smoke_cancel_tracking")
+fn cancel_tracking_imp(this: appkit.Obj, cmd: appkit.Sel) {
+    provide { appkit.Rt, appkit.App } { appkit.post(this, "smoke.cancelled") }
+}
+
+priv fn quit_while_tracking(move ticker: client.MenuTicker, move a: client.Application, path: str) -> (client.Application, bool)
+    needs { client.Client, Probe }
+{
+    let cls = appkit.subclass("SmokeMenu", "NSMenu", [
+        appkit.Method { sel: "cancelTracking", imp: Probe.cancel_tracking_callback().raw(), types: "v@:" }
+    ])
+    let real = a.status_menu.menu
+    a.status_menu.menu = appkit.Rt.new_object(cls)
+    let _ = appkit.drain()
+    a.quit = true
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())
+    // Longer than the probe interval: a turn would notice the outage.
+    let after = ticker.track(move a, 7_000_000_000)
+    let untouched = menu_state(after) == "●  Running"
+    let told = false
+    for event in appkit.drain() {
+        if event is .Named { name, .. } {
+            if name == "smoke.cancelled" { told = true }
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(path)
+    after.status_menu.menu = real
+    after.quit = false
+    ticker.close()
+    let ok = expect(after, untouched && told, "quitting while a menu is open stops the turns and ends tracking")
+    (after, ok)
+}
+
+priv fn tracked(ticker: client.MenuTicker, move a: client.Application, state: str) -> client.Application
+    needs { client.Client, Probe }
+{
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    loop (app: client.Application = a) {
+        if menu_state(app) == state || std.sys.Clock.now() >= deadline { break app }
+        continue(ticker.track(move app, 500_000_000))
+    }
 }
