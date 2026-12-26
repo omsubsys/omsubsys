@@ -79,11 +79,6 @@ Options:
 - **Starting from a pinned Dock icon.** A Dock app pinned from the trial does not
   start by itself: open applications from the trial's launcher.
 
-## Known fault in this build
-
-A large window that animates, such as a video at 4K, can be slow to draw. Note
-it only if it freezes or does not recover.
-
 ## Checklist
 
 Most important first. Note the step number for anything that fails. Steps marked

@@ -1,6 +1,6 @@
 # shellcheck shell=bash disable=SC2034
 # The Linux programs scripts/try-blood builds, as full commits of omsubsys's
 # x11-bridge, server and wayland-bridge. This is the only place to change them.
-x11_bridge_rev=eaf4b97763b3f4e26353a8908de53398a46eddf9
+x11_bridge_rev=2c75e30dadea0789afb752ecefab247265ade357
 server_rev=d67d6ea17810bd81bae5343ad77f119e0a87ce05
 wayland_bridge_rev=d7895bdedf9ef8b12a65be027eeb484b906caea7
