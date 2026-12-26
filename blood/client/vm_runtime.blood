@@ -1,9 +1,30 @@
-/// A running local VM. Work package "vm": port `VmRun` of `src/vm_run.rs`.
+/// A running local VM. Port of `VmRun` of `src/vm_run.rs`. The runtime lives
+/// as long as its stdin pipe: closing it, or this process ending, stops it.
 namespace client
 
 pub linear struct VmRun {
     pub message: str
     pub ready: bool
+    priv child: std.sys.IoChild
+    /// Stderr not yet ended by a newline.
+    priv partial: std.bytes.Bytes
+    priv failed: bool
+    priv closed: bool
+}
+
+/// The bundled file `name`, or `source` in a checkout that holds this
+/// executable.
+pub fn bundled(name: str, source: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if resource(name) is .Some(path) { return .Some(path.clone()) }
+    let executable = (try std.sys.Process.self_path()).ok()?
+    let directory = omcore.directory_of(executable)
+    while !directory.is_empty() {
+        let candidate = "$directory/$source"
+        let found = if (try std.sys.Fs.stat(candidate)).ok() is .Some(stat) { stat.kind is .File } else { false }
+        if found { return .Some(candidate) }
+        directory = omcore.directory_of(directory)
+    }
+    .None
 }
 
 /// `helper` is the installed runtime, `storage` the VM's private workspace.
@@ -11,14 +32,114 @@ pub fn start_vm(helper: str, name: str, storage: str, port: u16, specs: omcore.V
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
     fails { omcore.Invalid }
 {
-    fail omcore.Invalid { message: "Local VMs are not ported yet." }
+    let .Some(script) = bundled("run-headless.sh", "src/vm_run/run-headless.sh") else {
+        fail omcore.Invalid { message: "Could not find the run-headless.sh script." }
+    }
+    launch_vm(omcore.launch_argv(script, helper, name, storage, port, specs))?
+}
+
+pub fn launch_vm(move argv: Vec<str>) -> VmRun needs { std.sys.Process } fails { omcore.Invalid } {
+    let command = std.sys.argv_command(argv)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdout = .Null
+    let child = try { std.sys.spawn_io(command, options)? } catch {
+        std.sys.IoError { kind, .. } => fail omcore.Invalid { message: "Could not start the Omarchy runtime. $kind" }
+    }
+    VmRun {
+        message: "Starting Omarchy…"
+        ready: false
+        child: child
+        partial: std.bytes.Bytes.new()
+        failed: false
+        closed: false
+    }
+}
+
+priv fn line_changes(mut v: VmRun, line: str) -> bool {
+    if line.starts_with("run-qemu-gpu: ") {
+        v.failed = true
+        v.ready = false
+        v.message = line["run-qemu-gpu: ".len()..line.len()].clone()
+        return true
+    }
+    if line.starts_with("[qemu-gpu] Ready.") && !v.failed {
+        v.ready = true
+        v.message = "VM started."
+        return true
+    }
+    false
+}
+
+/// Takes the complete lines of `v.partial`; all of it once the pipe closed.
+priv fn read_lines(mut v: VmRun) -> bool needs { std.sys.Stdio } {
+    let changed = false
+    loop {
+        let size = v.partial.len()
+        let end: u64 = 0
+        while end < size && v.partial.byte(end) != '\n' { end += 1 }
+        if end == size && !(v.closed && size > 0) { break }
+        let taken = Vec.new<u8>()
+        for i in 0..end { taken.push(v.partial.byte(i)) }
+        let rest = std.bytes.Bytes.new()
+        for i in std.num.min(end + 1, size)..size { rest.push_byte(v.partial.byte(i)) }
+        v.partial = rest
+        let line = std.sys.decode_utf8_lossy(taken)
+        std.sys.Stdio.eprintln(line)
+        if line_changes(mut v, line) { changed = true }
+    }
+    changed
 }
 
 /// (the status changed, the runtime exited)
-pub fn VmRun.poll(mut v: VmRun) -> (bool, bool) { (false, false) }
+pub fn VmRun.poll(mut v: VmRun) -> (bool, bool) needs { std.sys.Stdio } {
+    let changed = false
+    // Bounded, so a runtime that never stops talking cannot hold the main loop.
+    for _ in 0..64 {
+        if v.closed { break }
+        match try v.child.read_stderr_within(mut v.partial, 0) {
+            .Ok(count) => if count == 0 { v.closed = true }
+            .Err(e) => {
+                if !(e.kind is .TimedOut) { v.closed = true }
+                break
+            }
+        }
+        if read_lines(mut v) { changed = true }
+    }
+    if !v.closed { return (changed, false) }
+    if read_lines(mut v) { changed = true }
+    let status = try v.child.try_wait()
+    let success = match move status {
+        .Ok(exit) => match exit {
+            .Some(code) => code == (.Code { code: 0 })
+            .None => return (changed, false)
+        }
+        .Err(_) => false
+    }
+    v.ready = false
+    if v.failed { return (changed, true) }
+    v.message = if success { "VM stopped." } else { "Omarchy stopped unexpectedly. Try starting the VM again." }
+    (true, true)
+}
 
 /// Stops the VM and waits. Returns "" or why it could not be stopped.
 pub fn VmRun.shutdown(move v: VmRun) -> str needs { std.sys.Process, std.sys.Clock } {
-    let VmRun { .. } = v
-    ""
+    let VmRun { child, .. } = v
+    child.close_stdin()
+    let failure: str = loop {
+        // Waiting also drains the pipe, so the runtime cannot block on it.
+        match try child.wait_within(100_000_000) {
+            .Ok(status) => match status {
+                .Some(exit) => break match exit {
+                    .Code { code } => if code == 0 { "" } else { "exit status: $code" }
+                    _ => "The runtime was killed."
+                }
+                .None => {}
+            }
+            .Err(e) => break "${e.kind}"
+        }
+    }
+    // The child has been waited for; this only releases the pipes, without
+    // waiting for anything it left running that still holds them.
+    child.abort()
+    if failure.is_empty() { "" } else { "Could not stop the VM before removing its disk. $failure" }
 }

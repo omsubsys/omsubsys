@@ -1,16 +1,62 @@
-/// Installs the bridge agent (and guest server) on a machine over SSH. Work
-/// package "vm": port `install_linux_bundle` of
-/// `crates/omsubsys-core/src/remote.rs` with `remote/install-linux.sh`, and
-/// `install_agent` of `src/remote.rs`.
+/// Installs the bridge agent (and guest server) on a machine over SSH. Port of
+/// `install_linux_bundle` of `crates/omsubsys-core/src/remote.rs` with
+/// `remote/install-linux.sh`, and `install_agent` of `src/remote.rs`.
 namespace client
 
+priv const INSTALL_TIMEOUT_NS: u64 = 600_000_000_000
+priv const OUTPUT_LIMIT: u64 = 4194304
+
+/// The checkout's script that builds and installs the agent from source.
+priv fn source_installer() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    let script = bundled("install-dev-agent", "scripts/install-dev-agent")?
+    let root = omcore.directory_of(omcore.directory_of(script))
+    if !((try std.sys.Fs.exists("$root/../x11-bridge/Cargo.toml")).ok() ?? false) { return .None }
+    .Some(script)
+}
+
 pub fn can_install_agent() -> bool needs { std.sys.Process, std.sys.Fs } {
-    resource("linux-agents.tar").is_some()
+    resource("linux-agents.tar").is_some() || source_installer().is_some()
+}
+
+/// Beside the target file, `<name>.guest-server` turns the guest server on.
+pub fn guest_server_marker(target: str) -> str {
+    let end = target.len()
+    for i in 0..target.len() {
+        if target.byte(i) == '/' { end = target.len() }
+        // A leading dot names a hidden file, not an extension.
+        if target.byte(i) == '.' && i > 0 && target.byte(i - 1) != '/' { end = i }
+    }
+    "${target[0..end]}.guest-server"
+}
+
+/// A job that only reports `message`.
+priv fn refusal(message: str) -> Option<Job> needs { std.sys.Process, std.sys.Threads } {
+    start_job(["/bin/sh", "-c", "printf '%s\\n' \"$$1\" >&2; exit 1", "install-agent", message.clone()], 30_000_000_000, 1024)
 }
 
 /// Poll the job like any other; its `error` explains a failure.
 pub fn install_agent(paths: omcore.Paths, host: omcore.Host) -> Option<Job>
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
 {
-    .None
+    let marker = guest_server_marker(paths.target)
+    let guest = if (try std.sys.Fs.stat(marker)).ok() is .Some(stat) { stat.kind is .File } else { false }
+    let archive = resource("linux-agents.tar")
+    if archive is .None {
+        if guest { return refusal("Use a release build to install the guest server.") }
+        if source_installer() is .Some(installer) {
+            return start_job(["/bin/bash", installer.clone(), host.name()], INSTALL_TIMEOUT_NS, OUTPUT_LIMIT)
+        }
+        return refusal("Use a release build to install the bridge agent from omsubsys.")
+    }
+    let revision: str = ""
+    if guest {
+        let path = bundled("guest-server-rev", ".github/guest-server-rev") ?? ""
+        revision = ((try std.sys.Fs.read_text(path)).ok() ?? "").trim().clone()
+        if revision.is_empty() { return refusal("Could not find the guest server revision.") }
+    }
+    let script_path = bundled("install-linux.sh", "crates/omsubsys-core/src/remote/install-linux.sh") ?? ""
+    let script: str = (try std.sys.Fs.read_text(script_path)).ok() ?? ""
+    if script.is_empty() { return refusal("Could not find the install-linux.sh script.") }
+    let argv = omcore.install_agent_argv(paths, host, archive ?? "", script, revision)
+    start_job(move argv, INSTALL_TIMEOUT_NS, OUTPUT_LIMIT)
 }

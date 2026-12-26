@@ -747,7 +747,8 @@ pub struct DiskRequest {
     pub port: u16
 }
 
-priv fn wipe(mut secret: Vec<u8>) {
+/// Overwrites a password buffer.
+pub fn wipe(mut secret: Vec<u8>) {
     for byte in mut secret { byte = 0 }
 }
 
