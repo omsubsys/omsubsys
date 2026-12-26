@@ -89,6 +89,24 @@ priv fn wait_status(mut a: client.Application, status: str) -> bool needs { clie
     a.launcher.message == status
 }
 
+/// Signals the guest server. A stopped one accepts a request and holds it.
+priv fn signal_server(paths: omcore.Paths, host: omcore.Host, signal: str)
+    needs { std.sys.Process, std.sys.Threads, std.sys.Stdio, std.sys.Fs }
+{
+    if client.guest_revision() is .Some(revision) {
+        let name = omcore.guest_server_name(revision)
+        let _ = guest(paths, host, "pkill -$signal -f \"$name _serve$$\"")
+    }
+}
+
+/// Ends every SSH connection, the shared one included, and refuses new ones.
+priv fn cut_connections(paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Stdio }
+{
+    let _ = guest(paths, host, "(sleep 0.3; pkill -u bridge -f '^sshd: bridge') >/dev/null 2>&1 &")
+    (try std.sys.write_text(outage, "")).is_ok()
+}
+
 /// The network goes, comes back, and drops again for a second while the list is
 /// being read, too briefly for a probe to see. True when the list still arrives.
 priv fn second_drop(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, outage: str) -> bool
@@ -97,14 +115,19 @@ priv fn second_drop(mut a: client.Application, paths: omcore.Paths, host: omcore
     if (try std.sys.write_text(outage, "")).is_err() { return false }
     let offline = wait_status(mut a, "Omarchy is offline.")
     remove(outage)
+    if !offline { return false }
     a.error = ""
-    if !offline || !wait_status(mut a, "Reading installed apps…") { return false }
-    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    signal_server(paths, host, "STOP")
+    let cut = wait_status(mut a, "Reading installed apps…") && {
+        pump(mut a, 1_000_000_000)
+        cut_connections(paths, host, outage)
+    }
     pump(mut a, 1_000_000_000)
     remove(outage)
+    signal_server(paths, host, "CONT")
     let until = std.sys.Clock.now() + PATIENCE_NS
     while a.launcher.apps.len() == 0 && a.error.is_empty() && std.sys.Clock.now() < until { a.step() }
-    a.error.is_empty() && a.launcher.apps.len() > 0
+    cut && a.error.is_empty() && a.launcher.apps.len() > 0
 }
 
 /// Clearing the launcher, as Refresh and a change of machine do, while a cut
@@ -113,15 +136,20 @@ priv fn forgotten_list(mut a: client.Application, paths: omcore.Paths, host: omc
     needs { client.Client, Probe }
 {
     let out = Vec.new<client.Command>()
-    if (try std.sys.write_text(outage, "")).is_err() { return false }
+    signal_server(paths, host, "STOP")
     a.launcher.load_apps(paths, host)
-    let until = std.sys.Clock.now() + 800_000_000
-    while std.sys.Clock.now() < until { a.launcher.tick(mut out) }
+    let held = std.sys.Clock.now() + 1_000_000_000
+    while std.sys.Clock.now() < held { a.launcher.tick(mut out) }
+    let cut = cut_connections(paths, host, outage)
+    // Past the loss, short of the second try.
+    let lost = std.sys.Clock.now() + 800_000_000
+    while std.sys.Clock.now() < lost { a.launcher.tick(mut out) }
     a.launcher.clear("No machine selected.")
     remove(outage)
+    signal_server(paths, host, "CONT")
     let after = std.sys.Clock.now() + 4_000_000_000
     while std.sys.Clock.now() < after { a.launcher.tick(mut out) }
-    out.is_empty() && a.launcher.apps.len() == 0 && a.launcher.message == "No machine selected."
+    cut && out.is_empty() && a.launcher.apps.len() == 0 && a.launcher.message == "No machine selected."
 }
 
 priv fn launch(mut a: client.Application) -> bool needs { client.Client, Probe } {
@@ -454,10 +482,13 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     let listed = a.error.is_empty() && a.launcher.apps.len() == 1 && a.launcher.apps[0].id == APP_ID
     if !check(a, listed, "the guest server lists apps") { return false }
 
+    // One that outlasts the checks, to stop and continue.
+    keep_server(paths, host, name)
     if !check(a, second_drop(mut a, paths, host, outage), "a list lost to a second drop is read again") { return false }
     if !check(a, forgotten_list(mut a, paths, host, outage), "a list asked for again is dropped with its machine") { return false }
     a.launcher.load_apps(paths, host)
     if !has_list(mut a) { return false }
+    let _ = guest(paths, host, daemon)
 
     if !launch(mut a) { return false }
     let .Some(first) = wait_shown(mut a, RED) else { return check(a, false, "the guest server's window shows") }
