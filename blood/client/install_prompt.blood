@@ -1,0 +1,76 @@
+/// How to add applications inside a local VM. An `NSAlert` shown as an ordinary
+/// window: `runModal` would hold the main loop until it was answered, stopping
+/// probes and remote windows, which keep going in Rust. Its buttons arrive as
+/// `Event.Action`. Owned by work package "shell".
+namespace client
+
+priv const HEADING: str = "Install apps in Omarchy"
+priv const DETAIL: str = "In Omarchy Terminal, run omarchy pkg add followed by the package name. If prompted, enter your guest password.\n\nThen return to omsubsys and click Refresh to find the new app. Apps with a desktop launcher appear in omsubsys."
+
+pub shareable extern service PromptWidgets {
+    @objc("layout")
+    fn lay_out(alert: appkit.Obj);
+    @objc("window")
+    fn alert_window(alert: appkit.Obj) -> appkit.Obj;
+    @objc("setAction:")
+    fn set_button_action(button: appkit.Obj, action: appkit.Sel);
+}
+
+pub struct InstallPrompt {
+    priv alert: appkit.Obj
+    pub window: appkit.Obj
+    pub terminal: appkit.Obj
+    pub cancel: appkit.Obj
+    /// The "Show guest password file" button, and the file it shows.
+    pub password: Option<(appkit.Obj, str)>
+}
+
+priv fn add_answer(alert: appkit.Obj, delegate: appkit.Obj, title: str) -> appkit.Obj needs { appkit.Ui, PromptWidgets } {
+    let name = appkit.string(title)
+    let button = appkit.Dialogs.add_button(alert, name)
+    appkit.Rt.release(name)
+    appkit.Dialogs.set_item_target(button, delegate)
+    PromptWidgets.set_button_action(button, appkit.selector("bloodAction:"))
+    button
+}
+
+pub fn open_install_prompt(delegate: appkit.Obj, password_file: Option<str>) -> InstallPrompt
+    needs { appkit.Ui, PromptWidgets }
+{
+    let alert = appkit.Rt.new_object(appkit.class("NSAlert"))
+    let heading = appkit.string(HEADING)
+    let detail = appkit.string(DETAIL)
+    appkit.Dialogs.set_message(alert, heading)
+    appkit.Dialogs.set_informative(alert, detail)
+    appkit.Rt.release(heading)
+    appkit.Rt.release(detail)
+    let terminal = add_answer(alert, delegate, "Open Omarchy Terminal")
+    let cancel = add_answer(alert, delegate, "Cancel")
+    let escape = appkit.string("\u{1b}")
+    appkit.Dialogs.set_button_key(cancel, escape)
+    appkit.Rt.release(escape)
+    let password: Option<(appkit.Obj, str)> = match password_file {
+        .Some(path) => .Some((add_answer(alert, delegate, "Show guest password file"), path.clone()))
+        .None => .None
+    }
+    PromptWidgets.lay_out(alert)
+    let prompt = InstallPrompt {
+        alert: alert
+        window: PromptWidgets.alert_window(alert)
+        terminal: terminal
+        cancel: cancel
+        password: password
+    }
+    prompt.show()
+    prompt
+}
+
+pub fn InstallPrompt.show(p: InstallPrompt) needs { appkit.Ui } {
+    appkit.Window.show(p.window, 0)
+    appkit.App.activate(appkit.application(), 1)
+}
+
+pub fn InstallPrompt.close(p: InstallPrompt) needs { appkit.Ui } {
+    appkit.Window.hide(p.window, 0)
+    appkit.Rt.release(p.alert)
+}

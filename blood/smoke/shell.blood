@@ -67,13 +67,12 @@ priv fn select_target(mut a: client.Application, text: str) needs { client.Clien
     a.step()
 }
 
-/// Asks to install apps where the controller must not explain how: its alert
-/// blocks, so this would hang rather than fail.
+/// Asks to install apps where the controller must not explain how.
 priv fn install_is_ignored(mut a: client.Application) -> bool needs { client.Client } {
     a.launcher.set_install_available(true)
     client.Widgets.perform_click(a.launcher.views.install, 0)
     settle(mut a)
-    a.error.is_empty() && a.install_prompts == 0
+    a.error.is_empty() && a.install_prompt.is_none()
 }
 
 /// Refresh rereads the selected target; the install prompt is for an online VM.
@@ -132,6 +131,39 @@ priv fn lost_window(mut a: client.Application, scratch: str) -> bool needs { cli
     expect(a, quiet && posted && right && collected, "a window lost with the launcher hidden posts one notification, then lets go of it")
 }
 
+/// The instructions for a VM, opened past the guard, which needs an online one.
+priv fn install_prompt(mut a: client.Application, path: str) -> bool needs { client.Client } {
+    if !expect(a, until_state(mut a, "●  Running"), "the machine is running before the prompt") { return false }
+    a.show_install_prompt(.Some("/var/empty/no-password-file"))
+    let .Some(first) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens") }
+    a.show_install_prompt(.None)
+    let same = a.install_prompt.clone().map({ move p => p.window }) == .Some(first.window)
+    if !expect(a, same && appkit.Window.is_visible(first.window) != 0, "the install prompt opens once, without holding the loop") { return false }
+
+    client.Widgets.perform_click(first.cancel, 0)
+    settle(mut a)
+    let cancelled = a.install_prompt.is_none() && appkit.Window.is_visible(first.window) == 0
+    if !expect(a, cancelled && a.error.is_empty(), "Cancel closes the install prompt") { return false }
+
+    a.show_install_prompt(.Some("/var/empty/no-password-file"))
+    let .Some(second) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens again") }
+    let .Some((reveal, _)) = second.password.clone() else { return expect(a, false, "it offers the password file") }
+    client.Widgets.perform_click(reveal, 0)
+    settle(mut a)
+    let told = a.error == "Could not show the guest password file in Finder."
+    if !expect(a, told && a.install_prompt.is_none(), "a password file that cannot be shown is reported") { return false }
+    a.error = ""
+
+    // The loop keeps probing while it is open; losing the machine closes it.
+    a.show_install_prompt(.None)
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())
+    let offline = until_state(mut a, "●  Offline")
+    let closed = a.install_prompt.is_none()
+    let _ = try std.sys.Fs.remove_tree(path)
+    let back = until_state(mut a, "●  Running") && reloaded(mut a)
+    expect(a, offline && closed && back, "probing carries on behind the install prompt, and offline closes it")
+}
+
 priv fn command_line(a: client.Application) -> bool needs { client.Client } {
     let check = client.run_cli(["--check-target"])
     let malformed = client.run_cli(["--check-target", "two words"])
@@ -166,7 +198,7 @@ fn shell_scenario(mut a: client.Application) -> bool needs { client.Client, Prob
         return false
     }
     let passed = outage(mut a, path, scratch) && refresh_and_install(mut a) &&
-        lost_window(mut a, scratch.directory) &&
+        install_prompt(mut a, path) && lost_window(mut a, scratch.directory) &&
         wake_by_second_instance(mut a, scratch) && command_line(a)
     lock.release()
     passed
@@ -184,9 +216,43 @@ fn menu_tracking_scenario(move a: client.Application) -> (client.Application, bo
     let _ = try std.sys.Fs.remove_tree(path)
     let back: client.Application = tracked(ticker, move offline, "●  Running")
     let saw_back = menu_state(back) == "●  Running"
+    let live = expect(back, saw_offline && saw_back, "probing and the status menu carry on while a menu is tracking")
+    let (finished, quit) = quit_while_tracking(ticker, move back, path)
+    (finished, live && quit)
+}
+
+/// A menu that only records being told to stop, standing for an open one.
+@c_fn("smoke_cancel_tracking")
+fn cancel_tracking_imp(this: appkit.Obj, cmd: appkit.Sel) {
+    provide { appkit.Rt, appkit.App } { appkit.post(this, "smoke.cancelled") }
+}
+
+priv fn quit_while_tracking(move ticker: client.MenuTicker, move a: client.Application, path: str) -> (client.Application, bool)
+    needs { client.Client, Probe }
+{
+    let cls = appkit.subclass("SmokeMenu", "NSMenu", [
+        appkit.Method { sel: "cancelTracking", imp: Probe.cancel_tracking_callback().raw(), types: "v@:" }
+    ])
+    let real = a.status_menu.menu
+    a.status_menu.menu = appkit.Rt.new_object(cls)
+    let _ = appkit.drain()
+    a.quit = true
+    let _ = try std.sys.Fs.write_atomic(path, std.bytes.of_str("").view_of())
+    // Longer than the probe interval: a turn would notice the outage.
+    let after = ticker.track(move a, 7_000_000_000)
+    let untouched = menu_state(after) == "●  Running"
+    let told = false
+    for event in appkit.drain() {
+        if event is .Named { name, .. } {
+            if name == "smoke.cancelled" { told = true }
+        }
+    }
+    let _ = try std.sys.Fs.remove_tree(path)
+    after.status_menu.menu = real
+    after.quit = false
     ticker.close()
-    let ok = expect(back, saw_offline && saw_back, "probing and the status menu carry on while a menu is tracking")
-    (back, ok)
+    let ok = expect(after, untouched && told, "quitting while a menu is open stops the turns and ends tracking")
+    (after, ok)
 }
 
 priv fn tracked(ticker: client.MenuTicker, move a: client.Application, state: str) -> client.Application

@@ -21,8 +21,8 @@ pub linear struct Application {
     priv notices: Vec<Fetch>
     /// What posts them; a test puts a script here.
     pub notifier: str
-    /// Install prompts a test would have been shown; an alert would block it.
-    pub install_prompts: u64
+    /// The install instructions, while they are open.
+    pub install_prompt: Option<InstallPrompt>
     pub host: Option<omcore.Host>
     /// Open windows in this process even when a Dock app could be made.
     pub in_process: bool
@@ -51,7 +51,7 @@ pub fn start(regular: bool) -> Application needs { Client } {
         sessions: Vec.new_linear<Session>()
         notices: Vec.new_linear<Fetch>()
         notifier: OSASCRIPT
-        install_prompts: 0
+        install_prompt: .None
         host: .None
         in_process: false
         error: ""
@@ -81,6 +81,7 @@ pub fn Application.open_first_window(mut a: Application) needs { Client } {
 
 /// Makes `host` the selected machine.
 priv fn Application.configure(mut a: Application, move host: Option<omcore.Host>) needs { Client } {
+    a.close_install_prompt()
     a.machines.set_current(host.clone())
     a.reachability.close_and_reset()
     a.connection = .Checking
@@ -125,6 +126,8 @@ priv fn Application.watch_connection(mut a: Application) needs { Client } {
     a.connection = now
     a.update_status_menu()
     a.launcher.set_install_available(now == .Online)
+    // Its terminal needs the machine.
+    if now != .Online { a.close_install_prompt() }
     match now {
         .Online => a.launcher.load_apps(a.paths, host)
         .Offline => {
@@ -168,30 +171,40 @@ priv fn Application.reopen(mut a: Application, mut out: Vec<Command>) needs { Cl
 priv fn Application.install_apps(mut a: Application) needs { Client } {
     let .Some(host) = a.host.clone() else { return }
     if !(host is .LocalVm { .. }) || a.connection != .Online { return }
-    if a.in_process {
-        a.install_prompts += 1
-        return
+    a.show_install_prompt(a.machines.guest_password_file(host))
+}
+
+/// Opens the instructions, or brings the open ones forward.
+pub fn Application.show_install_prompt(mut a: Application, password_file: Option<str>) needs { Client } {
+    match a.install_prompt.clone() {
+        .Some(prompt) => prompt.show()
+        .None => a.install_prompt = .Some(open_install_prompt(a.delegate, password_file))
     }
-    let password_file = a.machines.guest_password_file(host)
-    let buttons = Vec.new<str>()
-    buttons.push("Open Omarchy Terminal")
-    buttons.push("Cancel")
-    if password_file.is_some() { buttons.push("Show guest password file") }
-    let choice = appkit.alert(
-        "Install apps in Omarchy",
-        "In Omarchy Terminal, run omarchy pkg add followed by the package name. If prompted, enter your guest password.\n\nThen return to omsubsys and click Refresh to find the new app. Apps with a desktop launcher appear in omsubsys.",
-        buttons.view_of(),
-    )
-    if choice == 2 {
-        if password_file is .Some(path) {
-            let shown = try std.sys.run_bytes(std.sys.argv_command(["/usr/bin/open", "-R", path.clone()]), 1024)
-            let ok = match shown {
-                .Ok(output) => output.status == (.Code { code: 0 })
-                .Err(_) => false
-            }
-            if !ok { a.report("Could not show the guest password file in Finder.") }
+}
+
+priv fn Application.close_install_prompt(mut a: Application) needs { Client } {
+    if a.install_prompt.clone() is .Some(prompt) { prompt.close() }
+    a.install_prompt = .None
+}
+
+/// A click that may have been on one of the prompt's buttons.
+priv fn Application.answer_install_prompt(mut a: Application, sender: appkit.Obj) needs { Client } {
+    let .Some(prompt) = a.install_prompt.clone() else { return }
+    let shown: str = match prompt.password.clone() {
+        .Some((button, path)) => if button == sender { path.clone() } else { "" }
+        .None => ""
+    }
+    if sender != prompt.terminal && sender != prompt.cancel && shown.is_empty() { return }
+    a.close_install_prompt()
+    if !shown.is_empty() {
+        let ran = try std.sys.run_bytes(std.sys.argv_command(["/usr/bin/open", "-R", shown]), 1024)
+        let ok = match ran {
+            .Ok(output) => output.status == (.Code { code: 0 })
+            .Err(_) => false
         }
-    } else if choice == 0 {
+        if !ok { a.report("Could not show the guest password file in Finder.") }
+    } else if sender == prompt.terminal {
+        let .Some(host) = a.host.clone() else { return }
         let failure = open_terminal(a.paths, host)
         if failure.is_empty() {
             a.launcher.set_status("After installing, click Refresh to find the new app.")
@@ -377,6 +390,7 @@ pub fn Application.turn(mut a: Application) needs { Client } {
             a.lock_prompt.handle(event, mut commands)
             match event {
                 .Reopen => a.reopen(mut commands)
+                .Action { sender } => a.answer_install_prompt(sender)
                 .Terminate => commands.push(.Quit)
                 // Without a status menu there is no way back to the launcher.
                 .WindowClosed { window } => {
@@ -408,6 +422,7 @@ pub fn Application.turn(mut a: Application) needs { Client } {
 
 /// Ends every session before the process exits.
 pub fn Application.shutdown(move a: Application) needs { Client } {
+    if a.install_prompt.clone() is .Some(prompt) { prompt.close() }
     let Application { launcher, machines, reachability, lock_prompt, sessions, notices, .. } = a
     sessions.drain_with({ move s => s.close() })
     notices.drain_with({ move n =>
