@@ -20,6 +20,8 @@ pub enum Command {
     Lock
     /// Open a terminal on the current machine.
     Terminal
+    /// The launcher's button for adding applications to a local VM.
+    InstallApps
     /// Show an error to the user.
     Report { message: str }
     Quit

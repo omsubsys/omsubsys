@@ -1,0 +1,17 @@
+namespace omcore
+
+test "a development build starts only with a config override" {
+    assert !may_start("/w/blood/dist/omsubsys-blood", false)
+    assert !may_start("/w/omsubsys-blood.app/Contents/MacOS/omsubsys-blood", false)
+    assert may_start("/w/blood/dist/omsubsys-blood", true)
+    assert may_start("/Applications/omsubsys.app/Contents/MacOS/omsubsys", false)
+    assert may_start("/x/Remote Apps/a.app/Contents/MacOS/remote-viewer", false)
+}
+
+test "the end-to-end runner needs every override and a disposable home" {
+    assert test_refusal("/w/t", "/w/c", "p", true) == ""
+    assert test_refusal("", "/w/c", "p", true) != ""
+    assert test_refusal("/w/t", "", "p", true) != ""
+    assert test_refusal("/w/t", "/w/c", "", true) != ""
+    assert test_refusal("/w/t", "/w/c", "p", false) != ""
+}

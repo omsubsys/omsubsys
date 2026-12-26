@@ -27,7 +27,7 @@ blood/proof     the AppKit feasibility checks
 ```
 
 ```sh
-scripts/test-blood-proof        # 15 AppKit checks in a signed bundle (shows windows briefly)
+scripts/test-blood-proof        # 17 AppKit checks in a signed bundle (shows windows briefly)
 scripts/test-blood unit         # check, lint, unit tests, command line actions exit
 scripts/test-blood e2e          # list apps, open a window, resize, click, type, second window
 ```
@@ -42,6 +42,12 @@ Docker builds on a shared Mac are memory and disk hungry: run one `e2e` at a tim
 scripts/bundle-blood blood/dist/omsubsys-blood blood/dist/omsubsys-blood.app omsubsys-blood dev.omarchy.omsubsys.blood
 OMSUBSYS_CONFIG=/path/to/scratch.local blood/dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
 ```
+
+A development build refuses to start without `OMSUBSYS_CONFIG`; only executables named `omsubsys` or
+`remote-viewer` inside a bundle may fall back to the real profile, so keep other names until the switch.
+The smoke runner also refuses without `OMSUBSYS_FIXTURE_SSH_CONFIG`, `OMSUBSYS_PASTEBOARD` and a
+disposable `HOME`, which `scripts/test-blood` provides. `appkit.general_pasteboard()` returns the
+pasteboard named by `OMSUBSYS_PASTEBOARD` when set.
 
 The scratch file holds one destination (`studio`, `user@host` or `vm://user:port`). Use the override:
 without it the client reads, and after machine management lands writes, the real configuration.
@@ -81,6 +87,8 @@ Use `~/.blood/toolchains/v0.0.23` (`scripts/blood-env`); the `blood` on PATH may
 4. Each module declares AppKit calls in its own service: `Widgets` (launcher), `StatusWidgets`,
    `MachineWidgets`, `UnlockWidgets`, `DockTools`. All are already in `client.Services`, which
    `main` provides. A module that needs a service used on worker threads marks it `shareable`.
+   `appkit.alert` and `appkit.menu_bar`, `add_menu`, `show_menu_bar` are shared; an alert blocks, so no
+   automated path may reach it.
 5. A module never calls another module's UI: it pushes a `Command`. The exceptions are the listed
    plain functions (`resource`, `install_agent`, `can_install_agent`, `open_terminal`, the VM API).
 6. Own classes: `appkit.subclass` with `@c_fn` names prefixed by your package, events via `appkit.post`.
@@ -98,7 +106,7 @@ All can start now. `vm` and `machines` meet at the VM API, already fixed in `vm_
 - Ports `src/launcher.rs`; `remote.rs` core `Catalogue` (30 s, VM 60 s with retry) and `icons`/`read_icons`
   with `remote/icons.py`.
 - Fills `clear`, `set_install_available`, `waiting_for_vm`; adds search and arrow keys (needs its own
-  `NSTextField` delegate class), row drawing, icons, the install-apps button (emits `Terminal`).
+  `NSTextField` delegate class), row drawing, icons, the install-apps button (emits `InstallApps`), and the header naming the machine.
 - Tests: `search_matches_names_and_ids_in_catalogue_order`,
   `search_distinguishes_an_empty_catalogue_from_a_miss`, `catalogue_timeout_is_reported_once`,
   icon parsing limits; scenario like `TEST_CATALOGUE`.

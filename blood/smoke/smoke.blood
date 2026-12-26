@@ -19,6 +19,8 @@ shareable extern service Probe {
     fn image_provider(image: appkit.Obj) -> appkit.Obj = "CGImageGetDataProvider";
     fn copy_data(provider: appkit.Obj) -> appkit.Obj = "CGDataProviderCopyData";
     fn data_bytes(data: appkit.Obj, move range: CfRange, @ptr mut out: [u8]) = "CFDataGetBytes";
+    @objc("name")
+    fn pasteboard_name(board: appkit.Obj) -> appkit.Obj;
     @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
     fn key_event(cls: appkit.Obj, kind: u64, move at: appkit.Point, mods: u64, time: f64, window: i64, context: u64, chars: appkit.Obj, plain: appkit.Obj, repeat: u8, code: u16) -> appkit.Obj;
     @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
@@ -61,6 +63,17 @@ fn find(a: client.Application, title: str) -> Option<Seen> needs { appkit.Ui, ap
         }
     }
     .None
+}
+
+/// The guard above asked for a private pasteboard; check AppKit hands it out.
+fn pasteboard_is_private() -> bool needs { client.Client, Probe } {
+    let name = appkit.to_str(Probe.pasteboard_name(appkit.general_pasteboard()))
+    if name != (std.sys.Env.var("OMSUBSYS_PASTEBOARD") ?? "") {
+        std.sys.Stdio.eprintln("FAIL the pasteboard is private (got $name)")
+        return false
+    }
+    std.sys.Stdio.eprintln("ok   the pasteboard is private")
+    true
 }
 
 fn step_passed(name: str) needs { std.sys.Stdio } {
@@ -159,11 +172,23 @@ fn drive_window(mut a: client.Application) -> bool needs { client.Client, Probe 
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Random, std.sys.Net } {
+    // Before anything reads a file or opens a window.
+    let home = std.sys.Env.var("HOME") ?? ""
+    let refusal = omcore.test_refusal(
+        std.sys.Env.var("OMSUBSYS_CONFIG") ?? "",
+        std.sys.Env.var("OMSUBSYS_FIXTURE_SSH_CONFIG") ?? "",
+        std.sys.Env.var("OMSUBSYS_PASTEBOARD") ?? "",
+        (try std.sys.Fs.exists("$home/.omsubsys-test-home")).ok() ?? false,
+    )
+    if !refusal.is_empty() {
+        std.sys.Stdio.eprintln("Refusing to start: $refusal Run scripts/test-blood e2e.")
+        return 2u8
+    }
     provide { client.Services, Probe } {
         appkit.pooled() {
             let application = client.start(false)
             application.in_process = true
-            let passed = drive_window(mut application) && launcher_scenario(mut application) &&
+            let passed = pasteboard_is_private() && drive_window(mut application) && launcher_scenario(mut application) &&
                 shell_scenario(mut application) && viewer_scenario(mut application) &&
                 sessions_scenario(mut application) && machines_scenario(mut application) &&
                 vm_scenario(mut application) && unlock_scenario(mut application) &&

@@ -74,7 +74,7 @@ pub shareable extern service Window {
     fn set_autoresizing(view: Obj, mask: u64);
 }
 
-pub bundle Ui = { Rt, App, Window, Input, Callbacks }
+pub bundle Ui = { Rt, App, Window, Input, Callbacks, Dialogs }
 
 pub fn application() -> Obj needs { Rt, App } {
     App.shared(class("NSApplication"))
