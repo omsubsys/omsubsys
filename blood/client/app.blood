@@ -5,6 +5,8 @@ namespace client
 
 /// How long the loop sleeps when nothing wakes it; bounds resize settling.
 priv const IDLE_SECONDS: f64 = 0.05
+priv const NOTICE_NS: u64 = 5_000_000_000
+priv const OSASCRIPT: str = "/usr/bin/osascript"
 
 pub linear struct Application {
     pub paths: omcore.Paths
@@ -15,6 +17,12 @@ pub linear struct Application {
     pub reachability: Reachability
     pub lock_prompt: LockPrompt
     pub sessions: Vec<Session>
+    /// Notifications still being delivered.
+    priv notices: Vec<Fetch>
+    /// What posts them; a test puts a script here.
+    pub notifier: str
+    /// Install prompts a test would have been shown; an alert would block it.
+    pub install_prompts: u64
     pub host: Option<omcore.Host>
     /// Open windows in this process even when a Dock app could be made.
     pub in_process: bool
@@ -41,6 +49,9 @@ pub fn start(regular: bool) -> Application needs { Client } {
         reachability: new_reachability()
         lock_prompt: new_lock_prompt()
         sessions: Vec.new_linear<Session>()
+        notices: Vec.new_linear<Fetch>()
+        notifier: OSASCRIPT
+        install_prompts: 0
         host: .None
         in_process: false
         error: ""
@@ -53,13 +64,19 @@ pub fn start(regular: bool) -> Application needs { Client } {
         .Ok(host) => app.configure(.Some(host.clone()))
         .Err(e) => app.launcher.set_status(e.message)
     }
-    app.launcher.present()
-    if app.host.is_none() {
-        let commands = Vec.new<Command>()
-        app.machines.present(mut commands)
-        app.run_commands(move commands)
-    }
+    app.open_first_window()
     app
+}
+
+/// With no machine, only Manage Machines; else the launcher once it is online.
+pub fn Application.open_first_window(mut a: Application) needs { Client } {
+    if a.host.is_none() {
+        let commands = Vec.new<Command>()
+        a.machines.present(mut commands)
+        a.run_commands(move commands)
+    } else {
+        a.show_pending = true
+    }
 }
 
 /// Makes `host` the selected machine.
@@ -70,6 +87,8 @@ priv fn Application.configure(mut a: Application, move host: Option<omcore.Host>
     a.launcher.set_install_available(false)
     a.launcher.clear("Checking connection…")
     a.host = host
+    let name = a.machine_name()
+    a.launcher.set_machine(a.paths, a.host.clone(), name)
     a.update_status_menu()
 }
 
@@ -85,11 +104,16 @@ priv fn Application.reload(mut a: Application) needs { Client } {
     }
 }
 
-priv fn Application.update_status_menu(mut a: Application) needs { Client } {
-    let name = match a.host.clone() {
+/// The saved profile's name, else the destination; "" with no machine.
+priv fn Application.machine_name(a: Application) -> str {
+    match a.host.clone() {
         .Some(host) => a.machines.display_name(host) ?? host.name()
         .None => ""
     }
+}
+
+priv fn Application.update_status_menu(mut a: Application) needs { Client } {
+    let name = a.machine_name()
     a.status_menu.update(name, a.connection)
 }
 
@@ -125,7 +149,7 @@ priv fn Application.show_launcher(mut a: Application, mut out: Vec<Command>) nee
         a.lock_prompt.dismiss()
         a.show_pending = false
         a.launcher.present()
-    } else {
+    } else if a.launcher.waiting_for_vm() {
         a.show_pending = true
     }
 }
@@ -144,6 +168,10 @@ priv fn Application.reopen(mut a: Application, mut out: Vec<Command>) needs { Cl
 priv fn Application.install_apps(mut a: Application) needs { Client } {
     let .Some(host) = a.host.clone() else { return }
     if !(host is .LocalVm { .. }) || a.connection != .Online { return }
+    if a.in_process {
+        a.install_prompts += 1
+        return
+    }
     let password_file = a.machines.guest_password_file(host)
     let buttons = Vec.new<str>()
     buttons.push("Open Omarchy Terminal")
@@ -274,11 +302,38 @@ priv fn Application.report(mut a: Application, message: str) needs { Client } {
     a.error = message.clone()
 }
 
-/// An app's window is gone for good, with the reason. The launcher that shows
-/// `message` may be hidden, so this is where a user notification belongs; there
-/// is no notification service yet.
-priv fn Application.window_lost(mut a: Application, app_name: str, message: str) {
+/// An app's window is gone for good, with the reason. A hidden launcher cannot
+/// show `message`, so then macOS is asked to. A test never reaches macOS.
+pub fn Application.window_lost(mut a: Application, app_name: str, message: str)
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Ui }
+{
     a.notice = "$app_name: $message"
+    if a.launcher.is_visible() || (a.in_process && a.notifier == OSASCRIPT) { return }
+    let argv = lost_window_argv(a.notifier, app_name, message)
+    if start_fetch(move argv, Vec.new<u8>(), 1024, NOTICE_NS) is .Some(notice) {
+        a.notices.push_linear(notice)
+    }
+}
+
+/// Notifications not yet delivered and collected.
+pub fn Application.pending_notices(a: Application) -> u64 { a.notices.len() }
+
+priv fn Application.collect_notices(mut a: Application) {
+    let running = Vec.new_linear<Fetch>()
+    while a.notices.len() > 0 {
+        let notice = a.notices.pop_linear() catch { std.NotFound { .. } => break }
+        if notice.done() {
+            let _ = notice.take()
+        } else {
+            running.push_linear(notice)
+        }
+    }
+    while running.len() > 0 {
+        a.notices.push_linear(running.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    running.drain_with({ move n =>
+        let _ = n.take()
+    })
 }
 
 priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mut out: Vec<Command>) needs { Client } {
@@ -306,7 +361,13 @@ priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mu
 /// background threads reported.
 pub fn Application.step(mut a: Application) needs { Client } {
     appkit.run_once(IDLE_SECONDS)
+    a.turn()
+}
+
+/// Everything `step` does after waiting; the menu timer does just this.
+pub fn Application.turn(mut a: Application) needs { Client } {
     appkit.pooled() {
+        a.collect_notices()
         let events = appkit.drain()
         let commands = Vec.new<Command>()
         for event in events {
@@ -347,8 +408,12 @@ pub fn Application.step(mut a: Application) needs { Client } {
 
 /// Ends every session before the process exits.
 pub fn Application.shutdown(move a: Application) needs { Client } {
-    let Application { launcher, machines, reachability, lock_prompt, sessions, .. } = a
+    let Application { launcher, machines, reachability, lock_prompt, sessions, notices, .. } = a
     sessions.drain_with({ move s => s.close() })
+    notices.drain_with({ move n =>
+        n.cancel()
+        let _ = n.take()
+    })
     lock_prompt.close()
     machines.close()
     reachability.close()

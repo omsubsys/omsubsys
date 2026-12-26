@@ -1,0 +1,37 @@
+/// Plain-text clipboard focus state, free of any UI toolkit. Port of
+/// `crates/omsubsys-core/src/clipboard.rs`.
+namespace omcore
+
+pub struct ClipboardState {
+    /// Newest X11 copy not yet written to the local pasteboard.
+    pub remote: Option<str> = .None
+    /// Pasteboard change count last offered to or written from the remote.
+    pub seen: Option<i64> = .None
+}
+
+/// On becoming key. True when the local pasteboard changed since last seen;
+/// that copy is newer than any X11 copy received before focus.
+pub fn ClipboardState.focus(mut s: ClipboardState, change_count: i64) -> bool {
+    let changed = !(s.seen is .Some(seen) && seen == change_count)
+    s.seen = .Some(change_count)
+    if changed { s.remote = .None }
+    changed
+}
+
+/// On resigning key. Text to write, unless the pasteboard already holds it.
+pub fn ClipboardState.take_remote(mut s: ClipboardState, current: Option<str>) -> Option<str> {
+    let taken = std.mem.take(mut s.remote)
+    let .Some(text) = taken else { return .None }
+    if current is .Some(held) && held == text { return .None }
+    .Some(text.clone())
+}
+
+/// Record text copied by an X11 client.
+pub fn ClipboardState.receive(mut s: ClipboardState, move text: str) {
+    s.remote = .Some(text)
+}
+
+/// Record the pasteboard change count after writing remote text.
+pub fn ClipboardState.written(mut s: ClipboardState, change_count: i64) {
+    s.seen = .Some(change_count)
+}

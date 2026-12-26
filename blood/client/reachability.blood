@@ -1,33 +1,97 @@
-/// Probes the selected machine every five seconds. Work package "shell": port
-/// `Reachability` of `crates/omsubsys-core/src/transport.rs`, using a `Job`
-/// with `omcore.ssh_argv(.., .Probe, "")` and a three second timeout.
+/// Probes the selected machine every five seconds. Port of `Reachability` of
+/// `crates/omsubsys-core/src/transport.rs`. Owned by work package "shell".
 namespace client
+
+priv const INTERVAL_NS: u64 = 5_000_000_000
+priv const PROBE_TIMEOUT_NS: u64 = 3_000_000_000
 
 pub linear struct Reachability {
     pub state: omcore.Connection
+    /// The probe in flight, at most one.
+    priv probe: Vec<Fetch>
+    /// Probes of a machine no longer selected, waiting to end.
+    priv retired: Vec<Fetch>
+    priv next_probe: u64
+    /// `confirm` was called: the next probe is a whole interval away.
+    priv confirmed: bool
 }
 
-/// Until ported every machine counts as online.
 pub fn new_reachability() -> Reachability {
-    Reachability { state: .Online }
+    Reachability { state: .Checking, probe: Vec.new_linear<Fetch>(), retired: Vec.new_linear<Fetch>(), next_probe: 0, confirmed: false }
+}
+
+priv fn Reachability.collect_retired(mut r: Reachability) {
+    let running = Vec.new_linear<Fetch>()
+    while r.retired.len() > 0 {
+        let probe = r.retired.pop_linear() catch { std.NotFound { .. } => break }
+        if probe.done() {
+            let _ = probe.take()
+        } else {
+            running.push_linear(probe)
+        }
+    }
+    while running.len() > 0 {
+        r.retired.push_linear(running.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    running.drain_with({ move j =>
+        let _ = j.take()
+    })
 }
 
 pub fn Reachability.tick(mut r: Reachability, paths: omcore.Paths, host: omcore.Host) -> omcore.Connection
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
 {
+    r.collect_retired()
+    let now = std.sys.Clock.now()
+    if r.confirmed {
+        r.confirmed = false
+        r.next_probe = now + INTERVAL_NS
+    }
+    if r.probe.len() > 0 && r.probe[0].done() {
+        if (try r.probe.pop_linear()) is .Ok(probe) {
+            let reply = probe.take()
+            r.state = if reply.code == 0 && reply.broken.is_empty() { .Online } else { .Offline }
+        }
+    }
+    if r.probe.len() == 0 && now >= r.next_probe {
+        r.next_probe = now + INTERVAL_NS
+        let argv = omcore.ssh_argv(paths, host, .Probe, "")
+        if start_fetch(move argv, Vec.new<u8>(), 1024, PROBE_TIMEOUT_NS) is .Some(probe) {
+            r.probe.push_linear(probe)
+        } else {
+            r.state = .Offline
+        }
+    }
     r.state
 }
 
 /// Forget the last machine's result before probing another.
 pub fn Reachability.close_and_reset(mut r: Reachability) {
-    r.state = .Online
+    while r.probe.len() > 0 {
+        let probe = r.probe.pop_linear() catch { std.NotFound { .. } => break }
+        probe.cancel()
+        r.retired.push_linear(probe)
+    }
+    r.state = .Checking
+    r.next_probe = 0
+    r.confirmed = false
 }
 
 /// A catalogue just arrived: online without waiting for a probe.
 pub fn Reachability.confirm(mut r: Reachability) {
     r.state = .Online
+    r.confirmed = true
 }
 
+/// Ends any probe still running.
 pub fn Reachability.close(move r: Reachability) {
-    let Reachability { .. } = r
+    let Reachability { probe, retired, .. } = r
+    probe.drain_with({ move p =>
+        p.cancel()
+        let _ = p.take()
+    })
+    retired.drain_with({ move p =>
+        p.cancel()
+        let _ = p.take()
+    })
 }

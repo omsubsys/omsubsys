@@ -1,0 +1,193 @@
+namespace client
+
+fn reply(code: i32, stdout: str, stderr: str, broken: str) -> FetchReply {
+    FetchReply { code: code, stdout: std.bytes.of_str(stdout), stderr: stderr.clone(), broken: broken.clone() }
+}
+
+fn fetch_failure(vm: bool, move answer: FetchReply) -> str {
+    match read_attempt(vm, answer) {
+        .Failed(message) => message.clone()
+        .Retry => "retry"
+        .Ready(apps) => "ready ${apps.len()}"
+    }
+}
+
+test "catalogue_timeout_is_reported_once" {
+    let clock = catalogue_clock(true, 0)
+    clock.waiting_for_vm = true
+    assert clock.expired(59_000_000_000) == .None
+    let message = clock.expired(60_000_000_000) ?? ""
+    assert message.contains("Timed out waiting for Omarchy's SSH service")
+    assert clock.expired(61_000_000_000) == .None
+    let plain = catalogue_clock(false, 0)
+    assert plain.expired(29_000_000_000) == .None
+    assert plain.expired(30_000_000_000) == .Some("Timed out reading desktop apps.")
+    assert plain.expired(30_000_000_000) == .None
+}
+
+test "only a starting VM is retried" {
+    assert vm_is_starting(75, "anything")
+    assert vm_is_starting(255, "stderr: Omarchy Xwayland is not ready.")
+    assert vm_is_starting(-1, "ssh: Connection refused")
+    assert vm_is_starting(255, "Connection reset by peer")
+    assert !vm_is_starting(255, "Permission denied (publickey).")
+    assert !vm_is_starting(1, "Omarchy Xwayland is not ready.")
+    assert fetch_failure(true, reply(255, "", "ssh: Connection refused", "")) == "retry"
+    assert fetch_failure(false, reply(255, "", "ssh: Connection refused", "")) == "ssh: Connection refused"
+}
+
+test "an attempt answers with the catalogue or why not" {
+    assert fetch_failure(false, reply(0, "a\tA\nb\tB\n", "", "")) == "ready 2"
+    assert fetch_failure(false, reply(0, "broken", "", "")) == "Invalid desktop catalogue. Update the Linux agent."
+    assert fetch_failure(false, reply(1, "a\tA\n", "no agent", "")) == "no agent"
+    assert fetch_failure(false, reply(-1, "", "", "The reply was too large.")) == "The reply was too large."
+    assert fetch_failure(false, reply(3, "", "", "")).contains("exit code 3")
+}
+
+test "a VM catalogue asks SSH for untranslated messages" {
+    let paths = omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None }
+    let vm = catalogue_argv(paths, .LocalVm { target: "vm://u:2222", user: "u", port: 2222 })
+    assert vm[0] == "/usr/bin/env"
+    assert vm[1] == "LC_ALL=C"
+    assert catalogue_argv(paths, .Ssh("studio"))[0] == "/usr/bin/ssh"
+}
+
+fn fetch(move argv: Vec<str>, move input: str, limit: u64, timeout_ns: u64) -> FetchReply
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    match move start_fetch(argv, std.bytes.of_str(input), limit, timeout_ns) {
+        .Some(running) => running.take()
+        .None => FetchReply { code: -2, stdout: Vec.new<u8>(), stderr: "", broken: "no thread" }
+    }
+}
+
+test "a fetch sends input and keeps binary output, stderr and the exit code" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let got = fetch(["/bin/sh", "-c", "cat; printf '\\377\\000'; echo '  why ' >&2; exit 75"], "ids", 1024, 5_000_000_000)
+        assert got.code == 75
+        assert got.broken == ""
+        assert got.stderr == "why"
+        assert got.stdout.len() == 5
+        assert got.stdout[3] == 255
+        assert got.stdout[4] == 0
+    }
+}
+
+test "a fetch is bounded in size and time" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let large = fetch(["/usr/bin/yes"], "", 4096, 5_000_000_000)
+        assert large.broken == "The reply was too large."
+        assert large.code == -1
+        let slow = fetch(["/bin/sleep", "20"], "", 16, 200_000_000)
+        assert slow.broken == "Timed out."
+    }
+}
+
+test "a cancelled fetch ends without waiting for its command" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        match move start_fetch(["/bin/sleep", "20"], Vec.new<u8>(), 16, 30_000_000_000) {
+            .Some(running) => {
+                running.cancel()
+                assert running.take().broken == "Cancelled."
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "a guest server reply is retried by its SSH exit code while a VM starts" {
+    let refused = job_reply(JobResult { ok: false, stdout: "", error: "ssh: connect to host 127.0.0.1: Connection refused", exit: .Some(255u8) })
+    assert read_attempt(true, refused) is .Retry
+    let waiting = job_reply(JobResult { ok: false, stdout: "", error: "", exit: .Some(75u8) })
+    assert read_attempt(true, waiting) is .Retry
+    let denied = job_reply(JobResult { ok: false, stdout: "", error: "Permission denied (publickey).", exit: .Some(255u8) })
+    assert read_attempt(true, denied) is .Failed
+    let listed = job_reply(JobResult { ok: true, stdout: "calc.desktop\tCalculator\n", error: "", exit: .Some(0u8) })
+    assert read_attempt(true, listed) is .Ready
+}
+
+test "a command that never reads its input still times out and cancels" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        // Far more than a pipe holds.
+        let input = Vec.new<u8>()
+        for _ in 0..1_048_576u64 { input.push(10u8) }
+        let started = std.sys.Clock.now()
+        match move start_fetch(["/bin/sleep", "20"], input.clone(), 16, 300_000_000) {
+            .Some(fetch) => assert fetch.take().broken == "Timed out."
+            .None => assert false
+        }
+        match move start_fetch(["/bin/sleep", "20"], input, 16, 30_000_000_000) {
+            .Some(fetch) => {
+                fetch.cancel()
+                assert fetch.take().broken == "Cancelled."
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 5_000_000_000
+    }
+}
+
+test "a guest catalogue request ends when cancelled" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        match move start_guest_request(["/bin/sleep", "20"], "") {
+            .Some(request) => {
+                request.cancel()
+                assert !request.take().ok
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+    }
+}
+
+/// Polls until the request answers, for at most five seconds.
+fn answer(mut c: Catalogue) -> Option<Attempt>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
+{
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until {
+        if c.poll() is .Some(outcome) { return .Some(outcome.clone()) }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+    .None
+}
+
+fn vm_paths(root: str) -> omcore.Paths {
+    omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .None }
+}
+
+test "a catalogue request tries again while the VM starts" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        let script = "test -e $root/booted && { printf 'calc.desktop\\tCalculator\\n'; exit 0; }; : > $root/booted; echo 'Connection refused' >&2; exit 255"
+        let host = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+        let started = std.sys.Clock.now()
+        let request = catalogue_of(vm_paths(root), host, ["/bin/sh", "-c", script.clone()], catalogue_clock(true, started))
+        let outcome = answer(mut request)
+        assert outcome is .Some(.Ready(_))
+        assert request.clock.waiting_for_vm && std.sys.Clock.now() - started >= 1_000_000_000
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a catalogue request that runs out of time says so once and stops" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs } {
+        let host = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+        let now = std.sys.Clock.now()
+        // Most of the VM's minute has gone by.
+        let clock = CatalogueClock { vm: true, started: now - 59_700_000_000, next_attempt: now, waiting_for_vm: true }
+        let request = catalogue_of(vm_paths("/var/empty"), host, ["/bin/sleep", "20"], clock)
+        let message: str = match answer(mut request) {
+            .Some(.Failed(why)) => why.clone()
+            _ => ""
+        }
+        assert message.starts_with("Timed out waiting for Omarchy")
+        assert request.poll().is_none()
+        request.close()
+        assert std.sys.Clock.now() - now < 3_000_000_000
+    }
+}

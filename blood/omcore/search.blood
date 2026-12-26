@@ -1,0 +1,31 @@
+/// Launcher search. Port of `matching_apps` in `src/launcher.rs`. Owned by work
+/// package "launcher".
+namespace omcore
+
+pub struct Matches {
+    /// The applications to list, in catalogue order.
+    pub apps: Vec<App>
+    /// What the status line says about them.
+    pub message: str
+}
+
+/// Matches `query` against names and desktop ids, ignoring case and the space
+/// around it.
+pub fn matching_apps(apps: [App], query: str) -> Matches {
+    let needle = std.text.lower(query.trim())
+    let found = Vec.new<App>()
+    for app in apps {
+        if std.text.lower(app.name).contains(needle) || std.text.lower(app.id).contains(needle) {
+            found.push(app.clone())
+        }
+    }
+    let count = found.len()
+    let message: str = if count == 0 {
+        if needle.is_empty() { "No desktop apps found on this host." } else { "No matching apps. Try another search." }
+    } else if count == 1 {
+        "1 application"
+    } else {
+        "$count applications"
+    }
+    Matches { apps: found, message: message }
+}

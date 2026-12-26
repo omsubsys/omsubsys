@@ -1,6 +1,190 @@
-/// Work package "launcher": search, keyboard selection, icons, refresh.
+/// Work package "launcher": search, keyboard selection, icons, refresh and the
+/// launcher's buttons. The counterpart of `TEST_CATALOGUE`, against the
+/// fixture guest.
 namespace smoke
 
+priv fn key(window: appkit.Obj, chars: str, code: u16) needs { appkit.Ui, Probe } {
+    let number = appkit.Window.number(window)
+    let events = appkit.class("NSEvent")
+    let text = appkit.string(chars)
+    let at = appkit.Point { x: 0.0, y: 0.0 }
+    // KeyDown, KeyUp
+    appkit.App.send_event(window, Probe.key_event(events, 10, at, 0, 0.0, number, 0, text, text, 0, code))
+    appkit.App.send_event(window, Probe.key_event(events, 11, at, 0, 0.0, number, 0, text, text, 0, code))
+    appkit.Rt.release(text)
+}
+
+/// Delivers queued events to the launcher alone, reading no replies.
+priv fn pump_events(mut a: client.Application) -> Vec<client.Command> needs { client.Client } {
+    appkit.run_once(0.02)
+    let commands = Vec.new<client.Command>()
+    for event in appkit.drain() { a.launcher.handle(event, mut commands) }
+    commands
+}
+
+/// The same, then lets the launcher read them; returns what it asks for.
+priv fn pump_launcher(mut a: client.Application) -> Vec<str> needs { client.Client } {
+    let commands = pump_events(mut a)
+    a.launcher.tick(mut commands)
+    let names = Vec.new<str>()
+    for command in commands {
+        let name: str = match command.clone() {
+            .Launch { app } => "launch ${app.id}"
+            .Refresh => "refresh"
+            .ShowManager => "manage"
+            .Lock => "lock"
+            .InstallApps => "install"
+            .Report { message } => "report $message"
+            _ => "other"
+        }
+        names.push(name)
+    }
+    names
+}
+
+priv fn pumped(mut a: client.Application) -> str needs { client.Client } {
+    let all: str = ""
+    for _ in 0..5 {
+        for name in pump_launcher(mut a) { all.push("$name;") }
+    }
+    all
+}
+
+priv fn search_text(a: client.Application) -> str needs { client.Client } {
+    appkit.to_str(client.Widgets.string_value(a.launcher.views.search))
+}
+
+priv fn expect(a: client.Application, ok: bool, name: str) -> bool needs { std.sys.Stdio } {
+    if ok { step_passed(name) } else { failed(a, name) }
+    ok
+}
+
+/// Steps the whole application until the catalogue is listed again.
+priv fn reloaded(mut a: client.Application) -> bool needs { client.Client } {
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    while std.sys.Clock.now() < deadline {
+        a.step()
+        if a.launcher.apps.len() > 0 { return true }
+    }
+    false
+}
+
+priv fn listed_app(id: str, name: str) -> omcore.App {
+    omcore.App { id: id.clone(), name: name.clone() }
+}
+
+priv fn typing_during_load(mut a: client.Application, host: omcore.Host) -> bool needs { client.Client, Probe } {
+    a.launcher.present()
+    client.set_text(a.launcher.views.search, "")
+    a.launcher.clear("Loading")
+    a.launcher.load_apps(a.paths, host)
+    // Type either side of the reply: the first half with the catalogue still
+    // unread, the rest into the loaded list.
+    let typed = "omsubsys sm"
+    for i in 0..8 {
+        key(a.launcher.window, typed[i..i + 1].clone(), 0)
+        let _ = pump_events(mut a)
+    }
+    let early = a.launcher.apps.len() == 0
+    if !expect(a, early && reloaded(mut a), "the catalogue arrives while the search field has text") { return false }
+    for i in 8..typed.len() {
+        key(a.launcher.window, typed[i..i + 1].clone(), 0)
+        a.step()
+    }
+    for _ in 0..5 { a.step() }
+    let focused = client.Widgets.current_editor(a.launcher.views.search).is_some()
+    if !expect(a, search_text(a) == typed && focused, "no keystroke or focus is lost while loading") { return false }
+    expect(a, a.launcher.shown.len() == 1 && a.launcher.shown[0].id == APP_ID && a.launcher.message == "1 application", "the loaded list is filtered by what was typed")
+}
+
+priv fn search_and_keys(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    client.set_text(a.launcher.views.search, "missing")
+    let _ = pumped(mut a)
+    let disabled = client.Widgets.is_enabled(a.launcher.open_button) == 0
+    client.Widgets.perform_click(a.launcher.open_button, 0)
+    let nothing = pumped(mut a)
+    if !expect(a, a.launcher.shown.len() == 0 && disabled && nothing == "" && a.launcher.message == "No matching apps. Try another search.", "a miss disables Open App") { return false }
+
+    client.set_text(a.launcher.views.search, "")
+    a.launcher.set_apps([listed_app("calc.desktop", "Calculator"), listed_app("code.desktop", "Code Editor"), listed_app("files.desktop", "Files")])
+    if !expect(a, a.launcher.message == "3 applications", "the whole catalogue is listed") { return false }
+    key(a.launcher.window, "c", 8)
+    // Down arrow, without waiting for the list to be filtered first.
+    key(a.launcher.window, "\u{f701}", 125)
+    let _ = pumped(mut a)
+    let down = a.launcher.selection().map({ move app => app.id.clone() }) ?? ""
+    key(a.launcher.window, "\u{f700}", 126)
+    key(a.launcher.window, "\u{f700}", 126)
+    let _ = pumped(mut a)
+    let up = a.launcher.selection().map({ move app => app.id.clone() }) ?? ""
+    key(a.launcher.window, "\u{f701}", 125)
+    key(a.launcher.window, "\u{f701}", 125)
+    key(a.launcher.window, "\r", 36)
+    let chosen = pumped(mut a)
+    if !expect(a, a.launcher.shown.len() == 2 && down == "code.desktop" && up == "calc.desktop", "arrows move the selection within the matches") { return false }
+    if !expect(a, chosen == "launch code.desktop;", "Return launches the selection (got $chosen)") { return false }
+
+    // Icons arrive for the selected row: it keeps the selection and its colour.
+    let .Some(path) = client.resource("omarchy-icon.png") else {
+        return expect(a, false, "the bundle ships the icon")
+    }
+    let png: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new<u8>()
+    a.launcher.apply_icons([omcore.Icon { id: "code.desktop", png: png }])
+    let _ = pumped(mut a)
+    let cell = client.Widgets.cell_at(a.launcher.table, 0, 1, 1)
+    let label = client.Widgets.cell_text(cell) ?? appkit.nil()
+    let blue = client.Widgets.blue_of(client.Widgets.text_color(label))
+    let picture = client.Widgets.cell_image(cell) ?? appkit.nil()
+    let real = match client.Widgets.image_of(picture) {
+        .Some(image) => client.Widgets.is_template(image) == 0
+        .None => false
+    }
+    let kept = a.launcher.selection().map({ move app => app.id.clone() }) ?? ""
+    if !expect(a, real && kept == "code.desktop" && blue > 0.36 && blue < 0.4, "an icon replaces the placeholder and the selected row stays green") { return false }
+
+    let other: Vec<u8> = std.sys.Fs.read(path) ?? Vec.new<u8>()
+    a.launcher.apply_icons([omcore.Icon { id: "unlisted.desktop", png: other }])
+    expect(a, a.launcher.icon("unlisted.desktop").is_none() && a.launcher.icon("code.desktop").is_some(), "an icon for an unlisted application is skipped")
+}
+
+/// A catalogue that cannot be read is reported to the controller.
+priv fn failure_report(mut a: client.Application, host: omcore.Host) -> bool needs { client.Client } {
+    let broken = omcore.Paths {
+        target: a.paths.target.clone()
+        directory: a.paths.directory.clone()
+        vm_ssh: a.paths.vm_ssh.clone()
+        fixture_ssh_config: .Some("/var/empty/no-such-config")
+    }
+    a.launcher.load_apps(broken, host)
+    let said: str = ""
+    let deadline = std.sys.Clock.now() + STEP_TIMEOUT_NS
+    while said.is_empty() && std.sys.Clock.now() < deadline { said = pumped(mut a) }
+    expect(a, said.starts_with("report ") && said.len() > 8, "a failed catalogue is reported with its reason")
+}
+
+priv fn buttons(mut a: client.Application, host: omcore.Host) -> bool needs { client.Client, Probe } {
+    client.Widgets.perform_click(a.launcher.views.refresh, 0)
+    client.Widgets.perform_click(a.launcher.views.machines, 0)
+    client.Widgets.perform_click(a.launcher.views.lock, 0)
+    if !expect(a, pumped(mut a) == "refresh;manage;lock;", "Refresh, Machines… and Lock report their commands") { return false }
+    if !expect(a, client.Widgets.is_hidden(a.launcher.views.install) != 0, "an SSH host has no Install apps button") { return false }
+
+    let vm = omcore.Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+    client.set_text(a.launcher.views.search, "cal")
+    a.launcher.set_machine(a.paths, .Some(vm), "Test VM")
+    let title = appkit.to_str(client.Widgets.string_value(a.launcher.views.host))
+    if !expect(a, search_text(a) == "" && title == "Test VM", "another machine resets the search and shows its name") { return false }
+    let waiting = client.Widgets.is_enabled(a.launcher.views.install) == 0
+    a.launcher.set_install_available(true)
+    if !expect(a, waiting && client.Widgets.is_enabled(a.launcher.views.install) != 0, "a VM offers Install apps once online") { return false }
+    client.Widgets.perform_click(a.launcher.views.install, 0)
+    if !expect(a, pumped(mut a) == "install;", "Install apps asks the controller to explain") { return false }
+    a.launcher.set_machine(a.paths, .Some(host.clone()), host.name())
+    a.launcher.load_apps(a.paths, host)
+    expect(a, reloaded(mut a), "the machine's catalogue is listed again")
+}
+
 fn launcher_scenario(mut a: client.Application) -> bool needs { client.Client, Probe } {
-    true
+    let .Some(host) = a.host.clone() else { return false }
+    typing_during_load(mut a, host) && search_and_keys(mut a) && failure_report(mut a, host) && buttons(mut a, host)
 }
