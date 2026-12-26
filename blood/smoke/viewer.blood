@@ -61,6 +61,17 @@ int main(int argc, char **argv) {
         fflush(stdout);
         for (;;) {
             XNextEvent(d, &e);
+            if (e.type == KeyPress && XLookupKeysym(&e.xkey, 0) == 'y') {
+                // Paints once, after the fixture's own redraw for the key.
+                static unsigned long tone = 0x0000ff;
+                struct timespec pause = { 0, 50000000 };
+                nanosleep(&pause, NULL);
+                GC gc = XCreateGC(d, found, 0, NULL);
+                XSetForeground(d, gc, tone);
+                XFillRectangle(d, found, gc, 0, 0, 32, 32);
+                XFreeGC(d, gc);
+                tone ^= 0x00ffff;
+            }
             if (e.type == KeyPress) printf("down %lu\n", XLookupKeysym(&e.xkey, 0));
             if (e.type == KeyRelease) printf("up %lu\n", XLookupKeysym(&e.xkey, 0));
             fflush(stdout);
@@ -178,6 +189,22 @@ priv fn guest_clipboard(mut a: client.Application, paths: omcore.Paths, host: om
     viewer_check(a, untouched && copied == "from linux", "a guest copy reaches the pasteboard when focus is lost (got '$copied')")
 }
 
+/// After ten quiet seconds the guest changes once. It must be on screen soon,
+/// with nothing following it to push it through.
+priv fn quiet_change(mut a: client.Application, window: Seen) -> bool needs { client.Client, Probe, ViewerProbe } {
+    viewer_focus(window.window, true)
+    pump(mut a, 10_000_000_000)
+    let before = color(window.view)
+    let started = std.sys.Clock.now()
+    // 16 is the Y key.
+    appkit.App.send_event(window.window, key_down(window.window, "y", 16, 0))
+    while color(window.view) == before && std.sys.Clock.now() - started < 3_000_000_000 { a.step() }
+    let took = (std.sys.Clock.now() - started) / 1_000_000
+    viewer_focus(window.window, false)
+    // The guest waits 50 ms before painting.
+    viewer_check(a, color(window.view) != before && took < 400, "one change after ten idle seconds is on screen soon ($took ms)")
+}
+
 priv fn guest_keys(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, window: appkit.Obj) -> bool
     needs { client.Client, Probe, ViewerProbe }
 {
@@ -218,13 +245,13 @@ priv fn guest_keys(mut a: client.Application, paths: omcore.Paths, host: omcore.
     if !viewer_check(a, wait_key(mut a, paths, host, "down 98\nup 98"), "losing focus releases it") { return false }
 
     // AppKit reports no release while Command is down.
-    let _ = guest(paths, host, "pkill -f 'vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+    let _ = guest(paths, host, "pkill -f '^/tmp/vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
     pump(mut a, 500_000_000)
     viewer_focus(window, true)
     appkit.App.send_event(window, key_down(window, "b", HELD_KEY, 0))
     appkit.App.send_event(window, key_down(window, "k", 40, 0x100000))
     let both = wait_key(mut a, paths, host, "up 98") && wait_key(mut a, paths, host, "down 107\nup 107")
-    viewer_check(a, both, "pressing Command releases held keys, and its shortcut does not stay down")
+    viewer_check(a, both, "pressing Command releases held keys, and its shortcut does not stay down (guest='${keys_seen(paths, host)}')")
 }
 
 priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcore.Host, window: Seen) -> bool
@@ -251,7 +278,7 @@ priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcor
 
     // Closing with a key held must release it in the guest.
     viewer_focus(window.window, true)
-    let _ = guest(paths, host, "pkill -f 'vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
+    let _ = guest(paths, host, "pkill -f '^/tmp/vtool keys'; nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null &")
     pump(mut a, 500_000_000)
     appkit.App.send_event(window.window, key_down(window.window, "b", HELD_KEY, 0))
     if !viewer_check(a, wait_key(mut a, paths, host, "down 98"), "a key is held before closing") { return false }
@@ -315,14 +342,19 @@ fn viewer_scenario(mut a: client.Application) -> bool needs { client.Client, Pro
     // The source goes through a quoted here-document, untouched.
     let built = guest(paths, host, "cat > /tmp/vtool.c <<'VTOOL'\n$VTOOL\nVTOOL\ncc /tmp/vtool.c -o /tmp/vtool -lX11 && nohup /tmp/vtool keys >/tmp/vtool.keys 2>&1 </dev/null & sleep 3; cat /tmp/vtool.keys")
     if !viewer_check(a, built.contains("watching"), "the guest tool builds and watches the window") { return false }
+    // The fixture answers a key release with a dialog that takes the keyboard,
+    // after which the agent rightly drops keys for this window. Stopped, it
+    // leaves the window and the focus as they are; the tool above still sees keys.
+    let _ = guest(paths, host, "pkill -STOP -f '^/usr/local/bin/omsubsys-fixture$$'")
     let passed = guest_clipboard(mut a, paths, host, window.window) &&
-        guest_keys(mut a, paths, host, window.window) &&
+        quiet_change(mut a, window) &&
+            guest_keys(mut a, paths, host, window.window) &&
         guest_window(mut a, paths, host, window)
     end_sessions(mut a)
     passed = passed && dock_menu_part(a, paths, host)
     let _ = guest(paths, host, "pkill -f '^/tmp/vtool' || true")
     end_sessions(mut a)
-    kill_fixture(paths, host)
+    let _ = guest(paths, host, "pkill -KILL -f '^/usr/local/bin/omsubsys-fixture$$'")
     pump(mut a, 500_000_000)
     passed
 }
