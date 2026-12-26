@@ -86,7 +86,7 @@ priv fn Machines.layout_screen(mut m: Machines, detail: bool, creating: bool, vm
     if empty {
         MachineWidgets.clear_tint(c.create_vm, 0)
     } else {
-        MachineWidgets.set_tint(c.create_vm, color(MACHINE_GREEN))
+        MachineWidgets.set_tint(c.create_vm, machine_color(MACHINE_GREEN))
     }
     MachineWidgets.place(c.footer_rule, at(28.0, 69.0, 464.0, 1.0))
     let feedback = if busy && detail { at(28.0, 80.0, 464.0, 62.0) }
@@ -182,7 +182,7 @@ priv fn Machines.layout_actions(mut m: Machines) needs { Client } {
     MachineWidgets.place(c.details_button, at(28.0, 20.0, 216.0, 36.0))
     title(c.remove, if m.confirming { "Confirm remove" } else { "Remove…" })
     MachineWidgets.place(c.remove, at(28.0, 20.0, 104.0, 34.0))
-    MachineWidgets.set_tint(c.remove, if m.confirming { MachineWidgets.system_red(appkit.class("NSColor")) } else { color(MACHINE_MUTED) })
+    MachineWidgets.set_tint(c.remove, if m.confirming { MachineWidgets.system_red(appkit.class("NSColor")) } else { machine_color(MACHINE_MUTED) })
     MachineWidgets.place(c.connect, if detail { primary } else { at(260.0, 20.0, 232.0, 36.0) })
     MachineWidgets.place(c.save, primary)
 }

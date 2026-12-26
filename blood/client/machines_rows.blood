@@ -13,7 +13,7 @@ pub const MACHINE_BORDER: u32 = 0x3a3f5b
 
 priv const ROW_WIDTH: f64 = 464.0
 
-pub fn color(rgb: u32) -> appkit.Obj needs { appkit.Rt, MachineWidgets } {
+pub fn machine_color(rgb: u32) -> appkit.Obj needs { appkit.Rt, MachineWidgets } {
     let red = ((rgb >> 16) & 255).to_f64() / 255.0
     let green = ((rgb >> 8) & 255).to_f64() / 255.0
     let blue = (rgb & 255).to_f64() / 255.0
@@ -21,7 +21,7 @@ pub fn color(rgb: u32) -> appkit.Obj needs { appkit.Rt, MachineWidgets } {
 }
 
 /// Iosevka when installed, else the system's monospaced font.
-pub fn mono(size: f64) -> appkit.Obj needs { appkit.Rt, MachineWidgets } {
+pub fn machine_mono(size: f64) -> appkit.Obj needs { appkit.Rt, MachineWidgets } {
     let name = appkit.string("Iosevka")
     let font = MachineWidgets.named_font(appkit.class("NSFont"), name, size)
     appkit.Rt.release(name)
@@ -67,7 +67,7 @@ priv fn row_label(cell: appkit.Obj, value: str, move frame: appkit.Rect, size: f
     let label = MachineWidgets.plain_label(appkit.class("NSTextField"), text)
     MachineWidgets.place(label, frame)
     MachineWidgets.set_font(label, MachineWidgets.system_font(appkit.class("NSFont"), size))
-    MachineWidgets.set_text_color(label, color(tint))
+    MachineWidgets.set_text_color(label, machine_color(tint))
     // NSLineBreakByTruncatingTail
     MachineWidgets.set_line_break(label, 4)
     MachineWidgets.set_tool_tip(label, text)
@@ -115,7 +115,7 @@ pub fn machine_row_view_imp(this: appkit.Obj, cmd: appkit.Sel, table: appkit.Obj
 @c_fn("blood_machines_draw_selection")
 pub fn machine_draw_selection_imp(this: appkit.Obj, cmd: appkit.Sel, move dirty: appkit.Rect) {
     provide { appkit.Rt, MachineWidgets } {
-        MachineWidgets.set_fill(color(MACHINE_SELECTION))
+        MachineWidgets.set_fill(machine_color(MACHINE_SELECTION))
         MachineWidgets.fill_rect(move dirty)
     }
 }

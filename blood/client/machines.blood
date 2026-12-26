@@ -508,14 +508,14 @@ pub fn Machines.set_input(mut m: Machines, label: str, value: str) needs { Clien
 /// The line under the controls; a pending removal keeps its warning.
 pub fn Machines.message(mut m: Machines, value: str) needs { Client } {
     if m.confirming { return }
-    MachineWidgets.set_text_color(m.controls.feedback, color(MACHINE_MUTED))
+    MachineWidgets.set_text_color(m.controls.feedback, machine_color(MACHINE_MUTED))
     set_field(m.controls.feedback, value)
     set_tip(m.controls.feedback, value)
 }
 
 pub fn Machines.error(mut m: Machines, value: str) needs { Client } {
     m.message(value)
-    MachineWidgets.set_text_color(m.controls.feedback, color(0xf1b39f))
+    MachineWidgets.set_text_color(m.controls.feedback, machine_color(0xf1b39f))
 }
 
 /// Replaces the saved list, unless the file could not be read.

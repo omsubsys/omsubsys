@@ -16,7 +16,7 @@ priv linear struct Bench {
     pub failures: u64
 }
 
-priv fn expect(mut b: Bench, ok: bool, name: str) needs { client.Client, Probe } {
+priv fn machines_expect(mut b: Bench, ok: bool, name: str) needs { client.Client, Probe } {
     if ok { return }
     b.failures += 1
     let feedback = client.field_text(b.m.controls.feedback)
@@ -98,13 +98,13 @@ priv fn turn(mut b: Bench) needs { client.Client, Probe } {
     }
 }
 
-priv fn settle(mut b: Bench) needs { client.Client, Probe } {
+priv fn machines_settle(mut b: Bench) needs { client.Client, Probe } {
     for _ in 0..5 { turn(mut b) }
 }
 
 priv fn click(mut b: Bench, button: appkit.Obj) needs { client.Client, Probe } {
     client.MachineWidgets.click(button, 0)
-    settle(mut b)
+    machines_settle(mut b)
 }
 
 /// Turns the loop until `view`'s text holds `fragment`.
@@ -159,7 +159,7 @@ priv fn overlap_free(mut b: Bench, screen: str) needs { client.Client, Probe } {
             let over = a.x < other.x + other.width && other.x < a.x + a.width &&
                 a.y < other.y + other.height && other.y < a.y + a.height
             if over {
-                expect(mut b, false, "$screen: \"${client.field_text(label)}\" overlaps \"${button_title(button)}\"")
+                machines_expect(mut b, false, "$screen: \"${client.field_text(label)}\" overlaps \"${button_title(button)}\"")
             }
         }
     }
@@ -180,7 +180,7 @@ priv fn press_return(mut b: Bench) -> bool needs { client.Client, Probe } {
         appkit.Window.number(b.m.window), 0, key, key, 0, 36)
     let handled = client.MachineWidgets.key_equivalent(b.m.window, event) != 0
     appkit.Rt.release(key)
-    settle(mut b)
+    machines_settle(mut b)
     handled
 }
 
@@ -246,29 +246,29 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
     saved.push(machine)
     let b = bench(root, "$root/ssh_config", saved.view_of())
     b.m.present(mut Vec.new<client.Command>())
-    settle(mut b)
+    machines_settle(mut b)
     let c = b.m.controls
 
-    expect(mut b, appkit.Window.is_visible(b.m.window) != 0, "the window opens")
-    expect(mut b, client.MachineWidgets.columns(c.table) == 1, "one column")
-    expect(mut b, !client.hidden(c.scroll), "the list shows")
-    expect(mut b, !client.hidden(c.add_remote) && !client.hidden(c.create_vm), "add buttons show")
-    expect(mut b, client.hidden(c.remove), "no removal from the list")
-    expect(mut b, client.hidden(c.connect), "a stopped VM needs to start first")
-    expect(mut b, !client.hidden(c.open_vm), "Start VM shows")
+    machines_expect(mut b, appkit.Window.is_visible(b.m.window) != 0, "the window opens")
+    machines_expect(mut b, client.MachineWidgets.columns(c.table) == 1, "one column")
+    machines_expect(mut b, !client.hidden(c.scroll), "the list shows")
+    machines_expect(mut b, !client.hidden(c.add_remote) && !client.hidden(c.create_vm), "add buttons show")
+    machines_expect(mut b, client.hidden(c.remove), "no removal from the list")
+    machines_expect(mut b, client.hidden(c.connect), "a stopped VM needs to start first")
+    machines_expect(mut b, !client.hidden(c.open_vm), "Start VM shows")
     let start_frame = client.MachineWidgets.frame_of(c.open_vm)
     let create_frame = client.MachineWidgets.frame_of(c.create_vm)
-    expect(mut b, start_frame.x == create_frame.x && start_frame.width == create_frame.width, "Start VM lines up with Create VM")
+    machines_expect(mut b, start_frame.x == create_frame.x && start_frame.width == create_frame.width, "Start VM lines up with Create VM")
     if client.enabled(c.create_vm) {
-        expect(mut b, button_key(c.open_vm) == "\r", "Return starts the VM")
+        machines_expect(mut b, button_key(c.open_vm) == "\r", "Return starts the VM")
     }
     overlap_free(mut b, "list")
 
     click(mut b, c.details_button)
-    expect(mut b, client.hidden(c.scroll) && !client.hidden(c.back) && !client.hidden(c.remove), "details")
-    expect(mut b, client.hidden(c.setup_vm), "no access setup for our own VM")
-    expect(mut b, shows(c.input_label, "Guest username"), "the username field")
-    expect(mut b, shows(c.vm_status, "VM status: Stopped") && shows(c.vm_status, "Access: Automatic setup"), "stopped status")
+    machines_expect(mut b, client.hidden(c.scroll) && !client.hidden(c.back) && !client.hidden(c.remove), "details")
+    machines_expect(mut b, client.hidden(c.setup_vm), "no access setup for our own VM")
+    machines_expect(mut b, shows(c.input_label, "Guest username"), "the username field")
+    machines_expect(mut b, shows(c.vm_status, "VM status: Stopped") && shows(c.vm_status, "Access: Automatic setup"), "stopped status")
     overlap_free(mut b, "stopped details")
 
     // Start the VM with a runtime that installs when told to.
@@ -278,16 +278,16 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
     b.m.tools = omcore.vm_tools("$root/install-vm-runtime", "$root/prepare-vm-disk")
     if client.enabled(c.open_vm) {
         click(mut b, c.open_vm)
-        expect(mut b, !client.hidden(c.progress), "progress shows")
-        expect(mut b, client.hidden(c.input_label), "the form is out of the way")
-        expect(mut b, shows(c.vm_status, "VM status: Starting"), "starting status")
-        expect(mut b, shows(c.operation_title, "Starting your VM"), "starting phase")
-        expect(mut b, !client.enabled(c.open_vm) && client.hidden(c.connect), "no second start")
+        machines_expect(mut b, !client.hidden(c.progress), "progress shows")
+        machines_expect(mut b, client.hidden(c.input_label), "the form is out of the way")
+        machines_expect(mut b, shows(c.vm_status, "VM status: Starting"), "starting status")
+        machines_expect(mut b, shows(c.operation_title, "Starting your VM"), "starting phase")
+        machines_expect(mut b, !client.enabled(c.open_vm) && client.hidden(c.connect), "no second start")
         // No overlap check here, as in the Rust test: the two-line status's
         // frame reaches under the button's, though their text does not meet.
         put("$root/release", "")
-        expect(mut b, wait_text(mut b, c.vm_status, "VM status: Running"), "the runtime reports ready")
-        expect(mut b, client.hidden(c.open_vm) && client.enabled(c.connect) && client.hidden(c.progress), "running controls")
+        machines_expect(mut b, wait_text(mut b, c.vm_status, "VM status: Running"), "the runtime reports ready")
+        machines_expect(mut b, client.hidden(c.open_vm) && client.enabled(c.connect) && client.hidden(c.progress), "running controls")
         overlap_free(mut b, "running")
         started = true
     } else {
@@ -295,78 +295,78 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
     }
 
     click(mut b, c.remove)
-    expect(mut b, row_count(b) == 1 && exists(disk), "removal asks first")
-    expect(mut b, client.hidden(c.input_label), "the question replaces the form")
-    expect(mut b, shows(c.feedback, "permanently delete its disk"), "disk warning")
-    expect(mut b, !client.hidden(c.cancel) && button_key(c.cancel) == "\r" && button_key(c.remove).is_empty(), "Return cancels")
-    expect(mut b, client.hidden(c.open_vm) && client.hidden(c.connect), "no other action while asking")
+    machines_expect(mut b, row_count(b) == 1 && exists(disk), "removal asks first")
+    machines_expect(mut b, client.hidden(c.input_label), "the question replaces the form")
+    machines_expect(mut b, shows(c.feedback, "permanently delete its disk"), "disk warning")
+    machines_expect(mut b, !client.hidden(c.cancel) && button_key(c.cancel) == "\r" && button_key(c.remove).is_empty(), "Return cancels")
+    machines_expect(mut b, client.hidden(c.open_vm) && client.hidden(c.connect), "no other action while asking")
     overlap_free(mut b, "confirming")
-    expect(mut b, press_return(mut b), "Return is handled")
-    expect(mut b, client.hidden(c.scroll) && client.hidden(c.cancel) && exists(disk), "Cancel returns to the details")
+    machines_expect(mut b, press_return(mut b), "Return is handled")
+    machines_expect(mut b, client.hidden(c.scroll) && client.hidden(c.cancel) && exists(disk), "Cancel returns to the details")
 
     click(mut b, c.back)
-    expect(mut b, !client.hidden(c.scroll), "back to the list")
+    machines_expect(mut b, !client.hidden(c.scroll), "back to the list")
     client.MachineWidgets.perform_item(c.menu, 0)
-    settle(mut b)
-    expect(mut b, client.hidden(c.scroll), "the table menu opens the details")
+    machines_settle(mut b)
+    machines_expect(mut b, client.hidden(c.scroll), "the table menu opens the details")
     click(mut b, c.remove)
     click(mut b, c.remove)
     if started {
         // The runtime holds on to its disk until `off` exists.
         turn_for(mut b, 1_000_000_000)
-        expect(mut b, shows(c.vm_status, "VM status: Shutting down"), "shutting down status")
-        expect(mut b, shows(c.operation_title, "Shutting down your VM") && !client.hidden(c.progress), "shutting down phase")
-        expect(mut b, button_title(c.open_vm) == "Shutting down…" && !client.enabled(c.open_vm), "no start while shutting down")
-        expect(mut b, client.hidden(c.connect) && client.hidden(c.remove), "no other action while shutting down")
-        expect(mut b, exists(disk) && row_count(b) == 1 && b.m.running(port), "nothing is removed while the runtime lives")
+        machines_expect(mut b, shows(c.vm_status, "VM status: Shutting down"), "shutting down status")
+        machines_expect(mut b, shows(c.operation_title, "Shutting down your VM") && !client.hidden(c.progress), "shutting down phase")
+        machines_expect(mut b, button_title(c.open_vm) == "Shutting down…" && !client.enabled(c.open_vm), "no start while shutting down")
+        machines_expect(mut b, client.hidden(c.connect) && client.hidden(c.remove), "no other action while shutting down")
+        machines_expect(mut b, exists(disk) && row_count(b) == 1 && b.m.running(port), "nothing is removed while the runtime lives")
         put("$scripts/off", "")
         let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
         while row_count(b) > 0 && std.sys.Clock.now() < until { turn(mut b) }
-        expect(mut b, exists("$scripts/gone"), "the runtime shut down on its own")
-        settle(mut b)
+        machines_expect(mut b, exists("$scripts/gone"), "the runtime shut down on its own")
+        machines_settle(mut b)
     }
-    expect(mut b, row_count(b) == 0 && client.hidden(c.scroll) && client.hidden(c.connect), "the VM is gone")
-    expect(mut b, height_of(b) == 356.0, "the empty window is 356 high")
-    expect(mut b, !client.hidden(c.add_remote) && !client.hidden(c.create_vm), "setup choices show")
-    expect(mut b, !exists(directory), "removing a VM deletes its disk files")
-    expect(mut b, !b.m.running(port), "and stops it")
-    expect(mut b, b.deselected == 0, "removing a machine that is not current keeps the selection")
+    machines_expect(mut b, row_count(b) == 0 && client.hidden(c.scroll) && client.hidden(c.connect), "the VM is gone")
+    machines_expect(mut b, height_of(b) == 356.0, "the empty window is 356 high")
+    machines_expect(mut b, !client.hidden(c.add_remote) && !client.hidden(c.create_vm), "setup choices show")
+    machines_expect(mut b, !exists(directory), "removing a VM deletes its disk files")
+    machines_expect(mut b, !b.m.running(port), "and stops it")
+    machines_expect(mut b, b.deselected == 0, "removing a machine that is not current keeps the selection")
     overlap_free(mut b, "empty")
 
     for destination in ["studio", "user@backup"] {
         click(mut b, c.add_remote)
-        expect(mut b, !client.hidden(c.save) && button_key(c.save) == "\r", "Return saves")
-        expect(mut b, shows(c.input_label, "SSH destination"), "destination label")
-        expect(mut b, focus_on(b, c.input), "Add Remote focuses the input")
+        machines_expect(mut b, !client.hidden(c.save) && button_key(c.save) == "\r", "Return saves")
+        machines_expect(mut b, shows(c.input_label, "SSH destination"), "destination label")
+        machines_expect(mut b, focus_on(b, c.input), "Add Remote focuses the input")
         type_into(mut b, c.input, destination)
-        expect(mut b, client.hidden(c.scroll) && client.hidden(c.add_remote) && client.hidden(c.connect) && !client.hidden(c.back), "the remote form")
+        machines_expect(mut b, client.hidden(c.scroll) && client.hidden(c.add_remote) && client.hidden(c.connect) && !client.hidden(c.back), "the remote form")
         overlap_free(mut b, "add remote")
         click(mut b, c.save)
-        expect(mut b, client.hidden(c.input_label) && !client.hidden(c.connect), "saved")
-        expect(mut b, shows(c.feedback, "SSH machine saved. Connect to load its apps."), "saved message")
+        machines_expect(mut b, client.hidden(c.input_label) && !client.hidden(c.connect), "saved")
+        machines_expect(mut b, shows(c.feedback, "SSH machine saved. Connect to load its apps."), "saved message")
         click(mut b, c.back)
-        expect(mut b, !client.hidden(c.scroll) && !client.hidden(c.connect) && client.enabled(c.connect), "listed")
+        machines_expect(mut b, !client.hidden(c.scroll) && !client.hidden(c.connect) && client.enabled(c.connect), "listed")
         overlap_free(mut b, "after adding")
     }
-    expect(mut b, row_count(b) == 2 && saved_addresses(b) == "studio;user@backup;", "both saved")
+    machines_expect(mut b, row_count(b) == 2 && saved_addresses(b) == "studio;user@backup;", "both saved")
 
     // The same destination again selects it.
     click(mut b, c.add_remote)
     type_into(mut b, c.input, "studio")
     click(mut b, c.save)
-    expect(mut b, row_count(b) == 2 && shows(c.feedback, "already saved"), "a duplicate is not added")
+    machines_expect(mut b, row_count(b) == 2 && shows(c.feedback, "already saved"), "a duplicate is not added")
     click(mut b, c.back)
     click(mut b, c.add_remote)
     type_into(mut b, c.input, "two words")
     click(mut b, c.save)
-    expect(mut b, row_count(b) == 2 && shows(c.feedback, "Enter an SSH alias or user@host."), "a bad destination is refused")
+    machines_expect(mut b, row_count(b) == 2 && shows(c.feedback, "Enter an SSH alias or user@host."), "a bad destination is refused")
     click(mut b, c.back)
 
     // A connection that cannot be made saves no target.
     b.m.select(0)
     click(mut b, c.connect)
-    expect(mut b, wait_text(mut b, c.feedback, "Check SSH key login and host trust in Terminal."), "a failed connection says what to check")
-    expect(mut b, b.connected.len() == 0 && !exists("$root/launchpad.local"), "and selects nothing")
+    machines_expect(mut b, wait_text(mut b, c.feedback, "Check SSH key login and host trust in Terminal."), "a failed connection says what to check")
+    machines_expect(mut b, b.connected.len() == 0 && !exists("$root/launchpad.local"), "and selects nothing")
     overlap_free(mut b, "failed connection")
 
     // `backup` is selected on disk and on screen; removing it leaves studio.
@@ -374,24 +374,24 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
     b.m.set_current(.Some(.Ssh("studio")))
     b.m.select(1)
     click(mut b, c.details_button)
-    expect(mut b, client.enabled(c.remove), "removal is allowed")
+    machines_expect(mut b, client.enabled(c.remove), "removal is allowed")
     click(mut b, c.remove)
     click(mut b, c.remove)
-    expect(mut b, row_count(b) == 1 && !client.hidden(c.scroll), "removal returns to the list")
-    expect(mut b, client.hidden(c.remove), "without Remove")
-    expect(mut b, saved_addresses(b) == "studio;" && read("$root/launchpad.local") == "studio\n", "the current machine stays")
-    expect(mut b, client.MachineWidgets.selected(c.table) == 0 && b.deselected == 0, "and is selected")
+    machines_expect(mut b, row_count(b) == 1 && !client.hidden(c.scroll), "removal returns to the list")
+    machines_expect(mut b, client.hidden(c.remove), "without Remove")
+    machines_expect(mut b, saved_addresses(b) == "studio;" && read("$root/launchpad.local") == "studio\n", "the current machine stays")
+    machines_expect(mut b, client.MachineWidgets.selected(c.table) == 0 && b.deselected == 0, "and is selected")
     overlap_free(mut b, "one left")
 
     click(mut b, c.details_button)
     click(mut b, c.remove)
     click(mut b, c.remove)
-    expect(mut b, row_count(b) == 0 && !client.enabled(c.remove), "the last machine is gone")
-    expect(mut b, saved_addresses(b).is_empty() && read("$root/launchpad.local").is_empty(), "the target is emptied, not deleted")
-    expect(mut b, b.deselected == 1, "removing the current machine deselects it")
+    machines_expect(mut b, row_count(b) == 0 && !client.enabled(c.remove), "the last machine is gone")
+    machines_expect(mut b, saved_addresses(b).is_empty() && read("$root/launchpad.local").is_empty(), "the target is emptied, not deleted")
+    machines_expect(mut b, b.deselected == 1, "removing the current machine deselects it")
     b.m.set_current(.None)
-    settle(mut b)
-    expect(mut b, row_count(b) == 0, "and stays gone")
+    machines_settle(mut b)
+    machines_expect(mut b, row_count(b) == 0, "and stays gone")
 
     if client.enabled(c.create_vm) {
         new_vm_form(mut b)
@@ -403,51 +403,51 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
 
 priv fn new_vm_form(mut b: Bench) needs { client.Client, Probe } {
     let c = b.m.controls
-    expect(mut b, button_title(c.create_vm) == "Set up Omarchy" && client.MachineWidgets.is_bordered(c.create_vm) != 0 && button_key(c.create_vm) == "\r", "first-run setup button")
+    machines_expect(mut b, button_title(c.create_vm) == "Set up Omarchy" && client.MachineWidgets.is_bordered(c.create_vm) != 0 && button_key(c.create_vm) == "\r", "first-run setup button")
     click(mut b, c.create_vm)
-    expect(mut b, client.field_text(c.input) == "Omarchy", "default name")
-    expect(mut b, !client.hidden(c.save) && button_title(c.save) == "Create and start VM" && client.MachineWidgets.is_bordered(c.save) != 0 && button_key(c.save) == "\r", "create button")
-    expect(mut b, client.hidden(c.scroll) && height_of(b) == 364.0, "review screen")
-    expect(mut b, shows(c.subtitle, "Start Docker Desktop") && shows(c.vm_summary, "GiB memory"), "review text")
-    expect(mut b, client.hidden(c.input) && client.hidden(c.input_label), "advanced fields start collapsed")
+    machines_expect(mut b, client.field_text(c.input) == "Omarchy", "default name")
+    machines_expect(mut b, !client.hidden(c.save) && button_title(c.save) == "Create and start VM" && client.MachineWidgets.is_bordered(c.save) != 0 && button_key(c.save) == "\r", "create button")
+    machines_expect(mut b, client.hidden(c.scroll) && height_of(b) == 364.0, "review screen")
+    machines_expect(mut b, shows(c.subtitle, "Start Docker Desktop") && shows(c.vm_summary, "GiB memory"), "review text")
+    machines_expect(mut b, client.hidden(c.input) && client.hidden(c.input_label), "advanced fields start collapsed")
     overlap_free(mut b, "new VM")
     click(mut b, c.vm_options)
-    expect(mut b, height_of(b) == 540.0 && !client.hidden(c.guest_password), "advanced settings")
-    expect(mut b, shows(c.input_label, "VM name") && shows(c.user_label, "Guest username") && shows(c.password_label, "Guest password (optional)"), "advanced labels")
+    machines_expect(mut b, height_of(b) == 540.0 && !client.hidden(c.guest_password), "advanced settings")
+    machines_expect(mut b, shows(c.input_label, "VM name") && shows(c.user_label, "Guest username") && shows(c.password_label, "Guest password (optional)"), "advanced labels")
     overlap_free(mut b, "advanced")
     type_into(mut b, c.guest_password, "discard-me")
     type_into(mut b, c.input, "Test VM")
     click(mut b, c.vm_options)
-    expect(mut b, shows(c.vm_identity, "Test VM") && client.hidden(c.guest_password) && client.hidden(c.password_label), "collapsed again")
+    machines_expect(mut b, shows(c.vm_identity, "Test VM") && client.hidden(c.guest_password) && client.hidden(c.password_label), "collapsed again")
     click(mut b, c.vm_options)
-    expect(mut b, client.field_text(c.guest_password) == "discard-me" && client.field_text(c.input) == "Test VM", "values are kept")
-    expect(mut b, button_title(c.back) == "‹ Setup", "back to setup")
+    machines_expect(mut b, client.field_text(c.guest_password) == "discard-me" && client.field_text(c.input) == "Test VM", "values are kept")
+    machines_expect(mut b, button_title(c.back) == "‹ Setup", "back to setup")
     click(mut b, c.back)
-    expect(mut b, client.hidden(c.scroll) && height_of(b) == 356.0 && client.field_text(c.guest_password).is_empty(), "cancelling forgets the password")
+    machines_expect(mut b, client.hidden(c.scroll) && height_of(b) == 356.0 && client.field_text(c.guest_password).is_empty(), "cancelling forgets the password")
 
     // Refused input opens the field at fault and saves nothing.
     click(mut b, c.create_vm)
-    expect(mut b, client.field_text(c.input) == "Omarchy", "default name again")
+    machines_expect(mut b, client.field_text(c.input) == "Omarchy", "default name again")
     type_into(mut b, c.guest_user, "Root")
     click(mut b, c.save)
-    expect(mut b, height_of(b) == 540.0 && shows(c.feedback, "Enter a Linux guest username"), "a bad username is refused")
+    machines_expect(mut b, height_of(b) == 540.0 && shows(c.feedback, "Enter a Linux guest username"), "a bad username is refused")
     type_into(mut b, c.guest_user, "tester")
     let long: str = ""
     for _ in 0..257 { long.push("x") }
     type_into(mut b, c.guest_password, long)
     click(mut b, c.save)
-    expect(mut b, shows(c.feedback, "Enter a guest password on one line, up to 256 bytes."), "a long password is refused")
-    expect(mut b, saved_addresses(b).is_empty(), "nothing saved")
+    machines_expect(mut b, shows(c.feedback, "Enter a guest password on one line, up to 256 bytes."), "a long password is refused")
+    machines_expect(mut b, saved_addresses(b).is_empty(), "nothing saved")
 
     // Docker is checked first; its stub fails, so no image or disk is touched.
     put("${b.root}/prepare-vm-disk", "echo 'start Docker' >&2\nexit 1\n")
     type_into(mut b, c.guest_password, "secret")
     click(mut b, c.save)
-    expect(mut b, saved_addresses(b).starts_with("tester@127.0.0.1:"), "the VM is saved")
-    expect(mut b, client.field_text(c.guest_password).is_empty(), "the password field is cleared")
-    expect(mut b, wait_text(mut b, c.feedback, "Click Start VM to retry."), "a failed setup offers a retry")
-    expect(mut b, shows(c.feedback, "Docker is unavailable for automatic VM setup."), "and says why")
-    expect(mut b, !client.hidden(c.open_vm) && client.enabled(c.open_vm), "Start VM retries")
+    machines_expect(mut b, saved_addresses(b).starts_with("tester@127.0.0.1:"), "the VM is saved")
+    machines_expect(mut b, client.field_text(c.guest_password).is_empty(), "the password field is cleared")
+    machines_expect(mut b, wait_text(mut b, c.feedback, "Click Start VM to retry."), "a failed setup offers a retry")
+    machines_expect(mut b, shows(c.feedback, "Docker is unavailable for automatic VM setup."), "and says why")
+    machines_expect(mut b, !client.hidden(c.open_vm) && client.enabled(c.open_vm), "Start VM retries")
     overlap_free(mut b, "failed setup")
 }
 
@@ -475,8 +475,8 @@ priv fn wait_attempts(mut b: Bench, expected: u64) needs { client.Client, Probe 
         if client.enabled(c.connect) && !client.hidden(c.connect) { quiet = false }
         if !client.field_text(c.feedback).starts_with("Connecting to") { quiet = false }
     }
-    expect(mut b, attempts(b) >= expected, "a starting VM is asked again")
-    expect(mut b, quiet && b.connected.len() == 0 && !exists("${b.root}/launchpad.local"), "without reporting a failure")
+    machines_expect(mut b, attempts(b) >= expected, "a starting VM is asked again")
+    machines_expect(mut b, quiet && b.connected.len() == 0 && !exists("${b.root}/launchpad.local"), "without reporting a failure")
 }
 
 priv fn saved_vm(unattended: bool) -> Vec<omcore.Machine> {
@@ -498,10 +498,10 @@ priv fn quit_with_vm(base: str) -> u64 needs { client.Client, Probe } {
     let port: u16 = 2299
     let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
     let error = b.m.run_vm(helper, "Quit VM", "$root/storage", port, omcore.VmSpecs {})
-    expect(mut b, error.is_empty(), "the stub runtime starts: $error")
+    machines_expect(mut b, error.is_empty(), "the stub runtime starts: $error")
     let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
     while b.m.vm_message(port) != .Some("VM started.") && std.sys.Clock.now() < until { turn(mut b) }
-    expect(mut b, b.m.vm_message(port) == .Some("VM started."), "and reports ready")
+    machines_expect(mut b, b.m.vm_message(port) == .Some("VM started."), "and reports ready")
 
     let before = std.sys.Clock.now()
     let failures = finish(move b)
@@ -528,7 +528,7 @@ priv fn vm_connect(base: str) -> u64 needs { client.Client, Probe } {
     put("$root/vm-state", "missing-agent")
     let b = bench(root, "transport:$root/transport.sh", saved_vm(false).view_of())
     b.m.present(mut Vec.new<client.Command>())
-    settle(mut b)
+    machines_settle(mut b)
     let c = b.m.controls
 
     // "Set up access…" hands Terminal a script; the stub keeps a copy of it.
@@ -538,21 +538,21 @@ priv fn vm_connect(base: str) -> u64 needs { client.Client, Probe } {
     click(mut b, c.setup_vm)
     let home = std.sys.Env.var("HOME") ?? ""
     let setup = read("$root/setup.command")
-    expect(mut b, setup.contains("\nexport 'HOME=$home'\n"), "the setup script keeps this process's HOME")
-    expect(mut b, setup.contains("\nexport 'OMSUBSYS_PASTEBOARD="), "and its pasteboard")
+    machines_expect(mut b, setup.contains("\nexport 'HOME=$home'\n"), "the setup script keeps this process's HOME")
+    machines_expect(mut b, setup.contains("\nexport 'OMSUBSYS_PASTEBOARD="), "and its pasteboard")
     click(mut b, c.back)
 
     let asked: u64 = 0
     for pair in [("missing-agent", "install the bridge agent"), ("denied", "Permission denied"), ("empty", "No desktop apps found.")] {
         let (state, message) = pair
         put("$root/vm-state", state)
-        expect(mut b, client.enabled(c.connect), "Connect is offered")
+        machines_expect(mut b, client.enabled(c.connect), "Connect is offered")
         click(mut b, c.connect)
-        expect(mut b, wait_text(mut b, c.feedback, message), "$state is reported")
+        machines_expect(mut b, wait_text(mut b, c.feedback, message), "$state is reported")
         asked += 1
-        expect(mut b, attempts(b) == asked, "$state is not retried")
-        expect(mut b, !exists("$root/launchpad.local"), "$state selects nothing")
-        expect(mut b, shows(c.feedback, "choose Set up access"), "$state suggests access setup")
+        machines_expect(mut b, attempts(b) == asked, "$state is not retried")
+        machines_expect(mut b, !exists("$root/launchpad.local"), "$state selects nothing")
+        machines_expect(mut b, shows(c.feedback, "choose Set up access"), "$state suggests access setup")
     }
     put("$root/vm-state", "booting")
     click(mut b, c.connect)
@@ -563,15 +563,15 @@ priv fn vm_connect(base: str) -> u64 needs { client.Client, Probe } {
     put("$root/vm-state", "ready")
     let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
     while b.connected.len() == 0 && std.sys.Clock.now() < until { turn(mut b) }
-    settle(mut b)
-    expect(mut b, b.connected.len() == 1 && b.connected[0] == "vm://omarchy:2222", "Connected names the VM")
-    expect(mut b, b.apps.len() == 1 && b.apps[0].id == "calc.desktop", "with its apps")
-    expect(mut b, read("$root/launchpad.local") == "vm://omarchy:2222\n", "and the target is saved")
-    expect(mut b, attempts(b) == asked + 6, "the successful catalogue is reused")
-    expect(mut b, shows(c.feedback, "Connected to vm://omarchy:2222. Found 1 desktop apps."), "connected message")
+    machines_settle(mut b)
+    machines_expect(mut b, b.connected.len() == 1 && b.connected[0] == "vm://omarchy:2222", "Connected names the VM")
+    machines_expect(mut b, b.apps.len() == 1 && b.apps[0].id == "calc.desktop", "with its apps")
+    machines_expect(mut b, read("$root/launchpad.local") == "vm://omarchy:2222\n", "and the target is saved")
+    machines_expect(mut b, attempts(b) == asked + 6, "the successful catalogue is reused")
+    machines_expect(mut b, shows(c.feedback, "Connected to vm://omarchy:2222. Found 1 desktop apps."), "connected message")
     b.m.set_current(.Some(.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }))
-    settle(mut b)
-    expect(mut b, shows(c.feedback, "Connected to "), "the message survives the reload")
+    machines_settle(mut b)
+    machines_expect(mut b, shows(c.feedback, "Connected to "), "the message survives the reload")
     finish(move b)
 }
 
@@ -584,23 +584,23 @@ priv fn repair(base: str) -> u64 needs { client.Client, Probe } {
     put("$root/vm-state", "missing-agent")
     let b = bench(root, "transport:$root/transport.sh", saved_vm(true).view_of())
     b.m.present(mut Vec.new<client.Command>())
-    settle(mut b)
+    machines_settle(mut b)
     let c = b.m.controls
     click(mut b, c.connect)
-    expect(mut b, wait_text(mut b, c.feedback, "The VM is missing its bridge agent."), "a missing agent is named")
-    expect(mut b, button_title(c.connect) == "Retry agent setup", "the button offers the repair")
+    machines_expect(mut b, wait_text(mut b, c.feedback, "The VM is missing its bridge agent."), "a missing agent is named")
+    machines_expect(mut b, button_title(c.connect) == "Retry agent setup", "the button offers the repair")
     put("$root/vm-state", "broken-install")
     click(mut b, c.connect)
-    expect(mut b, wait_text(mut b, c.feedback, "No space left on device. Click Retry agent setup"), "a failed install is reported")
-    expect(mut b, b.connected.len() == 0, "and selects nothing")
+    machines_expect(mut b, wait_text(mut b, c.feedback, "No space left on device. Click Retry agent setup"), "a failed install is reported")
+    machines_expect(mut b, b.connected.len() == 0, "and selects nothing")
     put("$root/vm-state", "missing-agent")
     click(mut b, c.connect)
     let until = std.sys.Clock.now() + MANAGE_PATIENCE_NS
     while b.connected.len() == 0 && std.sys.Clock.now() < until { turn(mut b) }
-    settle(mut b)
-    expect(mut b, read("$root/uploaded").contains("stub agents"), "the agents were uploaded")
-    expect(mut b, b.connected.len() == 1, "then the apps load")
-    expect(mut b, button_title(c.connect) == "Connect", "and the repair is forgotten")
+    machines_settle(mut b)
+    machines_expect(mut b, read("$root/uploaded").contains("stub agents"), "the agents were uploaded")
+    machines_expect(mut b, b.connected.len() == 1, "then the apps load")
+    machines_expect(mut b, button_title(c.connect) == "Connect", "and the repair is forgotten")
     finish(move b)
 }
 
@@ -613,11 +613,11 @@ priv fn unreadable(base: str) -> u64 needs { client.Client, Probe } {
     let b = bench(root, "$root/ssh_config", [])
     b.m.present(mut Vec.new<client.Command>())
     b.m.set_current(.Some(.Ssh("studio")))
-    settle(mut b)
+    machines_settle(mut b)
     let c = b.m.controls
-    expect(mut b, shows(c.feedback, "Could not read saved machines."), "the load error shows")
-    expect(mut b, !client.enabled(c.add_remote) && !client.enabled(c.create_vm), "nothing can be added")
-    expect(mut b, read("$root/launchpad.machines.json") == "not json", "the file is left alone")
+    machines_expect(mut b, shows(c.feedback, "Could not read saved machines."), "the load error shows")
+    machines_expect(mut b, !client.enabled(c.add_remote) && !client.enabled(c.create_vm), "nothing can be added")
+    machines_expect(mut b, read("$root/launchpad.machines.json") == "not json", "the file is left alone")
     finish(move b)
 }
 
@@ -662,16 +662,16 @@ priv fn host_keys(base: str, config: str) -> u64 needs { client.Client, Probe } 
     })
     let b = bench(root, "$root/ssh_config", saved.view_of())
     b.m.present(mut Vec.new<client.Command>())
-    settle(mut b)
+    machines_settle(mut b)
     let c = b.m.controls
-    expect(mut b, parsed != 0 && changed.contains("$root/known_hosts"), "the fixture config was rewritten")
+    machines_expect(mut b, parsed != 0 && changed.contains("$root/known_hosts"), "the fixture config was rewritten")
     for row in 0..2 {
         b.m.select(row)
-        settle(mut b)
+        machines_settle(mut b)
         click(mut b, c.connect)
-        expect(mut b, wait_text(mut b, c.feedback, "Host key verification failed."), "row $row: the changed key is refused")
-        expect(mut b, b.connected.len() == 0 && !exists("$root/launchpad.local"), "row $row: nothing is selected")
-        expect(mut b, read("$root/known_hosts") == pinned && read("$root/keys/known_hosts") == pinned, "row $row: the pinned key is kept")
+        machines_expect(mut b, wait_text(mut b, c.feedback, "Host key verification failed."), "row $row: the changed key is refused")
+        machines_expect(mut b, b.connected.len() == 0 && !exists("$root/launchpad.local"), "row $row: nothing is selected")
+        machines_expect(mut b, read("$root/known_hosts") == pinned && read("$root/keys/known_hosts") == pinned, "row $row: the pinned key is kept")
     }
     finish(move b)
 }
