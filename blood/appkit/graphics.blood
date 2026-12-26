@@ -1,0 +1,92 @@
+/// RGBA frames on screen. A frame is copied once, from the Blood read buffer
+/// into CoreFoundation memory; CoreGraphics and the layer share that copy.
+namespace appkit
+
+pub shareable extern service Graphics {
+    fn cf_data(allocator: u64, bytes: [u8]) -> Option<Obj> = "CFDataCreate";
+    fn provider(data: Obj) -> Option<Obj> = "CGDataProviderCreateWithCFData";
+    fn provider_release(provider: Obj) = "CGDataProviderRelease";
+    fn rgb_space() -> Obj = "CGColorSpaceCreateDeviceRGB";
+    fn space_release(space: Obj) = "CGColorSpaceRelease";
+    fn image_create(width: u64, height: u64, bits_per_component: u64, bits_per_pixel: u64, bytes_per_row: u64, space: Obj, info: u32, provider: Obj, decode: u64, interpolate: u8, intent: i32) -> Option<Obj> = "CGImageCreate";
+    fn image_width(image: Obj) -> u64 = "CGImageGetWidth";
+    fn image_height(image: Obj) -> u64 = "CGImageGetHeight";
+    fn image_release(image: Obj) = "CGImageRelease";
+    @c_symbol("_dispatch_main_q")
+    fn main_queue() -> std.ffi.Ptr<u8>;
+    fn dispatch_async_f(queue: u64, context: Obj, work: std.ffi.CFn<fn(Obj) -> ()>) = "dispatch_async_f";
+    @c_symbol("blood_ak_present")
+    fn present_callback() -> std.ffi.CFn<fn(Obj) -> ()>;
+    @objc("setWantsLayer:")
+    fn set_wants_layer(view: Obj, value: u8);
+    @objc("setLayer:")
+    fn set_layer(view: Obj, layer: Obj);
+    @objc("layer")
+    fn layer(view: Obj) -> Option<Obj>;
+    @objc("setContents:")
+    fn set_contents(layer: Obj, image: Obj);
+    @objc("contents")
+    fn contents(layer: Obj) -> Option<Obj>;
+    @objc("setContentsGravity:")
+    fn set_gravity(layer: Obj, gravity: Obj);
+    @objc("begin")
+    fn transaction_begin(cls: Obj);
+    @objc("commit")
+    fn transaction_commit(cls: Obj);
+    @objc("setDisableActions:")
+    fn set_disable_actions(cls: Obj, value: u8);
+}
+
+/// A +1 `CGImage` over a copy of `rgba` (`width * height * 4` bytes), or nil
+/// when the sizes disagree. Alpha is ignored. Callable from any thread.
+pub fn image(width: u32, height: u32, rgba: [u8]) -> Obj needs { Rt, Graphics } {
+    let w = width.to_u64()
+    let h = height.to_u64()
+    if w == 0 || h == 0 || rgba.len() / 4 / w != h || rgba.len() != w * h * 4 { return nil() }
+    let .Some(data) = Graphics.cf_data(0, rgba) else { return nil() }
+    defer Rt.release(data)
+    let .Some(provider) = Graphics.provider(data) else { return nil() }
+    defer Graphics.provider_release(provider)
+    let space = Graphics.rgb_space()
+    defer Graphics.space_release(space)
+    // kCGImageAlphaNoneSkipLast
+    Graphics.image_create(w, h, 8, 32, w * 4, space, 5, provider, 0, 1, 0) ?? nil()
+}
+
+/// Gives `view` its own layer, which keeps the aspect ratio, and returns it.
+pub fn frame_layer(view: Obj) -> Obj needs { Rt, Graphics } {
+    let layer = Rt.new_object(class("CALayer"))
+    let gravity = string("resizeAspect")
+    Graphics.set_gravity(layer, gravity)
+    Rt.release(gravity)
+    Graphics.set_layer(view, layer)
+    Graphics.set_wants_layer(view, 1)
+    Rt.release(layer)
+    layer
+}
+
+@c_fn("blood_ak_present")
+pub fn present_imp(pair: Obj) {
+    provide { Rt, Graphics } {
+        let transaction = class("CATransaction")
+        Graphics.transaction_begin(transaction)
+        Graphics.set_disable_actions(transaction, 1)
+        let layer = Rt.object_at(pair, 0)
+        Graphics.set_contents(layer, if Rt.count(pair) > 1 { Rt.object_at(pair, 1) } else { nil() })
+        Graphics.transaction_commit(transaction)
+        Rt.release(pair)
+    }
+}
+
+/// Shows `image` in `layer` on the main thread and takes over the image's +1.
+/// Runs from the main dispatch queue, so frames arrive during live resize and
+/// menu tracking too. A nil image clears the layer. Callable from any thread.
+pub fn present(layer: Obj, image: Obj) needs { Rt, Graphics } {
+    let pair = Rt.new_object(class("NSMutableArray"))
+    Rt.add_object(pair, layer)
+    if !image.is_nil() {
+        Rt.add_object(pair, image)
+        Graphics.image_release(image)
+    }
+    Graphics.dispatch_async_f(Graphics.main_queue().raw(), pair, Graphics.present_callback())
+}

@@ -1,0 +1,51 @@
+/// Plain-text `NSPasteboard` access.
+namespace appkit
+
+const TEXT_TYPE: str = "public.utf8-plain-text"
+
+pub shareable extern service Pasteboard {
+    @objc("generalPasteboard")
+    fn general(cls: Obj) -> Obj;
+    @objc("pasteboardWithUniqueName")
+    fn unique(cls: Obj) -> Obj;
+    @objc("releaseGlobally")
+    fn release_globally(board: Obj);
+    @objc("changeCount")
+    fn change_count(board: Obj) -> i64;
+    @objc("stringForType:")
+    fn string_for(board: Obj, kind: Obj) -> Option<Obj>;
+    @objc("clearContents")
+    fn clear(board: Obj) -> i64;
+    @objc("setString:forType:")
+    fn set_string(board: Obj, text: Obj, kind: Obj) -> u8;
+}
+
+pub fn general_pasteboard() -> Obj needs { Rt, Pasteboard } {
+    Pasteboard.general(class("NSPasteboard"))
+}
+
+/// A private pasteboard for tests; free it with `Pasteboard.release_globally`.
+pub fn unique_pasteboard() -> Obj needs { Rt, Pasteboard } {
+    Pasteboard.unique(class("NSPasteboard"))
+}
+
+pub fn read_text(board: Obj) -> Option<str> needs { Rt, Pasteboard } {
+    pooled() {
+        let kind = string(TEXT_TYPE)
+        defer Rt.release(kind)
+        match Pasteboard.string_for(board, kind) {
+            .Some(value) => .Some(to_str(value))
+            .None => .None
+        }
+    }
+}
+
+/// Replaces the contents. Returns false when AppKit refuses the string.
+pub fn write_text(board: Obj, text: str) -> bool needs { Rt, Pasteboard } {
+    let kind = string(TEXT_TYPE)
+    let value = string(text)
+    defer Rt.release(kind)
+    defer Rt.release(value)
+    let _ = Pasteboard.clear(board)
+    Pasteboard.set_string(board, value, kind) != 0
+}

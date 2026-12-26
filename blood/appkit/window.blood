@@ -1,0 +1,136 @@
+/// The application, its run loop, windows and views. Main thread only.
+namespace appkit
+
+pub shareable extern service App {
+    @objc("sharedApplication")
+    fn shared(cls: Obj) -> Obj;
+    @objc("setActivationPolicy:")
+    fn set_activation_policy(app: Obj, policy: i64) -> u8;
+    @objc("activateIgnoringOtherApps:")
+    fn activate(app: Obj, force: u8);
+    @objc("finishLaunching")
+    fn finish_launching(app: Obj);
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
+    fn next_event(app: Obj, mask: u64, until: Obj, mode: Obj, dequeue: u8) -> Option<Obj>;
+    @objc("sendEvent:")
+    fn send_event(target: Obj, event: Obj);
+    @objc("postEvent:atStart:")
+    fn post_event(app: Obj, event: Obj, at_start: u8);
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn other_event(cls: Obj, kind: u64, move at: Point, mods: u64, time: f64, window: i64, context: u64, subtype: i16, data1: i64, data2: i64) -> Obj;
+    @objc("dateWithTimeIntervalSinceNow:")
+    fn date_after(cls: Obj, seconds: f64) -> Obj;
+    @objc("setDelegate:")
+    fn set_delegate(o: Obj, delegate: Obj);
+}
+
+pub shareable extern service Window {
+    @objc("initWithContentRect:styleMask:backing:defer:")
+    fn init_window(window: Obj, move rect: Rect, style: u64, backing: u64, deferred: u8) -> Obj;
+    @objc("initWithFrame:")
+    fn init_frame(view: Obj, move frame: Rect) -> Obj;
+    @objc("setReleasedWhenClosed:")
+    fn set_released_when_closed(window: Obj, value: u8);
+    @objc("setTitle:")
+    fn set_title(window: Obj, title: Obj);
+    @objc("title")
+    fn title(window: Obj) -> Option<Obj>;
+    @objc("setContentView:")
+    fn set_content_view(window: Obj, view: Obj);
+    @objc("contentView")
+    fn content_view(window: Obj) -> Option<Obj>;
+    @objc("makeFirstResponder:")
+    fn make_first_responder(window: Obj, view: Obj) -> u8;
+    @objc("setAcceptsMouseMovedEvents:")
+    fn set_accepts_mouse_moved(window: Obj, value: u8);
+    @objc("makeKeyAndOrderFront:")
+    fn show(window: Obj, sender: u64);
+    @objc("orderFront:")
+    fn order_front(window: Obj, sender: u64);
+    @objc("orderOut:")
+    fn hide(window: Obj, sender: u64);
+    @objc("close")
+    fn close(window: Obj);
+    @objc("center")
+    fn center(window: Obj);
+    @objc("isVisible")
+    fn is_visible(window: Obj) -> u8;
+    @objc("isKeyWindow")
+    fn is_key(window: Obj) -> u8;
+    @objc("windowNumber")
+    fn number(window: Obj) -> i64;
+    @objc("setContentSize:")
+    fn set_content_size(window: Obj, move size: Size);
+    @objc("bounds")
+    fn bounds(view: Obj) -> Rect;
+    @objc("inLiveResize")
+    fn in_live_resize(view: Obj) -> u8;
+    @objc("addSubview:")
+    fn add_subview(view: Obj, child: Obj);
+    @objc("setAutoresizingMask:")
+    fn set_autoresizing(view: Obj, mask: u64);
+}
+
+pub bundle Ui = { Rt, App, Window, Input, Callbacks }
+
+pub fn application() -> Obj needs { Rt, App } {
+    App.shared(class("NSApplication"))
+}
+
+/// Starts the application with a fresh delegate. `regular` puts it in the Dock;
+/// otherwise it is an accessory, as the launcher is. Returns the delegate.
+pub fn launch(regular: bool) -> Obj needs { Rt, App, Callbacks } {
+    let app = application()
+    let _ = App.set_activation_policy(app, if regular { 0 } else { 1 })
+    let delegate = Rt.new_object(delegate_class())
+    App.set_delegate(app, delegate)
+    App.finish_launching(app)
+    delegate
+}
+
+/// Runs the main run loop for up to `seconds`, returning as soon as one event
+/// was dispatched or `wake` was called. Timers and the main dispatch queue run.
+pub fn run_once(seconds: f64) needs { Rt, App } {
+    pooled() {
+        let app = application()
+        let until = App.date_after(class("NSDate"), seconds)
+        let mode = string("kCFRunLoopDefaultMode")
+        defer Rt.release(mode)
+        let event = App.next_event(app, std.u64.MAX, until, mode, 1)
+        if event is .Some(e) { App.send_event(app, e) }
+    }
+}
+
+/// Makes a waiting `run_once` return. Callable from any thread.
+pub fn wake() needs { Rt, App } {
+    pooled() {
+        // NSEventTypeApplicationDefined
+        let event = App.other_event(class("NSEvent"), 15, Point { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, 0, 0, 0)
+        App.post_event(application(), event, 0)
+    }
+}
+
+/// A titled, resizable window with a `BloodView` content view as first
+/// responder. Not yet visible.
+pub fn window(title: str, width: f64, height: f64, delegate: Obj) -> (Obj, Obj) needs { Rt, App, Window, Callbacks } {
+    let rect = Rect { x: 0.0, y: 0.0, width: width, height: height }
+    // Titled | Closable | Miniaturizable | Resizable, buffered.
+    let w = Window.init_window(Rt.alloc(class("NSWindow")), rect, 15, 2, 0)
+    Window.set_released_when_closed(w, 0)
+    let name = string(title)
+    Window.set_title(w, name)
+    Rt.release(name)
+    let view = Window.init_frame(Rt.alloc(view_class()), rect)
+    Window.set_content_view(w, view)
+    Window.set_accepts_mouse_moved(w, 1)
+    App.set_delegate(w, delegate)
+    let _ = Window.make_first_responder(w, view)
+    Window.center(w)
+    (w, view)
+}
+
+pub fn set_title(window: Obj, title: str) needs { Rt, Window } {
+    let name = string(title)
+    Window.set_title(window, name)
+    Rt.release(name)
+}

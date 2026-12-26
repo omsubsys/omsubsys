@@ -1,0 +1,325 @@
+/// The classes AppKit calls back into. A callback holds no Blood state: it
+/// appends what happened to a queue hung off `NSApplication`, and the Blood
+/// loop, which owns all application state, drains it (`poll`).
+namespace appkit
+
+@derive(Copy, Eq)
+@repr(C) pub struct Point {
+    pub x: f64
+    pub y: f64
+}
+
+@derive(Copy, Eq)
+@repr(C) pub struct Size {
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy, Eq)
+@repr(C) pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+/// What happened. `view`, `window` and `sender` name the source object.
+pub enum Event {
+    /// `chars` ignores modifiers; `code` is the hardware key code.
+    Key { view: Obj, code: u16, chars: str, mods: u64, pressed: bool }
+    Modifiers { view: Obj, mods: u64 }
+    /// Points from the view's top left. `button` is X11 numbering: 1, 2, 3.
+    Button { view: Obj, button: u8, pressed: bool, x: f64, y: f64 }
+    Motion { view: Obj, x: f64, y: f64 }
+    Scroll { view: Obj, x: f64, y: f64, dx: f64, dy: f64 }
+    Action { sender: Obj }
+    WindowClosed { window: Obj }
+    WindowKey { window: Obj, key: bool }
+    Launched
+    Reopen
+}
+
+const KEY_DOWN: u64 = 1
+const KEY_UP: u64 = 2
+const MODIFIERS: u64 = 3
+const BUTTON_DOWN: u64 = 4
+const BUTTON_UP: u64 = 5
+const MOTION: u64 = 6
+const SCROLL: u64 = 7
+const ACTION: u64 = 8
+const WINDOW_CLOSED: u64 = 9
+const WINDOW_GAINED_KEY: u64 = 10
+const WINDOW_LOST_KEY: u64 = 11
+const LAUNCHED: u64 = 12
+const REOPEN: u64 = 13
+
+pub shareable extern service Input {
+    @objc("keyCode")
+    fn key_code(event: Obj) -> u16;
+    @objc("modifierFlags")
+    fn modifier_flags(event: Obj) -> u64;
+    @objc("charactersByApplyingModifiers:")
+    fn characters(event: Obj, mods: u64) -> Option<Obj>;
+    @objc("buttonNumber")
+    fn button_number(event: Obj) -> i64;
+    @objc("locationInWindow")
+    fn location(event: Obj) -> Point;
+    @objc("scrollingDeltaX")
+    fn delta_x(event: Obj) -> f64;
+    @objc("scrollingDeltaY")
+    fn delta_y(event: Obj) -> f64;
+    @objc("convertPoint:fromView:")
+    fn convert_from(view: Obj, move point: Point, from: u64) -> Point;
+    @objc("object")
+    fn notification_object(note: Obj) -> Option<Obj>;
+}
+
+pub shareable extern service Callbacks {
+    @c_symbol("blood_ak_key_down")
+    fn key_down() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_key_up")
+    fn key_up() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_flags")
+    fn flags() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_mouse_down")
+    fn mouse_down() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_mouse_up")
+    fn mouse_up() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_motion")
+    fn motion() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_scroll")
+    fn scroll() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_yes")
+    fn yes() -> std.ffi.CFn<fn(Obj, Sel) -> u8>;
+    @c_symbol("blood_ak_yes1")
+    fn yes1() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> u8>;
+    @c_symbol("blood_ak_action")
+    fn action() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_will_close")
+    fn will_close() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_gained_key")
+    fn gained_key() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_lost_key")
+    fn lost_key() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_launched")
+    fn launched() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> ()>;
+    @c_symbol("blood_ak_reopen")
+    fn reopen() -> std.ffi.CFn<fn(Obj, Sel, Obj, u8) -> u8>;
+    @c_symbol("blood_ak_rows")
+    fn rows() -> std.ffi.CFn<fn(Obj, Sel, Obj) -> i64>;
+    @c_symbol("blood_ak_cell")
+    fn cell() -> std.ffi.CFn<fn(Obj, Sel, Obj, Obj, i64) -> Obj>;
+}
+
+/// The queue lives as an associated object of `NSApplication`, since Blood has
+/// no mutable globals. Main thread only.
+priv fn queue() -> Obj needs { Rt, App } {
+    let app = application()
+    let key = selector("bloodEvents")
+    if Rt.get_associated(app, key) is .Some(existing) { return existing }
+    let array = Rt.new_object(class("NSMutableArray"))
+    // OBJC_ASSOCIATION_RETAIN_NONATOMIC
+    Rt.set_associated(app, key, array, 1)
+    Rt.release(array)
+    array
+}
+
+priv fn push(kind: u64, source: Obj, event: Obj) needs { Rt, App } {
+    let entry = Rt.new_object(class("NSMutableArray"))
+    Rt.add_object(entry, Rt.number(class("NSNumber"), kind))
+    if !source.is_nil() { Rt.add_object(entry, source) }
+    if !event.is_nil() { Rt.add_object(entry, event) }
+    Rt.add_object(queue(), entry)
+    Rt.release(entry)
+}
+
+@c_fn("blood_ak_key_down")
+pub fn key_down_imp(this: Obj, cmd: Sel, event: Obj) {
+    provide { Rt, App } { push(KEY_DOWN, this, event) }
+}
+@c_fn("blood_ak_key_up")
+pub fn key_up_imp(this: Obj, cmd: Sel, event: Obj) {
+    provide { Rt, App } { push(KEY_UP, this, event) }
+}
+@c_fn("blood_ak_flags")
+pub fn flags_imp(this: Obj, cmd: Sel, event: Obj) {
+    provide { Rt, App } { push(MODIFIERS, this, event) }
+}
+@c_fn("blood_ak_mouse_down")
+pub fn mouse_down_imp(this: Obj, cmd: Sel, event: Obj) {
+    provide { Rt, App } { push(BUTTON_DOWN, this, event) }
+}
+@c_fn("blood_ak_mouse_up")
+pub fn mouse_up_imp(this: Obj, cmd: Sel, event: Obj) {
+    provide { Rt, App } { push(BUTTON_UP, this, event) }
+}
+@c_fn("blood_ak_motion")
+pub fn motion_imp(this: Obj, cmd: Sel, event: Obj) {
+    provide { Rt, App } { push(MOTION, this, event) }
+}
+@c_fn("blood_ak_scroll")
+pub fn scroll_imp(this: Obj, cmd: Sel, event: Obj) {
+    provide { Rt, App } { push(SCROLL, this, event) }
+}
+@c_fn("blood_ak_yes")
+pub fn yes_imp(this: Obj, cmd: Sel) -> u8 { 1 }
+@c_fn("blood_ak_yes1")
+pub fn yes1_imp(this: Obj, cmd: Sel, arg: Obj) -> u8 { 1 }
+@c_fn("blood_ak_action")
+pub fn action_imp(this: Obj, cmd: Sel, sender: Obj) {
+    provide { Rt, App } { push(ACTION, sender, nil()) }
+}
+
+priv fn push_window(kind: u64, note: Obj) needs { Rt, App, Input } {
+    push(kind, Input.notification_object(note) ?? nil(), nil())
+}
+
+@c_fn("blood_ak_will_close")
+pub fn will_close_imp(this: Obj, cmd: Sel, note: Obj) {
+    provide { Rt, App, Input } { push_window(WINDOW_CLOSED, note) }
+}
+@c_fn("blood_ak_gained_key")
+pub fn gained_key_imp(this: Obj, cmd: Sel, note: Obj) {
+    provide { Rt, App, Input } { push_window(WINDOW_GAINED_KEY, note) }
+}
+@c_fn("blood_ak_lost_key")
+pub fn lost_key_imp(this: Obj, cmd: Sel, note: Obj) {
+    provide { Rt, App, Input } { push_window(WINDOW_LOST_KEY, note) }
+}
+@c_fn("blood_ak_launched")
+pub fn launched_imp(this: Obj, cmd: Sel, note: Obj) {
+    provide { Rt, App } { push(LAUNCHED, Obj { raw: 0 }, nil()) }
+}
+@c_fn("blood_ak_reopen")
+pub fn reopen_imp(this: Obj, cmd: Sel, app: Obj, visible: u8) -> u8 {
+    provide { Rt, App } { push(REOPEN, nil(), nil()) }
+    1
+}
+
+priv fn table_rows(source: Obj) -> Obj needs { Rt } {
+    associated(source, "bloodRows")
+}
+
+@c_fn("blood_ak_rows")
+pub fn rows_imp(this: Obj, cmd: Sel, table: Obj) -> i64 {
+    provide { Rt } {
+        let rows = table_rows(this)
+        if rows.is_nil() { 0 } else { Rt.count(rows).to_i64() }
+    }
+}
+
+@c_fn("blood_ak_cell")
+pub fn cell_imp(this: Obj, cmd: Sel, table: Obj, column: Obj, row: i64) -> Obj {
+    provide { Rt } {
+        let rows = table_rows(this)
+        if rows.is_nil() || row < 0 || row.to_u64() >= Rt.count(rows) {
+            Obj { raw: 0 }
+        } else {
+            Rt.object_at(rows, row.to_u64())
+        }
+    }
+}
+
+priv fn method<F>(move sel: str, imp: std.ffi.CFn<F>, move types: str) -> Method {
+    Method { sel: sel, imp: imp.raw(), types: types }
+}
+
+/// `NSView` subclass that reports keys, pointer buttons, motion and scrolling,
+/// with a top-left origin.
+pub fn view_class() -> Obj needs { Rt, Callbacks } {
+    let methods = [
+        method("acceptsFirstResponder", Callbacks.yes(), "B@:")
+        method("isFlipped", Callbacks.yes(), "B@:")
+        method("acceptsFirstMouse:", Callbacks.yes1(), "B@:@")
+        method("keyDown:", Callbacks.key_down(), "v@:@")
+        method("keyUp:", Callbacks.key_up(), "v@:@")
+        method("flagsChanged:", Callbacks.flags(), "v@:@")
+        method("mouseDown:", Callbacks.mouse_down(), "v@:@")
+        method("mouseUp:", Callbacks.mouse_up(), "v@:@")
+        method("rightMouseDown:", Callbacks.mouse_down(), "v@:@")
+        method("rightMouseUp:", Callbacks.mouse_up(), "v@:@")
+        method("otherMouseDown:", Callbacks.mouse_down(), "v@:@")
+        method("otherMouseUp:", Callbacks.mouse_up(), "v@:@")
+        method("mouseMoved:", Callbacks.motion(), "v@:@")
+        method("mouseDragged:", Callbacks.motion(), "v@:@")
+        method("rightMouseDragged:", Callbacks.motion(), "v@:@")
+        method("otherMouseDragged:", Callbacks.motion(), "v@:@")
+        method("scrollWheel:", Callbacks.scroll(), "v@:@")
+    ]
+    subclass("BloodView", "NSView", methods)
+}
+
+/// One object serving as application delegate, window delegate, control target
+/// (`bloodAction:`) and table data source.
+pub fn delegate_class() -> Obj needs { Rt, Callbacks } {
+    let methods = [
+        method("applicationDidFinishLaunching:", Callbacks.launched(), "v@:@")
+        method("applicationShouldHandleReopen:hasVisibleWindows:", Callbacks.reopen(), "B@:@B")
+        method("windowWillClose:", Callbacks.will_close(), "v@:@")
+        method("windowDidBecomeKey:", Callbacks.gained_key(), "v@:@")
+        method("windowDidResignKey:", Callbacks.lost_key(), "v@:@")
+        method("bloodAction:", Callbacks.action(), "v@:@")
+        method("numberOfRowsInTableView:", Callbacks.rows(), "q@:@")
+        method("tableView:objectValueForTableColumn:row:", Callbacks.cell(), "@@:@@q")
+    ]
+    subclass("BloodDelegate", "NSObject", methods)
+}
+
+priv fn decode(entry: Obj) -> Option<Event> needs { Rt, Input } {
+    let kind = Rt.number_value(Rt.object_at(entry, 0))
+    let n = Rt.count(entry)
+    let source = if n > 1 { Rt.object_at(entry, 1) } else { nil() }
+    let event = if n > 2 { Rt.object_at(entry, 2) } else { nil() }
+    let at = if kind == BUTTON_DOWN || kind == BUTTON_UP || kind == MOTION || kind == SCROLL {
+        Input.convert_from(source, Input.location(event), 0)
+    } else {
+        Point { x: 0.0, y: 0.0 }
+    }
+    if kind == KEY_DOWN || kind == KEY_UP {
+        .Some(.Key {
+            view: source
+            code: Input.key_code(event)
+            chars: to_str(Input.characters(event, 0) ?? nil())
+            mods: Input.modifier_flags(event)
+            pressed: kind == KEY_DOWN
+        })
+    } else if kind == MODIFIERS {
+        .Some(.Modifiers { view: source, mods: Input.modifier_flags(event) })
+    } else if kind == BUTTON_DOWN || kind == BUTTON_UP {
+        // AppKit numbers left 0, right 1, middle 2.
+        let number = Input.button_number(event)
+        if number > 2 { return .None }
+        let button: u8 = if number == 0 { 1 } else if number == 1 { 3 } else { 2 }
+        .Some(.Button { view: source, button: button, pressed: kind == BUTTON_DOWN, x: at.x, y: at.y })
+    } else if kind == MOTION {
+        .Some(.Motion { view: source, x: at.x, y: at.y })
+    } else if kind == SCROLL {
+        .Some(.Scroll { view: source, x: at.x, y: at.y, dx: Input.delta_x(event), dy: Input.delta_y(event) })
+    } else if kind == ACTION {
+        .Some(.Action { sender: source })
+    } else if kind == WINDOW_CLOSED {
+        .Some(.WindowClosed { window: source })
+    } else if kind == WINDOW_GAINED_KEY || kind == WINDOW_LOST_KEY {
+        .Some(.WindowKey { window: source, key: kind == WINDOW_GAINED_KEY })
+    } else if kind == LAUNCHED {
+        .Some(.Launched)
+    } else if kind == REOPEN {
+        .Some(.Reopen)
+    } else {
+        .None
+    }
+}
+
+/// Takes everything queued since the last call. Main thread only.
+pub fn drain() -> Vec<Event> needs { Rt, App, Input } {
+    let out = Vec.new<Event>()
+            let pending = queue()
+        // Decoding can re-enter AppKit and append, so re-read the count.
+        loop (i: u64 = 0) {
+            if i >= Rt.count(pending) { break }
+            if decode(Rt.object_at(pending, i)) is .Some(e) { out.push(move e) }
+            continue(i + 1)
+        }
+    Rt.remove_all(pending)
+    out
+}

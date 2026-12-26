@@ -1,0 +1,264 @@
+namespace proof
+
+priv shareable extern service Probe {
+    @objc("keyEventWithType:location:modifierFlags:timestamp:windowNumber:context:characters:charactersIgnoringModifiers:isARepeat:keyCode:")
+    fn key_event(cls: appkit.Obj, kind: u64, move at: appkit.Point, mods: u64, time: f64, window: i64, context: u64, chars: appkit.Obj, plain: appkit.Obj, repeat: u8, code: u16) -> appkit.Obj;
+    @objc("mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:")
+    fn mouse_event(cls: appkit.Obj, kind: u64, move at: appkit.Point, mods: u64, time: f64, window: i64, context: u64, number: i64, clicks: i64, pressure: f32) -> appkit.Obj;
+    fn scroll_event(source: u64, units: u32, wheels: u32, wheel1: i32) -> appkit.Obj = "CGEventCreateScrollWheelEvent2";
+    @objc("eventWithCGEvent:")
+    fn from_cg(cls: appkit.Obj, event: appkit.Obj) -> appkit.Obj;
+    @objc("scrollWheel:")
+    fn scroll_wheel(view: appkit.Obj, event: appkit.Obj);
+    @objc("mouseMoved:")
+    fn mouse_moved(view: appkit.Obj, event: appkit.Obj);
+    @objc("currentContext")
+    fn current_context(cls: appkit.Obj) -> appkit.Obj;
+    @objc("CGContext")
+    fn cg_context(context: appkit.Obj) -> appkit.Obj;
+    fn draw_image(context: appkit.Obj, move rect: appkit.Rect, image: appkit.Obj) = "CGContextDrawImage";
+    @objc("bitmapImageRepForCachingDisplayInRect:")
+    fn caching_rep(view: appkit.Obj, move rect: appkit.Rect) -> appkit.Obj;
+    @objc("cacheDisplayInRect:toBitmapImageRep:")
+    fn cache_display(view: appkit.Obj, move rect: appkit.Rect, rep: appkit.Obj);
+    @objc("colorAtX:y:")
+    fn color_at(rep: appkit.Obj, x: i64, y: i64) -> appkit.Obj;
+    @objc("redComponent")
+    fn red(color: appkit.Obj) -> f64;
+    @objc("greenComponent")
+    fn green(color: appkit.Obj) -> f64;
+    @objc("setDataSource:")
+    fn set_data_source(table: appkit.Obj, source: appkit.Obj);
+    @objc("initWithIdentifier:")
+    fn init_column(column: appkit.Obj, identifier: appkit.Obj) -> appkit.Obj;
+    @objc("addTableColumn:")
+    fn add_column(table: appkit.Obj, column: appkit.Obj);
+    @objc("numberOfRows")
+    fn number_of_rows(table: appkit.Obj) -> i64;
+    @objc("preparedCellAtColumn:row:")
+    fn prepared_cell(table: appkit.Obj, column: i64, row: i64) -> appkit.Obj;
+    @objc("stringValue")
+    fn string_value(cell: appkit.Obj) -> appkit.Obj;
+    @objc("mainBundle")
+    fn main_bundle(cls: appkit.Obj) -> appkit.Obj;
+    @objc("bundleIdentifier")
+    fn bundle_identifier(bundle: appkit.Obj) -> appkit.Obj;
+    fn main_thread() -> i32 = "pthread_main_np";
+    fn pause(microseconds: u32) -> i32 = "usleep";
+    @c_symbol("blood_proof_draw")
+    fn draw_callback() -> std.ffi.CFn<fn(appkit.Obj, appkit.Sel, move appkit.Rect) -> ()>;
+}
+
+@c_fn("blood_proof_draw")
+pub fn draw_imp(this: appkit.Obj, cmd: appkit.Sel, move dirty: appkit.Rect) {
+    provide { appkit.Ui, appkit.Graphics, Probe } {
+        let image = appkit.associated(this, "proofImage")
+        let context = Probe.cg_context(Probe.current_context(appkit.class("NSGraphicsContext")))
+        Probe.draw_image(context, appkit.Window.bounds(this), image)
+    }
+}
+
+@derive(Copy)
+struct Report {
+    pub passed: u64
+    pub failed: u64
+}
+
+fn check(mut report: Report, name: str, ok: bool, detail: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    if ok { report.passed += 1 } else { report.failed += 1 }
+    let mark = if ok { "ok  " } else { "FAIL" }
+    std.sys.Stdio.write_out("$mark $name: $detail\n")?
+}
+
+/// Runs a child with piped stdin and stdout, as an SSH transport does, and
+/// sends every line it echoes back to the main thread.
+fn pump_child(move lines: std.sync.Sink<str>) -> u64 needs { std.sys.Process, appkit.Rt, appkit.App, Probe } {
+    let received = try { echo_lines(lines)? } catch { std.sys.IoError { .. } => 0u64 }
+    std.sync.Sink.release(move lines)
+    received
+}
+
+fn echo_lines(lines: std.sync.Sink<str>) -> u64 needs { std.sys.Process, appkit.Rt, appkit.App, Probe } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(std.sys.command("/bin/cat"), std.sys.SpawnOptions.piped())?
+    defer child.abort()
+    let received: u64 = 0
+    let buffer = std.bytes.Bytes.new()
+    for i in 0..20 {
+        child.write_all(std.bytes.of_str("line $i\n").view_of())?
+        buffer.clear()
+        if child.read_stdout_within(mut buffer, 2_000_000_000)? == 0 { break }
+        received += 1
+        let _ = lines.send("line $i")
+        appkit.wake()
+        let _ = Probe.pause(10_000)
+    }
+    received
+}
+
+fn pump_until(mut seen: Vec<appkit.Event>, rounds: u64) needs { appkit.Ui } {
+    for _ in 0..rounds {
+        appkit.run_once(0.01)
+        for e in appkit.drain() { seen.push(e.clone()) }
+    }
+}
+
+fn check_input(mut report: Report, delegate: appkit.Obj) needs { appkit.Ui, appkit.Graphics, Probe, std.sys.Stdio } fails { std.sys.IoError } {
+    let (window, view) = appkit.window("omsubsys Blood proof", 200.0, 100.0, delegate)
+    appkit.Window.order_front(window, 0)
+    let _ = appkit.drain()
+    let number = appkit.Window.number(window)
+    let events = appkit.class("NSEvent")
+    let a = appkit.string("a")
+    let at = appkit.Point { x: 20.0, y: 90.0 }
+    // NSEventTypeKeyDown, KeyUp, LeftMouseDown, LeftMouseUp, MouseMoved
+    appkit.App.send_event(window, Probe.key_event(events, 10, at, 0x20000, 0.0, number, 0, a, a, 0, 0))
+    appkit.App.send_event(window, Probe.key_event(events, 11, at, 0, 0.0, number, 0, a, a, 0, 0))
+    appkit.App.send_event(window, Probe.mouse_event(events, 1, at, 0, 0.0, number, 0, 0, 1, 1.0))
+    appkit.App.send_event(window, Probe.mouse_event(events, 2, at, 0, 0.0, number, 0, 1, 1, 0.0))
+    Probe.mouse_moved(view, Probe.mouse_event(events, 5, at, 0, 0.0, number, 0, 2, 0, 0.0))
+    // Line units, one wheel.
+    let cg = Probe.scroll_event(0, 1, 1, 3)
+    Probe.scroll_wheel(view, Probe.from_cg(events, cg))
+    let keys: str = ""
+    let buttons: str = ""
+    let motion: str = ""
+    let scroll: f64 = 0.0
+    for e in appkit.drain() {
+        match e {
+            .Key { chars, pressed, mods, .. } => keys.push("$chars:$pressed:${mods != 0} ")
+            .Button { button, pressed, x, y, .. } => buttons.push("$button:$pressed@${x.to_i64()},${y.to_i64()} ")
+            .Motion { x, y, .. } => motion.push("${x.to_i64()},${y.to_i64()}")
+            .Scroll { dy, .. } => scroll = dy
+            _ => {}
+        }
+    }
+    check(mut report, "keyDown:/keyUp:", keys == "a:true:true a:false:false ", keys)?
+    check(mut report, "mouseDown:/mouseUp:", buttons == "1:true@20,10 1:false@20,10 ", buttons)?
+    check(mut report, "mouseMoved:", motion == "20,10", motion)?
+    check(mut report, "scrollWheel:", scroll > 0.0, "dy=$scroll")?
+    appkit.Window.close(window)
+    let closed = false
+    for e in appkit.drain() {
+        if e is .WindowClosed { .. } { closed = true }
+    }
+    check(mut report, "windowWillClose: delegate", closed, "$closed")?
+}
+
+fn check_table(mut report: Report, delegate: appkit.Obj) needs { appkit.Ui, Probe, std.sys.Stdio } fails { std.sys.IoError } {
+    let rows = appkit.Rt.new_object(appkit.class("NSMutableArray"))
+    for name in ["Calculator", "Code Editor", "Files"] {
+        let s = appkit.string(name)
+        appkit.Rt.add_object(rows, s)
+        appkit.Rt.release(s)
+    }
+    appkit.Rt.set_associated(delegate, appkit.selector("bloodRows"), rows, 1)
+    let table = appkit.Window.init_frame(appkit.Rt.alloc(appkit.class("NSTableView")), appkit.Rect { x: 0.0, y: 0.0, width: 200.0, height: 80.0 })
+    let identifier = appkit.string("name")
+    let column = Probe.init_column(appkit.Rt.alloc(appkit.class("NSTableColumn")), identifier)
+    Probe.add_column(table, column)
+    Probe.set_data_source(table, delegate)
+    let count = Probe.number_of_rows(table)
+    let value = appkit.to_str(Probe.string_value(Probe.prepared_cell(table, 0, 1)))
+    check(mut report, "table data source", count == 3 && value == "Code Editor", "rows=$count row1=$value")?
+}
+
+fn check_drawing(mut report: Report, delegate: appkit.Obj) needs { appkit.Ui, appkit.Graphics, Probe, std.sys.Stdio } fails { std.sys.IoError } {
+    // A solid orange frame: R=255 G=128 B=0.
+    let rgba = Vec.with_capacity<u8>(64 * 64 * 4)
+    let pixels: u64 = 64 * 64
+    for _ in 0..pixels {
+        rgba.push(255u8)
+        rgba.push(128u8)
+        rgba.push(0u8)
+        rgba.push(0u8)
+    }
+    let image = appkit.image(64, 64, rgba.view_of())
+    check(mut report, "CGImage from RGBA", !image.is_nil() && appkit.Graphics.image_width(image) == 64, "64x64")?
+    let rect = appkit.Rect { x: 0.0, y: 0.0, width: 64.0, height: 64.0 }
+    let methods = [appkit.Method { sel: "drawRect:", imp: Probe.draw_callback().raw(), types: "v@:{CGRect={CGPoint=dd}{CGSize=dd}}" }]
+    let class = appkit.subclass("BloodProofView", "NSView", methods)
+    let view = appkit.Window.init_frame(appkit.Rt.alloc(class), rect)
+    appkit.Rt.set_associated(view, appkit.selector("proofImage"), image, 1)
+    let rep = Probe.caching_rep(view, rect)
+    Probe.cache_display(view, rect, rep)
+    let color = Probe.color_at(rep, 10, 10)
+    let r = Probe.red(color)
+    let g = Probe.green(color)
+    check(mut report, "drawRect: override paints the frame", r > 0.9 && g > 0.3 && g < 0.7, "pixel r=$r g=$g")?
+
+    let (window, content) = appkit.window("omsubsys Blood proof frames", 64.0, 64.0, delegate)
+    let layer = appkit.frame_layer(content)
+    appkit.Window.order_front(window, 0)
+    // `present` takes over the image's +1, which `set_associated` also holds.
+    appkit.present(layer, appkit.Rt.retain_raw(image))
+    for _ in 0..10 { appkit.run_once(0.01) }
+    let shown = appkit.Graphics.contents(layer) is .Some(_)
+    check(mut report, "frame reaches the CALayer through the main queue", shown, "$shown")?
+    appkit.Window.close(window)
+    let _ = appkit.drain()
+}
+
+fn check_threads(mut report: Report) needs { appkit.Ui, Probe, std.sys.Stdio, std.sys.Threads, std.sys.Process } fails { std.sys.IoError } {
+    let channel = std.sync.Channel.new<str>(0)
+    let sink = channel.sink()
+    let spawned = std.sys.Thread.spawn(move sink, std.sys.Thread.Options {}, pump_child)
+    match move spawned {
+        .Ok(thread) => check_loop(mut report, channel, move thread)?
+        .Err(error) => {
+            std.sync.Sink.release(move error.arg)
+            std.sync.Channel.close(channel)
+            std.sync.Channel.release(move channel)
+            check(mut report, "background thread", false, "spawn failed")?
+        }
+    }
+}
+
+fn check_loop(mut report: Report, move channel: std.sync.Channel<str>, move thread: std.sys.Thread<u64>) needs { appkit.Ui, Probe, std.sys.Stdio } fails { std.sys.IoError } {
+    let lines: u64 = 0
+    let turns: u64 = 0
+    for _ in 0..500 {
+        appkit.run_once(1.0)
+        turns += 1
+        loop {
+            let .Ok(_) = channel.try_recv() else { break }
+            lines += 1
+        }
+        if lines == 20 { break }
+    }
+    let received = std.sys.Thread.join(move thread)
+    std.sync.Channel.close(channel)
+    std.sync.Channel.release(move channel)
+    check(mut report, "main run loop while a thread reads a child's pipes", lines == 20 && received == 20, "$lines lines in $turns run loop turns, main thread=${Probe.main_thread()}")?
+}
+
+fn check_pasteboard(mut report: Report) needs { appkit.Ui, appkit.Pasteboard, std.sys.Stdio } fails { std.sys.IoError } {
+    let board = appkit.unique_pasteboard()
+    let before = appkit.Pasteboard.change_count(board)
+    let wrote = appkit.write_text(board, "Swabbie clipboard 42 é✓")
+    let back = appkit.read_text(board) ?? ""
+    let changed = appkit.Pasteboard.change_count(board) > before
+    appkit.Pasteboard.release_globally(board)
+    check(mut report, "NSPasteboard", wrote && changed && back == "Swabbie clipboard 42 é✓", back)?
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads, std.sys.Process } fails { std.sys.IoError } {
+    provide { appkit.Ui, appkit.Graphics, appkit.Pasteboard, Probe } {
+        let report = Report { passed: 0, failed: 0 }
+        let delegate = appkit.launch(false)
+        for _ in 0..5 { appkit.run_once(0.01) }
+        let launched = false
+        for e in appkit.drain() {
+            if e is .Launched { launched = true }
+        }
+        check(mut report, "app delegate", launched, "applicationDidFinishLaunching: $launched")?
+        let bundle = appkit.to_str(Probe.bundle_identifier(Probe.main_bundle(appkit.class("NSBundle"))))
+        check(mut report, "running from an app bundle", bundle == "dev.omarchy.omsubsys.blood-proof", bundle)?
+        check_input(mut report, delegate)?
+        check_table(mut report, delegate)?
+        check_drawing(mut report, delegate)?
+        check_threads(mut report)?
+        check_pasteboard(mut report)?
+        std.sys.Stdio.write_out("${report.passed} passed, ${report.failed} failed\n")?
+        if report.failed == 0 { 0u8 } else { 1u8 }
+    }
+}

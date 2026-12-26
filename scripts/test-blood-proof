@@ -1,0 +1,13 @@
+#!/bin/sh
+# Prove on this Mac that pure Blood drives AppKit: subclasses and callbacks,
+# table data source, drawing, the run loop beside a pipe-reading thread,
+# NSPasteboard and a signed .app. Needs a logged-in macOS desktop; shows two
+# small windows for under a second without taking focus.
+set -eu
+cd "$(dirname "$0")/.."
+. scripts/blood-env
+(cd blood/proof && "$BLOOD" build proof.main -o ../dist/blood-proof)
+app=blood/dist/omsubsys-blood-proof.app
+scripts/bundle-blood blood/dist/blood-proof "$app" blood-proof dev.omarchy.omsubsys.blood-proof
+codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature'
+"$app/Contents/MacOS/blood-proof"

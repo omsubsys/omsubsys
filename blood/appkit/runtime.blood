@@ -1,0 +1,123 @@
+/// Objective-C runtime: handles, strings, arrays, ownership and class registration.
+namespace appkit
+
+/// Any Objective-C object or CoreFoundation value. Ownership is manual: what
+/// `alloc`, `Create` and `retain` return is released with `release`.
+/// A Blood handle may not be NULL, so every foreign call that can answer nil
+/// is declared `-> Option<Obj>`; a bare `-> Obj` traps on nil.
+@derive(Copy, Eq)
+@repr(transparent) pub struct Obj {
+    priv raw: u64
+}
+
+@derive(Copy)
+@repr(transparent) pub struct Sel {
+    priv raw: u64
+}
+
+pub fn nil() -> Obj { Obj { raw: 0 } }
+pub fn Obj.is_nil(o: Obj) -> bool { o.raw == 0 }
+pub fn Obj.id(o: Obj) -> u64 { o.raw }
+
+pub shareable extern service Rt {
+    fn objc_class(name: std.ffi.CStr) -> Option<Obj> = "objc_getClass";
+    fn register_sel(name: std.ffi.CStr) -> Sel = "sel_registerName";
+    fn allocate_pair(superclass: Obj, name: std.ffi.CStr, extra: u64) -> Obj = "objc_allocateClassPair";
+    fn register_pair(cls: Obj) = "objc_registerClassPair";
+    fn add_method(cls: Obj, sel: Sel, imp: u64, types: std.ffi.CStr) -> u8 = "class_addMethod";
+    fn retain_raw(o: Obj) -> Obj = "objc_retain";
+    fn release(o: Obj) = "objc_release";
+    fn pool_push() -> u64 = "objc_autoreleasePoolPush";
+    fn pool_pop(pool: u64) = "objc_autoreleasePoolPop";
+    fn set_associated(o: Obj, key: Sel, value: Obj, policy: u64) = "objc_setAssociatedObject";
+    fn get_associated(o: Obj, key: Sel) -> Option<Obj> = "objc_getAssociatedObject";
+    fn cf_string(allocator: u64, bytes: [u8], encoding: u32, external: u8) -> Obj = "CFStringCreateWithBytes";
+    @objc("alloc")
+    fn alloc(cls: Obj) -> Obj;
+    @objc("new")
+    fn new_object(cls: Obj) -> Obj;
+    @objc("init")
+    fn init(o: Obj) -> Obj;
+    @objc("UTF8String")
+    fn utf8(o: Obj) -> Option<str>;
+    @objc("addObject:")
+    fn add_object(array: Obj, item: Obj);
+    @objc("objectAtIndex:")
+    fn object_at(array: Obj, index: u64) -> Obj;
+    @objc("count")
+    fn count(array: Obj) -> u64;
+    @objc("removeAllObjects")
+    fn remove_all(array: Obj);
+    @objc("numberWithUnsignedLongLong:")
+    fn number(cls: Obj, value: u64) -> Obj;
+    @objc("unsignedLongLongValue")
+    fn number_value(o: Obj) -> u64;
+}
+
+/// The object associated with `o` under `name`, or nil.
+pub fn associated(o: Obj, name: str) -> Obj needs { Rt } {
+    Rt.get_associated(o, selector(name)) ?? nil()
+}
+
+/// Looks up a registered class, or nil.
+pub fn class(name: str) -> Obj needs { Rt } {
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(name) {
+            .Ok(c) => Rt.objc_class(c) ?? nil()
+            .Err(_) => nil()
+        }
+    }
+}
+
+pub fn selector(name: str) -> Sel needs { Rt } {
+    provide { std.mem.Arena } {
+        match try std.ffi.CStr.from_str(name) {
+            .Ok(c) => Rt.register_sel(c)
+            .Err(_) => Rt.register_sel(c"")
+        }
+    }
+}
+
+/// A +1 `NSString` holding `text`.
+pub fn string(text: str) -> Obj needs { Rt } {
+    // kCFStringEncodingUTF8
+    Rt.cf_string(0, text, 0x0800_0100, 0)
+}
+
+/// The text of an `NSString`, or "" for nil.
+pub fn to_str(o: Obj) -> str needs { Rt } {
+    if o.is_nil() { return "" }
+    Rt.utf8(o) ?? ""
+}
+
+/// Runs `body` inside its own autorelease pool.
+pub fn pooled<R: ?Discard>(body: () -> R from { body } fails E) -> R needs { Rt } fails E {
+    let pool = Rt.pool_push()
+    defer Rt.pool_pop(pool)
+    body()?
+}
+
+/// One Objective-C method: `imp` is the address of an `@c_fn` (`CFn.raw()`)
+/// whose signature matches the `types` encoding.
+pub struct Method {
+    pub sel: str
+    pub imp: u64
+    pub types: str
+}
+
+/// Registers a subclass once per process and returns it. Returns the existing
+/// class when `name` is already registered.
+pub fn subclass(name: str, superclass: str, methods: [Method]) -> Obj needs { Rt } {
+    let existing = class(name)
+    if !existing.is_nil() { return existing }
+    provide { std.mem.Arena } {
+        let cname = std.ffi.CStr.from_str(name) ?? c"BloodInvalid"
+        let cls = Rt.allocate_pair(class(superclass), cname, 0)
+        for m in methods {
+            let types = std.ffi.CStr.from_str(m.types) ?? c"v@:"
+            let _ = Rt.add_method(cls, selector(m.sel), m.imp, types)
+        }
+        Rt.register_pair(cls)
+        cls
+    }
+}

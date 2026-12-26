@@ -1,0 +1,12 @@
+/// Self-checking proof that pure Blood can drive what the macOS client needs.
+/// Run it packaged as an app: `scripts/test-blood-proof`.
+Package {
+    name: "proof"
+    version: "0.1.0"
+    entry: "proof.main"
+    deps: [Dep { name: "appkit", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "Foundation", "CoreGraphics"] }
+    }
+}

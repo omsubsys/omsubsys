@@ -1,0 +1,15 @@
+/// AppKit, CoreGraphics and Objective-C runtime bindings for the macOS client.
+/// Pure Blood: every Objective-C class the client needs is registered at run
+/// time, so there is no `.m` or `.c` file. `pkg/objc` is not used: its class
+/// builder needs `std.Unsafe`, which a fetched dependency may never hold.
+Package {
+    name: "appkit"
+    version: "0.1.0"
+    ffi: Ffi {
+        // One wildcard, so parallel ports never edit a shared selector list.
+        symbols: ["*"]
+        macos: Link {
+            frameworks: ["AppKit", "Foundation", "CoreFoundation", "CoreGraphics", "QuartzCore"]
+        }
+    }
+}

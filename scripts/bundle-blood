@@ -1,0 +1,18 @@
+#!/bin/sh
+# Wrap a Blood executable in an ad-hoc signed macOS app bundle.
+# Usage: scripts/bundle-blood BINARY APP NAME BUNDLE_ID
+set -eu
+[ $# -eq 4 ] || { echo 'Usage: scripts/bundle-blood BINARY APP NAME BUNDLE_ID' >&2; exit 2; }
+binary=$1 app=$2 name=$3 identifier=$4
+cd "$(dirname "$0")/.."
+rm -rf "$app"
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+install -m 755 "$binary" "$app/Contents/MacOS/$name"
+cp packaging/Info.plist "$app/Contents/Info.plist"
+plutil -replace CFBundleExecutable -string "$name" "$app/Contents/Info.plist"
+plutil -replace CFBundleName -string "$name" "$app/Contents/Info.plist"
+plutil -replace CFBundleDisplayName -string "$name" "$app/Contents/Info.plist" 2>/dev/null ||
+    plutil -insert CFBundleDisplayName -string "$name" "$app/Contents/Info.plist"
+plutil -replace CFBundleIdentifier -string "$identifier" "$app/Contents/Info.plist"
+codesign --force --sign - "$app"
+codesign --verify --strict "$app"

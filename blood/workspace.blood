@@ -1,0 +1,4 @@
+Workspace {
+    members: ["appkit", "proof"]
+    toolchain: "0.0.23"
+}
