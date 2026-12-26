@@ -266,12 +266,11 @@ pub linear struct Machines {
     priv pending: Vec<Pending>
     priv vms: Vec<VmEntry>
     /// Ports whose machine is removed once its runtime has exited.
-    priv removing: Vec<u16>
+    /// Machines whose removal waits for their runtime to exit.
+    priv removing: Vec<omcore.Machine>
     priv verified: Vec<Access>
     priv repair: Vec<u16>
     priv runtime: Vec<RuntimePreparation>
-    /// Jobs whose answer no longer matters; they end by their own timeouts.
-    priv retired: Vec<Job>
 }
 
 pub fn new_machines(paths: omcore.Paths, delegate: appkit.Obj) -> Machines needs { Client } {
@@ -309,11 +308,10 @@ pub fn new_machines(paths: omcore.Paths, delegate: appkit.Obj) -> Machines needs
         load_error: load_error
         pending: Vec.new_linear<Pending>()
         vms: Vec.new_linear<VmEntry>()
-        removing: Vec.new<u16>()
+        removing: Vec.new<omcore.Machine>()
         verified: Vec.new<Access>()
         repair: Vec.new<u16>()
         runtime: Vec.new_linear<RuntimePreparation>()
-        retired: Vec.new_linear<Job>()
     }
     m.reload_rows()
     m.update_controls()
@@ -442,16 +440,13 @@ pub fn Machines.handle(mut m: Machines, event: appkit.Event, mut out: Vec<Comman
 /// Closes the window. Owned VMs are told to stop and shut down on their own, so
 /// quitting never waits for a guest.
 pub fn Machines.close(move m: Machines) needs { Client } {
-    let Machines { window, source, pending, vms, runtime, retired, .. } = m
+    let Machines { window, source, pending, vms, runtime, .. } = m
     appkit.Window.hide(window, 0)
     pending.drain_with({ move p => p.close() })
     runtime.drain_with({ move r => r.close() })
     vms.drain_with({ move v =>
         let VmEntry { run, .. } = v
         run.detach()
-    })
-    retired.drain_with({ move j =>
-        let _ = j.take()
     })
     appkit.Window.close(window)
     // The source stays: AppKit may still ask it about the closed table.
@@ -567,6 +562,10 @@ pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
         return false
     }
     let row = row.to_u64()
+    if m.disk_is_shared(row) {
+        m.message(SHARED_DISK)
+        return false
+    }
     if m.saved[row].connection is .Vm { port, .. } {
         m.forget_access(port)
         m.forget_repair(port)
@@ -574,7 +573,10 @@ pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
         // The disk stays until the runtime using it has exited; `poll_vms`
         // finishes the removal then.
         if m.stop_vm(port) {
-            if !m.removing.contains(port) { m.removing.push(port) }
+            let identity = m.saved[row].identity_id()
+            if !m.removing.any({ waiting => waiting.identity_id() == identity }) {
+                m.removing.push(m.saved[row].clone())
+            }
             if m.vm_message(port) is .Some(message) { m.message(message) }
             return false
         }
@@ -582,19 +584,63 @@ pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
     m.delete_machine(row)
 }
 
-/// Finishes the removal that waited for the VM on `port` to shut down. True
-/// when the current machine went.
+/// True while a removal waits for the runtime on `port`.
+pub fn Machines.removal_waits(m: Machines, port: u16) -> bool {
+    m.removing.any({ waiting => vm_port(waiting) == .Some(port) })
+}
+
+/// Finishes the removals that waited for the VM on `port` to shut down. True
+/// when the current machine went. Each machine is found again by its identity,
+/// not by the port, which a hand-edited file can give to two of them.
 pub fn Machines.finish_removal(mut m: Machines, port: u16, failure: str) -> bool needs { Client } {
-    m.removing.retain({ waiting => waiting != port })
-    for i in 0..m.saved.len() {
-        if m.saved[i].connection is .Vm { port: saved_port, .. } {
-            if saved_port != port { continue }
-            if !failure.is_empty() {
-                m.error("Could not stop the VM before removing its disk. $failure")
-                return false
-            }
-            return m.delete_machine(i)
+    let waiting = Vec.new<omcore.Machine>()
+    for i in 0..m.removing.len() {
+        if vm_port(m.removing[i]) == .Some(port) { waiting.push(m.removing[i].clone()) }
+    }
+    m.removing.retain({ other => vm_port(other) != .Some(port) })
+    let deselected = false
+    for i in 0..waiting.len() {
+        let identity = waiting[i].identity_id()
+        let found = Vec.new<u64>()
+        for row in 0..m.saved.len() {
+            if m.saved[row].identity_id() == identity { found.push(row) }
         }
+        if found.len() == 0 { continue }
+        if !failure.is_empty() {
+            m.error("Could not stop the VM before removing its disk. $failure")
+        } else if found.len() > 1 {
+            m.message(SHARED_DISK)
+        } else if m.delete_machine(found[0]) {
+            deselected = true
+        }
+    }
+    deselected
+}
+
+priv const SHARED_DISK: str = "Two saved VMs use the same disk, so neither was removed. Correct the saved machines file first."
+
+priv fn vm_port(machine: omcore.Machine) -> Option<u16> {
+    match machine.connection {
+        .Vm { port, .. } => .Some(port)
+        .Remote { .. } => .None
+    }
+}
+
+priv fn vm_disk(machine: omcore.Machine) -> str {
+    match machine.connection {
+        // The workspace names the disk's directory.
+        .Vm { workspace, .. } => workspace.clone()
+        .Remote { .. } => ""
+    }
+}
+
+/// Another saved VM names the disk of the one in `row`. Case is ignored, as
+/// macOS ignores it in file names.
+priv fn Machines.disk_is_shared(m: Machines, row: u64) -> bool {
+    let disk = vm_disk(m.saved[row])
+    if disk.is_empty() { return false }
+    for i in 0..m.saved.len() {
+        if i != row && std.text.eq_ignore_ascii_case(vm_disk(m.saved[i]), disk) { return true }
     }
     false
 }
@@ -602,6 +648,10 @@ pub fn Machines.finish_removal(mut m: Machines, port: u16, failure: str) -> bool
 /// Deletes the machine in `row`, its disk included. True when it was current.
 /// Another selected machine, or a form being filled in, stays as it is.
 priv fn Machines.delete_machine(mut m: Machines, row: u64) -> bool needs { Client } {
+    if m.disk_is_shared(row) {
+        m.message(SHARED_DISK)
+        return false
+    }
     let saved = Vec.new<omcore.Machine>()
     for i in 0..m.saved.len() {
         if i != row { saved.push(m.saved[i].clone()) }

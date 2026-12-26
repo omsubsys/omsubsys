@@ -141,7 +141,7 @@ test "a disk another program has open is not booted or removed" {
         // Holds it open the way a runtime without our lock would.
         let command = std.sys.command("/bin/sh")
         std.sys.arg(mut command, "-c")
-        std.sys.arg(mut command, "exec 3<\"$$1\"; sleep 3 &")
+        std.sys.arg(mut command, "exec 3<\"$$1\"; sleep 6 &")
         std.sys.arg(mut command, "hold")
         std.sys.arg(mut command, omcore.disk_image(storage))
         command.stdout = .Null
@@ -156,16 +156,43 @@ test "a disk another program has open is not booted or removed" {
         let run = start_stub(root, helper)?
         let _ = poll_until(mut run, "Waiting for the VM to finish shutting down…")
         let waiting = run.message.clone()
-        // Cancelling the wait starts nothing.
+        // Cancelling the wait starts nothing, and ends while the disk is held.
+        let began = std.sys.Clock.now()
         run.stop()
         let gone = poll_until(mut run, "")
+        let waited = std.sys.Clock.now() - began
         let failure = run.failure()
         run.detach()
         assert busy == "Could not remove the VM disk. The VM is still shutting down."
         assert waiting == "Waiting for the VM to finish shutting down…"
         assert gone && failure == ""
+        assert waited < 2_000_000_000
         assert !there("$storage/shutdown")
         assert there(omcore.disk_image(storage))
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// Prints the session it runs in: getsid(2), system call 310 on macOS.
+priv const SESSION: str = "/usr/bin/perl -e 'print syscall(310, 0)'"
+
+test "the runtime has its own session, so what ends the app spares it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = scratch()?
+        let helper = runtime(root, "$SESSION > session\n$READY_BODY")?
+        let command = std.sys.command("/bin/sh")
+        std.sys.arg(mut command, "-c")
+        std.sys.arg(mut command, SESSION)
+        command.stdout = .Capture
+        let ours = std.sys.Process.run_status(command)?.stdout.trim().clone()
+        let run = start_stub(root, helper)?
+        let _ = poll_until(mut run, "VM started.")
+        let theirs: str = text_at("$root/Development guest/session").trim().clone()
+        run.stop()
+        let gone = poll_until(mut run, "")
+        run.detach()
+        assert gone
+        assert !theirs.is_empty() && theirs != ours
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
