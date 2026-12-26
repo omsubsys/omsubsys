@@ -400,6 +400,64 @@ test "interrupting a setup script lets its cleanup run" {
     }
 }
 
+/// Runs a script whose cleanup takes `seconds`, under `lockf` as the runtime
+/// install runs, and interrupts it. Returns how long that took.
+priv fn interrupt_under_lockf(root: str, seconds: str) -> u64
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError, std.sys.Nonzero }
+{
+    script("$root/setup", "here=$$(dirname \"$$0\")\ncleanup() { sleep $seconds; rm -f \"$$here/temporary\"; : > \"$$here/cleaned\"; }\ntrap cleanup EXIT\ntrap 'exit 1' HUP INT TERM\n: > \"$$here/temporary\"\nsleep 20")?
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let began = std.sys.Clock.now()
+    let _ = run_until(["/usr/bin/lockf", "-k", "-t", "5", "$root/lock", "/bin/sh", "$root/setup"], 500_000_000, cancel, "late")
+    let took = std.sys.Clock.now() - began - 500_000_000
+    std.sync.Shared.release_atomic(move cancel)
+    took
+}
+
+test "interrupting waits for a cleanup under lockf, but never holds up quitting" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live } {
+        // A short cleanup is over by the time the interrupt returns.
+        let root = temp()?
+        let _ = interrupt_under_lockf(root, "0.5")?
+        assert there("$root/cleaned") && !there("$root/temporary")
+        remove_quietly(root)
+
+        // A longer one goes on by itself.
+        let root = temp()?
+        let took = interrupt_under_lockf(root, "2.2")?
+        assert took < 2_000_000_000
+        assert there("$root/temporary")
+        wait_for_file("$root/cleaned")
+        assert there("$root/cleaned") && !there("$root/temporary")
+        remove_quietly(root)
+
+        // One that never ends is killed.
+        let root = temp()?
+        let _ = interrupt_under_lockf(root, "6")?
+        wait_until_gone(root)?
+        assert !there("$root/cleaned")
+        remove_quietly(root)
+    }
+}
+
+/// Waits until no process has `root` in its command line.
+priv fn wait_until_gone(root: str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while std.sys.Clock.now() < deadline {
+        let command = std.sys.command("/usr/bin/pgrep")
+        std.sys.arg(mut command, "-f")
+        std.sys.arg(mut command, root)
+        command.stdout = .Null
+        match std.sys.Process.run_status(command)?.status {
+            .Code { code: 0 } => {}
+            _ => return
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    assert false
+}
+
 priv fn wait_for_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
     let deadline = std.sys.Clock.now() + 10_000_000_000
     while !there(path) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(50)) }
