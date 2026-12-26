@@ -190,6 +190,22 @@ pub fn vm_is_starting(code: i32, stderr: str) -> bool {
     false
 }
 
+/// Times in a row one request is asked again after its connection is cut: 1, 2
+/// and 4 s later.
+priv const CUT_LIMIT: u32 = 3
+
+/// Whether a failed attempt lost its connection rather than got an answer. The
+/// list is read once on coming online, so without another try a network that
+/// drops again just then leaves it empty.
+pub fn connection_cut(reply: FetchReply) -> bool {
+    if reply.code == 0 && reply.broken.is_empty() { return false }
+    // Trying again cannot change these, and it would count against the account.
+    if reply.stderr.contains("Permission denied") || reply.stderr.contains("Host key verification failed") { return false }
+    if reply.code == 255 || reply.code == -1 { return true }
+    // The guest server's relay ended. A missing server says more after this.
+    reply.stderr.trim() == "Guest server closed the control connection."
+}
+
 /// What an attempt came to.
 pub enum Attempt {
     Ready(Vec<omcore.App>)
@@ -276,6 +292,8 @@ pub linear struct Catalogue {
     pub clock: CatalogueClock
     priv attempt: Vec<Fetch>
     priv asking: Vec<GuestRequest>
+    /// Attempts lost to a cut connection.
+    priv cuts: u32
 }
 
 pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
@@ -297,6 +315,7 @@ pub fn catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>,
         clock: clock
         attempt: Vec.new_linear<Fetch>()
         asking: Vec.new_linear<GuestRequest>()
+        cuts: 0
     }
 }
 
@@ -350,6 +369,7 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
         return .None
     }
     let .Some(reply) = c.reply() else { return .None }
+    let cut = connection_cut(reply.clone())
     let outcome = read_attempt(c.clock.vm, reply)
     if outcome is .Retry {
         if !c.clock.waiting_for_vm {
@@ -357,6 +377,12 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
         }
         c.clock.waiting_for_vm = true
         c.clock.next_attempt = now + RETRY_NS
+        return .None
+    }
+    if cut && outcome is .Failed(_) && c.cuts < CUT_LIMIT {
+        c.clock.next_attempt = now + (RETRY_NS << c.cuts)
+        c.cuts += 1
+        std.sys.Stdio.eprintln("[catalogue] The connection was cut; asking again.")
         return .None
     }
     c.clock.done = true

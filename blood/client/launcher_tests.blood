@@ -191,3 +191,48 @@ test "a catalogue request that runs out of time says so once and stops" {
         assert std.sys.Clock.now() - now < 3_000_000_000
     }
 }
+
+test "a catalogue whose connection is cut is asked for again" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-catalogue")?.keep()
+        // As SSH ends when the network drops under it: exit 255 and not a word.
+        let script = "test -e $root/cut && { printf 'calc.desktop\\tCalculator\\n'; exit 0; }; : > $root/cut; exit 255"
+        let started = std.sys.Clock.now()
+        let request = catalogue_of(vm_paths(root), .Ssh("studio"), ["/bin/sh", "-c", script.clone()], catalogue_clock(false, started))
+        assert answer(mut request) is .Some(.Ready(_))
+        assert std.sys.Clock.now() - started >= 1_000_000_000
+        request.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a connection that stays cut is reported after three more tries" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.SystemFs, std.sys.SystemEnv } {
+        let started = std.sys.Clock.now()
+        let script = "echo 'Connection closed by UNKNOWN port 65535' >&2; exit 255"
+        let request = catalogue_of(vm_paths("/var/empty"), .Ssh("studio"), ["/bin/sh", "-c", script], catalogue_clock(false, started))
+        // 1, 2 and 4 s of pauses; `answer` waits five at a time.
+        let outcome: Option<Attempt> = match answer(mut request) {
+            .Some(done) => Option.Some(done.clone())
+            .None => answer(mut request)
+        }
+        assert outcome is .Some(.Failed(_))
+        assert std.sys.Clock.now() - started >= 7_000_000_000
+        request.close()
+    }
+}
+
+test "only a cut connection is worth asking again" {
+    assert lost("", 255)
+    // The guest server's relay ended under the request.
+    assert lost("Guest server closed the control connection.", 1)
+    assert !lost("Guest server closed the control connection. Install the guest server using Set up access in omsubsys, or disable guest server mode.", 1)
+    assert !lost("bridge@host: Permission denied (publickey).", 255)
+    assert !lost("Host key verification failed.", 255)
+    assert !lost("x11-bridge-agent: no display", 1)
+    assert !connection_cut(job_reply(JobResult { ok: true, stdout: "broken", error: "", exit: .Some(0u8) }))
+}
+
+fn lost(error: str, code: u8) -> bool {
+    connection_cut(job_reply(JobResult { ok: false, stdout: "", error: "$error", exit: .Some(code) }))
+}
