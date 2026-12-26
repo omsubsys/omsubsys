@@ -146,7 +146,7 @@ priv fn hear(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, ns: u64) -> 
 
 /// The end of what SSH wrote to stderr, once it has been told to stop. A
 /// descendant can hold the pipe open, so this is bounded in time as well as size.
-priv fn stderr_tail(mut child: std.sys.IoChild, mut said: std.bytes.Bytes) -> str needs { std.sys.Clock } {
+fn stderr_tail(mut child: std.sys.IoChild, mut said: std.bytes.Bytes) -> str needs { std.sys.Clock } {
     let until = std.sys.Clock.now() + 200_000_000
     while std.sys.Clock.now() < until {
         if !hear(mut child, mut said, 20_000_000) { break }

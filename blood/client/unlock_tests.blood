@@ -1,0 +1,41 @@
+namespace client
+
+test "reads the lock state Hyprland reports" {
+    let locked = match parse_lock_state("{\"locked\": true}\n") {
+        .Some(state) => state.locked == .Some(true)
+        .None => false
+    }
+    assert locked
+    let unlocked = match parse_lock_state("{\"locked\": false}") {
+        .Some(state) => state.locked == .Some(false)
+        .None => false
+    }
+    assert unlocked
+    let unsupported = match parse_lock_state("unsupported\n") {
+        .Some(state) => state.locked == .None
+        .None => false
+    }
+    assert unsupported
+    for reply in ["", "{}", "{\"locked\": \"yes\"}", "not json"] {
+        assert parse_lock_state(reply).is_none()
+    }
+}
+
+test "only the second probe wakes the display" {
+    let quiet = lock_probe_command(false)
+    let waking = lock_probe_command(true)
+    assert !quiet.contains("omarchy-brightness-display")
+    assert waking.contains("omarchy-brightness-display on")
+    for command in [quiet, waking] {
+        assert command.contains("HYPRLAND_INSTANCE_SIGNATURE")
+        assert command.ends_with("exec hyprctl -j locked")
+    }
+}
+
+test "the mirror refuses an unlocked host before starting gliff" {
+    let command = mirror_command()
+    assert command.contains("Omarchy is already unlocked.")
+    assert command.contains("gliff-server --stdio --low-bandwidth")
+    assert command.contains("--instance")
+    assert lock_command().contains("omarchy-system-lock")
+}

@@ -624,7 +624,7 @@ priv fn wait_drawn_at(mut a: client.Application, i: u64) -> Option<appkit.Obj> n
     .None
 }
 
-priv fn has_keyboard(window: appkit.Obj) -> bool needs { Probe } { Probe.is_key(window) != 0 }
+priv fn is_key(window: appkit.Obj) -> bool needs { Probe } { Probe.is_key(window) != 0 }
 
 /// Whether `front` is above `back`. Ordering a window front changes this even
 /// while the app is in the background, where no window can be key.
@@ -693,7 +693,7 @@ priv fn two_viewers_part(mut a: client.Application, paths: omcore.Paths, host: o
     // Only the app in front has a key window. With the screen locked, or someone
     // using another app, only the window order can be checked. `scripts/test-blood`
     // reports a "skip" line as an incomplete run.
-    let keys = has_keyboard(one)
+    let keys = is_key(one)
     if !keys {
         std.sys.Stdio.eprintln("skip sessions: key window checks (the screen is locked or another app is in front, so this app cannot be activated)")
     }
@@ -701,22 +701,22 @@ priv fn two_viewers_part(mut a: client.Application, paths: omcore.Paths, host: o
     if !drop_one(mut a, paths, host, server, outage, "-n", 1) { return check(a, false, "one of two connections drops") }
     let title = appkit.to_str(Probe.window_title(two))
     let marked = a.sessions[1].reconnecting_window() == .Some(two) && title.starts_with("Reconnecting to ")
-    let stayed = (!keys || (has_keyboard(one) && !has_keyboard(two))) && above(one, two) && client.SessionWidgets.screen_frame(two) == place
+    let stayed = (!keys || (is_key(one) && !is_key(two))) && above(one, two) && client.SessionWidgets.screen_frame(two) == place
     let typed = typing_arrives(mut a, paths, host, one, outage)
     if !check(a, marked && stayed && typed, "a dropped window keeps its place and takes no keys from the other (marked=$marked stayed=$stayed typed=$typed)") {
         return false
     }
     let back = wait_drawn_at(mut a, 1) == .Some(two)
-    let quiet = (!keys || (has_keyboard(one) && !has_keyboard(two))) && above(one, two) && client.SessionWidgets.screen_frame(two) == place && copies(paths, host) == "1"
+    let quiet = (!keys || (is_key(one) && !is_key(two))) && above(one, two) && client.SessionWidgets.screen_frame(two) == place && copies(paths, host) == "1"
     if !check(a, back && quiet, "it returns to the same place without taking the keyboard (back=$back quiet=$quiet)") { return false }
 
     // Now the user is in the window that drops.
     pump(mut a, 3_500_000_000)
     if !drop_one(mut a, paths, host, server, outage, "-o", 0) { return check(a, false, "the window in use drops") }
-    let held = !keys || has_keyboard(one)
+    let held = !keys || is_key(one)
     remove(outage)
     let returned = wait_drawn_at(mut a, 0) == .Some(one)
-    let kept = !keys || has_keyboard(one)
+    let kept = !keys || is_key(one)
     if !check(a, held && returned && kept && above(one, two), "the window in use stays in front across a reconnect") { return false }
     pump(mut a, 500_000_000)
     if !focus(mut a, paths, host) { return check(a, false, "the guest window takes focus again") }

@@ -1,6 +1,15 @@
 Lock {
   deps: [
     LockedDep {
+      name: "cbor"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.23"
+      commit: "f3fc22cb0beab5bef698feaf274a7d472deb61af"
+      hash: "blake3:9897e7dea243a50f06c585889fef0ce071966796b31f985d4da2759dccf3a2e5"
+      path: "pkg/cbor"
+    }
+    LockedDep {
       name: "protocol"
       url: "https://github.com/omsubsys/x11-bridge.git"
       version: "0.1.0"

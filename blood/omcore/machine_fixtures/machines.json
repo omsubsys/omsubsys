@@ -1,0 +1,45 @@
+[
+  {
+    "name": "studio",
+    "kind": "remote",
+    "destination": "studio"
+  },
+  {
+    "name": "Büro \"Linux\" \\ 日本\t\u0001\u001f /",
+    "kind": "remote",
+    "destination": "user@backup"
+  },
+  {
+    "name": "Omarchy",
+    "kind": "vm",
+    "workspace": "0123456789abcdef0123456789abcdef",
+    "user": "guest",
+    "port": 2222,
+    "unattended": true,
+    "specs": {
+      "cpus": 4,
+      "memory_gib": 6,
+      "disk_gib": 128
+    }
+  },
+  {
+    "name": "Partial",
+    "kind": "vm",
+    "workspace": "fedcba9876543210fedcba9876543210",
+    "user": "",
+    "port": 65535,
+    "unattended": false,
+    "specs": {
+      "memory_gib": 8
+    }
+  },
+  {
+    "name": "Omarchy VM (2200)",
+    "kind": "vm",
+    "workspace": null,
+    "user": "legacy",
+    "port": 2200,
+    "unattended": false,
+    "specs": {}
+  }
+]

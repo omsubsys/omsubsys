@@ -1,12 +1,54 @@
 /// Dock applications: one signed bundle per remote app, whose executable is
-/// this client under the name `remote-viewer`. Work package "dock": port
-/// `src/dock_apps.rs`.
+/// this client under the name `remote-viewer`. Port of `src/dock_apps.rs`.
+///
+/// Bundles live in `Remote Apps` and are shared with the Rust client: the
+/// identifier, file names and metadata must not change, so that an app a user
+/// keeps in the Dock is updated in place.
 namespace client
 
 pub shareable extern service DockTools {
     @objc("setApplicationIconImage:")
     fn set_application_icon(app: appkit.Obj, image: appkit.Obj);
+    @objc("initWithContentsOfFile:")
+    fn image_from_file(image: appkit.Obj, path: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("isValid")
+    fn image_is_valid(image: appkit.Obj) -> u8;
+    @objc("size")
+    fn image_size(image: appkit.Obj) -> appkit.Size;
+    @objc("drawInRect:")
+    fn draw_image(image: appkit.Obj, move rect: appkit.Rect);
+    // `planes` is 0: AppKit then owns the pixel storage.
+    @objc("initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:")
+    fn init_bitmap(bitmap: appkit.Obj, planes: u64, wide: i64, high: i64, bits_per_sample: i64, samples: i64, alpha: u8, planar: u8, space: appkit.Obj, bytes_per_row: i64, bits_per_pixel: i64) -> Option<appkit.Obj>;
+    @objc("graphicsContextWithBitmapImageRep:")
+    fn bitmap_context(cls: appkit.Obj, bitmap: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("saveGraphicsState")
+    fn save_graphics_state(cls: appkit.Obj);
+    @objc("restoreGraphicsState")
+    fn restore_graphics_state(cls: appkit.Obj);
+    @objc("setCurrentContext:")
+    fn set_current_context(cls: appkit.Obj, context: appkit.Obj);
+    @objc("TIFFRepresentation")
+    fn tiff(bitmap: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("writeToFile:atomically:")
+    fn write_data(data: appkit.Obj, path: appkit.Obj, atomically: u8) -> u8;
 }
+
+priv const DOCK_EXECUTABLE: str = "remote-viewer"
+priv const DOCK_METADATA: str = "Contents/Resources/desktop-entry.json"
+priv const DOCK_GUEST_MARKER: str = "Contents/Resources/guest-server-marker"
+/// In a bundle a development build made: its viewer needs the overrides too.
+priv const DOCK_DEVELOPMENT: str = "Contents/Resources/development-build"
+priv const DOCK_APP_ICON: str = "Contents/Resources/App.png"
+priv const DOCK_ICON: str = "Contents/Resources/App.icns"
+priv const DOCK_LOCALIZED_INFO: str = "Contents/Resources/en.lproj/InfoPlist.strings"
+/// The badge, and the icon of an application that has none.
+priv const DOCK_FALLBACK_ICON: str = "omarchy-icon.png"
+/// The one bundled resource a viewer never reads, and by far the largest.
+priv const DOCK_UNUSED_RESOURCE: str = "linux-agents.tar"
+priv const DOCK_SIDE: i64 = 256
+priv const DOCK_BADGE: f64 = 88.0
+priv const DOCK_INSET: f64 = 8.0
 
 pub struct DockEntry {
     pub host: omcore.Host
@@ -21,13 +63,447 @@ pub enum DockLaunch {
     Failed(str)
 }
 
-/// The entry this process was started to show, `.None` for the launcher.
-pub fn dock_entry() -> Option<Result<DockEntry, str>> needs { std.sys.Process, std.sys.Fs } {
-    .None
+pub struct DockError {
+    pub message: str
 }
 
-pub fn open_in_dock(paths: omcore.Paths, host: omcore.Host, app: omcore.App) -> DockLaunch
-    needs { appkit.Ui, DockTools, std.sys.Process, std.sys.Fs, std.sys.Random }
+/// `Contents/Resources/desktop-entry.json`: `[host, id, name, revision]`.
+pub struct DockMetadata {
+    pub host: str
+    pub id: str
+    pub name: str
+    pub revision: str
+}
+
+/// What a bundle is made from.
+pub struct DockSource {
+    /// The running client's executable, inside its own app bundle.
+    pub executable: str
+    /// Where the `.guest-server` marker of the selected profile would be.
+    pub marker: str
+}
+
+/// Stable FNV-1a over the host and desktop ID. The stored pair is checked
+/// before a bundle is reused, so a collision cannot launch another app.
+pub fn bundle_id(host: omcore.Host, app: omcore.App) -> str {
+    let hash: u64 = 0xcbf29ce484222325
+    hash = dock_fnv1a(hash, host.name())
+    hash = dock_fnv1a_byte(hash, 0)
+    hash = dock_fnv1a(hash, app.id)
+    let digits = "0123456789abcdef"
+    let out = "dev.app-omarchy-launchpad.viewer."
+    for i in 0..16 {
+        let nibble = (hash >> ((15 - i) * 4)) & 15
+        out.push(digits[nibble..nibble + 1])
+    }
+    out
+}
+
+priv fn dock_fnv1a(seed: u64, text: str) -> u64 {
+    let hash = seed
+    for i in 0..text.len() { hash = dock_fnv1a_byte(hash, text.byte(i)) }
+    hash
+}
+
+@overflow(wrap)
+priv fn dock_fnv1a_byte(hash: u64, byte: u8) -> u64 {
+    (hash ^ byte.to_u64()) * 0x100000001b3
+}
+
+pub fn parse_dock_metadata(text: str) -> DockMetadata fails { DockError } {
+    let fields = try { std.json.decode<Vec<str>>(text)? } catch {
+        _ => fail DockError { message: "Invalid desktop-entry.json" }
+    }
+    if fields.len() != 4 { fail DockError { message: "Invalid desktop-entry.json" } }
+    DockMetadata {
+        host: fields[0].clone()
+        id: fields[1].clone()
+        name: fields[2].clone()
+        revision: fields[3].clone()
+    }
+}
+
+pub fn encode_dock_metadata(metadata: DockMetadata) -> str {
+    let fields: Vec<str> = [metadata.host.clone(), metadata.id.clone(), metadata.name.clone(), metadata.revision.clone()]
+    std.json.encode(fields)
+}
+
+priv fn dock_parent_of(path: str) -> str {
+    let end: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { end = i }
+    }
+    path[0..end].clone()
+}
+
+priv fn dock_file_name(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+priv fn dock_exists(path: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists(path)).ok() ?? false
+}
+
+priv fn dock_is_file(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => stat.kind is .File
+        .Err(_) => false
+    }
+}
+
+/// The path of the profile's guest-server marker: the target file with its
+/// extension replaced, made absolute.
+pub fn guest_marker(target: str) -> str needs { std.sys.Fs } {
+    let dot = target.len()
+    let slash: u64 = 0
+    for i in 0..target.len() {
+        if target.byte(i) == '/' {
+            slash = i + 1
+            dot = target.len()
+        }
+        // A leading dot names a hidden file, not an extension.
+        if target.byte(i) == '.' && i > slash { dot = i }
+    }
+    let marker = "${target[0..dot]}.guest-server"
+    if marker.starts_with("/") { return marker }
+    let cwd = (try std.sys.Fs.resolve(".")).ok() ?? "."
+    "$cwd/$marker"
+}
+
+/// Changes whenever the running client does, so bundles pick up updates.
+priv fn dock_revision_of(executable: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stat = std.sys.Fs.stat(executable)?
+    let ns = stat.modified.ns
+    "3:${stat.dev}:${stat.inode}:${stat.len}:${ns / 1_000_000_000}:${ns % 1_000_000_000}"
+}
+
+/// Whether the bundle holding `executable` was made by a development build.
+pub fn is_development_copy(executable: str) -> bool needs { std.sys.Fs } {
+    dock_exists("${dock_parent_of(dock_parent_of(dock_parent_of(executable)))}/$DOCK_DEVELOPMENT")
+}
+
+priv fn dock_run_tool(move argv: Vec<str>) -> () needs { std.sys.Process } fails { DockError } {
+    let _ = dock_tool_output(move argv, 60_000_000_000)?
+}
+
+/// Runs a system tool for at most `timeout_ns` and returns what it printed.
+fn dock_tool_output(move argv: Vec<str>, timeout_ns: u64) -> str needs { std.sys.Process } fails { DockError } {
+    let program = argv[0].clone()
+    let command = std.sys.argv_command(argv)
+    command.stdout = .Capture
+    std.sys.timeout(mut command, timeout_ns)
+    let output = try { std.sys.run_bytes(command, 65536)? } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .TimedOut { fail DockError { message: "Timed out." } }
+            fail DockError { message: "Cannot run $program" }
+        }
+    }
+    if output.timed_out { fail DockError { message: "Timed out." } }
+    if output.status == (.Code { code: 0 }) { return std.sys.decode_utf8_lossy(output.stdout) }
+    let status: str = match output.status {
+        .Code { code } => "exit status: $code"
+        _ => "terminated"
+    }
+    let error = std.sys.decode_utf8_lossy(output.stderr).trim().clone()
+    fail DockError { message: "$program ($status): $error" }
+}
+
+priv fn dock_push_json(mut out: std.bytes.Bytes, text: str) {
+    std.json.push_str_with(mut out, text, std.json.PutStrOptions {})
+}
+
+/// Writes string, and the one boolean, values as an XML property list.
+priv fn dock_write_plist(path: str, entries: [(str, str)], high_resolution: bool) -> ()
+    needs { std.sys.Fs, std.sys.Process } fails { DockError, std.sys.IoError }
 {
-    .Unavailable
+    let out = std.bytes.Bytes.new()
+    out.push_str("{")
+    for i in 0..entries.len() {
+        if i > 0 { out.push_str(",") }
+        let (key, value) = entries[i].clone()
+        dock_push_json(mut out, key)
+        out.push_str(":")
+        dock_push_json(mut out, value)
+    }
+    if high_resolution { out.push_str(",\"NSHighResolutionCapable\":true") }
+    out.push_str("}")
+    std.sys.Fs.write(path, std.bytes.Bytes.into_vec(move out))?
+    dock_run_tool(["/usr/bin/plutil", "-convert", "xml1", path.clone()])?
+}
+
+/// A +1 image from a file, or `.None` when AppKit cannot show it.
+priv fn dock_load_image(path: str) -> Option<appkit.Obj> needs { appkit.Rt, DockTools } {
+    let text = appkit.string(path)
+    let image = DockTools.image_from_file(appkit.Rt.alloc(appkit.class("NSImage")), text)
+    appkit.Rt.release(text)
+    let loaded = image?
+    if DockTools.image_is_valid(loaded) == 0 {
+        appkit.Rt.release(loaded)
+        return .None
+    }
+    .Some(loaded)
+}
+
+/// Writes `icon` with the Omarchy logo in its lower right corner as a TIFF.
+priv fn write_badged_icon(icon: appkit.Obj, logo: str, to: str) -> () needs { appkit.Rt, DockTools } fails { DockError } {
+    let .Some(badge) = dock_load_image(logo) else { fail DockError { message: "Invalid bundled Omarchy icon" } }
+    defer appkit.Rt.release(badge)
+    let space = appkit.string("NSDeviceRGBColorSpace")
+    defer appkit.Rt.release(space)
+    let .Some(bitmap) = DockTools.init_bitmap(appkit.Rt.alloc(appkit.class("NSBitmapImageRep")), 0, DOCK_SIDE, DOCK_SIDE, 8, 4, 1, 0, space, 0, 0) else {
+        fail DockError { message: "Could not allocate Dock icon bitmap" }
+    }
+    defer appkit.Rt.release(bitmap)
+    let graphics = appkit.class("NSGraphicsContext")
+    let .Some(context) = DockTools.bitmap_context(graphics, bitmap) else {
+        fail DockError { message: "Could not create Dock icon drawing context" }
+    }
+    let side = DOCK_SIDE.to_f64()
+    let size = DockTools.image_size(icon)
+    let scale = side / (if size.width > size.height { size.width } else { size.height })
+    let width = size.width * scale
+    let height = size.height * scale
+    DockTools.save_graphics_state(graphics)
+    DockTools.set_current_context(graphics, context)
+    DockTools.draw_image(icon, appkit.Rect {
+        x: (side - width) / 2.0, y: (side - height) / 2.0, width: width, height: height
+    })
+    DockTools.draw_image(badge, appkit.Rect { x: side - DOCK_BADGE - DOCK_INSET, y: DOCK_INSET, width: DOCK_BADGE, height: DOCK_BADGE })
+    DockTools.restore_graphics_state(graphics)
+    let .Some(data) = DockTools.tiff(bitmap) else {
+        fail DockError { message: "Could not encode Dock icon bitmap" }
+    }
+    let path = appkit.string(to)
+    defer appkit.Rt.release(path)
+    if DockTools.write_data(data, path, 0) == 0 { fail DockError { message: "Could not write the Dock icon bitmap" } }
+}
+
+priv fn dock_stage_name() -> str needs { std.sys.Random } fails { DockError } {
+    let bytes = try { std.sys.Random.bytes(16)? } catch {
+        _ => fail DockError { message: "Cannot read random bytes" }
+    }
+    let digits = "0123456789abcdef"
+    let out = "."
+    for byte in bytes {
+        let high = (byte >> 4).to_u64()
+        let low = (byte & 15).to_u64()
+        out.push(digits[high..high + 1])
+        out.push(digits[low..low + 1])
+    }
+    out
+}
+
+/// Whether the installed bundle already is what `prepare_dock_app` would make.
+priv fn dock_up_to_date(bundle: str, app: omcore.App, saved: DockMetadata, revision: str, marker: str, icon: Option<Vec<u8>>) -> bool
+    needs { std.sys.Fs }
+{
+    let stored_marker: str = (try std.sys.Fs.read_text("$bundle/$DOCK_GUEST_MARKER")).ok() ?? ""
+    let same_icon = match icon {
+        .Some(wanted) => match try std.sys.Fs.read("$bundle/$DOCK_APP_ICON") {
+            .Ok(found) => std.bytes.eq(found.view_of(), wanted.view_of())
+            .Err(_) => false
+        }
+        .None => true
+    }
+    saved.revision == revision && stored_marker == marker && saved.name == app.name && same_icon &&
+        dock_is_file("$bundle/Contents/MacOS/$DOCK_EXECUTABLE") && dock_is_file("$bundle/$DOCK_ICON") &&
+        dock_is_file("$bundle/$DOCK_LOCALIZED_INFO")
+}
+
+/// Fills an empty directory with the bundle for `app`.
+priv fn dock_build_bundle(
+    stage: str, staged: str, source: DockSource, id: str, metadata: DockMetadata, move icon: Option<Vec<u8>>, move saved_icon: Option<Vec<u8>>,
+) -> () needs { appkit.Rt, DockTools, std.sys.Fs, std.sys.Process } fails { DockError, std.sys.IoError } {
+    let resources = "$staged/Contents/Resources"
+    std.sys.Fs.make_dir_all("$staged/Contents/MacOS")?
+    std.sys.Fs.make_dir_all("$resources/en.lproj")?
+    let _ = std.sys.Fs.copy_file_with(source.executable, "$staged/Contents/MacOS/$DOCK_EXECUTABLE", std.sys.CopyOptions {})?
+    // The viewer is the whole client; Blood cannot embed its scripts.
+    let contents = dock_parent_of(dock_parent_of(source.executable))
+    let original = "$contents/Resources"
+    // The client's own version, which the build took from the package.
+    let version = dock_tool_output(["/usr/bin/plutil", "-extract", "CFBundleShortVersionString", "raw", "$contents/Info.plist"],
+        60_000_000_000)?.trim().clone()
+    for entry in std.sys.Fs.list(original)? {
+        if entry.name != DOCK_UNUSED_RESOURCE && dock_is_file("$original/${entry.name}") {
+            let _ = std.sys.Fs.copy_file_with("$original/${entry.name}", "$resources/${entry.name}", std.sys.CopyOptions {})?
+        }
+    }
+    std.sys.write_text("$staged/$DOCK_METADATA", encode_dock_metadata(metadata))?
+    std.sys.write_text("$staged/$DOCK_GUEST_MARKER", source.marker)?
+    if !omcore.release_executable(source.executable) {
+        std.sys.write_text("$staged/$DOCK_DEVELOPMENT", "")?
+    }
+    // macOS uses the localized display name when the base name matches the
+    // bundle file name. The file name stays stable so existing Dock pins work.
+    dock_write_plist("$staged/Contents/Info.plist", [
+        ("CFBundleExecutable", DOCK_EXECUTABLE.clone()),
+        ("CFBundleIdentifier", id.clone()),
+        ("CFBundleName", metadata.name.clone()),
+        ("CFBundleDisplayName", id.clone()),
+        ("CFBundleDevelopmentRegion", "en"),
+        ("CFBundlePackageType", "APPL"),
+        ("CFBundleIconFile", "App.icns"),
+        ("CFBundleVersion", "1"),
+        ("CFBundleShortVersionString", version),
+        ("LSMinimumSystemVersion", "14.4"),
+        ("NSPrincipalClass", "NSApplication"),
+    ], true)?
+    dock_write_plist("$staged/$DOCK_LOCALIZED_INFO", [
+        ("CFBundleName", metadata.name.clone()),
+        ("CFBundleDisplayName", metadata.name.clone()),
+    ], false)?
+
+    let png = "$staged/$DOCK_APP_ICON"
+    let logo = "$resources/$DOCK_FALLBACK_ICON"
+    let fallback = std.sys.Fs.read(logo)?
+    let chosen: Vec<u8> = match move icon {
+        .Some(bytes) => bytes
+        .None => match move saved_icon {
+            .Some(bytes) => bytes
+            .None => fallback.clone()
+        }
+    }
+    let own = !std.bytes.eq(chosen.view_of(), fallback.view_of())
+    std.sys.Fs.write(png, chosen)?
+    let dock_input = png.clone()
+    if own {
+        if dock_load_image(png) is .Some(image) {
+            defer appkit.Rt.release(image)
+            dock_input = "$stage/Dock.tiff"
+            write_badged_icon(image, logo, dock_input)?
+        } else {
+            std.sys.Fs.write(png, fallback)?
+        }
+    }
+    dock_run_tool(["/usr/bin/sips", "-z", "256", "256", "-s", "format", "icns", dock_input, "--out", "$staged/$DOCK_ICON"])?
+    dock_run_tool(["/usr/bin/codesign", "--force", "--sign", "-", staged.clone()])?
+}
+
+/// Puts `staged` at `bundle`. An update swaps the two in one step, so the
+/// pinned path is never missing, and leaves the previous copy at `staged`.
+fn install_bundle(staged: str, bundle: str) -> () needs { std.sys.Fs } fails { std.sys.IoError } {
+    if dock_exists(bundle) {
+        std.sys.Fs.exchange(staged, bundle)?
+    } else {
+        std.sys.Fs.rename(staged, bundle)?
+    }
+}
+
+/// Creates or updates `root/<bundle id>.app` and returns its path. `icon` is
+/// the PNG the host sent; without it the bundle keeps the icon it has.
+pub fn prepare_dock_app(root: str, source: DockSource, host: omcore.Host, app: omcore.App, move icon: Option<Vec<u8>>) -> str
+    needs { appkit.Rt, DockTools, std.sys.Fs, std.sys.Process, std.sys.Random }
+    fails { DockError, std.sys.IoError }
+{
+    let id = bundle_id(host, app)
+    let bundle = "$root/$id.app"
+    let saved_icon: Option<Vec<u8>> = (try std.sys.Fs.read("$bundle/$DOCK_APP_ICON")).ok()
+    let revision = dock_revision_of(source.executable)?
+    if dock_exists("$bundle/$DOCK_METADATA") {
+        let text = try { std.sys.Fs.read_text("$bundle/$DOCK_METADATA")? } catch {
+            std.Malformed { .. } => fail DockError { message: "Invalid desktop-entry.json" }
+            std.sys.IoError { .. } => fail DockError { message: "Cannot read desktop-entry.json" }
+        }
+        let saved = parse_dock_metadata(text)?
+        if saved.host != host.name() || saved.id != app.id {
+            fail DockError { message: "Remote app bundle ID collision" }
+        }
+        if dock_up_to_date(bundle, app, saved, revision, source.marker, icon) { return bundle }
+    }
+
+    std.sys.Fs.make_dir_all(root)?
+    let stage = "$root/${dock_stage_name()?}"
+    std.sys.Fs.create_dir(stage)?
+    let staged = "$stage/$id.app"
+    let metadata = DockMetadata {
+        host: host.name(), id: app.id.clone(), name: app.name.clone(), revision: revision.clone()
+    }
+    // The stage goes away however this ends; after a swap it holds the old copy.
+    defer { let _ = try std.sys.Fs.remove_tree(stage) }
+    dock_build_bundle(stage, staged, source, id, metadata, move icon, move saved_icon)?
+    install_bundle(staged, bundle)?
+    bundle
+}
+
+/// The entry this process was started to show, `.None` for the launcher.
+pub fn dock_entry() -> Option<Result<DockEntry, str>> needs { std.sys.Process, std.sys.Fs } {
+    let executable = (try std.sys.Process.self_path()).ok()?
+    if dock_file_name(executable) != DOCK_EXECUTABLE { return .None }
+    let bundle = dock_parent_of(dock_parent_of(dock_parent_of(executable)))
+    .Some(read_dock_entry(bundle))
+}
+
+/// What the bundle at `bundle` opens.
+pub fn read_dock_entry(bundle: str) -> Result<DockEntry, str> needs { std.sys.Fs } {
+    let text = try { std.sys.Fs.read_text("$bundle/$DOCK_METADATA")? } catch {
+        std.Malformed { .. } => return .Err("Invalid desktop-entry.json")
+        std.sys.IoError { .. } => return .Err("Missing viewer bundle")
+    }
+    let metadata = match try parse_dock_metadata(text) {
+        .Ok(found) => found
+        .Err(e) => return .Err(e.message)
+    }
+    let host = match try omcore.parse_host(metadata.host) {
+        .Ok(found) => found
+        .Err(e) => return .Err(e.message)
+    }
+    let marker: str = (try std.sys.Fs.read_text("$bundle/$DOCK_GUEST_MARKER")).ok() ?? ""
+    .Ok(DockEntry {
+        host: host
+        app: omcore.App { id: metadata.id.clone(), name: metadata.name.clone() }
+        guest_server: !marker.is_empty() && dock_is_file(marker)
+    })
+}
+
+/// In a Dock app, shows its current icon even if macOS cached an earlier one.
+pub fn set_dock_icon() needs { appkit.Ui, DockTools, std.sys.Process, std.sys.Fs } {
+    let found: Option<str> = match resource("App.icns") {
+        .Some(icns) => .Some(icns)
+        .None => resource("App.png")
+    }
+    let .Some(path) = found else { return }
+    if dock_load_image(path) is .Some(image) {
+        DockTools.set_application_icon(appkit.application(), image)
+        appkit.Rt.release(image)
+    }
+}
+
+/// `open` for the bundle. Launch Services drops the environment, and a viewer
+/// is allowed to start without overrides, so a development client hands its own
+/// on: a viewer it opens must not reach the real profile either.
+pub fn open_argv(executable: str, bundle: str) -> Vec<str> needs { std.sys.Env } {
+    let argv: Vec<str> = ["/usr/bin/open"]
+    if !executable.ends_with("/Contents/MacOS/omsubsys") {
+        for name in ["HOME", "OMSUBSYS_CONFIG", "OMARCHY_LAUNCHPAD_CONFIG", "OMSUBSYS_FIXTURE_SSH_CONFIG", "OMSUBSYS_PASTEBOARD"] {
+            if std.sys.Env.var(name) is .Some(value) {
+                argv.push("--env")
+                argv.push("$name=$value")
+            }
+        }
+    }
+    argv.push(bundle.clone())
+    argv
+}
+
+/// Makes or updates the Dock app for `app` and opens it.
+pub fn open_in_dock(paths: omcore.Paths, host: omcore.Host, app: omcore.App, move icon: Option<Vec<u8>>) -> DockLaunch
+    needs { appkit.Ui, DockTools, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random }
+{
+    let .Ok(executable) = try std.sys.Process.self_path() else { return .Unavailable }
+    // A bare development binary has no Resources to give a viewer.
+    if resource(DOCK_FALLBACK_ICON).is_none() { return .Unavailable }
+    let source = DockSource { executable: executable.clone(), marker: guest_marker(paths.target) }
+    let bundle = try { prepare_dock_app("${paths.directory}/Remote Apps", source, host, app, move icon)? } catch {
+        DockError { message } => return .Failed("Could not prepare ${app.name}: $message")
+        std.sys.IoError { path, .. } => return .Failed("Could not prepare ${app.name}: cannot write $path")
+    }
+    match try dock_run_tool(open_argv(executable, bundle)) {
+        .Ok(_) => .Opened
+        .Err(e) => .Failed("Could not open ${app.name}: ${e.message}")
+    }
 }
