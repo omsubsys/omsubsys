@@ -288,3 +288,36 @@ test "only a vm's own terminal entry opens Terminal" {
     assert !wants_terminal(DockEntry { host: .Ssh("s"), app: terminal.clone(), guest_server: false })
     assert !wants_terminal(DockEntry { host: vm, app: omcore.App { id: "x.desktop", name: "X" }, guest_server: false })
 }
+
+test "a window that never drew takes the keyboard only while the user waits for it" {
+    assert takes_focus(true, 600_000_000_000)
+    assert takes_focus(false, 10_000_000_000)
+    assert !takes_focus(false, 10_000_000_001)
+}
+
+test "a window arriving late does not take the keyboard from other work" {
+    assert arrival(false, false, false, 1_000_000_000) is .Front
+    assert arrival(false, false, false, 600_000_000_000) is .Behind
+    assert arrival(false, false, true, 600_000_000_000) is .Front
+    // Kept from a lost connection, or hidden by the guest and mapped again.
+    assert arrival(true, false, true, 0) is .Behind
+    assert arrival(false, true, false, 600_000_000_000) is .Show
+}
+
+test "a window that ends without the keyboard leaves the pasteboard alone" {
+    provide { appkit.Ui, appkit.Pasteboard } {
+        let (unfocused, focused) = appkit.pooled() {
+            let board = appkit.unique_pasteboard()
+            let _ = appkit.write_text(board, "mine")
+            let sync = ClipboardSync {}
+            sync.receive_on(board, "theirs")
+            sync.finish(board, false)
+            let unfocused = appkit.read_text(board) ?? ""
+            sync.finish(board, true)
+            let focused = appkit.read_text(board) ?? ""
+            appkit.Pasteboard.release_globally(board)
+            (unfocused.clone(), focused.clone())
+        }
+        assert unfocused == "mine" && focused == "theirs"
+    }
+}

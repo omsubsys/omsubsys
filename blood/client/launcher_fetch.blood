@@ -175,11 +175,15 @@ priv const DIRECT_DEADLINE_NS: u64 = 30_000_000_000
 priv const VM_DEADLINE_NS: u64 = 60_000_000_000
 priv const RETRY_NS: u64 = 1_000_000_000
 
-/// Exit 75 is the guest's Xwayland probe still failing; an SSH failure retries
-/// only for what a booting VM says.
+/// Exit 75 is the guest's Xwayland probe still failing. Any SSH failure but a
+/// refusal is waited through, a booting VM and its network saying many things;
+/// a name that does not resolve is not one, and Manage Machines says so at once.
 pub fn vm_is_starting(code: i32, stderr: str) -> bool {
     if code == 75 { return true }
     if code != 255 && code != -1 { return false }
+    if omcore.account_refused(stderr) || omcore.name_unknown(stderr) { return false }
+    if code == 255 { return true }
+    // SSH was stopped before it could exit.
     for line in stderr.lines() {
         if line.trim().ends_with("Omarchy Xwayland is not ready.") || line.contains("Connection refused") ||
             line.contains("Connection timed out") || line.contains("Operation timed out") ||
@@ -188,6 +192,18 @@ pub fn vm_is_starting(code: i32, stderr: str) -> bool {
         }
     }
     false
+}
+
+/// Times in a row one request is asked again after its connection is cut: 1, 2
+/// and 4 s later.
+priv const CUT_LIMIT: u32 = 3
+
+/// Whether a failed attempt lost its connection rather than got an answer. The
+/// list is read once on coming online, so without another try a network that
+/// drops again just then leaves it empty.
+pub fn connection_cut(reply: FetchReply) -> bool {
+    if reply.code == 0 && reply.broken.is_empty() { return false }
+    omcore.connection_lost(reply.stderr, reply.code)
 }
 
 /// What an attempt came to.
@@ -276,14 +292,26 @@ pub linear struct Catalogue {
     pub clock: CatalogueClock
     priv attempt: Vec<Fetch>
     priv asking: Vec<GuestRequest>
+    /// Attempts lost to a cut connection, and what the last of them said.
+    priv cuts: u32
+    priv cut_reason: str
+    /// A name that does not resolve was just typed: say so, do not ask again.
+    priv typed: bool
 }
 
 pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
     needs { std.sys.Clock, std.sys.Fs }
 {
     let now = std.sys.Clock.now()
-    let request = catalogue_of(paths, host, catalogue_argv(paths, host), catalogue_clock(host is .LocalVm { .. }, now))
-    request.guest = guest_mode(paths)
+    let clock = catalogue_clock(host is .LocalVm { .. }, now)
+    if guest_mode(paths) { return guest_catalogue_of(paths, host, Vec.new<str>(), clock) }
+    catalogue_of(paths, host, catalogue_argv(paths, host), clock)
+}
+
+/// A guest server request over `argv`'s control connection, on `clock`.
+pub fn guest_catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>, clock: CatalogueClock) -> Catalogue {
+    let request = catalogue_of(paths, host, move argv, clock)
+    request.guest = true
     request
 }
 
@@ -297,6 +325,9 @@ pub fn catalogue_of(paths: omcore.Paths, host: omcore.Host, move argv: Vec<str>,
         clock: clock
         attempt: Vec.new_linear<Fetch>()
         asking: Vec.new_linear<GuestRequest>()
+        cuts: 0
+        cut_reason: ""
+        typed: false
     }
 }
 
@@ -304,7 +335,12 @@ priv fn Catalogue.begin(mut c: Catalogue, now: u64) -> bool
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs }
 {
     if c.guest {
-        let started: Option<GuestRequest> = start_guest_catalogue(c.paths, c.host)
+        // With no command of its own it asks the machine's guest server.
+        let started: Option<GuestRequest> = if c.argv.is_empty() {
+            start_guest_catalogue(c.paths, c.host)
+        } else {
+            start_guest_request(c.argv.clone(), "")
+        }
         if (move started) is .Some(request) {
             c.asking.push_linear(request)
             return true
@@ -340,7 +376,9 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
     let now = std.sys.Clock.now()
     if c.clock.expired(now) is .Some(message) {
         c.cancel()
-        return .Some(.Failed(message.clone()))
+        // A try that hangs after a cut connection must not replace the reason.
+        let why: str = if c.cut_reason.is_empty() { message.clone() } else { c.cut_reason.clone() }
+        return .Some(.Failed(why))
     }
     if c.attempt.len() == 0 && c.asking.len() == 0 {
         if now >= c.clock.next_attempt && !c.begin(now) {
@@ -350,6 +388,7 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
         return .None
     }
     let .Some(reply) = c.reply() else { return .None }
+    let cut = connection_cut(reply) && !(c.typed && omcore.name_unknown(reply.stderr))
     let outcome = read_attempt(c.clock.vm, reply)
     if outcome is .Retry {
         if !c.clock.waiting_for_vm {
@@ -359,12 +398,27 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
         c.clock.next_attempt = now + RETRY_NS
         return .None
     }
+    if cut && c.cuts < CUT_LIMIT {
+        if outcome is .Failed(why) {
+            c.cut_reason = why.clone()
+            c.clock.next_attempt = now + (RETRY_NS << c.cuts)
+            c.cuts += 1
+            std.sys.Stdio.eprintln("[catalogue] The connection was cut; asking again.")
+            return .None
+        }
+    }
     c.clock.done = true
     .Some(outcome)
 }
 
-/// Kills an attempt still running, without waiting for it.
-pub fn Catalogue.cancel(c: Catalogue) {
+/// For a machine whose name the user has just entered.
+pub fn Catalogue.answer_unknown_names(mut c: Catalogue) {
+    c.typed = true
+}
+
+/// Kills an attempt still running, without waiting for it. No other follows.
+pub fn Catalogue.cancel(mut c: Catalogue) {
+    c.clock.done = true
     if c.attempt.len() > 0 { c.attempt[0].cancel() }
     if c.asking.len() > 0 { c.asking[0].cancel() }
 }

@@ -5,20 +5,38 @@ test "pasteboard sync skips echoes and stale remote copies" {
     assert sync.focus(1)
     assert !sync.focus(1)
 
-    sync.receive("linux")
-    assert sync.take_remote(.Some("mac")) == .Some("linux")
-    assert sync.take_remote(.Some("mac")) == .None
-    sync.receive("same")
-    assert sync.take_remote(.Some("same")) == .None
+    sync.receive("linux", 1)
+    assert sync.take_remote(1, .Some("mac")) == .Some("linux")
+    assert sync.take_remote(1, .Some("mac")) == .None
+    sync.receive("same", 1)
+    assert sync.take_remote(1, .Some("same")) == .None
 
     // A local copy made while unfocused beats an older X11 copy.
-    sync.receive("stale")
+    sync.receive("stale", 1)
     assert sync.focus(2)
-    assert sync.take_remote(.Some("mac")) == .None
+    assert sync.take_remote(2, .Some("mac")) == .None
 
     // What this sync wrote itself is not offered back.
-    sync.receive("guest")
-    assert sync.take_remote(.None) == .Some("guest")
+    sync.receive("guest", 2)
+    assert sync.take_remote(2, .None) == .Some("guest")
     sync.written(3)
     assert !sync.focus(3)
+}
+
+test "a copy made on the Mac after the guest's is not overwritten" {
+    let sync = ClipboardState {}
+    assert sync.focus(1)
+    sync.receive("from the guest", 1)
+    // Something else wrote the pasteboard since, with the window still focused.
+    assert sync.take_remote(2, .Some("newer")) == .None
+    assert sync.take_remote(1, .Some("mac")) == .None
+}
+
+test "a viewer that ends writes a waiting copy only if it had focus" {
+    let focused = ClipboardState {}
+    focused.receive("copied", 1)
+    assert focused.take_at_end(true, 1, .Some("mac")) == .Some("copied")
+    let elsewhere = ClipboardState {}
+    elsewhere.receive("copied", 1)
+    assert elsewhere.take_at_end(false, 1, .Some("mac")) == .None
 }

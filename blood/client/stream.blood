@@ -269,6 +269,8 @@ priv fn Outbox.flush(mut o: Outbox, mut child: std.sys.IoChild) fails { std.sys.
 priv const READ_SLICE_NS: u64 = 5_000_000
 /// Shorter while input is waiting for SSH to take it.
 priv const BUSY_SLICE_NS: u64 = 1_000_000
+priv const STDERR_PERIOD_NS: u64 = 2_000_000
+priv const EXIT_SLICE_NS: u64 = 10_000_000
 /// How long a closing stream may take to deliver its last release.
 priv const FAREWELL_NS: u64 = 200_000_000
 /// How much of SSH's standard error is kept for the error message.
@@ -334,10 +336,26 @@ priv fn stream_child(move argv: Vec<str>, updates: std.sync.Sink<Update>, contro
         child.abort()
         return ""
     }
-    // The connection dropped: SSH's last words explain why.
+    // The connection dropped: SSH's last words explain why. It may be a while
+    // going, and closing the viewer, which joins this thread, must not wait.
+    child.close_stdin()
+    let chunk = std.bytes.Bytes.new()
+    let exited: bool = false
+    while !exited && !controls.is_closed() {
+        let waited = try {
+            exited = child.wait_within(EXIT_SLICE_NS)?.is_some()
+            drain_stderr(mut child, mut chunk, mut errors)?
+        }
+        // `close` reports what is wrong with a child that cannot be waited for.
+        if !waited.is_ok() { break }
+    }
+    if !exited && controls.is_closed() {
+        child.abort()
+        return ""
+    }
     let output = child.close()?
     keep_tail(mut errors, std.bytes.of_str(output.stderr).view_of())
-    let detail = omcore.last_line(printable(std.sys.decode_utf8_lossy(errors.view_of().to_vec())))
+    let detail = omcore.last_line(omcore.printable(std.sys.decode_utf8_lossy(errors.view_of().to_vec())))
     if detail.is_empty() { "Window connection closed. Check SSH access to the host." } else { detail }
 }
 
@@ -446,15 +464,25 @@ priv fn exchange(mut child: std.sys.IoChild, updates: std.sync.Sink<Update>, con
     let outbox = Outbox { bytes: std.bytes.Bytes.new() }
     let chunk = std.bytes.Bytes.new()
     let waiting = Vec.new<Control>()
+    let idle: bool = true
+    let drained: u64 = 0
     loop {
         if controls.is_closed() {
             farewell(mut child, wire, mut outbox, waiting, controls)?
             return true
         }
-        drain_controls(mut child, wire, mut pacer, mut outbox, mut waiting, controls, std.sys.Clock.now())?
-        drain_stderr(mut child, mut chunk, mut errors)?
+        let now = std.sys.Clock.now()
+        drain_controls(mut child, wire, mut pacer, mut outbox, mut waiting, controls, now)?
+        // A turn is one read of a few KiB, and polling standard error on each
+        // cost a third of a large frame's time. It cannot wait long either:
+        // `IoChild` keeps what SSH writes there only up to a limit.
+        if idle || now - drained >= STDERR_PERIOD_NS {
+            drain_stderr(mut child, mut chunk, mut errors)?
+            drained = now
+        }
         let slice = if outbox.backlog() > 0 { BUSY_SLICE_NS } else { READ_SLICE_NS }
         let got = try child.read_stdout_within(mut input, slice)
+        idle = !got.is_ok()
         match got {
             .Ok(n) => {
                 if n == 0 { return false }

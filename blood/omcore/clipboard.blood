@@ -7,6 +7,8 @@ pub struct ClipboardState {
     pub remote: Option<str> = .None
     /// Pasteboard change count last offered to or written from the remote.
     pub seen: Option<i64> = .None
+    /// The count when `remote` arrived.
+    pub arrived: Option<i64> = .None
 }
 
 /// On becoming key. True when the local pasteboard changed since last seen;
@@ -18,17 +20,27 @@ pub fn ClipboardState.focus(mut s: ClipboardState, change_count: i64) -> bool {
     changed
 }
 
-/// On resigning key. Text to write, unless the pasteboard already holds it.
-pub fn ClipboardState.take_remote(mut s: ClipboardState, current: Option<str>) -> Option<str> {
+/// On resigning key. Text to write, unless the pasteboard already holds it or
+/// has changed since the text arrived: that copy is the newer one.
+pub fn ClipboardState.take_remote(mut s: ClipboardState, change_count: i64, current: Option<str>) -> Option<str> {
     let taken = std.mem.take(mut s.remote)
     let .Some(text) = taken else { return .None }
+    if !(s.arrived is .Some(at) && at == change_count) { return .None }
     if current is .Some(held) && held == text { return .None }
     .Some(text.clone())
 }
 
-/// Record text copied by an X11 client.
-pub fn ClipboardState.receive(mut s: ClipboardState, move text: str) {
+/// When the viewer ends, with no resigning to come. Only a window that had
+/// focus writes: another's text was never due.
+pub fn ClipboardState.take_at_end(mut s: ClipboardState, focused: bool, change_count: i64, current: Option<str>) -> Option<str> {
+    if !focused { return .None }
+    s.take_remote(change_count, current)
+}
+
+/// Record text copied by an X11 client, with the pasteboard's change count then.
+pub fn ClipboardState.receive(mut s: ClipboardState, move text: str, change_count: i64) {
     s.remote = .Some(text)
+    s.arrived = .Some(change_count)
 }
 
 /// Record the pasteboard change count after writing remote text.

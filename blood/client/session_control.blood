@@ -117,14 +117,15 @@ priv fn finish(move child: std.sys.IoChild, mut said: std.bytes.Bytes, move work
     child.abort()
     match move worked {
         .Failed(failure) => {
-            // The server's own words are in here too.
-            let message = printable("${failure.message} $detail").trim().clone()
+            // What happened, then what SSH said, on the lines after. The
+            // server's own words are in here too.
+            let message = omcore.printable("${failure.message}\n$detail").trim().clone()
             .Failed(ControlFailure { code: failure.code.clone(), message: message, exit: exit })
         }
         other => {
             if exit == .Some(0u8) { return other }
             let message: str = if !detail.is_empty() {
-                printable(detail)
+                "SSH transport ended.\n${omcore.printable(detail)}"
             } else {
                 "SSH transport ended. Check host access and agent installation."
             }
@@ -152,25 +153,6 @@ fn stderr_tail(mut child: std.sys.IoChild, mut said: std.bytes.Bytes) -> str nee
         if !hear(mut child, mut said, 20_000_000) { break }
     }
     std.sys.decode_utf8_lossy(said.view_of().to_vec()).trim().clone()
-}
-
-/// `text` without control characters other than newlines and tabs, so that
-/// nothing from the guest can act on a terminal or hide in an alert.
-pub fn printable(text: str) -> str {
-    let bytes = std.bytes.of_str(text)
-    let kept = Vec.new<u8>()
-    let i: u64 = 0
-    while i < bytes.view_of().len() {
-        let byte = bytes.view_of()[i]
-        // U+0080 to U+009F are C2 80 to C2 9F.
-        if byte == 0xc2 && i + 1 < bytes.view_of().len() && bytes.view_of()[i + 1] < 0xa0 {
-            i += 2
-            continue
-        }
-        if byte == '\n' || byte == '\t' || (byte >= 32 && byte != 127) { kept.push(byte) }
-        i += 1
-    }
-    std.sys.decode_utf8_lossy(kept)
 }
 
 priv fn broken(code: str, message: str) -> ControlFailure {
