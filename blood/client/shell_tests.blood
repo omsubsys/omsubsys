@@ -86,7 +86,6 @@ test "closing does not wait for a probe in flight" {
         let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: root.clone(), fixture_ssh_config: .Some(config.clone()) }
         let probing = new_reachability()
         assert probing.tick(paths, .Ssh("silent")) is .Checking
-        std.sys.Clock.sleep(std.time.millis(300))
         let started = std.sys.Clock.now()
         probing.close()
         assert std.sys.Clock.now() - started < 1_500_000_000
