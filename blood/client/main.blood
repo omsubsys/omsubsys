@@ -17,7 +17,13 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std
             if run_cli(args.view_of()) is .Some(code) { return code }
             if dock_entry() is .Some(entry) { return run_viewer(entry.clone()) }
             let paths = omcore.paths()
-            let .Some(lock) = acquire_instance(paths) else {
+            let acquired: Option<InstanceLock> = try { acquire_instance(paths)? } catch {
+                std.sys.IoError { kind, path } => {
+                    std.sys.Stdio.eprintln("Cannot acquire the omsubsys instance lock: ${std.sys.IoError { kind: kind, path: path }}")
+                    return 0u8
+                }
+            }
+            let .Some(lock) = move acquired else {
                 std.sys.Stdio.eprintln("omsubsys is already running.")
                 return 0u8
             }

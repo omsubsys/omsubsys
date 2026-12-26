@@ -1,0 +1,24 @@
+namespace omcore
+
+fn entry(id: str, name: str) -> App {
+    App { id: id.clone(), name: name.clone() }
+}
+
+test "search_matches_names_and_ids_in_catalogue_order" {
+    let apps: Vec<App> = [entry("z.desktop", "Text Editor"), entry("browser.desktop", "Browser"), entry("org.Edit.desktop", "Notes")]
+    let found = matching_apps(apps.view_of(), "  eDiT  ")
+    assert found.apps.len() == 2
+    assert found.apps[0] == apps[0]
+    assert found.apps[1] == apps[2]
+    assert found.message == "2 applications"
+    assert matching_apps(apps.view_of(), "NOTES").message == "1 application"
+    assert matching_apps([entry("e", "Éditeur")], "éDITEUR").message == "1 application"
+}
+
+test "search_distinguishes_an_empty_catalogue_from_a_miss" {
+    let apps: Vec<App> = [entry("a", "Alpha"), entry("b", "Beta")]
+    assert matching_apps(apps.view_of(), " \t ").apps.len() == 2
+    let none = Vec.new<App>()
+    assert matching_apps(none.view_of(), " ").message == "No desktop apps found on this host."
+    assert matching_apps(apps.view_of(), "xyz").message == "No matching apps. Try another search."
+}

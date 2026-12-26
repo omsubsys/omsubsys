@@ -325,7 +325,7 @@ priv fn push_if_any(mut retired: Vec<Job>, move maybe: Option<Job>) {
 
 // ---- the window ----
 
-priv enum Attempt {
+priv enum UnlockAttempt {
     /// A password was entered before the first video frame.
     WaitingForMirror
     VerifyLock { started: u64 }
@@ -348,7 +348,7 @@ priv linear struct LockWindow {
     priv target: appkit.Obj
     priv mirror: Mirror
     priv geometry: Option<omcore.Geometry>
-    priv attempt: Option<Attempt>
+    priv attempt: Option<UnlockAttempt>
     /// The entered password until it is sent or given up.
     priv password: Vec<u8>
     priv verify: Option<Job>
