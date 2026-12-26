@@ -158,7 +158,7 @@ test "the marker sits beside the target file" {
         ("/a.b/target", "/a.b/target.guest-server")
         ("/a/.hidden", "/a/.hidden.guest-server")
     ] {
-        let paths = Paths { target: target.clone(), directory: "/a", vm_ssh: "/v", fixture_ssh_config: .None }
+        let paths = Paths { target: target.clone(), directory: "/a", vm_ssh: "/v", fixture_ssh_config: .None, host_dir: .None }
         assert guest_marker(paths) == marker
     }
 }

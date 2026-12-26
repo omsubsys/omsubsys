@@ -1,0 +1,47 @@
+/// Trying the client against a machine that runs the released setup
+/// (`scripts/try-blood`). With `OMSUBSYS_HOST_DIR` set, the agent and server
+/// this client runs are the trial's, in that folder of the remote home, and
+/// nothing under `~/.local/bin` is run or changed.
+namespace omcore
+
+priv const RELEASED_AGENT: str = "$$HOME/.local/bin/x11-bridge-agent"
+priv const RELEASED_SERVER: str = "$$HOME/.local/bin/launchpad-server-"
+priv const PATH_AGENT: str = "agent=$$(command -v x11-bridge-agent)"
+priv const REFUSAL: str = "echo 'Not part of the trial: it would use or change the installed setup.' >&2; exit 1"
+
+/// A folder relative to the remote home that is safe inside any shell command.
+pub fn trial_dir_valid(dir: str) -> bool {
+    if dir.is_empty() || dir.starts_with("/") || dir.ends_with("/") || dir.starts_with("-") { return false }
+    for i in 0..dir.len() {
+        let b = dir.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') ||
+            b == '.' || b == '_' || b == '-' || b == '/') { return false }
+    }
+    for part in dir.split("/") {
+        if part.is_empty() || part == "." || part == ".." { return false }
+    }
+    true
+}
+
+/// `remote` as the trial runs it. Anything that would still reach the released
+/// install, and every command when `dir` is unusable, becomes a refusal.
+pub fn on_trial_host(remote: str, dir: str) -> str {
+    if !trial_dir_valid(dir) { return REFUSAL.clone() }
+    let text = remote.replace(PATH_AGENT, "agent=")
+    text = text.replace(RELEASED_AGENT, "$$HOME/$dir/bin/x11-bridge-agent")
+    // The server's name ends with a revision; the trial has one server.
+    let parts = text.split(RELEASED_SERVER)
+    let out: str = parts.get_cloned(0) ?? ""
+    for i in 1..parts.len() {
+        let part: str = parts.get_cloned(i) ?? ""
+        let end: u64 = 0
+        while end < part.len() && part.byte(end) != '"' { end += 1 }
+        out.push("$$HOME/$dir/bin/omsubsys-server")
+        out.push(part[end..part.len()])
+    }
+    // The server answers with its own binary; its wrapper gives it its state.
+    out = out.replace("/$dir/libexec/omsubsys-server", "/$dir/bin/omsubsys-server")
+    // The agent command's own advice names the folder; only a path into it counts.
+    if out.contains("HOME/.local/bin") || out.contains("/.local/bin/") { return REFUSAL.clone() }
+    out
+}

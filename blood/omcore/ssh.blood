@@ -15,6 +15,11 @@ pub enum SshMode {
 /// The argument vector, program first. `remote` is the shell command to run on
 /// the host; "" adds none.
 pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+    let trial = paths.host_dir.is_some()
+    let remote: str = match paths.host_dir.clone() {
+        .Some(dir) => if remote.is_empty() { "" } else { on_trial_host(remote, dir) }
+        .None => remote.clone()
+    }
     if lab_transport(paths) is .Some(script) {
         // As the Rust lab runs it: the script sees the host as `$$0` and the
         // remote command as `$$1`.
@@ -67,7 +72,8 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
         for a in ["-q", "-S", "none", "-oControlMaster=no", "-oConnectTimeout=3"] { argv.push(a.clone()) }
     } else {
         if !is_vm {
-            for a in ["-oControlMaster=auto", "-oControlPersist=120", "-oControlPath=~/.ssh/omarchy-launchpad-z-%C"] {
+            let shared: str = if trial { "omsubsys-try" } else { "omarchy-launchpad" }
+            for a in ["-oControlMaster=auto", "-oControlPersist=120", "-oControlPath=~/.ssh/$shared-z-%C"] {
                 argv.push(a.clone())
             }
         }

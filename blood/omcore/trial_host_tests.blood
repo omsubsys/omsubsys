@@ -1,0 +1,43 @@
+namespace omcore
+
+priv const TRIAL: str = ".omsubsys-try"
+
+priv fn trial_paths(move dir: Option<str>) -> Paths {
+    Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None, host_dir: dir }
+}
+
+priv fn remote_of(argv: Vec<str>) -> str { argv[argv.len() - 1].clone() }
+
+test "the trial runs its own agent and server" {
+    let agent = on_trial_host(agent_command(false, "", ["list"]), TRIAL)
+    assert agent.contains("agent=\"$$HOME/.omsubsys-try/bin/x11-bridge-agent\"")
+    assert !agent.contains("HOME/.local/bin")
+    // No falling back to an agent installed elsewhere.
+    assert !agent.contains("command -v x11-bridge-agent")
+    let server = on_trial_host(guest_connect_command("b7a2b1bd533def4a", ""), TRIAL)
+    assert server.contains("server=\"$$HOME/.omsubsys-try/bin/omsubsys-server\"\n")
+    assert server.ends_with("exec \"$$server\" connect")
+    let stream = on_trial_host(" '/home/u/.omsubsys-try/libexec/omsubsys-server' 'stream' 'h1'", TRIAL)
+    assert stream == " '/home/u/.omsubsys-try/bin/omsubsys-server' 'stream' 'h1'"
+}
+
+test "the trial refuses anything that reaches the installed setup" {
+    for remote in ["dir=\"$$HOME/.local/bin\"; mv x \"$$dir/x11-bridge-agent\"", " '/home/u/.local/bin/launchpad-server-1' 'stream'"] {
+        assert on_trial_host(remote, TRIAL).starts_with("echo 'Not part of the trial")
+    }
+    for dir in ["", "/abs", "../x", "a/../b", "a b", "a;b", "-a", "a/", "a'b"] {
+        assert !trial_dir_valid(dir)
+        assert on_trial_host("true", dir).starts_with("echo 'Not part of the trial")
+    }
+}
+
+test "only a trial rewrites ssh commands" {
+    let host = Host.Ssh("studio")
+    let command = agent_command(false, "", ["list"])
+    assert remote_of(ssh_argv(trial_paths(.None), host, .Interactive, command)) == command
+    let trial = ssh_argv(trial_paths(.Some(TRIAL)), host, .Interactive, command)
+    assert remote_of(trial).contains("/.omsubsys-try/bin/x11-bridge-agent")
+    // Its own shared connection, not the installed client's.
+    assert trial.contains("-oControlPath=~/.ssh/omsubsys-try-z-%C")
+    assert !trial.contains("-oControlPath=~/.ssh/omarchy-launchpad-z-%C")
+}
