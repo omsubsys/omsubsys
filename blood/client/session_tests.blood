@@ -179,7 +179,10 @@ test "missing, incompatible and broken servers are reported" {
 test "a failed command keeps its exit status for the VM startup retry" {
     provide { std.sys.SystemProcess, std.sys.Clock.Live } {
         let argv: Vec<str> = ["/bin/sh", "-c", "echo 'Omarchy Xwayland is not ready.' >&2; exit 75"]
-        let listed = run_guest_catalogue(CatalogueArgs { argv: argv.clone(), failure: "" })
+        let stop = std.sync.Channel.new<u8>(0)
+        let stopper = stop.sink()
+        let listed = run_guest_catalogue(CatalogueArgs { argv: argv.clone(), failure: "", stop: stop })
+        std.sync.Sink.release(move stopper)
         assert !listed.ok && listed.exit == .Some(75u8) && listed.error.ends_with("Omarchy Xwayland is not ready.")
         assert omcore.vm_is_starting(listed.exit, listed.error)
         let direct = run_job(JobArgs { argv: argv, timeout_ns: 5_000_000_000, limit: 4096 })

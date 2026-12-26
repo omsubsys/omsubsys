@@ -128,3 +128,17 @@ test "a command that never reads its input still times out and cancels" {
         assert std.sys.Clock.now() - started < 5_000_000_000
     }
 }
+
+test "a guest catalogue request ends when cancelled" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
+        let started = std.sys.Clock.now()
+        match move start_guest_request(["/bin/sleep", "20"], "") {
+            .Some(request) => {
+                request.cancel()
+                assert !request.take().ok
+            }
+            .None => assert false
+        }
+        assert std.sys.Clock.now() - started < 2_000_000_000
+    }
+}

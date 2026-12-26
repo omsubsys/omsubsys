@@ -609,17 +609,23 @@ priv struct CatalogueArgs {
     argv: Vec<str>
     /// Why there is no command to run, or "".
     failure: str
+    /// Closed by the main thread to kill the command.
+    stop: std.sync.Channel<u8>
 }
 
 priv fn run_guest_catalogue(move args: CatalogueArgs) -> JobResult needs { std.sys.Process, std.sys.Clock } {
-    let CatalogueArgs { argv, failure } = args
-    if !failure.is_empty() { return JobResult { ok: false, stdout: "", error: failure, exit: .None } }
+    let CatalogueArgs { argv, failure, stop } = args
+    if !failure.is_empty() {
+        std.sync.Channel.close(stop)
+        std.sync.Channel.release(move stop)
+        return JobResult { ok: false, stdout: "", error: failure, exit: .None }
+    }
     let found = std.sync.Channel.new<GuestOutcome>(0)
-    let stop = std.sync.Channel.new<u8>(0)
     let sink = found.sink()
     let outcome = control_exchange(move argv, .Catalogue, CATALOGUE_NS, CATALOGUE_NS, "Timed out reading desktop apps.", sink, stop)
     std.sync.Sink.release(move sink)
     std.sync.Channel.release(move found)
+    std.sync.Channel.close(stop)
     std.sync.Channel.release(move stop)
     match move outcome {
         .Listed(lines) => JobResult { ok: true, stdout: lines, error: "", exit: .Some(0u8) }
@@ -630,18 +636,54 @@ priv fn run_guest_catalogue(move args: CatalogueArgs) -> JobResult needs { std.s
 
 priv const CATALOGUE_NS: u64 = 30_000_000_000
 
-/// The guest server's catalogue as a `Job`, whose output
-/// `omcore.parse_catalogue` reads like the direct agent's.
-pub fn start_guest_catalogue(paths: omcore.Paths, host: omcore.Host) -> Option<Job>
+/// A guest server catalogue request, which `cancel` ends.
+pub linear struct GuestRequest {
+    priv stop: std.sync.Sink<u8>
+    priv job: Job
+}
+
+pub fn GuestRequest.done(r: GuestRequest) -> bool { r.job.done() }
+
+pub fn GuestRequest.cancel(r: GuestRequest) {
+    std.sync.Sink.close(r.stop)
+}
+
+/// Blocks until the request ends; `cancel` first to end it at once.
+pub fn GuestRequest.take(move r: GuestRequest) -> JobResult {
+    let GuestRequest { stop, job } = r
+    let result = job.take()
+    std.sync.Sink.release(move stop)
+    result
+}
+
+/// Runs the catalogue exchange over `argv`; a non-empty `failure` is the result
+/// instead.
+pub fn start_guest_request(move argv: Vec<str>, failure: str) -> Option<GuestRequest>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let args = CatalogueArgs { argv: argv, failure: failure.clone(), stop: stop }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_guest_catalogue) {
+        .Ok(thread) => .Some(GuestRequest { stop: stopper, job: job_from_thread(move thread) })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let CatalogueArgs { stop: channel, .. } = arg
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move stopper)
+            .None
+        }
+    }
+}
+
+/// The guest server's catalogue, whose output `omcore.parse_catalogue` reads
+/// like the direct agent's.
+pub fn start_guest_catalogue(paths: omcore.Paths, host: omcore.Host) -> Option<GuestRequest>
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock }
 {
     let check: str = if host is .LocalVm { .. } { omcore.VM_XWAYLAND_CHECK } else { "" }
-    let args = match connect_argv(paths, host, check) {
-        .Some(argv) => CatalogueArgs { argv: argv.clone(), failure: "" }
-        .None => CatalogueArgs { argv: Vec.new<str>(), failure: "The guest server revision is missing from omsubsys. Reinstall it." }
-    }
-    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, run_guest_catalogue) {
-        .Ok(thread) => .Some(job_from_thread(move thread))
-        .Err(_) => .None
+    match connect_argv(paths, host, check) {
+        .Some(argv) => start_guest_request(argv.clone(), "")
+        .None => start_guest_request(Vec.new<str>(), "The guest server revision is missing from omsubsys. Reinstall it.")
     }
 }
