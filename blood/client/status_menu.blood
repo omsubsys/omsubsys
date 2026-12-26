@@ -1,4 +1,4 @@
-/// The menu bar item and the main menu. Port of `status_menu`, `build_menu`
+/// The menu bar item and the main menu. Port of `status_menu`, `build_main_menu`
 /// and the icon setup of `src/ui.rs`. Owned by work package "shell".
 namespace client
 
@@ -192,7 +192,7 @@ priv fn delegate_item(menu: appkit.Obj, delegate: appkit.Obj, title: str, key: s
 }
 
 /// The main menu gives text fields their editing shortcuts. Returns its Quit.
-priv fn build_menu(delegate: appkit.Obj) -> appkit.Obj needs { appkit.Ui } {
+priv fn build_main_menu(delegate: appkit.Obj) -> appkit.Obj needs { appkit.Ui } {
     let bar = appkit.menu_bar()
     let quit = appkit.add_menu(bar, "omsubsys", [appkit.MenuItem { title: "Quit omsubsys", selector: "bloodAction:", key: "q" }], .Some(delegate))
     let edit = [
@@ -212,7 +212,7 @@ pub fn new_status_menu(delegate: appkit.Obj) -> StatusMenu needs { appkit.Ui, St
         StatusWidgets.set_app_icon(appkit.application(), icon)
         appkit.Rt.release(icon)
     }
-    let quit_app = build_menu(delegate)
+    let quit_app = build_main_menu(delegate)
     let menu = appkit.Rt.new_object(appkit.class("NSMenu"))
     StatusWidgets.set_autoenables(menu, 0)
     let fonts = appkit.class("NSFont")
@@ -314,4 +314,17 @@ pub fn StatusMenu.handle(s: StatusMenu, event: appkit.Event, mut out: Vec<Comman
         }
         _ => {}
     }
+}
+
+/// A macOS notification saying a remote window is gone, for when the launcher
+/// that shows the reason is hidden. The texts are arguments, never script.
+pub fn lost_window_argv(app_name: str, message: str) -> Vec<str> {
+    let argv: Vec<str> = ["/usr/bin/osascript",
+        "-e", "on run argv",
+        "-e", "display notification (item 1 of argv) with title (item 2 of argv)",
+        "-e", "end run",
+        "--"]
+    argv.push(message.clone())
+    argv.push("omsubsys: $app_name")
+    argv
 }

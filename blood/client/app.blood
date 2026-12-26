@@ -5,6 +5,7 @@ namespace client
 
 /// How long the loop sleeps when nothing wakes it; bounds resize settling.
 priv const IDLE_SECONDS: f64 = 0.05
+priv const NOTICE_NS: u64 = 5_000_000_000
 
 pub linear struct Application {
     pub paths: omcore.Paths
@@ -15,11 +16,15 @@ pub linear struct Application {
     pub reachability: Reachability
     pub lock_prompt: LockPrompt
     pub sessions: Vec<Session>
+    /// Notifications still being delivered.
+    priv notices: Vec<Job>
     pub host: Option<omcore.Host>
     /// Open windows in this process even when a Dock app could be made.
     pub in_process: bool
     /// The last error shown; tests read it.
     pub error: str
+    /// The last lost window, as `window_lost` was given it; tests read it.
+    pub notice: str
     pub quit: bool
     priv connection: omcore.Connection
     /// Show the launcher once it can be shown.
@@ -39,9 +44,11 @@ pub fn start(regular: bool) -> Application needs { Client } {
         reachability: new_reachability()
         lock_prompt: new_lock_prompt()
         sessions: Vec.new_linear<Session>()
+        notices: Vec.new_linear<Job>()
         host: .None
         in_process: false
         error: ""
+        notice: ""
         quit: false
         connection: .Checking
         show_pending: false
@@ -208,6 +215,15 @@ priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Cli
             .Unavailable => {}
         }
     }
+    // A second launch brings the first one forward instead of attaching twice.
+    for i in 0..a.sessions.len() {
+        if a.sessions[i].is_for(host, app.id) {
+            a.sessions[i].reopen()
+            let note = a.sessions[i].status_note()
+            if !note.is_empty() { a.launcher.set_status(note) }
+            return
+        }
+    }
     if start_session(a.paths, host.clone(), move app) is .Some(session) {
         a.sessions.push_linear(session)
         a.launcher.set_status("Opened viewer.")
@@ -272,6 +288,18 @@ priv fn Application.report(mut a: Application, message: str) needs { Client } {
     a.error = message.clone()
 }
 
+/// An app's window is gone for good, with the reason. A hidden launcher cannot
+/// show `message`, so then macOS is asked to. A test posts nothing.
+priv fn Application.window_lost(mut a: Application, app_name: str, message: str)
+    needs { appkit.Ui, std.sys.Process, std.sys.Threads }
+{
+    a.notice = "$app_name: $message"
+    if a.in_process || a.launcher.is_visible() { return }
+    if start_job(lost_window_argv(app_name, message), NOTICE_NS, 1024) is .Some(job) {
+        a.notices.push_linear(job)
+    }
+}
+
 priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mut out: Vec<Command>) needs { Client } {
     // Popping twice keeps the order.
     let held = Vec.new_linear<Session>()
@@ -280,9 +308,13 @@ priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mu
     }
     while held.len() > 0 {
         let session = held.pop_linear() catch { std.NotFound { .. } => break }
+        let before = out.len()
         if session.tick(a.paths, a.delegate, events, mut out) {
             a.sessions.push_linear(session)
         } else {
+            for i in before..out.len() {
+                if out[i] is .Report { message } { a.window_lost(session.app.name, message) }
+            }
             session.close()
         }
     }
@@ -303,6 +335,7 @@ pub fn Application.step(mut a: Application) needs { Client } {
             a.lock_prompt.handle(event, mut commands)
             match event {
                 .Reopen => a.reopen(mut commands)
+                .Terminate => commands.push(.Quit)
                 // Without a status menu there is no way back to the launcher.
                 .WindowClosed { window } => {
                     if !a.status_menu.installed && window == a.launcher.window && a.sessions.len() == 0 {
@@ -333,8 +366,11 @@ pub fn Application.step(mut a: Application) needs { Client } {
 
 /// Ends every session before the process exits.
 pub fn Application.shutdown(move a: Application) needs { Client } {
-    let Application { launcher, machines, reachability, lock_prompt, sessions, .. } = a
+    let Application { launcher, machines, reachability, lock_prompt, sessions, notices, .. } = a
     sessions.drain_with({ move s => s.close() })
+    notices.drain_with({ move j =>
+        let _ = j.take()
+    })
     lock_prompt.close()
     machines.close()
     reachability.close()

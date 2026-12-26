@@ -253,7 +253,7 @@ pub fn Launcher.present(l: Launcher) needs { appkit.Ui, Widgets } {
 
 /// Asks the host for its catalogue, dropping any request still running.
 pub fn Launcher.load_apps(mut l: Launcher, paths: omcore.Paths, host: omcore.Host)
-    needs { appkit.Ui, Widgets, std.sys.Clock }
+    needs { appkit.Ui, Widgets, std.sys.Clock, std.sys.Fs }
 {
     l.stop_catalogue()
     l.paths = .Some(paths.clone())

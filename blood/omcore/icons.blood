@@ -37,7 +37,7 @@ priv fn small_png(data: [u8]) -> bool {
     true
 }
 
-priv fn has_control_byte(s: str) -> bool {
+priv fn id_has_control(s: str) -> bool {
     for c in s.chars() {
         if c < 32 || (c >= 127 && c < 160) { return true }
     }
@@ -62,7 +62,7 @@ pub fn parse_icons(data: [u8]) -> Vec<Icon> fails { Invalid } {
         let id = fields.get_cloned(0) ?? ""
         let length = std.num.parse_u64(fields.get_cloned(1) ?? "") ?? 0
         if length < ICON_MIN || length > ICON_MAX { fail invalid() }
-        if id.is_empty() || id.len() > 4096 || has_control_byte(id) || size + length > remaining {
+        if id.is_empty() || id.len() > 4096 || id_has_control(id) || size + length > remaining {
             fail invalid()
         }
         remaining -= size + length

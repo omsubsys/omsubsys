@@ -1,11 +1,11 @@
 /// One SSH command with a binary reply that can be cancelled, and the catalogue
-/// retry around it. Port of `Task` as `Catalogue` and `icons` in
-/// `crates/omsubsys-core/src/remote.rs` use it. A `Job` cannot be stopped or
-/// report an exit code, which the VM retry needs.
+/// retry. Port of `Task` as `Catalogue` and `icons` in
+/// `crates/omsubsys-core/src/remote.rs` use it. The direct agent's catalogue is
+/// a `Fetch`, which can be stopped; the guest server's is a `Job`.
 namespace client
 
 priv const POLL_NS: u64 = 20_000_000
-priv const STDERR_TAIL: u64 = 4096
+priv const FETCH_STDERR_TAIL: u64 = 4096
 /// How long a child may linger after its output ends.
 priv const EXIT_GRACE_NS: u64 = 1_000_000_000
 
@@ -35,7 +35,7 @@ pub linear struct Fetch {
 
 priv fn append_tail(mut tail: std.bytes.Bytes, more: [u8]) {
     tail.push_bytes(more)
-    if tail.len() > STDERR_TAIL { tail.consume(tail.len() - STDERR_TAIL) }
+    if tail.len() > FETCH_STDERR_TAIL { tail.consume(tail.len() - FETCH_STDERR_TAIL) }
 }
 
 priv fn trimmed(tail: std.bytes.Bytes) -> str {
@@ -153,8 +153,8 @@ pub fn Fetch.take(move f: Fetch) -> FetchReply {
     reply
 }
 
-priv const CATALOGUE_NS: u64 = 30_000_000_000
-priv const VM_CATALOGUE_NS: u64 = 60_000_000_000
+priv const DIRECT_DEADLINE_NS: u64 = 30_000_000_000
+priv const VM_DEADLINE_NS: u64 = 60_000_000_000
 priv const RETRY_NS: u64 = 1_000_000_000
 
 /// Exit 75 is the guest's Xwayland probe still failing; an SSH failure retries
@@ -210,7 +210,7 @@ pub fn catalogue_clock(vm: bool, now: u64) -> CatalogueClock {
 }
 
 pub fn CatalogueClock.remaining(c: CatalogueClock, now: u64) -> u64 {
-    let limit = if c.vm { VM_CATALOGUE_NS } else { CATALOGUE_NS }
+    let limit = if c.vm { VM_DEADLINE_NS } else { DIRECT_DEADLINE_NS }
     if now - c.started >= limit { 0 } else { limit - (now - c.started) }
 }
 
@@ -236,45 +236,96 @@ pub fn catalogue_argv(paths: omcore.Paths, host: omcore.Host) -> Vec<str> {
     argv
 }
 
+/// The guest server's reply, read like a command's.
+pub fn job_reply(result: JobResult) -> FetchReply {
+    let code: i32 = match result.exit {
+        .Some(code) => code.to_i32()
+        .None => -1
+    }
+    let stdout = Vec.new<u8>()
+    for b in std.bytes.of_str(result.stdout).view_of() { stdout.push(b) }
+    let broken: str = if result.ok { "" } else { result.error.clone() }
+    FetchReply { code: code, stdout: stdout, stderr: result.error.clone(), broken: broken }
+}
+
 /// One catalogue request: attempts until it answers, fails or runs out of time.
 pub linear struct Catalogue {
+    priv paths: omcore.Paths
+    priv host: omcore.Host
+    /// Ask the guest server rather than the direct agent.
+    priv guest: bool
     priv argv: Vec<str>
     pub clock: CatalogueClock
     priv attempt: Vec<Fetch>
+    priv asking: Vec<Job>
 }
 
 pub fn start_catalogue(paths: omcore.Paths, host: omcore.Host) -> Catalogue
-    needs { std.sys.Clock }
+    needs { std.sys.Clock, std.sys.Fs }
 {
     let now = std.sys.Clock.now()
-    Catalogue { argv: catalogue_argv(paths, host), clock: catalogue_clock(host is .LocalVm { .. }, now), attempt: Vec.new_linear<Fetch>() }
+    Catalogue {
+        paths: paths.clone()
+        host: host.clone()
+        guest: guest_mode(paths)
+        argv: catalogue_argv(paths, host)
+        clock: catalogue_clock(host is .LocalVm { .. }, now)
+        attempt: Vec.new_linear<Fetch>()
+        asking: Vec.new_linear<Job>()
+    }
+}
+
+priv fn Catalogue.begin(mut c: Catalogue, now: u64) -> bool
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs }
+{
+    if c.guest {
+        let started: Option<Job> = start_guest_catalogue(c.paths, c.host)
+        if (move started) is .Some(job) {
+            c.asking.push_linear(job)
+            return true
+        }
+        return false
+    }
+    let limit = omcore.CATALOGUE_LIMIT
+    if start_fetch(c.argv.clone(), Vec.new<u8>(), limit, c.clock.remaining(now) + RETRY_NS) is .Some(fetch) {
+        c.attempt.push_linear(fetch)
+        return true
+    }
+    false
+}
+
+/// The finished attempt's reply, if there is one.
+priv fn Catalogue.reply(mut c: Catalogue) -> Option<FetchReply> {
+    if c.attempt.len() > 0 && c.attempt[0].done() {
+        let fetch = c.attempt.pop_linear() catch { std.NotFound { .. } => return .None }
+        return .Some(fetch.take())
+    }
+    if c.asking.len() > 0 && c.asking[0].done() {
+        let job = c.asking.pop_linear() catch { std.NotFound { .. } => return .None }
+        return .Some(job_reply(job.take()))
+    }
+    .None
 }
 
 /// `.Some` once, with the applications or why there are none.
 pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
-    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
 {
     if c.clock.done { return .None }
     let now = std.sys.Clock.now()
     if c.clock.expired(now) is .Some(message) {
-        if c.attempt.len() > 0 { c.attempt[0].cancel() }
+        c.cancel()
         return .Some(.Failed(message.clone()))
     }
-    if c.attempt.len() == 0 {
-        if now >= c.clock.next_attempt {
-            let limit = omcore.CATALOGUE_LIMIT
-            if start_fetch(c.argv.clone(), Vec.new<u8>(), limit, c.clock.remaining(now) + RETRY_NS) is .Some(fetch) {
-                c.attempt.push_linear(fetch)
-            } else {
-                c.clock.done = true
-                return .Some(.Failed("Cannot start SSH."))
-            }
+    if c.attempt.len() == 0 && c.asking.len() == 0 {
+        if now >= c.clock.next_attempt && !c.begin(now) {
+            c.clock.done = true
+            return .Some(.Failed("Cannot start SSH."))
         }
         return .None
     }
-    if !c.attempt[0].done() { return .None }
-    let fetch = c.attempt.pop_linear() catch { std.NotFound { .. } => return .None }
-    let outcome = read_attempt(c.clock.vm, fetch.take())
+    let .Some(reply) = c.reply() else { return .None }
+    let outcome = read_attempt(c.clock.vm, reply)
     if outcome is .Retry {
         if !c.clock.waiting_for_vm {
             std.sys.Stdio.eprintln("[vm-connect] Waiting for SSH and Xwayland.")
@@ -287,20 +338,24 @@ pub fn Catalogue.poll(mut c: Catalogue) -> Option<Attempt>
     .Some(outcome)
 }
 
-/// Kills an attempt still running, without waiting for it.
+/// Kills an attempt still running, without waiting for it. A guest server
+/// request cannot be stopped; its own timeout ends it.
 pub fn Catalogue.cancel(c: Catalogue) {
     if c.attempt.len() > 0 { c.attempt[0].cancel() }
 }
 
 /// True when `close` will not block.
 pub fn Catalogue.idle(c: Catalogue) -> bool {
-    c.attempt.len() == 0 || c.attempt[0].done()
+    (c.attempt.len() == 0 || c.attempt[0].done()) && (c.asking.len() == 0 || c.asking[0].done())
 }
 
 pub fn Catalogue.close(move c: Catalogue) {
     c.cancel()
-    let Catalogue { attempt, .. } = c
+    let Catalogue { attempt, asking, .. } = c
     attempt.drain_with({ move f =>
         let _ = f.take()
+    })
+    asking.drain_with({ move j =>
+        let _ = j.take()
     })
 }

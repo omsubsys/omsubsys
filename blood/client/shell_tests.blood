@@ -67,3 +67,11 @@ test "only the real profile shares the Rust client's notification" {
     assert scratch != real
     assert scratch.starts_with("$real:")
 }
+
+test "a lost window's notification passes its texts as arguments, not script" {
+    let argv = lost_window_argv("Calc", "it said \"quit\"")
+    assert argv[0] == "/usr/bin/osascript"
+    assert argv[argv.len() - 3] == "--"
+    assert argv[argv.len() - 2] == "it said \"quit\""
+    assert argv[argv.len() - 1] == "omsubsys: Calc"
+}

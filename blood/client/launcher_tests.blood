@@ -4,7 +4,7 @@ fn reply(code: i32, stdout: str, stderr: str, broken: str) -> FetchReply {
     FetchReply { code: code, stdout: std.bytes.of_str(stdout), stderr: stderr.clone(), broken: broken.clone() }
 }
 
-fn failure(vm: bool, move answer: FetchReply) -> str {
+fn fetch_failure(vm: bool, move answer: FetchReply) -> str {
     match read_attempt(vm, answer) {
         .Failed(message) => message.clone()
         .Retry => "retry"
@@ -32,16 +32,16 @@ test "only a starting VM is retried" {
     assert vm_is_starting(255, "Connection reset by peer")
     assert !vm_is_starting(255, "Permission denied (publickey).")
     assert !vm_is_starting(1, "Omarchy Xwayland is not ready.")
-    assert failure(true, reply(255, "", "ssh: Connection refused", "")) == "retry"
-    assert failure(false, reply(255, "", "ssh: Connection refused", "")) == "ssh: Connection refused"
+    assert fetch_failure(true, reply(255, "", "ssh: Connection refused", "")) == "retry"
+    assert fetch_failure(false, reply(255, "", "ssh: Connection refused", "")) == "ssh: Connection refused"
 }
 
 test "an attempt answers with the catalogue or why not" {
-    assert failure(false, reply(0, "a\tA\nb\tB\n", "", "")) == "ready 2"
-    assert failure(false, reply(0, "broken", "", "")) == "Invalid desktop catalogue. Update the Linux agent."
-    assert failure(false, reply(1, "a\tA\n", "no agent", "")) == "no agent"
-    assert failure(false, reply(-1, "", "", "The reply was too large.")) == "The reply was too large."
-    assert failure(false, reply(3, "", "", "")).contains("exit code 3")
+    assert fetch_failure(false, reply(0, "a\tA\nb\tB\n", "", "")) == "ready 2"
+    assert fetch_failure(false, reply(0, "broken", "", "")) == "Invalid desktop catalogue. Update the Linux agent."
+    assert fetch_failure(false, reply(1, "a\tA\n", "no agent", "")) == "no agent"
+    assert fetch_failure(false, reply(-1, "", "", "The reply was too large.")) == "The reply was too large."
+    assert fetch_failure(false, reply(3, "", "", "")).contains("exit code 3")
 }
 
 test "a VM catalogue asks SSH for untranslated messages" {
@@ -95,4 +95,15 @@ test "a cancelled fetch ends without waiting for its command" {
         }
         assert std.sys.Clock.now() - started < 5_000_000_000
     }
+}
+
+test "a guest server reply is retried by its SSH exit code while a VM starts" {
+    let refused = job_reply(JobResult { ok: false, stdout: "", error: "ssh: connect to host 127.0.0.1: Connection refused", exit: .Some(255u8) })
+    assert read_attempt(true, refused) is .Retry
+    let waiting = job_reply(JobResult { ok: false, stdout: "", error: "", exit: .Some(75u8) })
+    assert read_attempt(true, waiting) is .Retry
+    let denied = job_reply(JobResult { ok: false, stdout: "", error: "Permission denied (publickey).", exit: .Some(255u8) })
+    assert read_attempt(true, denied) is .Failed
+    let listed = job_reply(JobResult { ok: true, stdout: "calc.desktop\tCalculator\n", error: "", exit: .Some(0u8) })
+    assert read_attempt(true, listed) is .Ready
 }

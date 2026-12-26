@@ -23,7 +23,7 @@ priv fn pump_events(mut a: client.Application) -> Vec<client.Command> needs { cl
 }
 
 /// The same, then lets the launcher read them; returns what it asks for.
-priv fn pump(mut a: client.Application) -> Vec<str> needs { client.Client } {
+priv fn pump_launcher(mut a: client.Application) -> Vec<str> needs { client.Client } {
     let commands = pump_events(mut a)
     a.launcher.tick(mut commands)
     let names = Vec.new<str>()
@@ -45,7 +45,7 @@ priv fn pump(mut a: client.Application) -> Vec<str> needs { client.Client } {
 priv fn pumped(mut a: client.Application) -> str needs { client.Client } {
     let all: str = ""
     for _ in 0..5 {
-        for name in pump(mut a) { all.push("$name;") }
+        for name in pump_launcher(mut a) { all.push("$name;") }
     }
     all
 }
@@ -69,7 +69,7 @@ priv fn reloaded(mut a: client.Application) -> bool needs { client.Client } {
     false
 }
 
-priv fn fixture_app(id: str, name: str) -> omcore.App {
+priv fn listed_app(id: str, name: str) -> omcore.App {
     omcore.App { id: id.clone(), name: name.clone() }
 }
 
@@ -106,7 +106,7 @@ priv fn search_and_keys(mut a: client.Application) -> bool needs { client.Client
     if !expect(a, a.launcher.shown.len() == 0 && disabled && nothing == "" && a.launcher.message == "No matching apps. Try another search.", "a miss disables Open App") { return false }
 
     client.set_text(a.launcher.views.search, "")
-    a.launcher.set_apps([fixture_app("calc.desktop", "Calculator"), fixture_app("code.desktop", "Code Editor"), fixture_app("files.desktop", "Files")])
+    a.launcher.set_apps([listed_app("calc.desktop", "Calculator"), listed_app("code.desktop", "Code Editor"), listed_app("files.desktop", "Files")])
     if !expect(a, a.launcher.message == "3 applications", "the whole catalogue is listed") { return false }
     key(a.launcher.window, "c", 8)
     // Down arrow, without waiting for the list to be filtered first.

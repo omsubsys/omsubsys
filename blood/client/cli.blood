@@ -32,7 +32,7 @@ priv fn cli_host(paths: omcore.Paths, action: str, targets: [str]) -> omcore.Hos
 
 /// Waits for the catalogue, retrying while a VM starts, and counts it.
 priv fn check_catalogue(paths: omcore.Paths, host: omcore.Host) -> u64
-    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Fs }
     fails { CliError }
 {
     let catalogue = start_catalogue(paths, host)
