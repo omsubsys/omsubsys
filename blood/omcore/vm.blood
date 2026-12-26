@@ -937,16 +937,25 @@ priv fn create_disk(tools: VmTools, request: DiskRequest, stage: str, cached: bo
 }
 
 /// Removes the seeding container of an interrupted setup, and only that one.
+/// It runs on its own: quitting must not wait for the Docker daemon.
 priv fn stop_container(tools: VmTools, name: str) needs { std.sys.Process } {
     let command = std.sys.command("/bin/bash")
     std.sys.arg(mut command, tools.prepare_disk)
     std.sys.arg(mut command, "--stop")
     std.sys.arg(mut command, name)
-    command.stdout = .Null
-    command.stderr = .Null
-    // A stuck daemon must not hold up quitting.
-    std.sys.timeout(mut command, 20_000_000_000)
-    let _ = try std.sys.Process.run_status(command)
+    let options = std.sys.SpawnOptions.piped()
+    options.stdin = .Null
+    options.stdout = .Null
+    options.stderr = .Null
+    options.detached = true
+    let .Ok(child) = try std.sys.spawn_io(command, options) else { return }
+    match move child.detach() {
+        .Ok(_) => {}
+        .Err(failed) => {
+            let std.sys.IoDetachError { child: kept, .. } = failed
+            kept.abort()
+        }
+    }
 }
 
 priv fn configure_guest(tools: VmTools, request: DiskRequest, staged: str, client: str, mut password: Vec<u8>,

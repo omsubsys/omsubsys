@@ -400,6 +400,11 @@ test "interrupting a setup script lets its cleanup run" {
     }
 }
 
+priv fn wait_for_file(path: str) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while !there(path) && std.sys.Clock.now() < deadline { std.sys.Clock.sleep(std.time.millis(50)) }
+}
+
 priv linear struct Canceller {
     pub marker: str
     pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
@@ -424,7 +429,7 @@ test "cancelling while the guest is configured stops that container and no other
         let root = temp()?
         stub_vm(root)?
         script("$root/prepare-vm-disk",
-            "here=$$(dirname \"$$0\")\nif [[ $$1 == --stop ]]; then echo \"$$2\" >> \"$$here/stopped\"; exit 0; fi\ncat >/dev/null\nprintf %s \"$$OMSUBSYS_SEED_CONTAINER\" > \"$$here/container\"\nsleep 8")?
+            "here=$$(dirname \"$$0\")\nif [[ $$1 == --stop ]]; then sleep 1; echo \"$$2\" >> \"$$here/stopped\"; exit 0; fi\ncat >/dev/null\nprintf %s \"$$OMSUBSYS_SEED_CONTAINER\" > \"$$here/container\"\nsleep 8")?
         let channel = std.sync.Channel<VmStep>.unbounded()
         let progress = channel.sink()
         let cancel = std.sync.Shared.new_atomic<bool>(false)
@@ -462,6 +467,9 @@ test "cancelling while the guest is configured stops that container and no other
         std.sync.Channel.release(move channel)
         assert seen
         assert error == "VM setup was interrupted."
+        // The removal runs on its own, and the stub takes a second over it.
+        assert !there("$root/stopped")
+        wait_for_file("$root/stopped")
         let name = text_of("$root/container")
         assert name.starts_with("omsubsys-seed-") && name.len() > 30
         assert text_of("$root/stopped") == "$name\n"
