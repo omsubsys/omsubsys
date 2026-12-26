@@ -56,6 +56,10 @@ pub shareable extern service Window {
     fn close(window: Obj);
     @objc("center")
     fn center(window: Obj);
+    @objc("setFrameUsingName:")
+    fn set_frame_using(window: Obj, name: Obj) -> u8;
+    @objc("setFrameAutosaveName:")
+    fn set_frame_autosave(window: Obj, name: Obj) -> u8;
     @objc("isVisible")
     fn is_visible(window: Obj) -> u8;
     @objc("isKeyWindow")
@@ -130,6 +134,15 @@ pub fn window(title: str, width: f64, height: f64, delegate: Obj) -> (Obj, Obj) 
     let _ = Window.make_first_responder(w, view)
     Window.center(w)
     (w, view)
+}
+
+/// Puts `window` where the last one of this `name` was, and keeps saving its
+/// place under it. A window with no saved place stays where it is.
+pub fn remember_frame(window: Obj, name: str) needs { Rt, Window } {
+    let saved = string(name)
+    let _ = Window.set_frame_using(window, saved)
+    let _ = Window.set_frame_autosave(window, saved)
+    Rt.release(saved)
 }
 
 pub fn set_title(window: Obj, title: str) needs { Rt, Window } {
