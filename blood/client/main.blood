@@ -12,7 +12,8 @@ pub fn main() -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std
                 std.sys.Stdio.eprintln("omsubsys is already running.")
                 return 0u8
             }
-            let application = start(false)
+            // The lab is a regular app so that accessibility tools can see it.
+            let application = start(omcore.lab_transport(paths).is_some())
             while !application.quit {
                 application.step()
             }
