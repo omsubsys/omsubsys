@@ -189,11 +189,18 @@ priv fn kill_fixture(paths: omcore.Paths, host: omcore.Host) needs { std.sys.Pro
     let _ = guest(paths, host, "pkill -f '^/usr/local/bin/omsubsys-fixture$$' || true")
 }
 
+/// Not when the window was made, which is what decides whether it may take the
+/// keyboard.
+priv fn asked_when_launched(a: client.Application) -> bool {
+    a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && a.sessions[0].viewers[0].asked() == a.sessions[0].started()
+}
+
 priv fn direct_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool needs { client.Client, Probe } {
     if !launch(mut a) { return false }
     if !check(a, wait_shown(mut a, RED).is_some(), "the app opens") { return false }
     if !launch(mut a) { return false }
     pump(mut a, 1_000_000_000)
+    if !check(a, asked_when_launched(a), "the window knows when the app was asked for") { return false }
     let single = a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1"
     if !check(a, single, "launching it again opens nothing twice") { return false }
     kill_fixture(paths, host)
@@ -258,7 +265,7 @@ priv fn run_dock_viewer(a: client.Application, paths: omcore.Paths, move entry: 
 /// Takes a viewer over its stream's end, and says whether the next one in its
 /// window would bring it forward.
 priv fn next_activates(a: client.Application, move first: Vec<str>) -> Option<bool> needs { client.Client, Probe } {
-    let .Some(viewer) = client.open_viewer(move first, a.delegate) else { return .None }
+    let .Some(viewer) = client.open_viewer(move first, a.delegate, std.sys.Clock.now()) else { return .None }
     let until = std.sys.Clock.now() + PATIENCE_NS
     let reports = Vec.new<client.Command>()
     while viewer.tick(mut reports) && std.sys.Clock.now() < until { appkit.run_once(0.05) }
@@ -495,6 +502,7 @@ priv fn guest_part(mut a: client.Application, paths: omcore.Paths, host: omcore.
     if !launch(mut a) { return false }
     let .Some(first) = wait_shown(mut a, RED) else { return check(a, false, "the guest server's window shows") }
     ok = check(a, a.sessions[0].is_guest() && copies(paths, host) == "1", "the guest server's window shows") && ok
+    ok = check(a, asked_when_launched(a), "the guest server's window knows when the app was asked for") && ok
     if !launch(mut a) { return false }
     pump(mut a, 1_000_000_000)
     if !check(a, a.sessions.len() == 1 && a.sessions[0].viewers.len() == 1 && copies(paths, host) == "1", "launching it again opens nothing twice") {

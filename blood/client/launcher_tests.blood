@@ -352,3 +352,47 @@ test "only a cut connection is worth asking again" {
 fn lost(error: str, code: u8) -> bool {
     connection_cut(job_reply(JobResult { ok: false, stdout: "", error: "$error", exit: .Some(code) }))
 }
+
+/// What one SSH failure says, and whether each of the three waits tries again.
+priv struct Said {
+    pub text: str
+    pub list: bool
+    pub session: bool
+    pub vm: bool
+}
+
+priv fn tried(text: str) -> Said { Said { text: text.clone(), list: true, session: true, vm: true } }
+priv fn final_answer(text: str) -> Said { Said { text: text.clone(), list: false, session: false, vm: false } }
+
+test "every SSH failure but a refusal is tried again" {
+    let table: Vec<Said> = [
+        tried("ssh: connect to host h port 22: No route to host")
+        tried("ssh: connect to host h port 22: Network is unreachable")
+        tried("ssh: connect to host h port 22: Network is down")
+        tried("ssh: connect to host h port 22: Host is down")
+        tried("ssh: connect to host h port 22: Can't assign requested address")
+        tried("Timeout, server h not responding.")
+        tried("ssh: connect to host h port 22: Connection refused")
+        tried("ssh: connect to host h port 22: Operation timed out")
+        tried("kex_exchange_identification: read: Connection reset by peer")
+        tried("Connection closed by UNKNOWN port 65535")
+        tried("client_loop: send disconnect: Broken pipe")
+        tried("Corrupted MAC on input.\nssh_dispatch_run_fatal: message authentication code incorrect")
+        // Manage Machines answers a mistyped name at once.
+        Said { text: "ssh: Could not resolve hostname h: nodename nor servname provided, or not known", list: true, session: true, vm: false }
+        final_answer("bridge@h: Permission denied (publickey).")
+        final_answer("bridge@h: Permission denied (publickey,password).")
+        final_answer("Permission denied, please try again.")
+        final_answer("Received disconnect from 127.0.0.1 port 22:2: Too many authentication failures")
+        final_answer("Authentication failed.")
+        final_answer("Host key verification failed.")
+        final_answer("@    WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!     @")
+    ]
+    let wrong: Vec<str> = Vec.new()
+    for said in table {
+        if lost(said.text.clone(), 255) != said.list { wrong.push("app list: ${said.text}") }
+        if omcore.may_reconnect(true, "", said.text) != said.session { wrong.push("session: ${said.text}") }
+        if vm_is_starting(255, said.text) != said.vm { wrong.push("VM wait: ${said.text}") }
+    }
+    assert wrong == []
+}

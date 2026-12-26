@@ -175,12 +175,15 @@ priv const DIRECT_DEADLINE_NS: u64 = 30_000_000_000
 priv const VM_DEADLINE_NS: u64 = 60_000_000_000
 priv const RETRY_NS: u64 = 1_000_000_000
 
-/// Exit 75 is the guest's Xwayland probe still failing; an SSH failure retries
-/// only for what a booting VM says.
+/// Exit 75 is the guest's Xwayland probe still failing. Any SSH failure but a
+/// refusal is waited through, a booting VM and its network saying many things;
+/// a name that does not resolve is not one, and Manage Machines says so at once.
 pub fn vm_is_starting(code: i32, stderr: str) -> bool {
     if code == 75 { return true }
     if code != 255 && code != -1 { return false }
-    if omcore.account_refused(stderr) { return false }
+    if omcore.account_refused(stderr) || stderr.contains("Could not resolve hostname") { return false }
+    if code == 255 { return true }
+    // SSH was stopped before it could exit.
     for line in stderr.lines() {
         if line.trim().ends_with("Omarchy Xwayland is not ready.") || line.contains("Connection refused") ||
             line.contains("Connection timed out") || line.contains("Operation timed out") ||

@@ -42,7 +42,8 @@ test "only a cut, a machine not listening and a timeout may be tried again" {
     assert connection_lost("Timed out.", -1)
     assert !connection_lost("x11-bridge-agent: no display", 1)
     assert !connection_lost("$CONTROL_CLOSED Install the guest server using Set up access.", 1)
-    assert !connection_lost("Bad configuration option: nonsense", 255)
+    // Not SSH's exit code, so only what is named above.
+    assert !connection_lost("Cannot start SSH: no such file", -1)
 }
 
 test "a refused account or host is never tried again" {

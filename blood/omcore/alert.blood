@@ -52,9 +52,13 @@ priv fn cut(text: str, limit: u64) -> str {
 /// Said when the guest server's control connection ends with nothing else.
 pub const CONTROL_CLOSED: str = "Guest server closed the control connection."
 
+/// OpenSSH's own words. A looser match takes "message authentication code
+/// incorrect", which is a damaged connection, for a refused account.
 priv fn refusal_line(line: str) -> bool {
-    line.contains("Permission denied") || line.contains("uthentication") ||
-        line.contains("Host key verification failed") || line.contains("IDENTIFICATION HAS CHANGED")
+    line.contains("Permission denied (") || line.contains("Permission denied, please try again") ||
+        line.contains("Too many authentication failures") || line.contains("Authentication failed") ||
+        line.contains("o more authentication methods") || line.contains("Host key verification failed") ||
+        line.contains("REMOTE HOST IDENTIFICATION HAS CHANGED")
 }
 
 priv const UNKNOWN_HOST: str = "Could not resolve hostname"
@@ -68,28 +72,24 @@ pub fn account_refused(text: str) -> bool {
     false
 }
 
-/// Whether a command that ended with `code` lost its connection, was turned away
-/// by a machine that is not listening or ran out of time: what may be tried again.
+/// Whether a command that ended with `code` may be tried again. SSH exits 255
+/// for its own failures, and a network has too many ways to fail to list, so
+/// everything there is tried but a refusal. Below that, only a timeout and the
+/// guest server's relay ending with no word of why.
 pub fn connection_lost(text: str, code: i32) -> bool {
     if account_refused(text) { return false }
+    if code == 255 || (code == -1 && text.contains("Timed out")) { return true }
     let quiet = true
     let relay_ended = false
     for line in text.lines() {
         let line = line.trim()
-        if line.contains("Connection closed") || line.contains("Connection reset") || line.contains("closed by remote host") ||
-            line.contains("Broken pipe") || line.contains("Connection refused") || line.contains("timed out") ||
-            line.contains("Timed out") ||
-            // A network that drops takes name resolution with it.
-            line.contains(UNKNOWN_HOST) {
-            return true
-        }
         // The guest server's line and SSH's warnings are often all there is.
         let lead = line.starts_with(CONTROL_CLOSED)
         if lead { relay_ended = true }
         let rest: str = if lead { line[CONTROL_CLOSED.len()..line.len()].trim().clone() } else { line.clone() }
         if !rest.is_empty() && !is_chatter(rest) { quiet = false }
     }
-    quiet && (relay_ended || code == 255 || code == -1)
+    quiet && (relay_ended || code == -1)
 }
 
 /// What an alert says of a failure: its first line, which tells what happened,

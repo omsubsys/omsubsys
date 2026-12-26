@@ -236,7 +236,7 @@ priv fn Guest.retry(mut g: Guest, message: str, code: str, drew: bool, limit: u3
     let now = std.sys.Clock.now()
     let (retries, pause) = omcore.after_failure(g.retries.clone(), now, drew, limit)
     g.retries = retries
-    let again = omcore.may_reconnect(g.target.is_some(), code) && !omcore.account_refused(message)
+    let again = omcore.may_reconnect(g.target.is_some(), code, message)
     if again {
         if g.lost_at == 0 { g.lost_at = now }
         if pause is .Some(seconds) {
@@ -368,6 +368,9 @@ pub fn start_session(paths: omcore.Paths, move host: omcore.Host, move app: omco
     let guest = guest_mode(paths)
     start_session_in(paths, move host, move app, guest)
 }
+
+/// When the user asked for the app, on the monotonic clock.
+pub fn Session.started(s: Session) -> u64 { s.started }
 
 /// `start_session` with the mode given, as a Dock app records it.
 pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: omcore.App, guest: bool) -> Option<Session>
@@ -521,8 +524,7 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
                     }
                     let args: Vec<str> = ["attach-app", s.token.clone(), "$id", s.app.id.clone()]
                     let argv = agent_argv(paths, s.host, s.helper, args.view_of(), .None)
-                    if open_viewer(move argv, delegate) is .Some(viewer) {
-                        viewer.asked_at(s.started)
+                    if open_viewer(move argv, delegate, s.started) is .Some(viewer) {
                         s.viewers.push_linear(move viewer)
                         s.opened = true
                     } else {
@@ -603,14 +605,12 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
                 let opened = if g.placeholder.len() > 0 {
                     open_viewer_in(move argv, g.placeholder[0], delegate)
                 } else {
-                    open_viewer(move argv, delegate)
+                    open_viewer(move argv, delegate, s.started)
                 }
                 let .Some(viewer) = opened else {
                     end_link(mut g.holding)
                     return g.retry("Cannot open another window.", "", false, limit, mut out)
                 }
-                // A kept window already knows when it was asked for.
-                if g.placeholder.len() == 0 { viewer.asked_at(s.started) }
                 g.placeholder.clear()
                 s.viewers.push_linear(viewer)
                 s.opened = true

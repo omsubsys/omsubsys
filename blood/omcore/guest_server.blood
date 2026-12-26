@@ -412,7 +412,7 @@ pub fn after_failure(retries: Retries, now: u64, drew: bool, limit: u32) -> (Ret
 
 /// Whether a failure with `code` may be retried at all. A window that never
 /// attached is not: asking the server to launch again could open a second copy.
-pub fn may_reconnect(attached: bool, code: str) -> bool {
-    attached && code != "stale_handle" && code != "restarted"
+pub fn may_reconnect(attached: bool, code: str, message: str) -> bool {
+    attached && code != "stale_handle" && code != "restarted" && !account_refused(message)
 }
 

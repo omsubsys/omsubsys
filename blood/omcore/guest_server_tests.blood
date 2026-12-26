@@ -220,9 +220,27 @@ test "a tenth window lost within five minutes ends it, though each had drawn" {
     assert granted == LOSS_LIMIT - 1
 }
 
+test "attaches that fail do not wipe the record of lost windows" {
+    let retries = Retries { since: 0, drops: 0, attempts: 0 }
+    let now: u64 = 1_000_000_000
+    let granted: u64 = 0
+    loop {
+        retries = observe_window(retries.clone(), now, true, HEALTHY_NS)
+        let (lost, pause) = after_failure(retries, now, true, RECONNECT_ATTEMPTS)
+        if pause.is_none() { break }
+        // The first attach finds no network.
+        let (missed, _) = after_failure(lost, now, false, RECONNECT_ATTEMPTS)
+        retries = missed
+        granted += 1
+        now += 20_000_000_000
+        assert granted < LOSS_LIMIT
+    }
+    assert granted == LOSS_LIMIT - 1
+}
+
 test "a window that never attached, is stale or is another server's is not retried" {
-    assert may_reconnect(true, "") && may_reconnect(true, "busy")
-    assert !may_reconnect(false, "") && !may_reconnect(true, "stale_handle") && !may_reconnect(true, "restarted")
+    assert may_reconnect(true, "", "") && may_reconnect(true, "busy", "")
+    assert !may_reconnect(false, "", "") && !may_reconnect(true, "stale_handle", "") && !may_reconnect(true, "restarted", "")
 }
 
 test "requests are single bounded lines" {
