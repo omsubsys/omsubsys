@@ -471,18 +471,31 @@ priv fn matches_image(shasum: str, path: str, image: ImageFile, cancel: std.sync
     output.starts_with("${image.sha256} ")
 }
 
-/// Appends `from` to `to`, creating `to`.
-priv fn append_file(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Appends `from` to `to`, creating `to`. Stops between blocks on `cancel`, as
+/// joining the parts copies gigabytes.
+priv fn append_file(from: str, to: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Invalid }
+{
     let input = std.sys.Fs.open(from, .Read)?
     defer std.sys.Fs.close_quiet(move input)
     let output = std.sys.Fs.open(to, .Append)?
     defer std.sys.Fs.close_quiet(move output)
     let buffer = std.bytes.Bytes.with_capacity(1048576)
     loop {
+        if cancelled(cancel) { fail interrupted() }
         buffer.clear()
         if std.sys.Fs.read_some(input, mut buffer)? == 0 { break }
         std.sys.Fs.write_all(output, buffer.view_of())?
     }
+}
+
+/// Appends the `count` numbered files under `parts` to `joined`.
+priv fn join_parts(parts: str, count: u64, joined: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs }
+    fails { std.sys.IoError, Invalid }
+{
+    for index in 0..count { append_file("$parts/$index", joined, cancel)? }
 }
 
 priv fn file_length(path: str) -> u64 needs { std.sys.Fs } {
@@ -552,7 +565,7 @@ priv fn download_part(curl: str, shasum: str, path: str, url: str, image: ImageF
         if response != "206" || file_length(chunk) != size {
             fail Invalid { message: "The image server returned an incomplete byte range." }
         }
-        append_file(chunk, path)?
+        append_file(chunk, path, cancel)?
         std.sys.Fs.remove(chunk)?
         offset += size
         received(progress, size, total)
@@ -633,9 +646,10 @@ pub fn download_factory(tools: VmTools, guest: str, cache: str, digest: str, pro
     let joined = "$parts/joined"
     try {
         std.sys.Fs.write(joined, Vec.new<u8>())?
-        for index in 0..download.parts.len() { append_file("$parts/$index", joined)? }
+        join_parts(parts, download.parts.len(), joined, cancel)?
     } catch {
         std.sys.IoError { kind, .. } => fail io_invalid("Cannot assemble the Omarchy image.", kind)
+        Invalid { message } => fail Invalid { message: message }
     }
     log_line(progress, "Verifying the Omarchy image…")
     if !matches_image(tools.shasum, joined, download.image, cancel)? {
@@ -909,6 +923,19 @@ priv fn create_disk(tools: VmTools, request: DiskRequest, stage: str, cached: bo
     let _ = completed(runtime_argv(env.view_of(), [launcher]), [], cancel, "Could not create the Omarchy VM disk.")?
 }
 
+/// Removes the seeding container of an interrupted setup, and only that one.
+priv fn stop_container(tools: VmTools, name: str) needs { std.sys.Process } {
+    let command = std.sys.command("/bin/bash")
+    std.sys.arg(mut command, tools.prepare_disk)
+    std.sys.arg(mut command, "--stop")
+    std.sys.arg(mut command, name)
+    command.stdout = .Null
+    command.stderr = .Null
+    // A stuck daemon must not hold up quitting.
+    std.sys.timeout(mut command, 20_000_000_000)
+    let _ = try std.sys.Process.run_status(command)
+}
+
 priv fn configure_guest(tools: VmTools, request: DiskRequest, staged: str, client: str, mut password: Vec<u8>,
     progress: std.sync.Sink<VmStep>, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random }
@@ -924,9 +951,18 @@ priv fn configure_guest(tools: VmTools, request: DiskRequest, staged: str, clien
         password.push('\n')
     }
     log_line(progress, "Configuring the guest account and SSH access…")
-    let public = completed(["/bin/bash", tools.prepare_disk.clone(), "$staged/disk.img", request.user.clone(), client.clone()],
-        password.view_of(), cancel, "Could not configure the Omarchy guest.")?
+    let container = "omsubsys-seed-${token()?}"
+    let seeded = try completed(["/usr/bin/env", "OMSUBSYS_SEED_CONTAINER=$container", "/bin/bash", tools.prepare_disk.clone(),
+        "$staged/disk.img", request.user.clone(), client.clone()],
+        password.view_of(), cancel, "Could not configure the Omarchy guest.")
     wipe(mut password)
+    let public: str = match move seeded {
+        .Ok(output) => output.clone()
+        .Err(e) => {
+            if cancelled(cancel) { stop_container(tools, container) }
+            fail e
+        }
+    }
     pin_host_key(tools, request.keys, request.port, public, cancel)?
     try { std.sys.Fs.rename(staged, "${request.workspace}/shell")? } catch {
         std.sys.IoError { kind, .. } => fail io_invalid("Cannot keep the new VM disk.", kind)

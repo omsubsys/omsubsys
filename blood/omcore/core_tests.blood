@@ -36,7 +36,7 @@ test "vm ssh ignores user configuration and pins the local key" {
     assert argv.contains("/dev/null")
     assert argv.contains("2222")
     assert argv.contains("-oIdentitiesOnly=yes")
-    assert argv.contains("UserKnownHostsFile=/h/.ssh/seams-vm/known_hosts")
+    assert argv.contains("UserKnownHostsFile=\"/h/.ssh/seams-vm/known_hosts\"")
     assert !argv.contains("/w/config")
     assert argv[argv.len() - 1] == "true"
 }

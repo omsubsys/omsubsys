@@ -194,7 +194,9 @@ test "new files are private, existing permissions and links are kept" {
 
         let dangling = "$dir/dangling.json"
         std.sys.Fs.symlink("$dir/missing", dangling)?
-        assert save_error(dangling, Vec.new<Machine>().view_of()) != ""
+        let lost = "Could not read saved machines. The file is a link to a file that does not exist."
+        assert load_error(dangling) == lost
+        assert save_error(dangling, Vec.new<Machine>().view_of()) == lost
         assert std.sys.Fs.lstat(dangling)?.kind is .Symlink
         remove_quietly(dir)
     }

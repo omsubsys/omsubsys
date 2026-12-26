@@ -387,6 +387,113 @@ priv fn pinned(tools: VmTools, keys: str, port: u16, public: str) -> str
     error
 }
 
+priv linear struct Canceller {
+    pub marker: str
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Sets the flag once `marker` exists, or after ten seconds.
+priv fn cancel_when_there(move c: Canceller) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    let Canceller { marker, cancel } = c
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let seen = false
+    while !seen && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(20))
+        seen = there(marker)
+    }
+    cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+    std.sync.Shared.release_atomic(move cancel)
+    seen
+}
+
+test "cancelling while the guest is configured stops that container and no other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = temp()?
+        stub_vm(root)?
+        script("$root/prepare-vm-disk",
+            "here=$$(dirname \"$$0\")\nif [[ $$1 == --stop ]]; then echo \"$$2\" >> \"$$here/stopped\"; exit 0; fi\ncat >/dev/null\nprintf %s \"$$OMSUBSYS_SEED_CONTAINER\" > \"$$here/container\"\nsleep 8")?
+        let channel = std.sync.Channel<VmStep>.unbounded()
+        let progress = channel.sink()
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        let job = Canceller { marker: "$root/container", cancel: std.sync.Shared.share(cancel) }
+        let watcher = match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, cancel_when_there) {
+            .Ok(thread) => thread
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, .. } = refused
+                let Canceller { cancel: held, .. } = arg
+                std.sync.Shared.release_atomic(move held)
+                std.sync.Shared.release_atomic(move cancel)
+                std.sync.Sink.release(move progress)
+                std.sync.Channel.release(move channel)
+                assert false
+                return
+            }
+        }
+        let request = DiskRequest {
+            helper: "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
+            keys: "$root/keys"
+            workspace: "$root/VMs/$FIRST_WORKSPACE"
+            user: "guest"
+            port: 2222
+        }
+        let password = bytes_of("hunter2")
+        let error: str = try {
+            prepare_disk(stub_tools(root), request, mut password, progress, cancel)?
+            ""
+        } catch {
+            Invalid { message } => message
+        }
+        let seen = std.sys.Thread.join(move watcher)
+        std.sync.Sink.release(move progress)
+        std.sync.Shared.release_atomic(move cancel)
+        std.sync.Channel.release(move channel)
+        assert seen
+        assert error == "VM setup was interrupted."
+        let name = text_of("$root/container")
+        assert name.starts_with("omsubsys-seed-") && name.len() > 30
+        assert text_of("$root/stopped") == "$name\n"
+        assert entries("$root/VMs/$FIRST_WORKSPACE")? == "shell-factory"
+        remove_quietly(root)
+    }
+}
+
+test "the seeding script removes only the container it is given" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let root = temp()?
+        script("$root/docker", "echo \"$$*\" >> \"$$(dirname \"$$0\")/calls\"")?
+        let command = std.sys.command("/bin/bash")
+        std.sys.arg(mut command, "../scripts/prepare-vm-disk")
+        std.sys.arg(mut command, "--stop")
+        std.sys.arg(mut command, "omsubsys-seed-abc")
+        command.env = .Some(["PATH=$root:/usr/bin:/bin", "DOCKER_HOST=unix:///nowhere.sock"])
+        command.stdout = .Capture
+        let _ = std.sys.Process.run(command)?
+        let removal = "--host unix:///nowhere.sock rm -f omsubsys-seed-abc\n"
+        assert text_of("$root/calls") == "$removal$removal"
+        remove_quietly(root)
+    }
+}
+
+test "cancelling stops joining the parts" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
+        let root = temp()?
+        file("$root/0", "one")?
+        file("$root/1", "two")?
+        file("$root/joined", "")?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        let whole: Option<()> = try join_parts(root, 2, "$root/joined", cancel)
+        let joined = text_of("$root/joined")
+        cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+        let emptied = try file("$root/joined", "")
+        let stopped: Option<()> = try join_parts(root, 2, "$root/joined", cancel)
+        std.sync.Shared.release_atomic(move cancel)
+        assert emptied.is_ok()
+        assert whole.is_some() && joined == "onetwo"
+        assert stopped.is_none() && text_of("$root/joined") == ""
+        remove_quietly(root)
+    }
+}
+
 test "pinning refuses anything but one ed25519 key and never loses the file" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live } {
         let root = temp()?
