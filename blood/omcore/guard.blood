@@ -1,0 +1,29 @@
+/// Fail closed: only the released app may fall back to the user's real profile.
+/// Integration owner only.
+namespace omcore
+
+/// The release executables are `omsubsys` in an app bundle and its Dock copies,
+/// `remote-viewer`. Every development and test build is named otherwise, and
+/// starts only with `OMSUBSYS_CONFIG` (or the older variable) naming its own
+/// target file.
+pub fn may_start(executable: str, override_set: bool) -> bool {
+    override_set || executable.ends_with("/Contents/MacOS/omsubsys") ||
+        executable.ends_with("/Contents/MacOS/remote-viewer")
+}
+
+/// Why the end-to-end runner must not start, or "". It needs every override,
+/// and a `HOME` that `scripts/test-blood` marked as disposable: locks, VM data,
+/// Dock bundles and VM keys live under `HOME` whatever the target file is.
+pub fn test_refusal(config: str, ssh_config: str, pasteboard: str, disposable_home: bool) -> str {
+    if config.is_empty() {
+        "OMSUBSYS_CONFIG is not set."
+    } else if ssh_config.is_empty() {
+        "OMSUBSYS_FIXTURE_SSH_CONFIG is not set."
+    } else if pasteboard.is_empty() {
+        "OMSUBSYS_PASTEBOARD is not set."
+    } else if !disposable_home {
+        "HOME is not a disposable test directory."
+    } else {
+        ""
+    }
+}

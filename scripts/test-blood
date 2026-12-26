@@ -20,12 +20,41 @@ if [ "$mode" != e2e ]; then
         blood/dist/omsubsys-blood --check-target 'two words' >/dev/null 2>&1 || status=$?
     [ "$status" = 1 ] || { echo "--check-target exited $status, expected 1" >&2; exit 1; }
     echo 'ok: command line actions exit without opening the app'
+    # Fail closed: without its overrides a development build must not start.
+    # HOME is a scratch directory so that a regression cannot reach real files.
+    (cd blood && "$BLOOD" build smoke.main -o dist/blood-smoke)
+    scratch=$(mktemp -d)
+    trap 'rm -rf "$scratch"' EXIT
+    refused() { # expected status, message, binary
+        status=0
+        env -u OMSUBSYS_CONFIG -u OMARCHY_LAUNCHPAD_CONFIG -u OMSUBSYS_FIXTURE_SSH_CONFIG \
+            -u OMSUBSYS_PASTEBOARD HOME="$scratch" \
+            perl -e 'alarm 20; exec @ARGV' "$3" >"$scratch/out" 2>&1 || status=$?
+        [ "$status" = "$1" ] && grep -q "$2" "$scratch/out" ||
+            { echo "$3 started without its overrides (status $status)" >&2; exit 1; }
+    }
+    refused 1 'set OMSUBSYS_CONFIG' blood/dist/omsubsys-blood
+    refused 2 'Refusing to start' blood/dist/blood-smoke
+    echo 'ok: development builds refuse to start without their overrides'
 fi
 if [ "$mode" != unit ]; then
     (cd blood && "$BLOOD" build smoke.main -o dist/blood-smoke)
     app=blood/dist/omsubsys-blood-smoke.app
     scripts/bundle-blood blood/dist/blood-smoke "$app" blood-smoke dev.omarchy.omsubsys.blood-smoke
-    OMSUBSYS_TEST_RUNNER="$PWD/$app/Contents/MacOS/blood-smoke" \
+    # test-native sets the config overrides for its guest; the runner also gets
+    # a disposable HOME and a private pasteboard, and refuses without them.
+    run=$(mktemp -d)
+    trap 'rm -rf "$run" ${scratch:-}' EXIT
+    mkdir "$run/home"
+    : > "$run/home/.omsubsys-test-home"
+    cat > "$run/runner" <<RUNNER
+#!/bin/sh
+: "\${OMSUBSYS_CONFIG:?not set}" "\${OMSUBSYS_FIXTURE_SSH_CONFIG:?not set}"
+HOME="$run/home" OMSUBSYS_PASTEBOARD="dev.omarchy.omsubsys.test.$$" \\
+    exec "$PWD/$app/Contents/MacOS/blood-smoke"
+RUNNER
+    chmod +x "$run/runner"
+    OMSUBSYS_TEST_RUNNER="$run/runner" \
         OMSUBSYS_TEST_IMAGE=${OMSUBSYS_TEST_IMAGE:-omsubsys-blood} \
         scripts/test-native
 fi
