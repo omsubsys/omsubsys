@@ -350,15 +350,21 @@ pub const RESTARTED: str = "The guest server restarted. Open the app again from 
 /// add up to about a minute. A count, so that a Mac which sleeps through an
 /// outage still has its attempts on waking.
 pub const RECONNECT_ATTEMPTS: u32 = 8
-/// Times a working window may be lost before it has again worked for
-/// `HEALTHY_NS`.
+/// Times in a row a window may be lost as soon as it is back, which is a crash
+/// after every attach and not the network.
 pub const DROP_LIMIT: u32 = 4
-/// How long a window must keep working before its drops are forgotten.
-pub const HEALTHY_NS: u64 = 30_000_000_000
+/// A window lost sooner than this after drawing was lost as soon as it was back.
+pub const HEALTHY_NS: u64 = 2_000_000_000
+/// This many windows lost within `LOSS_SPAN_NS` ends the session, though each
+/// drew: otherwise an app that dies a few seconds in is reopened for ever.
+pub const LOSS_LIMIT: u64 = 10
+pub const LOSS_SPAN_NS: u64 = 300_000_000_000
 
 /// The two budgets of reconnecting: attempts that get no picture, and pictures
-/// that are lost again. A stream that draws once and dies uses the second.
+/// that are lost again at once. A stream that draws once and dies uses the second.
 pub struct Retries {
+    /// When the windows of the last `LOSS_SPAN_NS` were lost.
+    pub losses: Vec<u64> = Vec.new<u64>()
     /// Monotonic time the window began to draw, 0 while it does not.
     pub since: u64
     pub drops: u32
@@ -367,12 +373,13 @@ pub struct Retries {
 }
 
 /// `Retries` after a look at the window at `now`. Minimised or hidden, a window
-/// that draws is working.
+/// that draws is working. Its drops are forgotten once it has lasted, or at once
+/// when coming back took failed attempts: then the connection was at fault.
 pub fn observe_window(retries: Retries, now: u64, drawing: bool, healthy_ns: u64) -> Retries {
-    if !drawing { return Retries { since: 0, drops: retries.drops, attempts: retries.attempts } }
+    if !drawing { return Retries { since: 0, drops: retries.drops, attempts: retries.attempts, losses: retries.losses.clone() } }
     let since = if retries.since == 0 { now } else { retries.since }
-    let drops = if now - since >= healthy_ns { 0 } else { retries.drops }
-    Retries { since: since, drops: drops, attempts: 0 }
+    let drops = if now - since >= healthy_ns || retries.attempts > 0 { 0 } else { retries.drops }
+    Retries { since: since, drops: drops, attempts: 0, losses: retries.losses.clone() }
 }
 
 /// Seconds before attempt number `attempt` of an outage: 1, 2, 4, 8, then 10.
@@ -382,15 +389,22 @@ pub fn reconnect_pause(attempt: u32) -> u64 {
 
 /// Counts a failure, `drew` when the window lost had drawn, and answers the
 /// seconds to wait before trying again, or `.None` to give up.
-pub fn after_failure(retries: Retries, drew: bool, limit: u32) -> (Retries, Option<u64>) {
+pub fn after_failure(retries: Retries, now: u64, drew: bool, limit: u32) -> (Retries, Option<u64>) {
     if drew {
         let drops = retries.drops + 1
-        let next = Retries { since: 0, drops: drops, attempts: 0 }
-        let pause: Option<u64> = if drops > DROP_LIMIT { .None } else { .Some(1) }
+        let losses = Vec.new<u64>()
+        for at in retries.losses {
+            if now - at < LOSS_SPAN_NS { losses.push(at + 0) }
+        }
+        losses.push(now + 0)
+        let spent = drops > DROP_LIMIT || losses.len() >= LOSS_LIMIT
+        let next = Retries { since: 0, drops: drops, attempts: 0, losses: losses }
+        // Longer each time, so that a crash loop does not spin.
+        let pause: Option<u64> = if spent { .None } else { .Some(reconnect_pause(drops)) }
         (next, pause)
     } else {
         let attempts = retries.attempts + 1
-        let next = Retries { since: 0, drops: retries.drops, attempts: attempts }
+        let next = Retries { since: 0, drops: retries.drops, attempts: attempts, losses: retries.losses.clone() }
         let pause: Option<u64> = if attempts > limit { .None } else { .Some(reconnect_pause(attempts)) }
         (next, pause)
     }
@@ -398,7 +412,7 @@ pub fn after_failure(retries: Retries, drew: bool, limit: u32) -> (Retries, Opti
 
 /// Whether a failure with `code` may be retried at all. A window that never
 /// attached is not: asking the server to launch again could open a second copy.
-pub fn may_reconnect(attached: bool, code: str) -> bool {
-    attached && code != "stale_handle" && code != "restarted"
+pub fn may_reconnect(attached: bool, code: str, message: str) -> bool {
+    attached && code != "stale_handle" && code != "restarted" && !account_refused(message)
 }
 

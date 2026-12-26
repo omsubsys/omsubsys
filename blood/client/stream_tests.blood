@@ -372,9 +372,11 @@ priv fn talk(script: str, early: Vec<Control>, motions: u32) -> (bool, Vec<u8>)
     let head = "${dir.path()}/head"
     let tail = "${dir.path()}/tail"
     let got = "${dir.path()}/got"
+    // Made once everything `drive` queues is queued.
+    let queued = "${dir.path()}/queued"
     let written: Option<()> = try write_recording(head, tail)
     assert written.is_some()
-    let command = "head='$head'; got='$got'; : > \"$$got\"; $script"
+    let command = "head='$head'; got='$got'; queued='$queued'; : > \"$$got\"; $script"
     let updates = std.sync.Channel.new<Update>(1)
     let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
     let sink = controls.sink()
@@ -398,6 +400,8 @@ priv fn talk(script: str, early: Vec<Control>, motions: u32) -> (bool, Vec<u8>)
     }
     if motions > 0 { delivery.input([.Key { keysym: 97, pressed: true }]) }
     let overloaded = delivery.overloaded
+    let marked: Option<()> = try std.sys.write_text(queued, "")
+    assert marked.is_some()
     std.sys.Clock.sleep(std.time.millis(2000))
     delivery.close()
     std.sync.Sink.close(sink)
@@ -433,7 +437,8 @@ test "motion during a stalled link takes one place, and a key still follows it" 
         let text: str = ""
         while text.len() < protocol.MAX_CLIPBOARD { text.push("0123456789abcdef") }
         let early: Vec<Control> = [.Clipboard(text.clone())]
-        let (overloaded, got) = talk("cat \"$$head\"; sleep 1.2; cat > \"$$got\"", early, 200)?
+        // The guest reads nothing until the last key is queued, however long that takes.
+        let (overloaded, got) = talk("cat \"$$head\"; until [ -e \"$$queued\" ]; do sleep 0.02; done; cat > \"$$got\"", early, 200)?
         assert !overloaded
         assert got == sent([
             (1, .Clipboard(text))

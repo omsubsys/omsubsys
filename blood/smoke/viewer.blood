@@ -284,10 +284,15 @@ priv fn guest_window(mut a: client.Application, paths: omcore.Paths, host: omcor
     pump(mut a, 500_000_000)
     appkit.App.send_event(window.window, key_down(window.window, "b", HELD_KEY, 0))
     if !viewer_check(a, wait_key(mut a, paths, host, "down 98"), "a key is held before closing") { return false }
+    // Copied in the guest while the window has focus, which it never loses.
+    let _ = guest(paths, host, "nohup /tmp/vtool set 'copied then cut' >/dev/null 2>&1 </dev/null &")
+    pump(mut a, 1_000_000_000)
     ViewerProbe.perform_close(window.window, 0)
     let released = wait_key(mut a, paths, host, "up 98")
     let ended = wait_ended(mut a)
     if !viewer_check(a, released && ended && a.error.is_empty(), "closing the window releases it and ends the session") { return false }
+    let kept = appkit.read_text(appkit.general_pasteboard()) ?? ""
+    if !viewer_check(a, kept == "copied then cut", "a guest copy still waiting reaches the pasteboard when the viewer ends (got '$kept')") { return false }
 
     // The application is still running; opening it again attaches a new window.
     launch(mut a)

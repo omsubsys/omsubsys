@@ -8,6 +8,8 @@ pub shareable extern service App {
     fn set_activation_policy(app: Obj, policy: i64) -> u8;
     @objc("activateIgnoringOtherApps:")
     fn activate(app: Obj, force: u8);
+    @objc("isActive")
+    fn is_active(app: Obj) -> u8;
     @objc("finishLaunching")
     fn finish_launching(app: Obj);
     @objc("nextEventMatchingMask:untilDate:inMode:dequeue:")
@@ -58,6 +60,8 @@ pub shareable extern service Window {
     fn center(window: Obj);
     @objc("setFrameUsingName:")
     fn set_frame_using(window: Obj, name: Obj) -> u8;
+    @objc("modifierFlags")
+    fn modifier_flags_now(cls: Obj) -> u64;
     @objc("currentRunLoop")
     fn current_run_loop(cls: Obj) -> Obj;
     @objc("currentMode")
@@ -156,6 +160,11 @@ pub fn tracking() -> bool needs { Rt, Window } {
             .None => false
         }
     }
+}
+
+/// The modifier keys held at this moment, as `NSEventModifierFlags`.
+pub fn modifiers_now() -> u64 needs { Rt, Window } {
+    Window.modifier_flags_now(class("NSEvent"))
 }
 
 /// Has this process remember window places under names ending in `suffix`.

@@ -355,7 +355,7 @@ priv fn stream_child(move argv: Vec<str>, updates: std.sync.Sink<Update>, contro
     }
     let output = child.close()?
     keep_tail(mut errors, std.bytes.of_str(output.stderr).view_of())
-    let detail = omcore.last_line(printable(std.sys.decode_utf8_lossy(errors.view_of().to_vec())))
+    let detail = omcore.last_line(omcore.printable(std.sys.decode_utf8_lossy(errors.view_of().to_vec())))
     if detail.is_empty() { "Window connection closed. Check SSH access to the host." } else { detail }
 }
 

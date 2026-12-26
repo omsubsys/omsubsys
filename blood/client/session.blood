@@ -211,6 +211,10 @@ priv linear struct Guest {
     /// Monotonic time of the next attempt, 0 for none.
     retry_at: u64
     retries: omcore.Retries
+    /// The host's name, for saying which one was given up.
+    host: str
+    /// Monotonic time the window was lost, 0 while it has one that draws.
+    lost_at: u64
     /// The window of a lost connection, at most one, until it has a viewer again.
     placeholder: Vec<Shell>
 }
@@ -229,23 +233,32 @@ priv fn Guest.attach(mut g: Guest, app: str) -> bool
 priv fn Guest.retry(mut g: Guest, message: str, code: str, drew: bool, limit: u32, mut out: Vec<Command>) -> bool
     needs { std.sys.Clock, std.sys.Stdio }
 {
-    let (retries, pause) = omcore.after_failure(g.retries.clone(), drew, limit)
+    let now = std.sys.Clock.now()
+    let (retries, pause) = omcore.after_failure(g.retries.clone(), now, drew, limit)
     g.retries = retries
-    if omcore.may_reconnect(g.target.is_some(), code) {
+    let again = omcore.may_reconnect(g.target.is_some(), code, message)
+    if again {
+        if g.lost_at == 0 { g.lost_at = now }
         if pause is .Some(seconds) {
             std.sys.Stdio.eprintln("[guest-server] Reconnecting in ${seconds}s: $message")
-            g.retry_at = std.sys.Clock.now() + seconds * 1_000_000_000
+            g.retry_at = now + seconds * 1_000_000_000
             return true
         }
     }
-    out.push(.Report { message: message.clone() })
+    // What was never retried, such as a restarted server, says why by itself.
+    let said = if again {
+        omcore.gave_up(g.host, (now - g.lost_at) / 1_000_000_000, drew, message)
+    } else {
+        message.clone()
+    }
+    out.push(.Report { message: said })
     false
 }
 
 /// Keeps a lost connection's window while the app reconnects, so it can still
 /// be seen and given up on, and comes back where it was. It is left in place:
 /// position, size, Space and keyboard focus stay as the user has them.
-priv fn Guest.stand_in(mut g: Guest, app_name: str, move lost: Viewer) needs { appkit.Ui, appkit.Graphics } {
+priv fn Guest.stand_in(mut g: Guest, app_name: str, move lost: Viewer) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let shell = lost.detach()
     appkit.set_title(shell.window, "Reconnecting to $app_name…")
     g.placeholder.push(shell)
@@ -281,6 +294,8 @@ pub linear struct Session {
     /// `omcore.HEALTHY_NS` and `omcore.RECONNECT_ATTEMPTS`; tests shorten them.
     pub healthy_ns: u64
     pub attempt_limit: u32
+    /// Monotonic time the user asked for the app.
+    priv started: u64
     /// Why the session could not start; reported by the first `tick`.
     priv failure: str
 }
@@ -354,6 +369,9 @@ pub fn start_session(paths: omcore.Paths, move host: omcore.Host, move app: omco
     start_session_in(paths, move host, move app, guest)
 }
 
+/// When the user asked for the app, on the monotonic clock.
+pub fn Session.started(s: Session) -> u64 { s.started }
+
 /// `start_session` with the mode given, as a Dock app records it.
 pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: omcore.App, guest: bool) -> Option<Session>
     needs { std.sys.Process, std.sys.Threads, std.sys.Random, std.sys.Fs, std.sys.Clock, appkit.Rt, appkit.App, SessionWidgets }
@@ -371,6 +389,7 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
         opened: false
         healthy_ns: omcore.HEALTHY_NS
         attempt_limit: omcore.RECONNECT_ATTEMPTS
+        started: std.sys.Clock.now()
         failure: ""
     }
     if guest {
@@ -383,6 +402,8 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
                 target: .None
                 retry_at: 0
                 retries: omcore.Retries { since: 0, drops: 0, attempts: 0 }
+                host: session.host.name()
+                lost_at: 0
                 placeholder: Vec.new<Shell>()
             }
             if !g.attach(session.app.id) { session.failure = "Cannot start SSH." }
@@ -457,6 +478,24 @@ pub fn Session.close_remote(mut s: Session) -> str
 pub fn Session.tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, events: [appkit.Event], mut out: Vec<Command>) -> bool
     needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, SessionWidgets }
 {
+    let said = Vec.new<Command>()
+    let keep = tick_session(mut s, paths, delegate, events, mut said)
+    for command in said {
+        // Alerts get the short form of what SSH and the guest said, the log all.
+        if command is .Report { message } {
+            let short = omcore.alert_text(message)
+            if short != message { std.sys.Stdio.eprintln("[session] ${omcore.printable(message)}") }
+            out.push(.Report { message: short })
+        } else {
+            out.push(command.clone())
+        }
+    }
+    keep
+}
+
+priv fn tick_session(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, events: [appkit.Event], mut out: Vec<Command>) -> bool
+    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, SessionWidgets }
+{
     if !s.failure.is_empty() {
         out.push(.Report { message: s.failure.clone() })
         return false
@@ -485,7 +524,7 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
                     }
                     let args: Vec<str> = ["attach-app", s.token.clone(), "$id", s.app.id.clone()]
                     let argv = agent_argv(paths, s.host, s.helper, args.view_of(), .None)
-                    if open_viewer(move argv, delegate) is .Some(viewer) {
+                    if open_viewer(move argv, delegate, s.started) is .Some(viewer) {
                         s.viewers.push_linear(move viewer)
                         s.opened = true
                     } else {
@@ -566,7 +605,7 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
                 let opened = if g.placeholder.len() > 0 {
                     open_viewer_in(move argv, g.placeholder[0], delegate)
                 } else {
-                    open_viewer(move argv, delegate)
+                    open_viewer(move argv, delegate, s.started)
                 }
                 let .Some(viewer) = opened else {
                     end_link(mut g.holding)
@@ -618,6 +657,7 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
         return g.retry("Guest server control connection ended.", "", drew, limit, mut out)
     }
     g.retries = omcore.observe_window(g.retries.clone(), std.sys.Clock.now(), viewer.frames > 0, s.healthy_ns)
+    if viewer.frames > 0 { g.lost_at = 0 }
     s.viewers.push_linear(viewer)
     true
 }
@@ -666,7 +706,7 @@ pub fn Session.reopen(s: Session) needs { appkit.Ui, SessionWidgets } {
 }
 
 /// Closes every window and ends every connection.
-pub fn Session.close(move s: Session) needs { appkit.Ui, appkit.Graphics } {
+pub fn Session.close(move s: Session) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let Session { watch, guest, viewers, .. } = s
     watch.drain_with({ move w => w.end() })
     guest.drain_with({ move g => g.end() })
@@ -697,7 +737,7 @@ priv fn run_guest_catalogue(move args: CatalogueArgs) -> JobResult needs { std.s
     std.sync.Channel.release(move stop)
     match move outcome {
         .Listed(lines) => JobResult { ok: true, stdout: lines, error: "", exit: .Some(0u8) }
-        .Failed(failure) => JobResult { ok: false, stdout: "", error: omcore.last_line(failure.message), exit: failure.exit }
+        .Failed(failure) => JobResult { ok: false, stdout: "", error: omcore.alert_text(failure.message), exit: failure.exit }
         _ => JobResult { ok: false, stdout: "", error: "Invalid guest server response.", exit: .None }
     }
 }
