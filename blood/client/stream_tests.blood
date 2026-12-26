@@ -54,7 +54,11 @@ test "saturated motion retries the latest position without detaching" {
     delivery.motion(1, 2)
     delivery.flush_motion()
     assert !delivery.overloaded
+    assert next(controls) == .Some(.Input([.ReleaseAll]))
+    delivery.flush_motion()
+    assert next(controls) == .Some(.Input([.Motion { x: 1, y: 2 }]))
 
+    delivery.input([.ReleaseAll])
     delivery.motion(3, 4)
     assert next(controls) == .Some(.Input([.ReleaseAll]))
     delivery.flush_motion()
