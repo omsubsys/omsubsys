@@ -328,11 +328,7 @@ priv fn Machines.failed(mut m: Machines, move pending: Pending, error: str) need
     pending.close()
     let error: str = error.clone()
     let vm = host is .LocalVm { .. }
-    let port: u16 = match host.clone() {
-        .LocalVm { port, .. } => port
-        .Ssh(_) => 0
-    }
-    if vm {
+    if host is .LocalVm { port, .. } {
         m.forget_access(port)
         let unattended = match m.selected() {
             .Some(machine) => match machine.connection {
@@ -357,7 +353,7 @@ priv fn Machines.failed(mut m: Machines, move pending: Pending, error: str) need
         " Click Start VM to retry."
     } else if stage == .WaitingForDesktop {
         " Wait for Omarchy to finish starting, then click Connect."
-    } else if vm && m.needs_repair(port) {
+    } else if host is .LocalVm { port, .. } && m.needs_repair(port) {
         " Click Retry agent setup to reinstall the bridge agent and connect."
     } else if vm && setup_needed {
         " Check that Omarchy is running. If SSH access is missing, choose Set up access."
@@ -370,21 +366,21 @@ priv fn Machines.failed(mut m: Machines, move pending: Pending, error: str) need
     m.error("$error$help")
 }
 
-pub fn Machines.needs_repair(m: Machines, port: u16) -> bool {
+pub fn Machines.needs_repair(m: Machines, port: omcore.Port) -> bool {
     for i in 0..m.repair.len() {
         if m.repair[i] == port { return true }
     }
     false
 }
 
-pub fn Machines.verified_as(m: Machines, port: u16, user: str) -> bool {
+pub fn Machines.verified_as(m: Machines, port: omcore.Port, user: str) -> bool {
     for i in 0..m.verified.len() {
         if m.verified[i].port == port { return m.verified[i].user == user }
     }
     false
 }
 
-priv fn Machines.verify(mut m: Machines, port: u16, user: str) {
+priv fn Machines.verify(mut m: Machines, port: omcore.Port, user: str) {
     m.forget_access(port)
     m.forget_repair(port)
     m.verified.push(Access { port: port, user: user.clone() })

@@ -22,7 +22,7 @@ pub shareable extern service SessionWidgets {
 
 /// Window ids from the watch thread.
 pub enum Watched {
-    Window(u32)
+    Window(std.NonZeroU32)
     /// `open` ended; the message is "" for a clean end.
     Done(str)
 }
@@ -521,7 +521,8 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
                         out.push(.Report { message: "Window limit reached for this launch." })
                         continue
                     }
-                    let args: Vec<str> = ["attach-app", s.token.clone(), "$id", s.app.id.clone()]
+                    let window: u32 = id
+                    let args: Vec<str> = ["attach-app", s.token.clone(), "$window", s.app.id.clone()]
                     let argv = agent_argv(paths, s.host, s.helper, args.view_of(), .None)
                     if open_viewer(move argv, delegate, s.started) is .Some(viewer) {
                         s.viewers.push_linear(move viewer)

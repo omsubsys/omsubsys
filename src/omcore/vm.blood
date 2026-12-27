@@ -46,7 +46,7 @@ pub fn download_line(done: u64, total: u64) -> str {
 
 /// The runtime launcher's command line: `run-headless.sh` around the runtime's
 /// own script, with its stdin as the VM's lifetime.
-pub fn launch_argv(headless: str, helper: str, name: str, storage: str, port: u16, specs: VmSpecs) -> Vec<str> {
+pub fn launch_argv(headless: str, helper: str, name: str, storage: str, port: Port, specs: VmSpecs) -> Vec<str> {
     let env: Vec<str> = [
         "OMARCHY_PRODUCT_NAME=$name"
         "OMARCHY_QEMU_GPU_STATE_ROOT=$storage"
@@ -808,7 +808,7 @@ pub fn parse_host_key(public: str) -> str fails { Invalid } {
 /// Pins the key read from a freshly seeded disk for `[127.0.0.1]:port`, the
 /// only time an entry is replaced: a connection that meets another key is
 /// refused by `ssh`. Every other line of `known_hosts` is kept.
-pub fn pin_host_key(tools: VmTools, keys: str, port: u16, public: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+pub fn pin_host_key(tools: VmTools, keys: str, port: Port, public: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { Invalid }
 {
@@ -819,7 +819,7 @@ pub fn pin_host_key(tools: VmTools, keys: str, port: u16, public: str, cancel: s
     if result is .Err(e) { fail e }
 }
 
-priv fn replace_pin(tools: VmTools, keys: str, port: u16, key: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+priv fn replace_pin(tools: VmTools, keys: str, port: Port, key: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { Invalid }
 {
@@ -874,7 +874,7 @@ pub struct DiskRequest {
     pub keys: str
     pub workspace: str
     pub user: str
-    pub port: u16
+    pub port: Port
 }
 
 /// Overwrites a password buffer.

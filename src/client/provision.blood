@@ -19,7 +19,7 @@ pub struct VmRequest {
     pub workspace: str
     pub name: str
     pub user: str
-    pub port: u16
+    pub port: omcore.Port
 }
 
 pub linear struct Provision {

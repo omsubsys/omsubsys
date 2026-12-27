@@ -479,7 +479,7 @@ test "seeds a fresh disk, saves the password and pins the key it read" {
     }
 }
 
-priv fn pinned(tools: VmTools, keys: str, port: u16, public: str) -> str
+priv fn pinned(tools: VmTools, keys: str, port: Port, public: str) -> str
     needs { std.sys.Fs, std.sys.Process, std.sys.Random }
 {
     let cancel = std.sync.Shared.new_atomic<bool>(false)

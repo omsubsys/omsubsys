@@ -4,11 +4,35 @@ namespace omcore
 /// Existing on-disk target filename kept for profile upgrades.
 pub const TARGET_FILE: str = "omarchy-launchpad.local"
 
+/// A TCP port that something can listen on.
+pub type Port = u16 where self != 0
+
+impl std.Eq for Port {
+    fn eq(a: Port, b: Port) -> bool {
+        let left: u16 = a
+        let right: u16 = b
+        left == right
+    }
+}
+
+impl std.Show for Port {
+    fn show(p: Port, mut s: str) {
+        let number: u16 = p
+        std.Show.show(number, mut s)
+    }
+}
+
+/// `number` as a port, when it is one.
+pub fn port_from(number: u64) -> Option<Port> {
+    if number > 65535 { return .None }
+    Port.check(number.to_u16())
+}
+
 @derive(Eq)
 pub enum Host {
     Ssh(str)
     /// `target` is the whole `vm://user:port` destination.
-    LocalVm { target: str, user: str, port: u16 }
+    LocalVm { target: str, user: str, port: Port }
 }
 
 @derive(Eq, Show)
@@ -51,12 +75,13 @@ pub fn parse_host(raw: str) -> Host fails { Invalid } {
         let parts = address.split(":")
         if parts.len() != 2 { fail Invalid { message: "Expected vm://user:port" } }
         let user = parts.get_cloned(0) ?? ""
-        let number = std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0
-        if number == 0 || number > 65535 || !valid_component(user, "_-.") ||
+        let port = port_from(std.num.parse_u64(parts.get_cloned(1) ?? "") ?? 0)
+        if !valid_component(user, "_-.") ||
             !(alphanumeric(user.byte(0)) || user.byte(0) == '_') {
             fail Invalid { message: "Invalid VM account or port" }
         }
-        return .LocalVm { target: target, user: user, port: number.to_u16() }
+        let .Some(port) = port else { fail Invalid { message: "Invalid VM account or port" } }
+        return .LocalVm { target: target, user: user, port: port }
     }
     let parts = target.split("@")
     let ok = if parts.len() == 1 {

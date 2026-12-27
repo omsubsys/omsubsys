@@ -9,7 +9,7 @@ pub linear struct RuntimePreparation {
 }
 
 pub struct QueuedVm {
-    pub port: u16
+    pub port: omcore.Port
     pub machine: omcore.Machine
 }
 
@@ -63,7 +63,7 @@ pub fn supported_system(report: str) -> bool {
     (lines.get_cloned(0) ?? "") == "arm64" && (std.num.parse_u64(version) ?? 0) >= 15
 }
 
-pub fn Machines.queued(m: Machines, port: u16) -> bool {
+pub fn Machines.queued(m: Machines, port: omcore.Port) -> bool {
     for i in 0..m.runtime.len() {
         for j in 0..m.runtime[i].queued.len() {
             if m.runtime[i].queued[j].port == port { return true }
@@ -72,14 +72,14 @@ pub fn Machines.queued(m: Machines, port: u16) -> bool {
     false
 }
 
-pub fn Machines.unqueue(mut m: Machines, port: u16) {
+pub fn Machines.unqueue(mut m: Machines, port: omcore.Port) {
     if m.runtime.len() == 0 { return }
     let preparation = m.runtime.pop_linear() catch { std.NotFound { .. } => return }
     preparation.queued.retain({ queued => queued.port != port })
     m.runtime.push_linear(preparation)
 }
 
-pub fn Machines.selected_vm_port(m: Machines) -> Option<u16> needs { MachineWidgets } {
+pub fn Machines.selected_vm_port(m: Machines) -> Option<omcore.Port> needs { MachineWidgets } {
     if m.editing != .Nothing { return .None }
     match m.selected() {
         .Some(machine) => match machine.connection {
@@ -128,7 +128,7 @@ pub fn Machines.specs_of(m: Machines, host: omcore.Host) -> omcore.VmSpecs {
 
 /// Starts the runtime and keeps it. Returns "" or why it did not start. A port
 /// whose runtime has not exited gets no second one.
-pub fn Machines.run_vm(mut m: Machines, helper: str, name: str, storage: str, port: u16, specs: omcore.VmSpecs) -> str
+pub fn Machines.run_vm(mut m: Machines, helper: str, name: str, storage: str, port: omcore.Port, specs: omcore.VmSpecs) -> str
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
 {
     if m.running(port) { return "The VM is still shutting down." }
@@ -143,7 +143,7 @@ pub fn Machines.run_vm(mut m: Machines, helper: str, name: str, storage: str, po
 
 /// Tells the VM on `port` to shut down, without waiting. True when this process
 /// runs one; it stays listed until `poll_vms` sees it exit.
-pub fn Machines.stop_vm(mut m: Machines, port: u16) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
+pub fn Machines.stop_vm(mut m: Machines, port: omcore.Port) -> bool needs { std.sys.Process, std.sys.Fs, std.sys.Clock } {
     let found = false
     let kept = Vec.new_linear<VmEntry>()
     while m.vms.len() > 0 {
@@ -323,7 +323,7 @@ pub fn Machines.poll_runtime(mut m: Machines) needs { Client } {
 
 pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client } {
     let active = m.selected_vm_port()
-    let waiting: Option<u16> = if m.busy() && m.pending[0].stage == .WaitingForDesktop {
+    let waiting: Option<omcore.Port> = if m.busy() && m.pending[0].stage == .WaitingForDesktop {
         match m.pending[0].host.clone() {
             .LocalVm { port, .. } => .Some(port)
             .Ssh(_) => .None
@@ -333,7 +333,7 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
     }
     let message: str = ""
     let setup_failed = false
-    let removals = Vec.new<u16>()
+    let removals = Vec.new<omcore.Port>()
     let failures = Vec.new<str>()
     let kept = Vec.new_linear<VmEntry>()
     while m.vms.len() > 0 {
@@ -405,7 +405,7 @@ pub fn Machines.setup_selected_vm(mut m: Machines) needs { Client } {
 /// The script Terminal runs: it removes itself, then runs `local-vm provision`.
 /// Terminal does not inherit this process's environment, so `environment`
 /// ("NAME=value") is exported first.
-pub fn vm_setup_script(script: str, user: str, port: u16, app: str, environment: [str]) -> str {
+pub fn vm_setup_script(script: str, user: str, port: omcore.Port, app: str, environment: [str]) -> str {
     let text: str = "#!/bin/bash\nrm -f -- \"$$0\"\nrmdir -- \"$$(dirname -- \"$$0\")\"\n"
     for entry in environment {
         text.push("export")
@@ -432,7 +432,7 @@ priv fn setup_environment() -> Vec<str> needs { std.sys.Env } {
 }
 
 /// Returns "" or why the setup could not be opened. `opener` gets the script.
-priv fn open_vm_setup(user: str, port: u16, opener: [str]) -> str
+priv fn open_vm_setup(user: str, port: omcore.Port, opener: [str]) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Env }
 {
     let app: str = match try std.sys.Process.self_path() {

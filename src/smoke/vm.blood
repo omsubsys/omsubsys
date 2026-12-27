@@ -70,7 +70,7 @@ priv fn vm_ran(move argv: Vec<str>) -> client.JobResult needs { client.Client } 
     }
 }
 
-priv fn pin(keys: str, port: u16, public: str) needs { client.Client } fails { omcore.Invalid } {
+priv fn pin(keys: str, port: omcore.Port, public: str) needs { client.Client } fails { omcore.Invalid } {
     let cancel = std.sync.Shared.new_atomic<bool>(false)
     let pinned = try omcore.pin_host_key(omcore.vm_tools("", ""), keys, port, public, cancel)
     std.sync.Shared.release_atomic(move cancel)

@@ -110,7 +110,7 @@ pub fn Machines.save_new(mut m: Machines) needs { Client } {
         m.reject(m.controls.guest_password, "Enter a guest password on one line, up to 256 bytes.")
         return
     }
-    let ports = Vec.new<u16>()
+    let ports = Vec.new<omcore.Port>()
     for i in 0..m.saved.len() {
         if m.saved[i].connection is .Vm { port, .. } {
             if m.running(port) { ports.push(port) }
@@ -185,13 +185,15 @@ priv fn Machines.append(mut m: Machines, move machine: omcore.Machine) -> str ne
 }
 
 /// The ports in a comma-separated list; anything else in it is left out.
-pub fn reserved_ports(list: str) -> Vec<u16> {
-    let ports = Vec.new<u16>()
+pub fn reserved_ports(list: str) -> Vec<omcore.Port> {
+    let ports = Vec.new<omcore.Port>()
     let number: u64 = 0
     let digits = true
     for i in 0..list.len() + 1 {
         if i == list.len() || list.byte(i) == ',' {
-            if digits && number > 0 && number < 65536 { ports.push(number.to_u16()) }
+            if digits {
+                if omcore.port_from(number) is .Some(port) { ports.push(port) }
+            }
             number = 0
             digits = true
         } else if list.byte(i) >= '0' && list.byte(i) <= '9' && number < 65536 {
