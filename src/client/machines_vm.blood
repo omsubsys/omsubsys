@@ -97,7 +97,7 @@ pub fn Machines.vm_state(m: Machines, machine: omcore.Machine) -> Option<VmState
     for i in 0..m.vms.len() {
         if m.vms[i].port != port { continue }
         if m.vms[i].run.stopping { return .Some(.ShuttingDown) }
-        if m.vms[i].run.ready { return .Some(.Running) }
+        if m.vms[i].run.ready && m.vms[i].desktop.len() == 0 { return .Some(.Running) }
     }
     let preparing = m.pending.len() > 0 && m.pending[0].stage == .PreparingVm && match m.pending[0].host.clone() {
         .LocalVm { port: pending, .. } => pending == port
@@ -112,6 +112,17 @@ pub fn Machines.setup_needed(m: Machines, machine: omcore.Machine) -> bool {
         .Vm { unattended, port, user, .. } => !unattended && !m.verified_as(port, user)
         .Remote { .. } => false
     }
+}
+
+/// The VM on `port`, if this client set up its guest. Any other may lack SSH
+/// access, so nothing can be asked of it.
+pub fn Machines.own_guest(m: Machines, port: omcore.Port) -> Option<omcore.Host> {
+    for i in 0..m.saved.len() {
+        if m.saved[i].connection is .Vm { port: saved, unattended, .. } {
+            if saved == port && unattended { return (try m.saved[i].host()).ok() }
+        }
+    }
+    .None
 }
 
 pub fn Machines.specs_of(m: Machines, host: omcore.Host) -> omcore.VmSpecs {
@@ -134,7 +145,7 @@ pub fn Machines.run_vm(mut m: Machines, helper: str, name: str, storage: str, po
     if m.running(port) { return "The VM is still shutting down." }
     match try start_vm(helper, name, storage, port, specs) {
         .Ok(run) => {
-            m.vms.push_linear(VmEntry { port: port, run: run })
+            m.vms.push_linear(VmEntry { port: port, run: run, desktop: Vec.new_linear<DesktopWait>(), awaited: false })
             ""
         }
         .Err(e) => e.message.clone()
@@ -157,10 +168,7 @@ pub fn Machines.stop_vm(mut m: Machines, port: omcore.Port) -> bool needs { std.
     while kept.len() > 0 {
         m.vms.push_linear(kept.pop_linear() catch { std.NotFound { .. } => break })
     }
-    kept.drain_with({ move v =>
-        let VmEntry { run, .. } = v
-        run.detach()
-    })
+    kept.drain_with({ move v => v.close() })
     found
 }
 
@@ -321,6 +329,37 @@ pub fn Machines.poll_runtime(mut m: Machines) needs { Client } {
     m.update_controls()
 }
 
+/// Waits for the desktop of a VM whose runtime is up. `.Some` once, when the
+/// wait ended: "" or why the desktop is not there.
+priv fn VmEntry.poll_desktop(mut v: VmEntry, paths: omcore.Paths, guest: Option<omcore.Host>) -> Option<str>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    if v.run.stopping {
+        if v.desktop.len() > 0 {
+            let wait = v.desktop.pop_linear() catch { std.NotFound { .. } => return .None }
+            wait.close()
+        }
+        return .None
+    }
+    if v.run.ready && !v.awaited {
+        v.awaited = true
+        if guest is .Some(host) {
+            v.desktop.push_linear(wait_for_desktop(paths, host, BOOT_NS))
+            v.run.message = "Waiting for the Omarchy desktop…"
+        }
+    }
+    if v.desktop.len() == 0 { return .None }
+    let wait = v.desktop.pop_linear() catch { std.NotFound { .. } => return .None }
+    let ended = wait.result()
+    if ended.is_none() {
+        v.desktop.push_linear(wait)
+        return .None
+    }
+    wait.close()
+    v.run.message = "VM started."
+    ended
+}
+
 pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client } {
     let active = m.selected_vm_port()
     let waiting: Option<omcore.Port> = if m.busy() && m.pending[0].stage == .WaitingForDesktop {
@@ -333,6 +372,7 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
     }
     let message: str = ""
     let setup_failed = false
+    let desktop_ended: Option<str> = .None
     let removals = Vec.new<omcore.Port>()
     let failures = Vec.new<str>()
     let kept = Vec.new_linear<VmEntry>()
@@ -340,6 +380,15 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
         let entry = m.vms.pop_linear() catch { std.NotFound { .. } => break }
         let port = entry.port
         let (changed, exited) = entry.run.poll()
+        // First-time setup does its own waiting.
+        if waiting == .Some(port) { entry.awaited = true }
+        if !exited {
+            let ended = entry.poll_desktop(m.paths, m.own_guest(port))
+            if ended.is_some() {
+                changed = true
+                if active == .Some(port) { desktop_ended = ended }
+            }
+        }
         if waiting == .Some(port) && exited {
             setup_failed = true
             message = entry.run.message.clone()
@@ -347,12 +396,11 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
             message = entry.run.message.clone()
         }
         if exited {
-            let VmEntry { run, .. } = entry
             if m.removal_waits(port) {
                 removals.push(port)
-                failures.push(run.failure())
+                failures.push(entry.run.failure())
             }
-            run.detach()
+            entry.close()
         } else {
             kept.push_linear(entry)
         }
@@ -360,10 +408,7 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
     while kept.len() > 0 {
         m.vms.push_linear(kept.pop_linear() catch { std.NotFound { .. } => break })
     }
-    kept.drain_with({ move v =>
-        let VmEntry { run, .. } = v
-        run.detach()
-    })
+    kept.drain_with({ move v => v.close() })
     if setup_failed {
         let pending = m.pending.pop_linear() catch { std.NotFound { .. } => return }
         pending.close()
@@ -378,6 +423,15 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
             }
         }
         m.update_controls()
+    }
+    if desktop_ended is .Some(problem) {
+        if !m.busy() && !m.confirming {
+            if !problem.is_empty() {
+                m.error("$problem Click Connect to retry.")
+            } else if appkit.Window.is_visible(m.window) != 0 {
+                m.connect(false)
+            }
+        }
     }
     for i in 0..removals.len() {
         if m.finish_removal(removals[i], failures[i]) { out.push(.Deselected) }

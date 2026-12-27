@@ -229,6 +229,18 @@ pub enum VmState {
 pub linear struct VmEntry {
     pub port: omcore.Port
     pub run: VmRun
+    /// The wait for its desktop, while there is one. The runtime reports ready
+    /// once QEMU runs, long before the guest does.
+    pub desktop: Vec<DesktopWait>
+    /// Its desktop has been, or is being, waited for.
+    pub awaited: bool
+}
+
+/// Lets go of the VM, telling a runtime that still runs to shut down.
+pub fn VmEntry.close(move v: VmEntry) needs { std.sys.Process, std.sys.Fs } {
+    let VmEntry { run, desktop, .. } = v
+    desktop.drain_with({ move d => d.close() })
+    run.detach()
 }
 
 /// A guest account that answered in this session.
@@ -444,10 +456,7 @@ pub fn Machines.close(move m: Machines) needs { Client } {
     appkit.Window.hide(window, 0)
     pending.drain_with({ move p => p.close() })
     runtime.drain_with({ move r => r.close() })
-    vms.drain_with({ move v =>
-        let VmEntry { run, .. } = v
-        run.detach()
-    })
+    vms.drain_with({ move v => v.close() })
     appkit.Window.close(window)
     // The source stays: AppKit may still ask it about the closed table.
     let _ = source

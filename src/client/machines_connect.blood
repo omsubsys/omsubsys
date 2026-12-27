@@ -17,6 +17,8 @@ pub linear struct Pending {
     pub host: omcore.Host
     pub stage: Stage
     pub started: u64
+    /// The agent was installed, so one still missing is not installed again.
+    pub installed: bool
     pub check: Vec<CatalogueCheck>
     pub install: Vec<AgentInstall>
     pub provision: Vec<Provision>
@@ -28,6 +30,7 @@ pub fn new_pending(move host: omcore.Host, stage: Stage, started: u64) -> Pendin
         host: host
         stage: stage
         started: started
+        installed: false
         check: Vec.new_linear<CatalogueCheck>()
         install: Vec.new_linear<AgentInstall>()
         provision: Vec.new_linear<Provision>()
@@ -215,6 +218,19 @@ priv fn Machines.poll_check(mut m: Machines, move pending: Pending, mut out: Vec
             }
         }
         if !error.is_empty() {
+            // Setup was interrupted before it installed the agent.
+            let ours = match host {
+                .LocalVm { port, .. } => m.own_guest(port).is_some()
+                .Ssh(_) => false
+            }
+            if ours && !pending.installed && agent_missing(error) && can_install_agent() {
+                pending.install.push_linear(start_agent_install(m.paths, host))
+                pending.stage = .Installing
+                m.pending.push_linear(pending)
+                m.message("Installing the bridge agent…")
+                m.update_controls()
+                return
+            }
             m.failed(move pending, error)
             return
         }
@@ -250,6 +266,7 @@ priv fn Machines.poll_install(mut m: Machines, move pending: Pending) needs { Cl
         m.failed(move pending, error)
         return
     }
+    pending.installed = true
     pending.check.push_linear(machine_catalogue_check(m.paths, pending.host))
     pending.stage = .Checking
     m.pending.push_linear(pending)
@@ -283,7 +300,7 @@ priv fn Machines.poll_provision(mut m: Machines, move pending: Pending) needs { 
             m.failed(move pending, error)
             return
         }
-        pending.desktop.push_linear(wait_for_desktop(m.paths, host))
+        pending.desktop.push_linear(wait_for_desktop(m.paths, host, FIRST_BOOT_NS))
         pending.stage = .WaitingForDesktop
         m.pending.push_linear(pending)
         m.message("Waiting for the Omarchy desktop. First boot can take a few minutes.")
@@ -321,6 +338,11 @@ priv fn Machines.poll_desktop(mut m: Machines, move pending: Pending) needs { Cl
     m.update_controls()
 }
 
+/// Whether the guest lacks the agent or, where it is used, the guest server.
+priv fn agent_missing(error: str) -> bool {
+    error.contains(MISSING_AGENT) || error.contains("Install the guest server using Set up access")
+}
+
 /// Ends the operation and says what went wrong and what to try.
 priv fn Machines.failed(mut m: Machines, move pending: Pending, error: str) needs { Client } {
     let host = pending.host.clone()
@@ -337,9 +359,7 @@ priv fn Machines.failed(mut m: Machines, move pending: Pending, error: str) need
             }
             .None => false
         }
-        if unattended && (stage == .Installing || error.contains(MISSING_AGENT) ||
-            error.contains("Install the guest server using Set up access"))
-        {
+        if unattended && (stage == .Installing || agent_missing(error)) {
             if !m.needs_repair(port) { m.repair.push(port) }
             error = error.replace(MISSING_AGENT, "The VM is missing its bridge agent.")
         }

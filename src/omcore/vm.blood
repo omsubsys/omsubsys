@@ -1014,24 +1014,30 @@ priv fn configure_guest(tools: VmTools, request: DiskRequest, staged: str, clien
 
 // The desktop and the agent.
 
-/// Waits up to ten minutes for the guest's X server to answer.
-pub fn wait_for_vm_desktop(paths: Paths, host: Host, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+/// Waits up to `timeout_ns` for the guest's X server to answer over SSH. That
+/// takes the account, its key, sshd and the desktop, so it is the sign that a
+/// VM is ready. A booting guest refuses the account until its first boot has
+/// created it, so only a wrong host key ends the wait early.
+pub fn wait_for_vm_desktop(paths: Paths, host: Host, timeout_ns: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
     needs { std.sys.Process, std.sys.Clock }
     fails { Invalid }
 {
     let argv = ssh_argv(paths, host, .Interactive, DESKTOP_CHECK)
-    let deadline = std.sys.Clock.now() + 600_000_000_000
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let said: str = ""
     while std.sys.Clock.now() < deadline {
         let ran = try run_tool(argv, [], cancel, "Could not check the Omarchy desktop.")
         if ran is .Ok(result) {
             if result.ok { return }
+            said = result.stderr.clone()
+            if said.contains("Host key verification failed") { fail Invalid { message: last_line(said) } }
         }
         for _ in 0..20 {
             if cancelled(cancel) { fail interrupted() }
             std.sys.Clock.sleep(std.time.millis(100))
         }
     }
-    fail Invalid { message: "Timed out waiting for the Omarchy desktop." }
+    fail Invalid { message: describe("Timed out waiting for the Omarchy desktop.", said) }
 }
 
 /// Uploads the Linux agents to `host` and installs the one for its CPU.

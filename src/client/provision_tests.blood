@@ -75,7 +75,7 @@ test "closing interrupts the wait for a desktop" {
         let root = setup_dir()?
         let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None, host_dir: .None }
         // Port 1 on this machine: refused at once, and retried until closed.
-        let w = wait_for_desktop(paths, omcore.parse_host("vm://guest:1")?)
+        let w = wait_for_desktop(paths, omcore.parse_host("vm://guest:1")?, FIRST_BOOT_NS)
         vm_pause(300)
         let early = w.result()
         let began = std.sys.Clock.now()
@@ -83,6 +83,41 @@ test "closing interrupts the wait for a desktop" {
         assert early.is_none()
         assert std.sys.Clock.now() - began < 5_000_000_000
         let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// The answer of a wait for a desktop, with `script` in place of SSH.
+priv fn desktop_answer(root: str, script: str, timeout_ns: u64) -> str
+    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock }
+    fails { std.sys.IoError, omcore.Invalid }
+{
+    std.sys.Fs.write("$root/ssh", std.bytes.of_str(script))?
+    let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .Some("transport:$root/ssh"), host_dir: .None }
+    let w = wait_for_desktop(paths, omcore.parse_host("vm://guest:2222")?, timeout_ns)
+    let deadline = std.sys.Clock.now() + 15_000_000_000
+    let answer: str = "still waiting"
+    while std.sys.Clock.now() < deadline {
+        if w.result() is .Some(ended) {
+            answer = ended.clone()
+            break
+        }
+        vm_pause(10)
+    }
+    w.close()
+    answer
+}
+
+test "waits out a refused account, but not a wrong host key" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
+        let root = setup_dir()?
+        let denied = "echo 'guest@127.0.0.1: Permission denied (publickey).' >&2; exit 255"
+        let booted = desktop_answer(root, "[ -e '$root/up' ] && exit 0\n: > '$root/up'\n$denied\n", 10_000_000_000)?
+        let refused = desktop_answer(root, "$denied\n", 1_000_000_000)?
+        let wrong = desktop_answer(root, "echo 'Host key verification failed.' >&2; exit 255\n", 10_000_000_000)?
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert booted == ""
+        assert refused == "Timed out waiting for the Omarchy desktop. guest@127.0.0.1: Permission denied (publickey)."
+        assert wrong == "Host key verification failed."
     }
 }
 
