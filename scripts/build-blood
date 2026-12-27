@@ -1,13 +1,13 @@
 #!/bin/sh
-# Build the Blood client and assemble its app bundle, with the same Resources
-# as scripts/build-macos plus the scripts the Rust client compiles into itself
-# (Blood cannot embed files).
+# Build the Blood client and assemble its app bundle. The scripts the client
+# needs ship in Resources, because Blood cannot embed files.
 #   scripts/build-blood              dist/omsubsys-blood.app, its own identifier
+#   scripts/build-blood --shipping   dist/omsubsys.app, the released app
 #   scripts/build-blood --resources APP
 #                                    add the Resources to a built bundle and
 #                                    sign it again (test and lab bundles)
-# The executable must not be called omsubsys before the switch: only that name
-# (and a Dock copy's) may start without OMSUBSYS_CONFIG and use the real profile.
+# Only an executable called omsubsys (or a Dock app's copy) may start without
+# OMSUBSYS_CONFIG and use the real profile, so development builds are not.
 # OMSUBSYS_LINUX_AGENTS names a directory of prebuilt Linux agents to bundle.
 set -eu
 cd "$(dirname "$0")/.."
@@ -19,7 +19,7 @@ add_resources() {
     resources=$1/Contents/Resources
     mkdir -p "$resources"
     install -m 755 scripts/local-vm scripts/install-vm-runtime scripts/prepare-vm-disk \
-        scripts/vm-first-boot scripts/vm-first-boot-seed src/vm_run/run-headless.sh "$resources"
+        scripts/vm-first-boot scripts/vm-first-boot-seed packaging/run-headless.sh "$resources"
     install -m 644 crates/omsubsys-core/src/remote/vm_apps.py crates/omsubsys-core/src/remote/icons.py \
         crates/omsubsys-core/src/remote/install-linux.sh .github/guest-server-rev \
         packaging/omarchy-icon.png "$resources"
@@ -46,12 +46,16 @@ sign() {
 
 case "$#:${1:-}" in
     0:) name=omsubsys-blood identifier=dev.omarchy.omsubsys.blood ;;
+    1:--shipping)
+        name=omsubsys
+        identifier=$(plutil -extract CFBundleIdentifier raw packaging/Info.plist)
+        scripts/check-shipping ;;
     2:--resources)
         [ -d "$2/Contents/MacOS" ] || { echo "$2 is not an app bundle." >&2; exit 1; }
         add_resources "$2"
         sign "$2"
         exit ;;
-    *) echo 'Usage: scripts/build-blood [--resources APP]' >&2; exit 2 ;;
+    *) echo 'Usage: scripts/build-blood [--shipping | --resources APP]' >&2; exit 2 ;;
 esac
 
 . scripts/blood-env
@@ -60,7 +64,8 @@ app=dist/$name.app
 scripts/bundle-blood "blood/dist/$name" "$app" "$name" "$identifier"
 plist=$app/Contents/Info.plist
 plutil -replace LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$plist"
-version=$(awk -F ' *= *' '/^version *=/ { gsub(/^"|"$/, "", $2); print $2; exit }' Cargo.toml)
+version=$(awk -F ' *= *' '/^\[/ { found = /^\[workspace\.package\]$/ } found && $1 == "version" { gsub(/^"|"$/, "", $2); print $2; exit }' Cargo.toml)
+[ -n "$version" ] || { echo 'No workspace.package.version in Cargo.toml' >&2; exit 1; }
 plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 add_resources "$app"
 sign "$app"

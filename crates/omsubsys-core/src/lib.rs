@@ -1,5 +1,5 @@
 //! Platform-neutral connection, catalogue, window stream and machine-profile
-//! logic shared by the macOS and Windows clients. Platform SSH invocation,
+//! logic for the Windows client. Platform SSH invocation,
 //! randomness, paths and secure file handling are supplied through [`platform::Platform`].
 pub mod clipboard;
 pub mod geometry;

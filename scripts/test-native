@@ -2,16 +2,18 @@
 # macOS AppKit -> system SSH -> disposable Linux desktop entry and Xvfb.
 # The Linux agent is OMSUBSYS_TEST_BRIDGE_BINARY, a static binary for Docker's
 # architecture, or else is built from the Blood sources in ../x11-bridge.
-# OMSUBSYS_TEST_RUNNER replaces the Rust test binary with another client, run
-# against the same guest. OMSUBSYS_TEST_IMAGE names this run's Docker tags.
+# OMSUBSYS_TEST_RUNNER is the client to run against the guest. Without one this
+# is `scripts/test-blood e2e`, which builds the client and calls back here.
+# OMSUBSYS_TEST_IMAGE names this run's Docker tags.
 set -eu
 cd "$(dirname "$0")/.."
+[ -n "${OMSUBSYS_TEST_RUNNER:-}" ] || exec scripts/test-blood e2e
 umask 077
 image=${OMSUBSYS_TEST_IMAGE:-omsubsys-native}
 if [ -z "${OMSUBSYS_TEST_BRIDGE_BINARY:-}" ] &&
     ! { [ -f ../x11-bridge/scripts/Dockerfile.blood ] && [ -f ../x11-bridge/blood/agent/main.blood ]; }; then
     echo 'No Blood agent in ../x11-bridge. Check out current x11-bridge main there (the revision' >&2
-    echo 'pinned in Cargo.lock predates it), or set OMSUBSYS_TEST_BRIDGE_BINARY.' >&2
+    echo 'that scripts/agent-setup checks out predates it), or set OMSUBSYS_TEST_BRIDGE_BINARY.' >&2
     exit 1
 fi
 # OpenSSH appends a random suffix to ControlPath; keep it below macOS's
@@ -75,26 +77,8 @@ Host omsubsys-fixture
     GlobalKnownHostsFile /dev/null
     ProxyCommand /bin/sh -c 'test ! -e "$work/offline" && exec /usr/bin/nc %h %p'
 CONFIG
-if [ -n "${OMSUBSYS_TEST_GUEST_BINARY:-}" ]; then
-    arch=$(docker exec "$container" uname -m)
-    bridge="x11-bridge-agent-$arch"
-    server="omsubsys-server-$arch"
-    docker cp "$container:/usr/local/bin/x11-bridge-agent" "$work/$bridge"
-    cp "$OMSUBSYS_TEST_GUEST_BINARY" "$work/$server"
-    (
-        cd "$work"
-        shasum -a 256 "$server" > "$server.sha256"
-        COPYFILE_DISABLE=1 tar --no-xattrs -cf linux-agents.tar "$bridge" "$server" "$server.sha256"
-    )
-    export OMSUBSYS_TEST_GUEST_BUNDLE="$work/linux-agents.tar"
-    touch "$work/target.guest-server"
-fi
 printf '%s\n' omsubsys-fixture > "$work/target.local"
 export OMSUBSYS_CONFIG="$work/target.local"
 export OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config"
 export OMSUBSYS_FIXTURE_OUTAGE="$work/offline"
-if [ -n "${OMSUBSYS_TEST_RUNNER:-}" ]; then
-    "$OMSUBSYS_TEST_RUNNER"
-else
-    cargo test --test native --locked
-fi
+"$OMSUBSYS_TEST_RUNNER"

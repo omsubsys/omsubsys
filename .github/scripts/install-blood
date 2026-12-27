@@ -1,0 +1,15 @@
+#!/bin/sh
+# Install the Blood toolchain scripts/blood-env expects, on a macOS ARM64 runner.
+set -eu
+version=0.0.23
+checksum=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+[ "$(uname -sm)" = 'Darwin arm64' ] || { echo 'Blood releases macOS builds for ARM64 only.' >&2; exit 1; }
+toolchain=$HOME/.blood/toolchains/v$version
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl -fsSL --retry 3 -o "$work/blood.tar.gz" \
+    "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-macos-arm64.tar.gz"
+printf '%s  %s\n' "$checksum" "$work/blood.tar.gz" | shasum -a 256 -c -
+mkdir -p "$toolchain"
+tar -xzf "$work/blood.tar.gz" -C "$toolchain"
+BLOOD_TOOLCHAIN=local "$toolchain/blood" --version

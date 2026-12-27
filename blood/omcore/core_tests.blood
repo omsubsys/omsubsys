@@ -35,7 +35,10 @@ test "vm ssh ignores user configuration and pins the local key" {
     let argv = ssh_argv(test_paths(.Some("/w/config")), host, .Probe, "")
     assert argv.contains("/dev/null")
     assert argv.contains("2222")
-    assert argv.contains("-oIdentitiesOnly=yes")
+    for option in ["-oStrictHostKeyChecking=yes", "-oHostKeyAlgorithms=ssh-ed25519", "-oUpdateHostKeys=no",
+        "-oIdentitiesOnly=yes", "-oIdentityAgent=none", "-oGlobalKnownHostsFile=/dev/null", "-oBatchMode=yes"] {
+        assert argv.contains(option.clone())
+    }
     assert argv.contains("UserKnownHostsFile=\"/h/.ssh/seams-vm/known_hosts\"")
     assert !argv.contains("/w/config")
     assert argv[argv.len() - 1] == "true"

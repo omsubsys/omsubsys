@@ -21,24 +21,16 @@ need an ARM64 larger runner with the same label instead.
 Each job runs on a fresh GitHub-hosted runner with read-only `contents`
 permission and performs:
 
-1. `cargo fmt --all -- --check` across the workspace, including the root
-   `omsubsys` package and every crate in `crates/`.
-2. `cargo check`, `cargo clippy ... -D warnings` and `cargo test` for the
-   portable root `omsubsys` library, which re-exports `x11-bridge-protocol`.
-   The root integration targets are also compile-checked on both Windows targets.
-3. Once the Cargo workspace contains crates besides the macOS root package,
-   `cargo check --workspace --exclude omsubsys --all-targets`,
-   `cargo clippy --workspace --exclude omsubsys --all-targets -- -D warnings`,
-   `cargo build --workspace --exclude omsubsys` and
-   `cargo test --workspace --exclude omsubsys` for all of them. That covers the
+1. `cargo fmt --all -- --check` across every crate in `crates/`.
+2. `cargo check --workspace --all-targets`,
+   `cargo clippy --workspace --all-targets -- -D warnings`,
+   `cargo build --workspace` and `cargo test --workspace`. That covers the
    shared core (`omsubsys-core`), Windows security primitives
    (`omsubsys-windows`), Windows viewer host (`omsubsys-viewer`) and VM
-   contract (`omsubsys-vm-contract`) crates as they land in the workspace.
+   contract (`omsubsys-vm-contract`) crates, and any crate later added to the
+   workspace.
 
-The root `omsubsys` package is the macOS application and is the only package
-excluded from the workspace crate checks. Everything under `crates/` is
-expected to be platform-neutral or Windows-specific and is therefore covered
-on Windows automatically.
+The macOS client is written in Blood and is not part of the Cargo workspace.
 
 Until the workspace crates are present, the jobs still compile, lint and test
 the portable root library and protocol, and skip the workspace-crate steps

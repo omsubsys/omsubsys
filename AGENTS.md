@@ -4,18 +4,17 @@ Start with `git status --short`. Keep local targets, machine lists, VM disks and
 unrelated edits intact. Run `./scripts/agent-setup` once per checkout or after
 dependency changes. This fetches locked dependencies and creates the pinned
 sibling bridge checkout if absent. Existing bridge edits stay in place.
-The pinned revision has no Blood agent, so `./scripts/test-native` needs that
-checkout on current x11-bridge `main`, or `OMSUBSYS_TEST_BRIDGE_BINARY`.
+That revision has no Blood agent, so `make dev` needs the checkout on current
+x11-bridge `main`.
 
 ## Pick the smallest test that observes the change
 
 | Change | Start here | Evidence |
 | --- | --- | --- |
-| Model, parsing, guest helpers | `make test-fast` | Offline Rust unit and Python tests |
-| Machine management, offline state, catalogue | `make test-ui` | AppKit assertions on a logged-in Mac, temporary profile, fake VM and catalogue |
-| Focus, copy, layout, keyboard flow | `./scripts/agent-ui fresh` or `./scripts/agent-ui catalogue` | Interactive omsubsys Lab, separate Dock app, simulated SSH and launches |
-| Remote window, input, reconnect, Dock | `./scripts/test-native` | Docker, real SSH to disposable Xvfb, Linux fixture pixels and input |
-| VM boot, install, unlock, release menu | Disposable Omarchy guest and release build | Actual guest or release evidence required |
+| Model, parsing, guest helpers | `make test-fast` | Rust (Windows crates), Python and Blood unit tests |
+| Machine management, offline state, catalogue, remote windows, input, reconnect | `make test-ui` (`scripts/test-blood e2e`) | In-process AppKit scenarios on a logged-in Mac, real SSH to a disposable Docker guest |
+| Focus, copy, layout, keyboard flow | `./scripts/agent-ui-blood fresh` or `./scripts/agent-ui-blood catalogue` | Interactive omsubsys Lab, separate app, simulated SSH and launches |
+| VM boot, install, unlock, Dock and Launch Services, release menu | Disposable Omarchy guest and release build | Actual guest or release evidence required |
 
 Run `make check` and `make test-fast` before handoff. Add regression coverage
 where the behavior lives. CI runs these checks on macOS. Desktop tests share
@@ -53,7 +52,8 @@ cat "${lab:?}/target.launch"                           # last desktop ID
 touch "${lab:?}/quit"                                  # exit and remove profile
 ```
 
-Record evidence before quitting. Turn repeatable findings into assertions
-in `tests/native/main.rs`. Use `src/machines.rs` for setup and recovery,
-`src/launcher.rs` for filtering and selection, `src/ui.rs` for transitions,
-and `src/remote.rs` and `src/viewer*.rs` for transport and windows.
+Record evidence before quitting. Turn repeatable findings into assertions in
+`blood/smoke/` or a `*_tests.blood` file. In `blood/client/`, use
+`machines*.blood` for setup and recovery, `launcher.blood` for filtering and
+selection, `app.blood` for transitions, and `session.blood`, `stream.blood` and
+`viewer*.blood` for transport and windows.

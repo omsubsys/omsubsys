@@ -1,0 +1,68 @@
+#!/bin/sh
+# Runs scripts/check-shipping on made-up trees, with a `git` that answers for
+# x11-bridge, so that each refusal is seen to happen. Part of
+# `scripts/test-blood unit`.
+set -eu
+cd "$(dirname "$0")/.."
+source=$PWD
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+old=1111111111111111111111111111111111111111
+new=2222222222222222222222222222222222222222
+
+mkdir -p "$work/bin"
+cat > "$work/bin/git" <<'GIT'
+#!/bin/sh
+[ -n "${FAKE_MAIN:-}" ] || exit 128
+printf '%s\trefs/heads/main\n' "$FAKE_MAIN"
+GIT
+chmod +x "$work/bin/git"
+
+tree() { # a tree that may ship, pinned at $old
+    rm -rf "$work/tree"
+    mkdir -p "$work/tree/scripts" "$work/tree/.github" \
+        "$work/tree/blood/appkit" "$work/tree/blood/omcore" "$work/tree/blood/client"
+    cp "$source/scripts/check-shipping" "$work/tree/scripts/"
+    for package in omcore client; do
+        printf 'url: "https://github.com/omsubsys/x11-bridge.git"\nrev: "%s"\n' "$old" \
+            > "$work/tree/blood/$package/package.blood"
+    done
+    printf 'url: "https://github.com/omsubsys/x11-bridge.git"\nversion: "0.1.0"\ncommit: "%s"\n' "$old" \
+        > "$work/tree/blood/package.lock"
+    echo "$new" > "$work/tree/.github/guest-server-rev"
+}
+
+expect() { # status, words in the output, name, main of x11-bridge, override
+    status=0
+    PATH="$work/bin:$PATH" FAKE_MAIN=$4 OMSUBSYS_ALLOW_STALE_BRIDGE=$5 \
+        "$work/tree/scripts/check-shipping" > "$work/out" 2>&1 || status=$?
+    if [ "$status" != "$1" ] || ! { [ -z "$2" ] || grep -q "$2" "$work/out"; }; then
+        echo "check-shipping, $3: status $status" >&2
+        cat "$work/out" >&2
+        exit 1
+    fi
+}
+
+tree
+expect 0 '' 'a tree that may ship' "$old" ''
+expect 1 'x11-bridge main is' 'a pin behind main' "$new" ''
+expect 1 'x11-bridge main is' 'an override naming another commit' "$new" "$new"
+expect 0 'WARNING' 'a pin behind main, overridden' "$new" "$old"
+expect 1 'cannot read the current main' 'main unreadable' '' ''
+expect 0 'WARNING' 'main unreadable, overridden' '' "$old"
+
+echo 'fail Invalid { message: "Saved machines are not ported yet." }' > "$work/tree/blood/omcore/machine.blood"
+expect 1 'machine.blood' 'a stub that says so' "$old" "$old"
+tree
+echo '/// Still a stub: Not ported.' > "$work/tree/blood/client/clipboard.blood"
+expect 1 'clipboard.blood' 'a stub marked in a comment' "$old" ''
+
+tree
+sed "s/$old/$new/" "$work/tree/blood/package.lock" > "$work/lock" && cp "$work/lock" "$work/tree/blood/package.lock"
+expect 1 'package.lock does not pin' 'a lock at another commit' "$old" "$old"
+tree
+echo 'PLACEHOLDER' > "$work/tree/.github/guest-server-rev"
+expect 1 'guest-server-rev' 'no guest server commit' "$old" ''
+
+echo 'ok: the released app is refused for stubs, stale pins and a missing server commit'

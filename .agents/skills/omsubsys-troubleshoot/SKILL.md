@@ -13,11 +13,11 @@ Treat `errors.txt` as evidence, not a work queue: `make dev` appends across rebu
 1. From the repository root, read `scripts/dev-macos`, `git status --short`, and the tail of `errors.txt`. If the user supplied a symptom or time, use it to select the relevant lines. Otherwise select the newest actionable signature; ask what failed only when the tail contains multiple plausible runtime incidents.
 2. Collapse identical repeated messages and rebuild blocks into one incident. Locate the incident boundary from build-failure timestamps, process-exit timestamps, and ordering. Runtime diagnostics are not timestamped, so state uncertainty rather than assigning them to a session without evidence.
 3. Classify the incident and trace it to its producer:
-   - **build** — Rust diagnostics and the source/Cargo inputs they name;
-   - **local lifecycle/UI** — `src/main.rs`, launcher, viewer, unlock, or dev-reload behavior;
-   - **SSH/agent** — `src/remote.rs`, `omarchy-launchpad.local`, system SSH, and the sibling `../x11-bridge` checkout;
+   - **build** — Blood diagnostics and the sources they name;
+   - **local lifecycle/UI** — `blood/client/` (`main`, launcher, viewer, unlock) or dev-reload behavior;
+   - **SSH/agent** — `blood/omcore/ssh.blood`, `blood/client/session.blood`, `omarchy-launchpad.local`, system SSH, and the sibling `../x11-bridge` checkout;
    - **window capture/input/video** — the window stream plus the sibling agent/protocol implementation.
-4. Test the leading hypothesis with the narrowest non-destructive probe. Prefer current source inspection and focused tests. Use `cargo build --locked --bin omsubsys` for a build incident. Use read-only SSH or remote-agent probes for transport incidents. Preserve the running `make dev` process; do not start another watcher or app instance merely to reproduce a log line.
+4. Test the leading hypothesis with the narrowest non-destructive probe. Prefer current source inspection and focused tests. Use `scripts/build-blood` for a build incident. Use read-only SSH or remote-agent probes for transport incidents. Preserve the running `make dev` process; do not start another watcher or app instance merely to reproduce a log line.
 5. Distinguish cause from noise. In particular:
    - `Blocking waiting for file lock` is contention unless it persists or ends in failure.
    - `omsubsys is already running` means a second launch handed off to the existing instance.

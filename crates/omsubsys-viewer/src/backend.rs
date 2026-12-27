@@ -23,7 +23,7 @@ use std::time::{Duration, Instant};
 const DEFAULT_POLL_INTERVAL: Duration = Duration::from_millis(8);
 const DEFAULT_LAUNCH_TIMEOUT: Duration = Duration::from_secs(40);
 /// Maximum simultaneously presented window streams per launch, matching the
-/// macOS viewer (`src/viewer_app.rs`).
+/// macOS viewer.
 pub const MAX_WINDOW_STREAMS: usize = 32;
 /// Non-fatal report emitted once when a launch discovers extra windows beyond
 /// [`MAX_WINDOW_STREAMS`].
