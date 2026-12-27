@@ -17,17 +17,17 @@ pin_in() {
     awk '/x11-bridge\.git/ { found = 1 } found && /(rev|commit):/ { split($0, part, "\""); print part[2]; exit }' "$1"
 }
 
-pin=$(pin_in blood/omcore/package.blood)
-printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{40}' || fail 'blood/omcore/package.blood names no x11-bridge commit.'
-for file in blood/client/package.blood blood/package.lock; do
-    [ "$(pin_in "$file")" = "$pin" ] || fail "$file does not pin x11-bridge at $pin, as blood/omcore/package.blood does."
+pin=$(pin_in src/omcore/package.blood)
+printf '%s\n' "$pin" | grep -Eqx '[0-9a-f]{40}' || fail 'src/omcore/package.blood names no x11-bridge commit.'
+for file in src/client/package.blood src/package.lock; do
+    [ "$(pin_in "$file")" = "$pin" ] || fail "$file does not pin x11-bridge at $pin, as src/omcore/package.blood does."
 done
 if [ "${1:-}" = --pin ]; then
     echo "$pin"
     exit
 fi
 
-stubs=$(grep -rniE --include='*.blood' 'not (yet )?ported' blood/appkit blood/omcore blood/client) || true
+stubs=$(grep -rniE --include='*.blood' 'not (yet )?ported' src/appkit src/omcore src/client) || true
 [ -z "$stubs" ] || fail "these parts are not ported:
 $stubs"
 
@@ -39,7 +39,7 @@ if [ "$head" != "$pin" ]; then
         fail "cannot read the current main of x11-bridge. To ship $pin anyway, set OMSUBSYS_ALLOW_STALE_BRIDGE=$pin."
     else
         fail "x11-bridge main is $head, but the client pins $pin.
-Update the pin in blood/omcore/package.blood, blood/client/package.blood and blood/package.lock together.
+Update the pin in src/omcore/package.blood, src/client/package.blood and src/package.lock together.
 To ship the older commit anyway, set OMSUBSYS_ALLOW_STALE_BRIDGE=$pin."
     fi
 fi

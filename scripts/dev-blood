@@ -30,9 +30,9 @@ app_pid=
 
 fingerprint() {
     {
-        find blood packaging crates/omsubsys-core/src/remote packaging/run-headless.sh \
+        find src packaging crates/omsubsys-core/src/remote packaging/run-headless.sh \
             .github/guest-server-rev scripts \
-            "$bridge/blood" \
+            "$bridge/src" \
             \( -name dist -o -name .blood -o -name __pycache__ \) -prune -o -type f -exec shasum {} + 2>/dev/null || true
         shasum Cargo.toml
     } | LC_ALL=C sort | shasum

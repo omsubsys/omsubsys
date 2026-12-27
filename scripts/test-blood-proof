@@ -6,8 +6,8 @@
 set -eu
 cd "$(dirname "$0")/.."
 . scripts/blood-env
-(cd blood/proof && "$BLOOD" build proof.main -o ../dist/blood-proof)
-app=blood/dist/omsubsys-blood-proof.app
-scripts/bundle-blood blood/dist/blood-proof "$app" blood-proof dev.omarchy.omsubsys.blood-proof
+(cd src/proof && "$BLOOD" build proof.main -o ../dist/blood-proof)
+app=src/dist/omsubsys-blood-proof.app
+scripts/bundle-blood src/dist/blood-proof "$app" blood-proof dev.omarchy.omsubsys.blood-proof
 codesign -dv "$app" 2>&1 | grep -E 'Identifier|Signature'
 "$app/Contents/MacOS/blood-proof"

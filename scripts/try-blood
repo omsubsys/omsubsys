@@ -514,7 +514,7 @@ What this will do:
   On this Mac:
     build the client and the Linux programs, and run the client with its own
     profile, Dock folder and settings, all in $trial.
-    Building also writes dist/ and blood/dist/ in this checkout and Docker
+    Building also writes dist/ and src/dist/ in this checkout and Docker
     images and build cache; the client may write its preferences file
     ($app_identifier) and SSH keeps a short-lived socket in ~/.ssh.
     The installed omsubsys app is not touched.

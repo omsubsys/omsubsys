@@ -26,6 +26,6 @@ test-ui:
 check:
 	cargo fmt --all -- --check
 	cargo clippy --workspace --locked --all-targets -- -D warnings
-	. scripts/blood-env && cd blood && "$$BLOOD" pkg fetch && "$$BLOOD" check && "$$BLOOD" lint
+	. scripts/blood-env && cd src && "$$BLOOD" pkg fetch && "$$BLOOD" check && "$$BLOOD" lint
 dmg: build
 	hdiutil create -volname omsubsys -srcfolder dist/omsubsys.app -ov -format UDZO dist/omsubsys.dmg

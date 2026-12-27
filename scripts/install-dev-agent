@@ -22,11 +22,11 @@ else
     exit 1
 fi
 bridge=${OMSUBSYS_BRIDGE_SOURCE:-../x11-bridge}
-[[ -f $bridge/blood/agent/main.blood && -f $bridge/scripts/Dockerfile.blood ]] || {
+[[ -f $bridge/src/agent/main.blood && -f $bridge/scripts/Dockerfile.blood ]] || {
     echo "No Blood agent in $bridge. Check out current x11-bridge there, or set OMSUBSYS_BRIDGE_SOURCE." >&2
     exit 1
 }
-pin=$(awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' blood/omcore/package.blood)
+pin=$(awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' src/omcore/package.blood)
 if [[ $(git -C "$bridge" rev-parse HEAD 2>/dev/null) != "$pin" ]]; then
     echo "Warning: $bridge is not at $pin, the protocol revision the client is built with." >&2
 fi

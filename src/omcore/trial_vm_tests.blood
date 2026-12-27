@@ -79,7 +79,7 @@ test "the VM trial starts the client with settings a development build accepts" 
         let made = "$base/omsubsys-test-${token()?}"
         std.sys.Fs.create_dir_mode(made, 0o700)?
         let root = std.sys.Fs.resolve(made)?
-        for dir in ["home", "bin", "repo/scripts", "repo/blood"] { std.sys.Fs.make_dir_all("$root/$dir")? }
+        for dir in ["home", "bin", "repo/scripts", "repo/src"] { std.sys.Fs.make_dir_all("$root/$dir")? }
         // A saved VM of the real profile, whose port the trial must leave alone.
         std.sys.Fs.make_dir_all("$root/home/Library/Application Support/omarchy-launchpad")?
         std.sys.Fs.write("$root/home/Library/Application Support/omarchy-launchpad/launchpad.machines.json",

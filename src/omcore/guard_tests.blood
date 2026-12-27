@@ -8,7 +8,7 @@ test "a development build needs its own target file and a scratch home" {
     let real = "/Users/u/Library/Application Support/omarchy-launchpad/omarchy-launchpad.local"
     assert start_refusal(development, false, real, "/w/home", true) != ""
     assert start_refusal(development, false, "/w/home/Library/Application Support/omarchy-launchpad/t", "/w/home", true) == ""
-    assert start_refusal("/w/blood/dist/omsubsys-blood", false, "", "/Users/u", false) != ""
+    assert start_refusal("/w/src/dist/omsubsys-blood", false, "", "/Users/u", false) != ""
 }
 
 test "the released app and its Dock copies start without overrides, development copies do not" {

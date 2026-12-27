@@ -51,10 +51,10 @@ jobs:
           pin() {
             awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' "$1"
           }
-          rev=$(pin omsubsys/blood/omcore/package.blood)
-          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "No x11-bridge revision in blood/omcore/package.blood" >&2; exit 1; }
-          test "$(pin omsubsys/blood/client/package.blood)" = "$rev"
-          grep -qF "commit: \"$rev\"" omsubsys/blood/package.lock
+          rev=$(pin omsubsys/src/omcore/package.blood)
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "No x11-bridge revision in src/omcore/package.blood" >&2; exit 1; }
+          test "$(pin omsubsys/src/client/package.blood)" = "$rev"
+          grep -qF "commit: \"$rev\"" omsubsys/src/package.lock
           echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
       - name: Check out pinned x11-bridge

@@ -1,6 +1,6 @@
 /// The files under `machine_fixtures` come from the Rust client's own code;
 /// `machine_fixtures/check` regenerates and compares them. Tests run from
-/// `blood/` and only write under temporary directories.
+/// `src/` and only write under temporary directories.
 namespace omcore
 
 priv const FIXTURES: str = "omcore/machine_fixtures"

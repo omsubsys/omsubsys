@@ -13,7 +13,7 @@ bridge=../x11-bridge
 if [ ! -e "$bridge" ]; then
     git clone --branch main https://github.com/omsubsys/x11-bridge.git "$bridge"
 fi
-test -f "$bridge/blood/agent/main.blood" ||
+test -f "$bridge/src/agent/main.blood" ||
     echo "Warning: no Blood agent in $bridge, left as it is. make dev needs current x11-bridge main." >&2
 cargo fetch --locked
 echo "Ready for make test-fast. make test-ui also needs a logged-in Mac and Docker."

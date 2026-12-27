@@ -11,7 +11,7 @@ cd "$(dirname "$0")/.."
 umask 077
 image=${OMSUBSYS_TEST_IMAGE:-omsubsys-native}
 if [ -z "${OMSUBSYS_TEST_BRIDGE_BINARY:-}" ] &&
-    ! { [ -f ../x11-bridge/scripts/Dockerfile.blood ] && [ -f ../x11-bridge/blood/agent/main.blood ]; }; then
+    ! { [ -f ../x11-bridge/scripts/Dockerfile.blood ] && [ -f ../x11-bridge/src/agent/main.blood ]; }; then
     echo 'No Blood agent in ../x11-bridge. Check out current x11-bridge main there, or set' >&2
     echo 'OMSUBSYS_TEST_BRIDGE_BINARY.' >&2
     exit 1

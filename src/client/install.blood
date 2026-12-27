@@ -14,7 +14,7 @@ priv fn source_installer() -> Option<str> needs { std.sys.Process, std.sys.Fs } 
 
 /// Whether the x11-bridge checkout beside the checkout `root` has the agent.
 priv fn has_sibling_agent(root: str) -> bool needs { std.sys.Fs } {
-    (try std.sys.Fs.exists("$root/../x11-bridge/blood/agent/main.blood")).ok() ?? false
+    (try std.sys.Fs.exists("$root/../x11-bridge/src/agent/main.blood")).ok() ?? false
 }
 
 pub fn can_install_agent() -> bool needs { std.sys.Process, std.sys.Fs } {
