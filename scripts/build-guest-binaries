@@ -59,7 +59,7 @@ build() {
 }
 
 build x11-bridge-agent "${OMSUBSYS_BRIDGE_REPOSITORY:-https://github.com/omsubsys/x11-bridge.git}" \
-    "$bridge_rev" blood/agent agent.main scripts/clang-static
+    "$bridge_rev" src/agent agent.main scripts/clang-static
 build omsubsys-server "${OMSUBSYS_SERVER_REPOSITORY:-https://github.com/omsubsys/server.git}" \
     "$server_rev" . '' tests/clang-static
 if [ -n "$wayland_rev" ]; then

@@ -9,8 +9,8 @@ Package {
             name: "protocol"
             source: .Git {
                 url: "https://github.com/omsubsys/x11-bridge.git"
-                rev: "2c75e30dadea0789afb752ecefab247265ade357"
-                path: "blood/protocol"
+                rev: "2a4d7bc10827131cf4ac078919253bf2cbfa27ec"
+                path: "src/protocol"
             }
         }
         Dep { name: "cbor", source: .Blood }
