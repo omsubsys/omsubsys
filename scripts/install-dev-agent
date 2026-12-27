@@ -67,7 +67,8 @@ trap 'exit 143' TERM
 # x11-bridge's own image: it pins the toolchain, tests the agent and links it
 # statically. Docker's cache makes an unchanged checkout immediate.
 image=omsubsys-blood-agent:${platform#linux/}
-docker build --platform "$platform" -t "$image" -f "$bridge/scripts/Dockerfile.blood" "$bridge"
+# Docker without buildx, as under `make dev`'s own HOME, does not set TARGETARCH.
+docker build --platform "$platform" --build-arg "TARGETARCH=${platform#linux/}" -t "$image" -f "$bridge/scripts/Dockerfile.blood" "$bridge"
 container=$(docker create --platform "$platform" "$image")
 agent=$work/x11-bridge-agent
 docker cp "$container:/usr/local/bin/x11-bridge-agent" "$agent"

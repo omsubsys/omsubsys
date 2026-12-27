@@ -40,7 +40,8 @@ build() {
     git -C "$work/$1" fetch -q --depth 1 "$2" "$3"
     git -C "$work/$1" checkout -q FETCH_HEAD
     image=omsubsys-guest-$1:$arch
-    set -- "$1" "$work/$1" --platform "linux/$arch" -q -t "$image" -f scripts/Dockerfile.guest-build \
+    # Docker without buildx does not set TARGETARCH.
+    set -- "$1" "$work/$1" --platform "linux/$arch" --build-arg "TARGETARCH=$arch" -q -t "$image" -f scripts/Dockerfile.guest-build \
         --build-arg "PACKAGE_DIR=$4" --build-arg "ENTRY=$5" --build-arg "CC_WRAPPER=$6"
     name=$1
     context=$2
