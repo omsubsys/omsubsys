@@ -9,9 +9,13 @@ priv const OUTPUT_LIMIT: u64 = 4194304
 /// The checkout's script that builds and installs the agent from source.
 priv fn source_installer() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
     let script = bundled("install-dev-agent", "scripts/install-dev-agent")?
-    let root = omcore.directory_of(omcore.directory_of(script))
-    if !((try std.sys.Fs.exists("$root/../x11-bridge/Cargo.toml")).ok() ?? false) { return .None }
+    if !has_sibling_agent(omcore.directory_of(omcore.directory_of(script))) { return .None }
     .Some(script)
+}
+
+/// Whether the x11-bridge checkout beside the checkout `root` has the agent.
+priv fn has_sibling_agent(root: str) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.exists("$root/../x11-bridge/blood/agent/main.blood")).ok() ?? false
 }
 
 pub fn can_install_agent() -> bool needs { std.sys.Process, std.sys.Fs } {

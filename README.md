@@ -51,14 +51,7 @@ make check   # rustfmt, clippy, blood check and lint
 make test
 ```
 
-A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `make dev` needs that checkout on current x11-bridge `main`. `scripts/test-blood e2e` (also run by `scripts/test-native`) builds the pinned agent and server in Docker itself. The client's protocol revision is pinned in `blood/omcore/package.blood`. `Cargo.toml` separately pins `x11-bridge-protocol` for the Rust crates, so to build those against your local protocol changes add this to `.cargo/config.toml`:
-
-```toml
-[patch."https://github.com/omsubsys/x11-bridge.git"]
-x11-bridge-protocol = { path = "../x11-bridge/crates/protocol" }
-```
-
-The override changes `Cargo.lock`, so the `--locked` targets (`make check`, `make test`, `make build`) fail until you remove it.
+A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `make dev` needs that checkout on current x11-bridge `main`. `scripts/test-blood e2e` (also run by `scripts/test-native`) builds the pinned agent and server in Docker itself. The client's protocol revision is pinned in `blood/omcore/package.blood`. `Cargo.toml` separately pins `x11-bridge-protocol` for the Rust crates Windows uses; Cargo fetches it from GitHub.
 
 ## On the Horizon
 

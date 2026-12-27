@@ -20,12 +20,6 @@ viewer and stream backend.
 | `src/engine.rs` | `InputEngine<L>`: key down/up, rollover Shift stack, modifier diffing, dead-key clearing, IME suppression, committed text, pointer motion/buttons/wheel, focus/visibility/detach/protocol-error transitions, queue drain/reset. |
 | `src/windows.rs` | `#[cfg(windows)]`: `Win32Layout` (`GetKeyboardLayout`, state-preserving `ToUnicodeEx` flag `0x04`, explicit pending dead-key tracking), `windows_modifier_state` (`GetKeyState`), `map_windows_key_event`, `map_windows_text`, `detect_ime_state` (IMM `ImmGetContext`/`ImmGetOpenStatus`/`GCS_COMPSTR`). These are helper APIs; the viewer `WndProc` is still OMS-11 work. |
 
-Relation to core keys: `omsubsys-core::keys::keysym` maps one Mac/character
-string to X11 keysyms for the macOS app. This crate's `char_to_stroke`
-normalises Windows layout characters to US level-zero base keysyms plus
-explicit Shift, and owns layout/AltGr/dead-key/rollover state. They are
-related key tables for different host layers and do not replace each other.
-
 Bridge contract: `x11-bridge-protocol::messages::Input` has `Motion { x, y }`,
 `Button { button, pressed }`, `Key { keysym, pressed }` and `ReleaseAll`. The
 pinned Linux agent accepts **level-zero X11 keysyms with explicit modifier key

@@ -6,6 +6,23 @@ test "the agent install finds the guest server marker beside the target" {
     assert guest_server_marker("/a/.target") == "/a/.target.guest-server"
 }
 
+test "the source installer needs a sibling bridge checkout with a Blood agent" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
+        let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+        let root = "$base/omsubsys-test-${omcore.token()?}"
+        for directory in ["", "/checkout", "/x11-bridge", "/x11-bridge/blood", "/x11-bridge/blood/agent"] {
+            std.sys.Fs.create_dir_mode("$root$directory", 0o700)?
+        }
+        std.sys.Fs.write("$root/x11-bridge/Cargo.toml", std.bytes.of_str("[workspace]"))?
+        let without = has_sibling_agent("$root/checkout")
+        std.sys.Fs.write("$root/x11-bridge/blood/agent/main.blood", std.bytes.of_str("namespace agent"))?
+        let with_agent = has_sibling_agent("$root/checkout")
+        let _ = try std.sys.Fs.remove_tree(root)
+        assert !without
+        assert with_agent
+    }
+}
+
 priv fn installed(mut install: AgentInstall) -> str needs { std.sys.Clock } {
     let deadline = std.sys.Clock.now() + 10_000_000_000
     while std.sys.Clock.now() < deadline {

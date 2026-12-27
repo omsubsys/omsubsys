@@ -1,4 +1,4 @@
-/// Character to X11 keysym. Port of `crates/omsubsys-core/src/keys.rs`.
+/// Character to X11 keysym. Port of the Rust client's `keys.rs`.
 namespace omcore
 
 pub fn keysym(s: str) -> Option<u32> {

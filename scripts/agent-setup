@@ -1,5 +1,6 @@
 #!/bin/sh
-# Match release CI without resetting a developer's sibling checkout.
+# Fetch locked dependencies and clone the sibling bridge checkout `make dev`
+# builds the agent from, without touching an existing one.
 set -eu
 cd "$(dirname "$0")/.."
 for tool in git cargo rustc python3; do
@@ -8,19 +9,11 @@ done
 if [ "$(uname -s)" = Darwin ]; then
     xcrun --find clang >/dev/null
 fi
-pin=$(sed -n 's|^source = "git+https://github.com/omsubsys/x11-bridge.git?rev=.*#\(.*\)"$|\1|p' Cargo.lock)
-test -n "$pin" || { echo "x11-bridge-protocol git source not found in Cargo.lock" >&2; exit 1; }
 bridge=../x11-bridge
 if [ ! -e "$bridge" ]; then
-    git clone --no-checkout https://github.com/omsubsys/x11-bridge.git "$bridge"
-    git -C "$bridge" checkout --detach "$pin"
+    git clone --branch main https://github.com/omsubsys/x11-bridge.git "$bridge"
 fi
-test -f "$bridge/crates/protocol/Cargo.toml" || {
-    echo "Missing $bridge/crates/protocol/Cargo.toml. Existing directory left alone." >&2
-    exit 1
-}
-if [ "$(git -C "$bridge" rev-parse HEAD)" != "$pin" ] || [ -n "$(git -C "$bridge" status --porcelain)" ]; then
-    echo "Warning: using local x11-bridge. Cargo.lock pins $pin." >&2
-fi
+test -f "$bridge/blood/agent/main.blood" ||
+    echo "Warning: no Blood agent in $bridge, left as it is. make dev needs current x11-bridge main." >&2
 cargo fetch --locked
 echo "Ready for make test-fast. make test-ui also needs a logged-in Mac and Docker."

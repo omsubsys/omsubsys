@@ -6,7 +6,6 @@ pub mod geometry;
 pub mod guest_server;
 pub mod host;
 pub mod host_model;
-pub mod keys;
 pub mod machine;
 pub mod platform;
 pub mod remote;
