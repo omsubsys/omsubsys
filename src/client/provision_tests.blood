@@ -34,7 +34,7 @@ priv fn await_setup(mut p: Provision) -> (Provisioned, str) needs { std.sys.Cloc
 }
 
 test "setup reports the first step that fails, once" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = setup_dir()?
         let p = start_provision(setup_stubs(root, "exit 0\n")?, setup_request(root), Vec.new<u8>(), "")
         let (done, progress) = await_setup(mut p)
@@ -54,7 +54,7 @@ test "setup reports the first step that fails, once" {
 }
 
 test "closing interrupts a running setup and what its script started" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = setup_dir()?
         // The sleep is a child of the script, and holds its pipes.
         let script = "( sleep 4; touch \"$${0%/*}/survived\" ) &\nwait\n"
@@ -71,7 +71,7 @@ test "closing interrupts a running setup and what its script started" {
 }
 
 test "closing interrupts the wait for a desktop" {
-    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = setup_dir()?
         let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .None, host_dir: .None }
         // Port 1 on this machine: refused at once, and retried until closed.
