@@ -69,7 +69,7 @@ pub fn discard(image: appkit.Obj) needs { appkit.Graphics } {
 @derive(Eq)
 pub enum Control {
     Input(Vec<protocol.Input>)
-    Resize { width: u32, height: u32 }
+    Resize { width: protocol.Side, height: protocol.Side }
     Clipboard(str)
 }
 
@@ -167,12 +167,13 @@ pub fn Delivery.sync_viewport(mut d: Delivery, size: (f64, f64), live_resize: bo
     let width = (size.0 + 0.5).floor().to_u32()
     let height = (size.1 + 0.5).floor().to_u32()
     d.resize_since = .None
-    if width == 0 || height == 0 || width > 16384 || height > 16384 ||
-        width.to_u64() * height.to_u64() * 4 + 8 > protocol.MAX_PAYLOAD.to_u64() ||
+    let .Some(new_width) = protocol.Side.check(width) else { return }
+    let .Some(new_height) = protocol.Side.check(height) else { return }
+    if width.to_u64() * height.to_u64() * 4 + 8 > protocol.MAX_PAYLOAD.to_u64() ||
         (width == d.frame_size.0 && height == d.frame_size.1) {
         return
     }
-    if d.sender.try_send(.Resize { width: width, height: height }) is .Err(.Full { .. }) {
+    if d.sender.try_send(.Resize { width: new_width, height: new_height }) is .Err(.Full { .. }) {
         d.resize_since = .Some(now)
     }
 }
@@ -598,8 +599,10 @@ priv fn dispatch(mut wire: Wire, mut pacer: Pacer, move message: protocol.Messag
 {
     match move message {
         .Window { width, height, title } => {
-            wire.width = width
-            wire.height = height
+            let new_width: u32 = width
+            let new_height: u32 = height
+            wire.width = new_width
+            wire.height = new_height
             pending.title = .Some(title)
         }
         .Pause => {

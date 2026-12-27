@@ -96,7 +96,7 @@ pub fn start_provision(move tools: omcore.VmTools, move request: VmRequest, move
 }
 
 priv fn run_provision(move job: ProvisionJob) -> Provisioned
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let ProvisionJob { tools, request, password, progress, cancel } = job
     let helper: str = ""

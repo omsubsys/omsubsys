@@ -64,5 +64,5 @@ build omsubsys-server "${OMSUBSYS_SERVER_REPOSITORY:-https://github.com/omsubsys
     "$server_rev" . '' tests/clang-static
 if [ -n "$wayland_rev" ]; then
     build wayland-bridge-agent "${OMSUBSYS_WAYLAND_REPOSITORY:-https://github.com/omsubsys/wayland-bridge.git}" \
-        "$wayland_rev" blood agent.main scripts/clang-static
+        "$wayland_rev" src agent.main scripts/clang-static
 fi

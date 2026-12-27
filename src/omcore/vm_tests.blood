@@ -305,6 +305,14 @@ test "a failed part stops the others and is the one reported" {
     }
 }
 
+/// Waits until `count` parts were asked for, at most ten seconds.
+priv fn wait_for_parts(root: str, count: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    while text_of("$root/started").split("\n").len() <= count && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
 priv linear struct Fetching {
     pub root: str
     pub digest: str
@@ -337,10 +345,7 @@ test "interrupting a download stops every part" {
         let took: u64 = 0
         match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, fetch_all) {
             .Ok(thread) => {
-                for _ in 0..200 {
-                    if text_of("$root/started").split("\n").len() == 5 { break }
-                    std.sys.Clock.sleep(std.time.millis(50))
-                }
+                wait_for_parts(root, 4)
                 let from = std.sys.Clock.now()
                 cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
                 error = std.sys.Thread.join(move thread)
