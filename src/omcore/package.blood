@@ -1,0 +1,18 @@
+/// The platform-neutral core of the Blood client: what `omsubsys-core` is to
+/// the Rust client. No AppKit; its tests run headless.
+Package {
+    name: "omcore"
+    version: "0.1.0"
+    deps: [
+        // The guest agent's own protocol, pinned to the bridge commit it came from.
+        Dep {
+            name: "protocol"
+            source: .Git {
+                url: "https://github.com/omsubsys/x11-bridge.git"
+                rev: "2a4d7bc10827131cf4ac078919253bf2cbfa27ec"
+                path: "src/protocol"
+            }
+        }
+        Dep { name: "cbor", source: .Blood }
+    ]
+}

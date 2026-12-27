@@ -48,7 +48,7 @@ Options:
 - On the host everything is in `~/.omsubsys-try`. `~/.local/bin`, the installed
   server and its socket, and running applications are not touched.
 - On the Mac the app, its profile, its Dock apps and the logs are in
-  `~/omsubsys-try` (`--dir` changes it). Outside it are `dist/` and `blood/dist/`
+  `~/omsubsys-try` (`--dir` changes it). Outside it are `dist/` and `src/dist/`
   in this checkout, Docker images and build cache, possibly the preferences file
   `dev.omarchy.omsubsys.try`, and a short-lived SSH socket in `~/.ssh`. The
   installed omsubsys app keeps its own.

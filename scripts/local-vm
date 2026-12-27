@@ -61,10 +61,10 @@ if [[ $1 == provision && -f $script_dir/linux-agents.tar ]]; then
     "$4" --install-agent "$target"
 else
     # A source checkout builds the agent in a Linux container and copies it over.
-    if [[ ! -f ../x11-bridge/blood/agent/main.blood ]]; then
+    if [[ ! -f ../x11-bridge/src/agent/main.blood ]]; then
         cd "$script_dir/../../../.."
     fi
-    [[ -f scripts/install-dev-agent && -f ../x11-bridge/blood/agent/main.blood ]] ||
+    [[ -f scripts/install-dev-agent && -f ../x11-bridge/src/agent/main.blood ]] ||
         fail "Use a release build with the bundled agent or build from a checkout next to x11-bridge."
     bash scripts/install-dev-agent "$target"
 fi

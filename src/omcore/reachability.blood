@@ -1,0 +1,9 @@
+/// Whether the selected machine answers.
+namespace omcore
+
+@derive(Copy, Eq)
+pub enum Connection {
+    Checking
+    Online
+    Offline
+}

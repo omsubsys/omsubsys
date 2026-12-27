@@ -32,11 +32,6 @@ permission and performs:
 
 The macOS client is written in Blood and is not part of the Cargo workspace.
 
-Until the workspace crates are present, the jobs still compile, lint and test
-the portable root library and protocol, and skip the workspace-crate steps
-with a log message. Once crates exist, formatting, lint, build and test errors
-in them fail both Windows jobs.
-
 These hosted jobs do not require Docker Desktop, Hyper-V, a logged-in
 interactive desktop or elevated privileges. They run as a standard
 non-interactive runner user against an ephemeral VM. The portable direct

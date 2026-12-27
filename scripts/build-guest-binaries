@@ -17,7 +17,7 @@ out=$(cd "$1" && pwd)
 arch=${2:-$(docker version --format '{{.Server.Arch}}')}
 case $arch in arm64|amd64) ;; *) echo "Unsupported architecture: $arch" >&2; exit 2 ;; esac
 
-bridge_rev=${OMSUBSYS_X11_BRIDGE_REV:-$(awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' blood/omcore/package.blood)}
+bridge_rev=${OMSUBSYS_X11_BRIDGE_REV:-$(awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' src/omcore/package.blood)}
 server_rev=${OMSUBSYS_SERVER_REV:-$(cat .github/guest-server-rev)}
 wayland_rev=${OMSUBSYS_WAYLAND_BRIDGE_REV:-}
 for rev in "$bridge_rev" "$server_rev" ${wayland_rev:+"$wayland_rev"}; do
@@ -59,7 +59,7 @@ build() {
 }
 
 build x11-bridge-agent "${OMSUBSYS_BRIDGE_REPOSITORY:-https://github.com/omsubsys/x11-bridge.git}" \
-    "$bridge_rev" blood/agent agent.main scripts/clang-static
+    "$bridge_rev" src/agent agent.main scripts/clang-static
 build omsubsys-server "${OMSUBSYS_SERVER_REPOSITORY:-https://github.com/omsubsys/server.git}" \
     "$server_rev" . '' tests/clang-static
 if [ -n "$wayland_rev" ]; then

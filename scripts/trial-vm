@@ -64,9 +64,9 @@ mkdir -p "$trial/home" "$trial/agent"
 : > "$trial/home/.omsubsys-test-home"
 cd "$repo"
 . scripts/blood-env
-(cd blood && "$BLOOD" build client.main -o dist/omsubsys-blood)
-app="$repo/blood/dist/omsubsys-blood.app"
-scripts/bundle-blood blood/dist/omsubsys-blood "$app" omsubsys-blood dev.omarchy.omsubsys.blood
+(cd src && "$BLOOD" build client.main -o dist/omsubsys-blood)
+app="$repo/src/dist/omsubsys-blood.app"
+scripts/bundle-blood src/dist/omsubsys-blood "$app" omsubsys-blood dev.omarchy.omsubsys.blood
 # A development build ships no agents.
 cp "$agent" "$trial/agent/x11-bridge-agent-aarch64"
 COPYFILE_DISABLE=1 tar --no-xattrs -cf "$app/Contents/Resources/linux-agents.tar" \

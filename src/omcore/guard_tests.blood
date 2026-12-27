@@ -1,0 +1,29 @@
+namespace omcore
+
+test "a development build needs its own target file and a scratch home" {
+    let development = "/w/omsubsys-blood.app/Contents/MacOS/omsubsys-blood"
+    assert start_refusal(development, false, "/w/t", "/w/home", true) == ""
+    assert start_refusal(development, false, "", "/w/home", true) != ""
+    assert start_refusal(development, false, "/w/t", "/Users/u", false) != ""
+    let real = "/Users/u/Library/Application Support/omarchy-launchpad/omarchy-launchpad.local"
+    assert start_refusal(development, false, real, "/w/home", true) != ""
+    assert start_refusal(development, false, "/w/home/Library/Application Support/omarchy-launchpad/t", "/w/home", true) == ""
+    assert start_refusal("/w/src/dist/omsubsys-blood", false, "", "/Users/u", false) != ""
+}
+
+test "the released app and its Dock copies start without overrides, development copies do not" {
+    let released = "/Applications/omsubsys.app/Contents/MacOS/omsubsys"
+    let copy = "/x/Remote Apps/a.app/Contents/MacOS/remote-viewer"
+    assert start_refusal(released, false, "", "/Users/u", false) == ""
+    assert start_refusal(copy, false, "", "/Users/u", false) == ""
+    assert start_refusal(copy, true, "", "/Users/u", false) != ""
+    assert start_refusal(copy, true, "/w/t", "/w/home", true) == ""
+}
+
+test "the end-to-end runner needs every override and a disposable home" {
+    assert test_refusal("/w/t", "/w/c", "p", true) == ""
+    assert test_refusal("", "/w/c", "p", true) != ""
+    assert test_refusal("/w/t", "", "p", true) != ""
+    assert test_refusal("/w/t", "/w/c", "", true) != ""
+    assert test_refusal("/w/t", "/w/c", "p", false) != ""
+}

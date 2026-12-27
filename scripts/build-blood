@@ -59,9 +59,9 @@ case "$#:${1:-}" in
 esac
 
 . scripts/blood-env
-(cd blood && "$BLOOD" pkg fetch && "$BLOOD" build client.main --target macos-arm64 -o "dist/$name")
+(cd src && "$BLOOD" pkg fetch && "$BLOOD" build client.main --target macos-arm64 -o "dist/$name")
 app=dist/$name.app
-scripts/bundle-blood "blood/dist/$name" "$app" "$name" "$identifier"
+scripts/bundle-blood "src/dist/$name" "$app" "$name" "$identifier"
 plist=$app/Contents/Info.plist
 plutil -replace LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$plist"
 version=$(awk -F ' *= *' '/^\[/ { found = /^\[workspace\.package\]$/ } found && $1 == "version" { gsub(/^"|"$/, "", $2); print $2; exit }' Cargo.toml)

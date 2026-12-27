@@ -1,11 +1,11 @@
 # Workspace and platform adapter boundaries
 
-The macOS client is written in Blood and lives under `blood/`; see
-[the macOS client](blood-client-port.md). The Cargo workspace under `crates/` is
+The macOS client is written in Blood and lives under `src/`; see the
+[README](../README.md#build-from-source). The Cargo workspace under `crates/` is
 the Windows side:
 
 - `crates/omsubsys-core`: the platform-neutral client core used by the Windows
-  launcher and viewer. `blood/omcore` is the macOS client's own port of the parts
+  launcher and viewer. `src/omcore` is the macOS client's own port of the parts
   it needs.
 - `crates/omsubsys-vm-contract`: shared VM manifest, disk, first-boot seed and
   host-key pinning contracts used by the Windows client, Hyper-V backend and
@@ -24,7 +24,6 @@ the Windows side:
 | `window_stream` | Bridge window connection, latest-frame/title/clipboard `Update`, control delivery, input batching, clipboard forwarding and viewport resize settling. |
 | `guest_server` | Versioned guest-server control protocol: handshake, catalogue, attach/hold/close, stream command validation and revision marker. |
 | `clipboard` | `ClipboardSync` focus/echo/stale-copy state for plain-text clipboard exchange. |
-| `keys` | Character to X11 keysym mapping shared by input layers. |
 | `machine` | Saved machine profile model (`Machine`, `MachineConnection`, `VmSpecs`), stable `Machine::identity()` derivation, `HostSpecs` suggestion ranges, VM workspace/guest-password storage operations, profile load/save and VM creation. |
 
 ### Host model flow

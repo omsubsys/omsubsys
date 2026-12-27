@@ -1,0 +1,22 @@
+/// The Blood macOS client.
+Package {
+    name: "client"
+    version: "0.1.0"
+    entry: "client.main"
+    deps: [
+        Dep { name: "appkit", allow_ffi: true }
+        Dep { name: "omcore" }
+        Dep {
+            name: "protocol"
+            source: .Git {
+                url: "https://github.com/omsubsys/x11-bridge.git"
+                rev: "2a4d7bc10827131cf4ac078919253bf2cbfa27ec"
+                path: "src/protocol"
+            }
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["*"]
+        macos: Link { frameworks: ["AppKit", "Foundation", "CoreGraphics", "QuartzCore", "Carbon"] }
+    }
+}
