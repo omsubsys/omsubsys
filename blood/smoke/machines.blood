@@ -1,4 +1,4 @@
-/// Work package "machines": the Rust client's Manage Machines and VM connect
+/// The Rust client's Manage Machines and VM connect
 /// scenarios, plus a refused host key and the application's remove path. The
 /// window runs against stub SSH and runtime scripts, and real SSH only to the
 /// disposable guest on 127.0.0.1. No alert can be reached.

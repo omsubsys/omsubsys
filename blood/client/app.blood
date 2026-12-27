@@ -1,6 +1,5 @@
 /// The application: owns every module, runs the main loop and routes
-/// `Command`s between them. Port of the `Controller` in `src/ui.rs`.
-/// Integration owner only; modules live in their own files.
+/// `Command`s between them. Modules live in their own files.
 namespace client
 
 /// How long the loop sleeps when nothing wakes it; bounds resize settling.

@@ -1,5 +1,4 @@
 /// Fail closed: only the released app may fall back to the user's real profile.
-/// Integration owner only.
 namespace omcore
 
 /// The release executables are `omsubsys` in an app bundle and its Dock copies,

@@ -1,4 +1,4 @@
-/// Work package "launcher": search, keyboard selection, icons, refresh and the
+/// Search, keyboard selection, icons, refresh and the
 /// launcher's buttons. The counterpart of `TEST_CATALOGUE`, against the
 /// fixture guest.
 namespace smoke

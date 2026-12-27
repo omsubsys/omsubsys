@@ -1,4 +1,4 @@
-/// A running local VM. Port of `VmRun` of `src/vm_run.rs`.
+/// A running local VM.
 ///
 /// Closing the runtime's stdin asks it to power its guest off, and this process
 /// ending does the same. Nothing here ever kills a runtime: a guest that is

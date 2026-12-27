@@ -1,5 +1,5 @@
-/// Prompts for the guest's own lock screen. Port of `src/unlock.rs` and the
-/// SSH half of `src/unlock/gliff.rs`; the protocol is in `omcore/gliff.blood`.
+/// Prompts for the guest's own lock screen. The
+/// protocol is in `omcore/gliff.blood`.
 ///
 /// The password. Blood wipes what it owns: the buffer the field's text is
 /// copied into, and the key messages that spell it, both on every path. It

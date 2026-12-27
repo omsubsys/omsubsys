@@ -1,5 +1,4 @@
-/// Probes the selected machine every five seconds. Port of `Reachability` of
-/// `crates/omsubsys-core/src/transport.rs`. Owned by work package "shell".
+/// Probes the selected machine every five seconds.
 namespace client
 
 priv const INTERVAL_NS: u64 = 5_000_000_000

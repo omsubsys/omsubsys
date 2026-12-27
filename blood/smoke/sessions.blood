@@ -1,4 +1,4 @@
-/// Work package "sessions": the direct agent's session, then the guest server's
+/// The direct agent's session, then the guest server's
 /// with everything that can go wrong while a window is open. The guest server
 /// part runs when `OMSUBSYS_TEST_GUEST_SERVER` names a Linux server binary.
 namespace smoke

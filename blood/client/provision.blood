@@ -1,5 +1,5 @@
 /// Prepares a private, unbooted VM disk and pins its SSH identity, on a worker
-/// thread. Port of `prepare_vm` of `src/vm_run/provision.rs`; the steps are in
+/// thread. The steps are in
 /// `omcore/vm.blood`.
 namespace client
 

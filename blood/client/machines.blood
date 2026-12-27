@@ -1,5 +1,5 @@
 /// Manage Machines: the saved machines, adding and removing them, and
-/// connecting. Port of `src/machines.rs`; the window is in `machines_build.blood`
+/// connecting. The window is in `machines_build.blood`
 /// and `machines_layout.blood`, the work in `machines_connect.blood`,
 /// `machines_vm.blood` and `machines_form.blood`.
 namespace client

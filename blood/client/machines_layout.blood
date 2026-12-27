@@ -1,5 +1,4 @@
-/// Which controls show, where, and what they say. Port of
-/// `src/machines/layout.rs`.
+/// Which controls show, where, and what they say.
 namespace client
 
 priv fn at(x: f64, y: f64, width: f64, height: f64) -> appkit.Rect {

@@ -1,7 +1,5 @@
 /// Local VMs without their UI: the runtime install, the shared factory image,
-/// the private disk, its SSH identity and the agent upload. Port of
-/// `src/vm_run.rs`, `src/vm_run/provision.rs` and `install_linux_bundle` of
-/// `crates/omsubsys-core/src/remote.rs`.
+/// the private disk, its SSH identity and the agent upload.
 namespace omcore
 
 priv const FACTORY_DIRECTORY: str = "shell-factory"

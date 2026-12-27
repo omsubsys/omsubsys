@@ -1,4 +1,4 @@
-/// Whether the selected machine answers. Owned by work package "shell".
+/// Whether the selected machine answers.
 namespace omcore
 
 @derive(Copy, Eq)

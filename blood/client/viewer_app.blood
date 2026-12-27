@@ -1,5 +1,4 @@
-/// The process behind one Dock app: one session and its menu. Port of `run`,
-/// `build_menu` and `alert` of `src/viewer_app.rs`.
+/// The process behind one Dock app: one session and its menu.
 namespace client
 
 priv const VIEWER_IDLE_SECONDS: f64 = 0.05

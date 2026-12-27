@@ -1,8 +1,7 @@
 /// Keeps the application running while a menu is open. AppKit tracks a menu in
-/// a nested run loop inside `sendEvent`, so the main loop does not come round;
-/// Rust ticks from a timer there. A timer callback holds no state, so while the
-/// main loop waits, the application is parked in a box whose id the timer has.
-/// Owned by work package "shell".
+/// a nested run loop inside `sendEvent`, so the main loop does not come round.
+/// A timer callback holds no state, so while the main loop waits, the
+/// application is parked in a box whose id the timer has.
 namespace client
 
 priv const TICK_SECONDS: f64 = 0.0166

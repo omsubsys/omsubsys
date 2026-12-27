@@ -1,4 +1,4 @@
-/// Work package "viewer": clipboard both ways, Command shortcuts past the Edit
+/// Clipboard both ways, Command shortcuts past the Edit
 /// menu, held input released on focus loss and close, hidden and minimised
 /// windows, resize and a pointer burst.
 namespace smoke

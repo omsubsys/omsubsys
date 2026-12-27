@@ -1,5 +1,5 @@
 /// One remote window: an AppKit window showing a stream's frames and sending
-/// its input. Port of `src/viewer.rs`; delivery to the stream is in
+/// its input. Delivery to the stream is in
 /// `stream.blood`.
 namespace client
 

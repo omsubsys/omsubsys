@@ -1,6 +1,6 @@
 /// The part of gliff's protocol that unlocking needs: a mirror of the lock
-/// screen whose video is acknowledged and thrown away, and input. Port of
-/// `src/unlock/gliff.rs`; the messages are `gliff-proto`'s.
+/// screen whose video is acknowledged and thrown away, and input. The
+/// messages are `gliff-proto`'s.
 ///
 /// A frame is `u32 body_len, u32 payload_len` (little endian), a CBOR body
 /// `[variant, [fields..]]`, then the payload.

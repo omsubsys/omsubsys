@@ -1,5 +1,4 @@
-/// Launcher search. Port of `matching_apps` in `src/launcher.rs`. Owned by work
-/// package "launcher".
+/// Launcher search.
 namespace omcore
 
 pub struct Matches {

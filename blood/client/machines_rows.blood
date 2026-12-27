@@ -1,5 +1,4 @@
-/// The saved-machine table: its data source, selection colour and cells. Port
-/// of `src/machines/rows.rs`.
+/// The saved-machine table: its data source, selection colour and cells.
 namespace client
 
 pub const MACHINE_PANEL: u32 = 0x1d1f29

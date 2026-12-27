@@ -1,4 +1,4 @@
-/// The Blood macOS client. See `docs/blood-client-port.md`.
+/// The Blood macOS client.
 Package {
     name: "client"
     version: "0.1.0"

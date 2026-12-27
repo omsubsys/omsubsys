@@ -1,7 +1,6 @@
 /// How to add applications inside a local VM. An `NSAlert` shown as an ordinary
 /// window: `runModal` would hold the main loop until it was answered, stopping
-/// probes and remote windows, which keep going in Rust. Its buttons arrive as
-/// `Event.Action`. Owned by work package "shell".
+/// probes and remote windows. Its buttons arrive as `Event.Action`.
 namespace client
 
 priv const HEADING: str = "Install apps in Omarchy"

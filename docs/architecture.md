@@ -1,7 +1,7 @@
 # Workspace and platform adapter boundaries
 
-The macOS client is written in Blood and lives under `blood/`; see
-[the macOS client](blood-client-port.md). The Cargo workspace under `crates/` is
+The macOS client is written in Blood and lives under `blood/`; see the
+[README](../README.md#build-from-source). The Cargo workspace under `crates/` is
 the Windows side:
 
 - `crates/omsubsys-core`: the platform-neutral client core used by the Windows

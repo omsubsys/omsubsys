@@ -1,6 +1,6 @@
 /// The reply of `remote/icons.py`: for each icon a line `id<TAB>length`, then
 /// that many bytes of PNG. Port of `read_icons` in
-/// `crates/omsubsys-core/src/remote.rs`. Owned by work package "launcher".
+/// `crates/omsubsys-core/src/remote.rs`.
 namespace omcore
 
 /// The most bytes a whole reply may hold.

@@ -1,6 +1,4 @@
-/// Checking, installing and connecting to the selected machine. Port of
-/// `src/machines/connect.rs` and the `Catalogue` of
-/// `crates/omsubsys-core/src/remote.rs`.
+/// Checking, installing and connecting to the selected machine.
 namespace client
 
 priv const CONNECT_SECOND_NS: u64 = 1_000_000_000

@@ -8,7 +8,7 @@ fn identifier(host: str, id: str) -> str {
     }
 }
 
-// Taken from `bundle_id` in src/dock_apps.rs, compiled on its own.
+// Taken from the Rust client's `bundle_id`, compiled on its own.
 test "bundle identifiers match the Rust client's" {
     let prefix = "dev.app-omarchy-launchpad.viewer."
     assert identifier("studio", "omsubsys-fixture.desktop") == "${prefix}fafa913d2fc4d768"

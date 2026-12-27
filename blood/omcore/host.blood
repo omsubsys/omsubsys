@@ -1,5 +1,4 @@
-/// Host destinations and the files that name them. Port of
-/// `crates/omsubsys-core/src/host.rs` and the path half of `src/config.rs`.
+/// Host destinations and the files that name them.
 namespace omcore
 
 /// Existing on-disk target filename kept for profile upgrades.

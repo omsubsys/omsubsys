@@ -1,4 +1,4 @@
-/// Work package "unlock": lock detection, the lock command and password entry
+/// Lock detection, the lock command and password entry
 /// against stubs for Hyprland and gliff. They stand in for the machine through
 /// the lab transport, so nothing leaves this Mac and nothing is locked.
 namespace smoke

@@ -62,13 +62,43 @@ A source build does not bundle the Linux bridge agent. To build the agent, or to
 
 ## Development
 
-On macOS with Rust stable, Xcode Command Line Tools and Python 3, run
-`./scripts/agent-setup`, then `make test-fast` and `make test-ui`.
-`make test-ui` also needs Docker.
-Try `./scripts/agent-ui-blood catalogue` for a disposable omsubsys Lab with
-simulated apps, or `./scripts/agent-ui-blood fresh` for first run.
-See [agent development guide](AGENTS.md) for computer-use tasks, fixture
-controls and real SSH/X11 tests.
+`blood/` holds the macOS client: `appkit` (AppKit bindings), `omcore`
+(platform-neutral logic), `client` (the app), `smoke` (end-to-end scenarios,
+never packaged) and `proof` (AppKit feasibility checks). `crates/` holds the
+Windows app; see [workspace boundaries](docs/architecture.md) and
+[Windows testing](docs/windows-testing.md).
+
+With Rust stable, Blood 0.0.23, the Xcode command line tools and Python 3, run
+`./scripts/agent-setup` once per checkout or after dependency changes. It
+fetches the locked Cargo dependencies and clones `../x11-bridge` if it is
+absent. An existing checkout is left alone. `scripts/blood-env` says where the
+Blood toolchain is expected.
+
+| Command | What it checks |
+| --- | --- |
+| `make check` | rustfmt, clippy, `blood check` and lint |
+| `make test-fast` | Rust, Python and Blood unit tests |
+| `make test-ui` | End-to-end scenarios in a disposable Docker guest (`scripts/test-blood e2e`). Needs a logged-in, unlocked Mac, and takes focus |
+| `scripts/test-blood-proof` | AppKit checks in a signed bundle |
+
+Run one `test-ui` at a time: desktop tests share focus, and Docker builds are
+memory hungry. A run that skips a scenario exits 3 unless
+`OMSUBSYS_ALLOW_SKIP=1`. `OMSUBSYS_TEST_BRIDGE_BINARY` and
+`OMSUBSYS_TEST_GUEST_SERVER` replace the pinned Linux programs with other static
+binaries, given as absolute paths.
+
+To try the UI by hand, `./scripts/agent-ui-blood catalogue` (or `fresh` for
+first run) opens a separate omsubsys Lab app with disposable state and
+simulated SSH and launches. It prints its private directory, where
+`touch offline` takes the simulated host offline and `touch quit` closes the app.
+
+Do not use `make dev` as a test: it installs an agent on the selected host and
+restarts the app. A development build starts only with `OMSUBSYS_CONFIG` set and
+a `HOME` containing `.omsubsys-test-home`; the scripts above set both up.
+
+Every push to `main` publishes the **Bleeding edge** pre-release. A shipping
+build (`make build`) needs the client's x11-bridge pin to be that repository's
+current `main`; `OMSUBSYS_ALLOW_STALE_BRIDGE=<pinned commit>` overrides this.
 
 ## Guest server preview
 

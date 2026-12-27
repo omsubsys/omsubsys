@@ -1,5 +1,4 @@
-/// One launcher per user. Port of `src/instance.rs` and `activate_existing` of
-/// `src/ui.rs`. Owned by work package "shell".
+/// One launcher per user.
 namespace client
 
 priv const SHOW_MANAGER: str = "dev.app-omarchy-launchpad.omarchy-launchpad.show-manager"

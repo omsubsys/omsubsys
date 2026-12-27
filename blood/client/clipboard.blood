@@ -1,5 +1,5 @@
 /// Plain-text clipboard exchange for one window: the state of
-/// `omcore/clipboard.blood` and the two pasteboard functions of `src/viewer.rs`.
+/// `omcore/clipboard.blood` and the two pasteboard functions.
 namespace client
 
 pub struct ClipboardSync {

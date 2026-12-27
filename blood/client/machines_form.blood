@@ -1,5 +1,5 @@
 /// The form that adds a machine: an SSH destination, or a new VM's name, guest
-/// account and size. Port of `src/machines/vm_form.rs`.
+/// account and size.
 namespace client
 
 pub fn Machines.begin_add(mut m: Machines, kind: Editing) needs { Client } {

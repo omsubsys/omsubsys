@@ -1,5 +1,4 @@
 /// The local VM runtime: preparing, starting, polling and first-time setup.
-/// Port of `src/machines/vm.rs`.
 namespace client
 
 /// The signed runtime being installed, and the VMs waiting for it.

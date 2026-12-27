@@ -1,5 +1,4 @@
-/// A Terminal.app window on the machine. Port of `open_vm_terminal` of
-/// `src/viewer_app.rs`.
+/// A Terminal.app window on the machine.
 namespace client
 
 /// The script Terminal runs. It removes itself before connecting.

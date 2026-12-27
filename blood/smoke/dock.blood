@@ -1,4 +1,4 @@
-/// Work package "dock": bundle creation, badge, update in place, relaunch. It
+/// Bundle creation, badge, update in place, relaunch. It
 /// works in the run's scratch directory and never opens a bundle, so the user's
 /// Dock and Launch Services are not touched.
 namespace smoke

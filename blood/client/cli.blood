@@ -1,6 +1,4 @@
-/// `--check-target`, `--select-target` and `--install-agent`. Port of
-/// `check_target` of `src/main.rs` and `CatalogueCheck` of
-/// `src/machines/connect.rs`. Owned by work package "shell".
+/// `--check-target`, `--select-target` and `--install-agent`.
 namespace client
 
 priv const INSTALL_NS: u64 = 600_000_000_000

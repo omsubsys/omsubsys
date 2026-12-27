@@ -1,5 +1,4 @@
-/// Builds the Manage Machines window and its controls. Port of
-/// `src/machines/build.rs` and the panel of `src/launcher.rs`.
+/// Builds the Manage Machines window and its controls.
 namespace client
 
 /// The controls, made once and shown or moved by `update_controls`.

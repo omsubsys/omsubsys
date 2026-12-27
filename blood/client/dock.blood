@@ -1,5 +1,5 @@
 /// Dock applications: one signed bundle per remote app, whose executable is
-/// this client under the name `remote-viewer`. Port of `src/dock_apps.rs`.
+/// this client under the name `remote-viewer`.
 ///
 /// Bundles live in `Remote Apps` and are shared with the Rust client: the
 /// identifier, file names and metadata must not change, so that an app a user

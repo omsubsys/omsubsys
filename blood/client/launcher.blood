@@ -1,4 +1,4 @@
-/// The application catalogue window. Port of `src/launcher.rs`. Owned by work package "launcher": the
+/// The application catalogue window. The
 /// view is in `launcher_view.blood`, the SSH replies in `launcher_fetch.blood`.
 namespace client
 

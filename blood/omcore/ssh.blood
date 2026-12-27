@@ -1,4 +1,4 @@
-/// The system SSH command line. Port of `MacPlatform::ssh` in `src/config.rs`.
+/// The system SSH command line.
 namespace omcore
 
 @derive(Copy, Eq)

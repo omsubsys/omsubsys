@@ -1,4 +1,4 @@
-/// Work package "shell": offline and back, the status menu, a second instance
+/// Offline and back, the status menu, a second instance
 /// and the command line actions. The counterpart of `TEST_OFFLINE`.
 namespace smoke
 

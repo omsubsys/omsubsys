@@ -1,5 +1,4 @@
-/// The menu bar item and the main menu. Port of `status_menu`, `build_main_menu`
-/// and the icon setup of `src/ui.rs`. Owned by work package "shell".
+/// The menu bar item, the main menu and the icon setup.
 namespace client
 
 priv const ICON_RESOURCE: str = "omarchy-icon"

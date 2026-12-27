@@ -1,5 +1,4 @@
-/// The launcher's AppKit classes and its look. Port of the view half of
-/// `src/launcher.rs`. Owned by work package "launcher".
+/// The launcher's AppKit classes and its look.
 namespace client
 
 priv const WIDTH: f64 = 376.0

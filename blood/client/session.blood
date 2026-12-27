@@ -1,7 +1,6 @@
 /// One launched application: the windows it has and what keeps them coming.
 /// With the direct agent that is the guest's `open` watch; with the guest
-/// server, one window that is reconnected when the connection drops. Port of
-/// `Session` in `src/viewer_app.rs`.
+/// server, one window that is reconnected when the connection drops.
 namespace client
 
 pub shareable extern service SessionWidgets {
