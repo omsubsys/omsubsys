@@ -160,7 +160,7 @@ kill-on-close Job Object with console suppression. Portable tests inject a fake
   handles. Closing the last host window on the viewer therefore detaches
   locally and a fresh viewer launch/reopen reattaches to the still-running app.
 - **Window cap:** each launch presents at most 32 window streams
-  (`MAX_WINDOW_STREAMS`), matching `src/viewer_app.rs` on macOS. Extra
+  (`MAX_WINDOW_STREAMS`), matching the macOS client. Extra
   discovered X11 windows are refused without disturbing the 32 active windows;
   the limit is reported once as a non-fatal `launch` error
   (`Window limit reached for this launch.`) through `StreamEvent::Error` and the

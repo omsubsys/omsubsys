@@ -23,4 +23,4 @@ if [ "$(git -C "$bridge" rev-parse HEAD)" != "$pin" ] || [ -n "$(git -C "$bridge
     echo "Warning: using local x11-bridge. Cargo.lock pins $pin." >&2
 fi
 cargo fetch --locked
-echo "Ready for make test-fast. AppKit tests also need a logged-in Mac."
+echo "Ready for make test-fast. make test-ui also needs a logged-in Mac and Docker."

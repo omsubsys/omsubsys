@@ -14,7 +14,7 @@ The baseline Manage Machines fixture passed on macOS 26.5.1. Before the revision
 
 The revised screen shows Start VM for a stopped local VM and Connect once the runtime reports it is running. It labels external VMs separately and verifies access only after loading apps successfully. Manual setup remains available when access is unverified and the VM is running or managed externally. A native progress indicator accompanies startup and connection, and the removal confirmation describes disk deletion and makes Cancel the Return action.
 
-Run the AppKit fixture with `OMSUBSYS_TEST_MANAGE_MACHINES=1 cargo test --locked --test native`. It checks action order, startup and connection failure through an isolated runtime and local SSH fixture, layout overlap, and keyboard cancellation. Participant measurements, VoiceOver, and first-boot provisioning require separate validation.
+The Manage Machines scenario in `blood/smoke/machines.blood` (run by `make test-ui`) checks action order, startup and connection failure through an isolated runtime and local SSH fixture, layout overlap, and keyboard cancellation. Participant measurements, VoiceOver, and first-boot provisioning require separate validation.
 
 ## Guidance from primary sources
 
@@ -50,4 +50,4 @@ Small samples are useful for finding friction, not for proving statistical super
 - Apple, [Alerts](https://developer.apple.com/design/human-interface-guidelines/alerts)
 - Apple, [Accessibility](https://developer.apple.com/design/human-interface-guidelines/accessibility)
 - Apple Developer Documentation, [NSProgressIndicator](https://developer.apple.com/documentation/appkit/nsprogressindicator)
-- Repository context: [`README.md`](../README.md), [`src/machines.rs`](../src/machines.rs)
+- Repository context: [`README.md`](../README.md), [`blood/client/machines.blood`](../blood/client/machines.blood)

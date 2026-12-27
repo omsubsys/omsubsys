@@ -67,45 +67,14 @@ jobs:
       - name: Check formatting
         run: cargo fmt --all -- --check
 
-      - name: Find portable workspace crates
-        id: portable
-        shell: pwsh
-        run: |
-          $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $metadata = $json | ConvertFrom-Json
-          # Keep macOS-only packages explicit instead of treating every other package as portable.
-          $macosOnly = @('omsubsys')
-          $portable = @($metadata.packages | Where-Object { $_.name -notin $macosOnly })
-          if ($portable.Count -gt 0) {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=true" -Encoding utf8
-            Write-Host ("Portable packages: " + (($portable | ForEach-Object { $_.name }) -join ', '))
-          } else {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=false" -Encoding utf8
-            Write-Host "No non-root workspace crates present yet; checking the portable root library and x11-bridge-protocol only."
-          }
-
-      - name: Check root library and protocol on Windows target
-        run: cargo check --locked --lib -p omsubsys --target ${{ matrix.target }}
-
-      - name: Lint root package and targets
-        run: cargo clippy --locked --all-targets -p omsubsys --target ${{ matrix.target }} -- -D warnings
-
-      - name: Test root library and protocol
-        run: cargo test --locked --lib -p omsubsys --target ${{ matrix.target }}
-
       - name: Check workspace crates
-        if: steps.portable.outputs.present == 'true'
-        run: cargo check --workspace --exclude omsubsys --all-targets --locked --target ${{ matrix.target }}
+        run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
 
       - name: Lint workspace crates
-        if: steps.portable.outputs.present == 'true'
-        run: cargo clippy --workspace --exclude omsubsys --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
 
       - name: Build workspace crates
-        if: steps.portable.outputs.present == 'true'
-        run: cargo build --workspace --exclude omsubsys --locked --target ${{ matrix.target }}
+        run: cargo build --workspace --locked --target ${{ matrix.target }}
 
       - name: Test workspace crates (non-interactive)
-        if: steps.portable.outputs.present == 'true'
-        run: cargo test --workspace --exclude omsubsys --locked --target ${{ matrix.target }}
+        run: cargo test --workspace --locked --target ${{ matrix.target }}

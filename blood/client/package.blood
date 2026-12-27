@@ -1,5 +1,4 @@
-/// The Blood macOS client. `docs/blood-client-port.md` says which work package
-/// owns which file.
+/// The Blood macOS client. See `docs/blood-client-port.md`.
 Package {
     name: "client"
     version: "0.1.0"

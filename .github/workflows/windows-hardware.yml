@@ -73,33 +73,13 @@ jobs:
         shell: pwsh
         run: cargo fmt --all -- --check
 
-      - name: Find portable workspace crates
-        id: portable
-        shell: pwsh
-        run: |
-          $json = cargo metadata --no-deps --format-version 1 --locked | Out-String
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          $metadata = $json | ConvertFrom-Json
-          # Keep macOS-only packages explicit instead of treating every other package as portable.
-          $macosOnly = @('omsubsys')
-          $portable = @($metadata.packages | Where-Object { $_.name -notin $macosOnly })
-          if ($portable.Count -gt 0) {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=true" -Encoding utf8
-            Write-Host ("Portable packages: " + (($portable | ForEach-Object { $_.name }) -join ', '))
-          } else {
-            Add-Content -Path $env:GITHUB_OUTPUT -Value "present=false" -Encoding utf8
-            Write-Host "No non-root workspace crates present yet; skipping hardware tests."
-          }
-
       # Hardware runs intentionally skip rust-cache: this self-hosted runner can
       # check out different maintainer-selected refs, and build artifacts must not
       # bleed between refs.
       - name: Run remaining workspace crate tests
-        if: steps.portable.outputs.present == 'true'
         shell: pwsh
-        run: cargo test --locked --workspace --exclude omsubsys --exclude omsubsys-hyperv-setup --exclude omsubsys-viewer -- --test-threads=1
+        run: cargo test --locked --workspace --exclude omsubsys-hyperv-setup --exclude omsubsys-viewer -- --test-threads=1
 
       - name: Run interactive desktop and Hyper-V tests (including ignored)
-        if: steps.portable.outputs.present == 'true'
         shell: pwsh
         run: cargo test --locked -p omsubsys-hyperv-setup -p omsubsys-viewer -- --include-ignored --test-threads=1

@@ -19,7 +19,7 @@ add_resources() {
     resources=$1/Contents/Resources
     mkdir -p "$resources"
     install -m 755 scripts/local-vm scripts/install-vm-runtime scripts/prepare-vm-disk \
-        scripts/vm-first-boot scripts/vm-first-boot-seed src/vm_run/run-headless.sh "$resources"
+        scripts/vm-first-boot scripts/vm-first-boot-seed packaging/run-headless.sh "$resources"
     install -m 644 crates/omsubsys-core/src/remote/vm_apps.py crates/omsubsys-core/src/remote/icons.py \
         crates/omsubsys-core/src/remote/install-linux.sh .github/guest-server-rev \
         packaging/omarchy-icon.png "$resources"
@@ -64,7 +64,8 @@ app=dist/$name.app
 scripts/bundle-blood "blood/dist/$name" "$app" "$name" "$identifier"
 plist=$app/Contents/Info.plist
 plutil -replace LSMinimumSystemVersion -string "$MACOSX_DEPLOYMENT_TARGET" "$plist"
-version=$(awk -F ' *= *' '/^version *=/ { gsub(/^"|"$/, "", $2); print $2; exit }' Cargo.toml)
+version=$(awk -F ' *= *' '/^\[/ { found = /^\[workspace\.package\]$/ } found && $1 == "version" { gsub(/^"|"$/, "", $2); print $2; exit }' Cargo.toml)
+[ -n "$version" ] || { echo 'No workspace.package.version in Cargo.toml' >&2; exit 1; }
 plutil -replace CFBundleShortVersionString -string "$version" "$plist"
 add_resources "$app"
 sign "$app"

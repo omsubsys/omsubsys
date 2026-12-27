@@ -292,9 +292,15 @@ export default function omsubsysShell(pi: ExtensionAPI) {
 	async function show(signal?: AbortSignal): Promise<string> {
 		if (!child) await start();
 		await waitForApp();
-		const binary = join(cwd, "target/debug/omsubsys");
+		const binary = join(cwd, "dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood");
 		if (!existsSync(binary)) throw new Error(`Missing ${binary}; make dev has not completed a build`);
-		const result = await pi.exec(binary, [], { cwd, signal, timeout: 5_000 });
+		// The same overrides scripts/dev-blood gives the running client, so this one finds it.
+		const environment = [
+			`HOME=${process.env.OMSUBSYS_DEV_HOME || join(cwd, "dist/dev-home")}`,
+			`OMSUBSYS_CONFIG=${process.env.OMSUBSYS_CONFIG || join(cwd, "omarchy-launchpad.local")}`,
+			`OMSUBSYS_PASTEBOARD=${process.env.OMSUBSYS_PASTEBOARD ?? "dev.omarchy.omsubsys.dev"}`,
+		];
+		const result = await pi.exec("/usr/bin/env", [...environment, binary], { cwd, signal, timeout: 5_000 });
 		if (result.code !== 0) {
 			throw new Error(`Could not show omsubsys: ${result.stderr || result.stdout || `exit ${result.code}`}`);
 		}

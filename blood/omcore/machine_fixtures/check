@@ -13,5 +13,5 @@ else
     for file in machines.json empty.json cases.tsv; do
         cmp "$work/out/$file" "$here/$file"
     done
-    echo 'ok: the fixtures match the Rust client, and it reads the Blood file'
+    echo 'ok: the fixtures match omsubsys-core, and it reads the Blood file'
 fi

@@ -54,7 +54,7 @@ pub fn start_vm(helper: str, name: str, storage: str, port: u16, specs: omcore.V
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
     fails { omcore.Invalid }
 {
-    let .Some(script) = bundled("run-headless.sh", "src/vm_run/run-headless.sh") else {
+    let .Some(script) = bundled("run-headless.sh", "packaging/run-headless.sh") else {
         fail omcore.Invalid { message: "Could not find the run-headless.sh script." }
     }
     let argv = omcore.launch_argv(script, helper, name, storage, port, specs)

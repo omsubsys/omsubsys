@@ -11,7 +11,7 @@ debug:
 	mkdir -p dist/dev-home
 	OMSUBSYS_CONFIG="$${OMSUBSYS_CONFIG:-$$PWD/omarchy-launchpad.local}" HOME="$$PWD/dist/dev-home" \
 		lldb dist/omsubsys-blood.app/Contents/MacOS/omsubsys-blood
-# cargo still covers the crates Windows uses.
+# cargo covers the crates the Windows app is built from.
 test:
 	cargo test --workspace --locked
 	./scripts/test-blood unit

@@ -51,7 +51,7 @@ make check   # rustfmt, clippy, blood check and lint
 make test
 ```
 
-A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `scripts/test-native` builds the Blood agent from current x11-bridge `main`, or uses a static Linux binary named by `OMSUBSYS_TEST_BRIDGE_BINARY`. The client's protocol revision is pinned in `blood/omcore/package.blood`. `Cargo.toml` separately pins `x11-bridge-protocol` for the Rust crates, so to build those against your local protocol changes add this to `.cargo/config.toml`:
+A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `make dev` needs that checkout on current x11-bridge `main`. `scripts/test-blood e2e` (also run by `scripts/test-native`) builds the pinned agent and server in Docker itself. The client's protocol revision is pinned in `blood/omcore/package.blood`. `Cargo.toml` separately pins `x11-bridge-protocol` for the Rust crates, so to build those against your local protocol changes add this to `.cargo/config.toml`:
 
 ```toml
 [patch."https://github.com/omsubsys/x11-bridge.git"]
@@ -71,8 +71,9 @@ The override changes `Cargo.lock`, so the `--locked` targets (`make check`, `mak
 
 On macOS with Rust stable, Xcode Command Line Tools and Python 3, run
 `./scripts/agent-setup`, then `make test-fast` and `make test-ui`.
-Try `./scripts/agent-ui catalogue` for a disposable omsubsys Lab with
-simulated apps, or `./scripts/agent-ui fresh` for first run.
+`make test-ui` also needs Docker.
+Try `./scripts/agent-ui-blood catalogue` for a disposable omsubsys Lab with
+simulated apps, or `./scripts/agent-ui-blood fresh` for first run.
 See [agent development guide](AGENTS.md) for computer-use tasks, fixture
 controls and real SSH/X11 tests.
 
