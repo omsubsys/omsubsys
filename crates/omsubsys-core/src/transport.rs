@@ -123,16 +123,10 @@ impl<T: Send + 'static> Task<T> {
             });
             let result = work(stdout, stdin);
             // Give SSH time to report a remote exit code after the protocol
-            // reader sees EOF, then terminate if the child is still running.
-            // A failed protocol gets a short grace; a completed protocol gets
-            // a longer one so a descendant holding stdout open cannot keep the
-            // transport thread and Task alive forever.
-            let wait_limit = if result.is_err() {
-                Duration::from_millis(100)
-            } else {
-                Duration::from_millis(1000)
-            };
-            let grace = Instant::now() + wait_limit;
+            // reader sees EOF, then terminate if the child is still running, so
+            // that a lingering one cannot keep the transport thread and Task
+            // alive forever.
+            let grace = Instant::now() + Duration::from_secs(1);
             let mut terminated_at = None;
             let status = loop {
                 match process.try_wait() {
