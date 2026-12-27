@@ -1,7 +1,7 @@
 namespace client
 
 pub fn main() -> u8 needs { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Random, std.sys.Net } {
-    provide { Services } {
+    provide { Services, std.tasks.PoolTasks } {
         appkit.pooled() {
             // `args` starts after the program name.
             let args = std.os.args()

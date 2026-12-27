@@ -150,7 +150,7 @@ pub fn MenuTicker.run(move t: MenuTicker, move a: Application) -> Application ne
 
 @c_fn("blood_menu_tick")
 pub fn menu_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
-    provide { Services, std.sys.Host, std.sys.Threads.Live } {
+    provide { Services, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         appkit.pooled() {
             let slot = MenuTicking.number_value(MenuTicking.user_info(timer))
             // Absent while the main loop, or an outer tick, has it.

@@ -50,7 +50,7 @@ pub fn bundled(name: str, source: str) -> Option<str> needs { std.sys.Process, s
 
 /// `helper` is the installed runtime, `storage` the VM's private workspace. If
 /// an earlier runtime of this VM is still shutting down, the run waits for it.
-pub fn start_vm(helper: str, name: str, storage: str, port: u16, specs: omcore.VmSpecs) -> VmRun
+pub fn start_vm(helper: str, name: str, storage: str, port: omcore.Port, specs: omcore.VmSpecs) -> VmRun
     needs { std.sys.Process, std.sys.Threads, std.sys.Fs }
     fails { omcore.Invalid }
 {

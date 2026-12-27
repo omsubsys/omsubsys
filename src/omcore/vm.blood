@@ -46,7 +46,7 @@ pub fn download_line(done: u64, total: u64) -> str {
 
 /// The runtime launcher's command line: `run-headless.sh` around the runtime's
 /// own script, with its stdin as the VM's lifetime.
-pub fn launch_argv(headless: str, helper: str, name: str, storage: str, port: u16, specs: VmSpecs) -> Vec<str> {
+pub fn launch_argv(headless: str, helper: str, name: str, storage: str, port: Port, specs: VmSpecs) -> Vec<str> {
     let env: Vec<str> = [
         "OMARCHY_PRODUCT_NAME=$name"
         "OMARCHY_QEMU_GPU_STATE_ROOT=$storage"
@@ -172,6 +172,9 @@ priv fn run_tool(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.A
             interrupt(move child)
             fail interrupted()
         }
+        // In a task of a cancelled scope, as when another download failed.
+        let .Some(running) = std.sys.IoChild.abort_if_cancelled(move child) else { fail interrupted() }
+        child = running
         match try child.wait_within(100_000_000) {
             .Ok(status) => if status.is_some() { break }
             .Err(_) => break
@@ -555,36 +558,62 @@ priv fn file_length(path: str) -> u64 needs { std.sys.Fs } {
     if exists_link(path) is .Some(stat) { stat.len } else { 0 }
 }
 
-/// One part's download. A linear sink and handle travel with it to a thread.
-priv linear struct PartJob {
-    pub curl: str
-    pub shasum: str
-    pub path: str
-    pub url: str
-    pub bytes: u64
-    pub sha256: str
-    pub total: u64
-    pub progress: std.sync.Sink<VmStep>
-    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
-}
-
 priv fn received(progress: std.sync.Sink<VmStep>, bytes: u64, total: u64) {
     let _ = progress.try_send(.Received { bytes: bytes, total: total })
 }
 
-priv fn run_part(move job: PartJob) -> str needs { std.sys.Fs, std.sys.Process } {
-    let PartJob { curl, shasum, path, url, bytes, sha256, total, progress, cancel } = job
-    let image = ImageFile { bytes: bytes, sha256: sha256 }
-    let result: str = try {
-        download_part(curl, shasum, path, url, image, total, progress, cancel)?
+/// Downloads one part. Returns "" or why it failed.
+priv fn run_part(tools: VmTools, path: str, part: ImagePart, total: u64,
+    progress: std.sync.Sink<VmStep>, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Fs, std.sys.Process }
+{
+    try {
+        download_part(tools.curl, tools.shasum, path, part.url, part.image, total, progress, cancel)?
         ""
     } catch {
         Invalid { message } => message
         std.sys.IoError { kind, .. } => "$kind"
     }
-    std.sync.Sink.release(move progress)
-    std.sync.Shared.release_atomic(move cancel)
-    result
+}
+
+/// Downloads every part into `parts`, four at a time. The first failure stops
+/// the others and is the one reported.
+priv fn download_parts(tools: VmTools, download: Download, parts: str, progress: std.sync.Sink<VmStep>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
+    fails { Invalid }
+{
+    let total = download.image.bytes
+    let failure: str = ""
+    let stopped = std.sync.Atomic.new(false)
+    let results = std.sync.Channel.new<str>(0)
+    defer std.sync.Channel.release(move results)
+    scope(max_concurrency = 4) {
+        let tasks = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
+        for index in 0..download.parts.len() {
+            tasks.push_linear(fork {
+                // Parts still waiting when one fails are not begun.
+                if !stopped.load(.SeqCst) {
+                    let error = run_part(tools, "$parts/$index", download.parts[index], total, progress, cancel)
+                    if !error.is_empty() {
+                        error = "Omarchy image part ${index + 1}. $error"
+                        stopped.store(true, .SeqCst)
+                    }
+                    let _ = results.try_send(error)
+                }
+            })
+        }
+        for _ in 0..download.parts.len() {
+            failure = results.recv() catch { std.sync.ChannelClosed { .. } => break }
+            if !failure.is_empty() {
+                std.tasks.scope_token().cancel()
+                break
+            }
+        }
+        tasks.drain_with { move task => std.tasks.Task.join_ok(move task) }
+    }
+    let _ = std.sync.Atomic.into_inner(move stopped)
+    if !failure.is_empty() { fail Invalid { message: failure } }
 }
 
 /// Completed ranges stay on disk, so a stalled transfer retries only its
@@ -637,7 +666,7 @@ priv fn log_line(progress: std.sync.Sink<VmStep>, line: str) {
 /// parts at a time.
 pub fn download_factory(tools: VmTools, guest: str, cache: str, digest: str, progress: std.sync.Sink<VmStep>,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
-    needs { std.sys.Fs, std.sys.Process, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { Invalid }
 {
     let text = std.sys.Fs.read_text("$guest/download.json") catch {
@@ -653,49 +682,7 @@ pub fn download_factory(tools: VmTools, guest: str, cache: str, digest: str, pro
     }
     let total = download.image.bytes
     received(progress, 0, total)
-    let failure: str = ""
-    let first: u64 = 0
-    while first < download.parts.len() && failure.is_empty() {
-        let workers = Vec.new_linear<std.sys.Thread<str>>()
-        for index in first..std.num.min(first + 4, download.parts.len()) {
-            let part = download.parts[index].clone()
-            let job = PartJob {
-                curl: tools.curl.clone()
-                shasum: tools.shasum.clone()
-                path: "$parts/$index"
-                url: part.url.clone()
-                bytes: part.image.bytes
-                sha256: part.image.sha256.clone()
-                total: total
-                progress: std.sync.Sink.share(progress)
-                cancel: std.sync.Shared.share(cancel)
-            }
-            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, run_part) {
-                .Ok(worker) => workers.push_linear(worker)
-                .Err(refused) => {
-                    let std.sys.Thread.SpawnError { arg, .. } = refused
-                    let PartJob { progress, cancel, .. } = arg
-                    std.sync.Sink.release(move progress)
-                    std.sync.Shared.release_atomic(move cancel)
-                    failure = "Factory download worker stopped."
-                }
-            }
-        }
-        let offset: u64 = 0
-        while workers.len() > 0 {
-            let worker = workers.pop_linear() catch { std.NotFound { .. } => break }
-            let error = std.sys.Thread.join(move worker)
-            // Popped last first; report the lowest numbered part.
-            let index = std.num.min(first + 4, download.parts.len()) - offset
-            offset += 1
-            if !error.is_empty() { failure = "Omarchy image part $index. $error" }
-        }
-        workers.drain_with({ move worker =>
-            let _ = std.sys.Thread.join(move worker)
-        })
-        first += 4
-    }
-    if !failure.is_empty() { fail Invalid { message: failure } }
+    download_parts(tools, download, parts, progress, cancel)?
     let joined = "$parts/joined"
     try {
         std.sys.Fs.write(joined, Vec.new<u8>())?
@@ -821,7 +808,7 @@ pub fn parse_host_key(public: str) -> str fails { Invalid } {
 /// Pins the key read from a freshly seeded disk for `[127.0.0.1]:port`, the
 /// only time an entry is replaced: a connection that meets another key is
 /// refused by `ssh`. Every other line of `known_hosts` is kept.
-pub fn pin_host_key(tools: VmTools, keys: str, port: u16, public: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+pub fn pin_host_key(tools: VmTools, keys: str, port: Port, public: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { Invalid }
 {
@@ -832,7 +819,7 @@ pub fn pin_host_key(tools: VmTools, keys: str, port: u16, public: str, cancel: s
     if result is .Err(e) { fail e }
 }
 
-priv fn replace_pin(tools: VmTools, keys: str, port: u16, key: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+priv fn replace_pin(tools: VmTools, keys: str, port: Port, key: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
     needs { std.sys.Fs, std.sys.Process, std.sys.Random }
     fails { Invalid }
 {
@@ -887,7 +874,7 @@ pub struct DiskRequest {
     pub keys: str
     pub workspace: str
     pub user: str
-    pub port: u16
+    pub port: Port
 }
 
 /// Overwrites a password buffer.
@@ -899,7 +886,7 @@ pub fn wipe(mut secret: Vec<u8>) {
 /// wiped before this returns.
 pub fn prepare_disk(tools: VmTools, request: DiskRequest, mut password: Vec<u8>, progress: std.sync.Sink<VmStep>,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { Invalid }
 {
     let result = try seed_disk(tools, request, mut password, progress, cancel)
@@ -909,7 +896,7 @@ pub fn prepare_disk(tools: VmTools, request: DiskRequest, mut password: Vec<u8>,
 
 priv fn seed_disk(tools: VmTools, request: DiskRequest, mut password: Vec<u8>, progress: std.sync.Sink<VmStep>,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
     fails { Invalid }
 {
     let client = ensure_client_key(tools, request.keys, cancel)?
@@ -955,7 +942,7 @@ priv fn wait_for_factory(helper: str, workspace: str, progress: std.sync.Sink<Vm
 
 priv fn create_disk(tools: VmTools, request: DiskRequest, stage: str, cached: bool, progress: std.sync.Sink<VmStep>,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>)
-    needs { std.sys.Fs, std.sys.Process, std.sys.Threads }
+    needs { std.sys.Fs, std.sys.Process, std.tasks.Tasks }
     fails { Invalid }
 {
     let cache: str = try {

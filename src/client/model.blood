@@ -37,5 +37,5 @@ pub bundle Services = {
 pub bundle Client = {
     Services,
     std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Env, std.sys.Fs,
-    std.sys.Stdio, std.sys.Random, std.sys.Net
+    std.sys.Stdio, std.sys.Random, std.sys.Net, std.tasks.Tasks
 }

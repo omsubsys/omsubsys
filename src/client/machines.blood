@@ -227,13 +227,13 @@ pub enum VmState {
 
 /// A VM this process runs.
 pub linear struct VmEntry {
-    pub port: u16
+    pub port: omcore.Port
     pub run: VmRun
 }
 
 /// A guest account that answered in this session.
 pub struct Access {
-    pub port: u16
+    pub port: omcore.Port
     pub user: str
 }
 
@@ -269,7 +269,7 @@ pub linear struct Machines {
     /// Machines whose removal waits for their runtime to exit.
     priv removing: Vec<omcore.Machine>
     priv verified: Vec<Access>
-    priv repair: Vec<u16>
+    priv repair: Vec<omcore.Port>
     priv runtime: Vec<RuntimePreparation>
 }
 
@@ -310,7 +310,7 @@ pub fn new_machines(paths: omcore.Paths, delegate: appkit.Obj) -> Machines needs
         vms: Vec.new_linear<VmEntry>()
         removing: Vec.new<omcore.Machine>()
         verified: Vec.new<Access>()
-        repair: Vec.new<u16>()
+        repair: Vec.new<omcore.Port>()
         runtime: Vec.new_linear<RuntimePreparation>()
     }
     m.reload_rows()
@@ -585,14 +585,14 @@ pub fn Machines.remove_selected(mut m: Machines) -> bool needs { Client } {
 }
 
 /// True while a removal waits for the runtime on `port`.
-pub fn Machines.removal_waits(m: Machines, port: u16) -> bool {
+pub fn Machines.removal_waits(m: Machines, port: omcore.Port) -> bool {
     m.removing.any({ waiting => vm_port(waiting) == .Some(port) })
 }
 
 /// Finishes the removals that waited for the VM on `port` to shut down. True
 /// when the current machine went. Each machine is found again by its identity,
 /// not by the port, which a hand-edited file can give to two of them.
-pub fn Machines.finish_removal(mut m: Machines, port: u16, failure: str) -> bool needs { Client } {
+pub fn Machines.finish_removal(mut m: Machines, port: omcore.Port, failure: str) -> bool needs { Client } {
     let waiting = Vec.new<omcore.Machine>()
     for i in 0..m.removing.len() {
         if vm_port(m.removing[i]) == .Some(port) { waiting.push(m.removing[i].clone()) }
@@ -619,7 +619,7 @@ pub fn Machines.finish_removal(mut m: Machines, port: u16, failure: str) -> bool
 
 priv const SHARED_DISK: str = "Two saved VMs use the same disk, so neither was removed. Correct the saved machines file first."
 
-priv fn vm_port(machine: omcore.Machine) -> Option<u16> {
+priv fn vm_port(machine: omcore.Machine) -> Option<omcore.Port> {
     match machine.connection {
         .Vm { port, .. } => .Some(port)
         .Remote { .. } => .None
@@ -774,26 +774,26 @@ pub fn Machines.focus(m: Machines, view: appkit.Obj) needs { appkit.Window } {
 pub fn Machines.busy(m: Machines) -> bool { m.pending.len() > 0 }
 
 /// Waits without blocking AppKit callbacks: the port of a VM being run.
-pub fn Machines.running(m: Machines, port: u16) -> bool {
+pub fn Machines.running(m: Machines, port: omcore.Port) -> bool {
     for i in 0..m.vms.len() {
         if m.vms[i].port == port { return true }
     }
     false
 }
 
-pub fn Machines.vm_message(m: Machines, port: u16) -> Option<str> {
+pub fn Machines.vm_message(m: Machines, port: omcore.Port) -> Option<str> {
     for i in 0..m.vms.len() {
         if m.vms[i].port == port { return .Some(m.vms[i].run.message.clone()) }
     }
     .None
 }
 
-pub fn Machines.forget_access(mut m: Machines, port: u16) {
+pub fn Machines.forget_access(mut m: Machines, port: omcore.Port) {
     m.verified.retain({ access => access.port != port })
 }
 
-pub fn Machines.forget_repair(mut m: Machines, port: u16) {
-    let kept = Vec.new<u16>()
+pub fn Machines.forget_repair(mut m: Machines, port: omcore.Port) {
+    let kept = Vec.new<omcore.Port>()
     for i in 0..m.repair.len() {
         if m.repair[i] != port { kept.push(m.repair[i]) }
     }

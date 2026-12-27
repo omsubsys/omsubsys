@@ -308,6 +308,7 @@ pub fn Viewer.handle(mut v: Viewer, event: appkit.Event) needs { appkit.Ui, appk
         }
         .Button { view, button, pressed, x, y } => {
             if view != v.view { return }
+            let .Some(button) = protocol.Button.check(button) else { return }
             match v.remote_point(x, y) {
                 .Some(at) => v.send([.Motion { x: at.0, y: at.1 }, .Button { button: button, pressed: pressed }])
                 .None => {

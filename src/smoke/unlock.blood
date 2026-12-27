@@ -65,6 +65,8 @@ struct Lab {
 }
 
 /// Runs the prompt as the main loop does until `done`, for at most `seconds`.
+// Inline, so that `done` may use the main thread's services.
+@inline
 priv fn pump_prompt(mut prompt: client.LockPrompt, mut lab: Lab, seconds: u64, done: (client.LockPrompt, str) -> bool from { })
     -> bool needs { client.Client, Probe }
 {

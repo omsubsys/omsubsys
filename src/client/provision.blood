@@ -19,7 +19,7 @@ pub struct VmRequest {
     pub workspace: str
     pub name: str
     pub user: str
-    pub port: u16
+    pub port: omcore.Port
 }
 
 pub linear struct Provision {
@@ -43,7 +43,7 @@ priv linear struct ProvisionJob {
 
 /// `password` is wiped when setup ends.
 pub fn prepare_vm(move request: VmRequest, move password: Vec<u8>) -> Provision
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let install = bundled("install-vm-runtime", "scripts/install-vm-runtime")
     let disk = bundled("prepare-vm-disk", "scripts/prepare-vm-disk")
@@ -60,7 +60,7 @@ pub fn prepare_vm(move request: VmRequest, move password: Vec<u8>) -> Provision
 
 /// `prepare_vm` with the programs to run; `refused` reports without running any.
 pub fn start_provision(move tools: omcore.VmTools, move request: VmRequest, move password: Vec<u8>, refused: str) -> Provision
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let p = Provision {
         worker: Vec.new_linear<std.sys.Thread<Provisioned>>()
@@ -96,7 +96,7 @@ pub fn start_provision(move tools: omcore.VmTools, move request: VmRequest, move
 }
 
 priv fn run_provision(move job: ProvisionJob) -> Provisioned
-    needs { std.sys.Process, std.sys.Threads, std.sys.Fs, std.sys.Clock, std.sys.Random }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock, std.sys.Random, std.tasks.Tasks }
 {
     let ProvisionJob { tools, request, password, progress, cancel } = job
     let helper: str = ""

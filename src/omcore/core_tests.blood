@@ -71,7 +71,7 @@ test "desktop ids remain one remote argument" {
 }
 
 test "window ids are non-zero 32 bit numbers" {
-    assert (try parse_window_id("42")) == .Ok(42u32)
+    assert parse_window_id("42")? == 42
     for bad in ["0", "-1", "x", "4294967296"] {
         assert (try parse_window_id(bad)).is_err()
     }

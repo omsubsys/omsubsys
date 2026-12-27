@@ -106,10 +106,13 @@ pub fn agent_command_sized(vm: bool, helper: str, args: [str], display: Option<(
 }
 
 /// A window id line printed by `open`.
-pub fn parse_window_id(line: str) -> u32 fails { Invalid } {
+pub fn parse_window_id(line: str) -> std.NonZeroU32 fails { Invalid } {
     let id = std.num.parse_u64(line) ?? 0
-    if id == 0 || id > 4294967295 { fail Invalid { message: "Invalid X11 window ID from agent." } }
-    id.to_u32()
+    if id > 4294967295 { fail Invalid { message: "Invalid X11 window ID from agent." } }
+    let .Some(window) = std.NonZeroU32.check(id.to_u32()) else {
+        fail Invalid { message: "Invalid X11 window ID from agent." }
+    }
+    window
 }
 
 /// The last non-empty line of an SSH error, for the status text.

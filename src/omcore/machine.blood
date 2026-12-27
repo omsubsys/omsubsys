@@ -19,7 +19,7 @@ pub struct VmSpecs {
 @derive(Eq)
 pub enum MachineConnection {
     Remote { destination: str }
-    Vm { workspace: str, user: str, port: u16, unattended: bool, specs: VmSpecs }
+    Vm { workspace: str, user: str, port: Port, unattended: bool, specs: VmSpecs }
 }
 
 /// A member of a saved object this client does not know: kept as it was read.
@@ -138,7 +138,7 @@ pub fn Machine.address(m: Machine) -> str {
     }
 }
 
-pub fn vm_host(user: str, port: u16) -> Host fails { Invalid } {
+pub fn vm_host(user: str, port: Port) -> Host fails { Invalid } {
     let name = user.trim().clone()
     let start_ok = !name.is_empty() && is_guest_start(name.byte(0))
     if !start_ok { fail Invalid { message: "Enter your Omarchy guest username." } }
@@ -202,7 +202,7 @@ pub fn Machine.vm_storage(m: Machine, root: str) -> str needs { std.sys.Fs, std.
     path
 }
 
-priv fn initialize_workspace(root: str, path: str, port: u16) -> () needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
+priv fn initialize_workspace(root: str, path: str, port: Port) -> () needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
     match try std.sys.Fs.lstat(path) {
         .Ok(existing) => {
             if existing.kind is .Dir { return }
@@ -381,7 +381,9 @@ priv fn parse_machine(node: std.json.DocNode) -> Machine fails { Invalid } {
         }
     }
     let user = text_value(required(object, "user")?, "user")?
-    let port = number_value(required(object, "port")?, "port", 65535)?.to_u16()
+    let .Some(port) = port_from(number_value(required(object, "port")?, "port", 65535)?) else {
+        fail unreadable_profile("Field port is out of range.")
+    }
     let unattended = false
     if known(object, "unattended")? is .Some(json) {
         if json != "true" && json != "false" { fail unreadable_profile("Field unattended must be true or false.") }
@@ -607,7 +609,7 @@ priv fn valid_name(name: str) -> bool {
     count >= 1 && count <= 80
 }
 
-priv fn port_taken(saved: [Machine], port: u16) -> bool {
+priv fn port_taken(saved: [Machine], port: Port) -> bool {
     for i in 0..saved.len() {
         match saved[i].connection {
             .Vm { port: other, .. } => if other == port { return true }
@@ -617,7 +619,7 @@ priv fn port_taken(saved: [Machine], port: u16) -> bool {
     false
 }
 
-priv fn can_bind(port: u16) -> bool needs { std.sys.Net } {
+priv fn can_bind(port: Port) -> bool needs { std.sys.Net } {
     match try std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {}) {
         .Ok(fd) => {
             std.sys.Net.close_quiet(move fd)
@@ -630,14 +632,14 @@ priv fn can_bind(port: u16) -> bool needs { std.sys.Net } {
 /// A new unattended VM profile on a free port from 2222. `ports_in_use` are
 /// ports of VMs now running; `workspace` is 32 random hex digits. The runtime
 /// binds the port when it starts, so this does not reserve it.
-pub fn create_vm(name: str, specs: VmSpecs, saved: [Machine], ports_in_use: [u16], workspace: str) -> Machine
+pub fn create_vm(name: str, specs: VmSpecs, saved: [Machine], ports_in_use: [Port], workspace: str) -> Machine
     needs { std.sys.Net }
     fails { Invalid }
 {
     let trimmed = name.trim().clone()
     if !valid_name(trimmed) { fail Invalid { message: "Enter a VM name of 1 to 80 characters." } }
-    for port: u64 in 2222..65536 {
-        let candidate = port.to_u16()
+    for number: u64 in 2222..65536 {
+        let .Some(candidate) = port_from(number) else { continue }
         let running = false
         for other in ports_in_use {
             if other == candidate { running = true }

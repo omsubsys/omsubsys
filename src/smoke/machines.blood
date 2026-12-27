@@ -230,7 +230,7 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
     }
     let .Some(made) = vm else { return 1 }
     let machine = made.clone()
-    let port: u16 = 0
+    let port: omcore.Port = 1
     if machine.connection is .Vm { workspace, port: free, unattended, specs, .. } {
         port = free
         machine.connection = .Vm { workspace: workspace.clone(), user: "omarchy", port: free, unattended: unattended, specs: specs }
@@ -496,7 +496,7 @@ priv fn quit_with_vm(base: str) -> u64 needs { client.Client, Probe } {
     make_dir("$root/storage")
     let scripts = stub_runtime(root)
     let b = bench(root, "$root/ssh_config", Vec.new<omcore.Machine>().view_of())
-    let port: u16 = 2299
+    let port: omcore.Port = 2299
     let helper = "$root/Runtime/Contents/MacOS/omarchy-vm-helper"
     let error = b.m.run_vm(helper, "Quit VM", "$root/storage", port, omcore.VmSpecs {})
     machines_expect(mut b, error.is_empty(), "the stub runtime starts: $error")
@@ -520,7 +520,7 @@ priv fn quit_with_vm(base: str) -> u64 needs { client.Client, Probe } {
     failures
 }
 
-priv fn vm_in(workspace: str, port: u16) -> omcore.Machine {
+priv fn vm_in(workspace: str, port: omcore.Port) -> omcore.Machine {
     omcore.Machine {
         name: "VM ${workspace[0..1].clone()}"
         connection: .Vm { workspace: workspace.clone(), user: "omarchy", port: port, unattended: false, specs: omcore.VmSpecs {} }
@@ -540,7 +540,7 @@ priv fn remove_row(mut b: Bench, row: u64) needs { client.Client, Probe } {
 priv fn duplicated_vms(base: str) -> u64 needs { client.Client, Probe } {
     let first = "0123456789abcdef0123456789abcdef"
     let second = "fedcba9876543210fedcba9876543210"
-    let port: u16 = 2301
+    let port: omcore.Port = 2301
 
     // One port: the second machine goes, although the first is found first.
     let root = "$base/one-port"
@@ -762,10 +762,10 @@ priv fn host_keys(base: str, config: str) -> u64 needs { client.Client, Probe } 
 
     let saved = Vec.new<omcore.Machine>()
     saved.push(omcore.Machine.from_host(.Ssh("omsubsys-fixture")))
-    let parsed = std.num.parse_u64(port) ?? 0
+    let .Some(parsed) = omcore.port_from(std.num.parse_u64(port) ?? 0) else { return 1 }
     saved.push(omcore.Machine {
         name: "Changed VM"
-        connection: .Vm { workspace: "", user: "bridge", port: parsed.to_u16(), unattended: false, specs: omcore.VmSpecs {} }
+        connection: .Vm { workspace: "", user: "bridge", port: parsed, unattended: false, specs: omcore.VmSpecs {} }
     })
     let b = bench(root, "$root/ssh_config", saved.view_of())
     b.m.present(mut Vec.new<client.Command>())
