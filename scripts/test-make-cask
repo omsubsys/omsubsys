@@ -13,9 +13,13 @@ sum=${sum%% *}
 scripts/make-cask "$dmg" > "$work/from-file.rb"
 scripts/make-cask 1.2.3 "$sum" > "$work/from-values.rb"
 cmp "$work/from-file.rb" "$work/from-values.rb" || fail 'the two forms differ'
+if command -v ruby > /dev/null; then
+    ruby -c "$work/from-file.rb" > /dev/null || fail 'the cask is not valid Ruby'
+fi
 for line in 'version "1.2.3"' "sha256 \"$sum\"" 'depends_on arch: :arm64' \
     'depends_on macos: :sonoma' 'app "omsubsys.app"' 'Open Anyway' \
-    'releases/download/v#{version}/omsubsys-#{version}-macos.dmg'; do
+    'omsubsys needs macOS 14.4 or later.' \
+    'url "https://github.com/omsubsys/omsubsys/releases/download/v#{version}/omsubsys-#{version}-macos.dmg"'; do
     grep -qF "$line" "$work/from-file.rb" || fail "missing: $line"
 done
 ! grep -Eq '^ *(zap|uninstall|postflight|preflight)' "$work/from-file.rb" ||
@@ -32,6 +36,8 @@ refuse '1.2.3"; system "id' "$sum"
 refuse '1.2.3
 4.5.6' "$sum"
 refuse 1.2.3 abc
+refuse 1.2.3 "$(printf '%s' "$sum" | tr a-f A-F)"
+refuse 1.2.3 "${sum}0"
 refuse "$work/missing.dmg"
 cp "$dmg" "$work/other.dmg"
 refuse "$work/other.dmg"
