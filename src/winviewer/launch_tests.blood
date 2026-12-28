@@ -14,3 +14,9 @@ test "each app of each host has its own short identity" {
     assert a == app_model_id("box", "org.gnome.Text Editor.desktop")
     assert a != app_model_id("other", "org.gnome.Text Editor.desktop")
 }
+
+test "an untitled window is called by the app" {
+    assert app_name("org.xfce.mousepad.desktop") == "mousepad"
+    assert app_name("xeyes.desktop") == "xeyes"
+    assert app_name("netsurf-gtk.desktop") == "netsurf-gtk"
+}

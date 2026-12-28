@@ -30,6 +30,8 @@ pub linear struct Remote {
     priv clipboard: omcore.ClipboardState
     priv frame: Option<omcore.Picture>
     priv title: str
+    /// The title of a window that has none.
+    priv name: str
     priv focused: bool
     /// The user closed the window.
     priv closed: bool
@@ -69,7 +71,7 @@ priv fn Link.close(move l: Link) needs { std.sys.Threads } {
     std.sync.Channel.release(move updates)
 }
 
-pub fn open_remote(move argv: Vec<str>, host: str, factory: u64, owner: u64) -> Option<Remote>
+pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64) -> Option<Remote>
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, win.Kernel, std.Unsafe }
 {
     let .Some(link) = connect(argv.clone()) else { return .None }
@@ -89,7 +91,8 @@ pub fn open_remote(move argv: Vec<str>, host: str, factory: u64, owner: u64) -> 
         engine: wininput.Engine.new(wininput.DEFAULT_QUEUE_CAPACITY)
         clipboard: omcore.ClipboardState {}
         frame: .None
-        title: ""
+        title: app_name(app)
+        name: app_name(app)
         focused: false
         closed: false
         has_icon: false
@@ -115,15 +118,16 @@ pub fn Remote.reconnect(move r: Remote) -> Remote
 {
     if r.retry_at == 0 || win.Kernel.tick_count() * 1000000u64 < r.retry_at { return r }
     let .Some(fresh) = connect(r.argv.clone()) else { return r }
-    let Remote { window, block, link, argv, host, retries, adopted, write_failed, engine, clipboard, frame, title, focused, closed, has_icon, .. } = r
+    let Remote { window, block, link, argv, host, retries, adopted, write_failed, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
     link.close()
-    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, engine: engine, clipboard: clipboard, frame: frame, title: title, focused: focused, closed: closed, has_icon: has_icon }
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
 }
 
 /// Once there is a window: lets a second launch find it.
-pub fn Remote.adopt(mut r: Remote, name: str) needs { win.Instance, win.Kernel, std.Unsafe } {
+pub fn Remote.adopt(mut r: Remote, id: str, command: str) needs { win.Instance, win.Relaunch, win.Kernel, std.Unsafe } {
     if r.adopted || r.window == 0 { return }
-    win.adopt_window(r.window, name)
+    win.adopt_window(r.window, id)
+    win.set_relaunch(r.window, id, command, r.name)
     r.adopted = true
 }
 
@@ -150,7 +154,7 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
         let .Ok(update) = r.link.updates.try_recv() else { break }
         r.link.delivery.apply(update)
         if update.title is .Some(title) {
-            r.title = title.clone()
+            r.title = if title.is_empty() { r.name.clone() } else { title.clone() }
             if r.window != 0 { win.title_window(r.window, r.title) }
         }
         if update.hidden {

@@ -9,7 +9,7 @@ priv const TITLE: str = "omsubsys"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } {
     provide { std.sys.Host } { provide { std.Unsafe } {
-        provide { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols, win.Icons, win.Instance } {
+        provide { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols, win.Icons, win.Instance, win.Relaunch } {
             let failure = run()
             if failure.is_empty() { return 0u8 }
             std.sys.Stdio.eprintln(failure)
@@ -36,6 +36,8 @@ priv struct Agent {
     token: str
     /// `icons.py`, or "" when it is not beside the program.
     icons: str
+    /// What a pinned taskbar button runs.
+    relaunch: str
 }
 
 priv fn Agent.argv(a: Agent, args: [str]) -> Vec<str> {
@@ -58,9 +60,14 @@ priv fn icon_script() -> str needs { std.sys.Process, std.sys.Fs } {
     std.sys.Fs.read_text("${exe[0..end]}icons.py") ?? ""
 }
 
+priv fn relaunch_command(host: str, app: str) -> str needs { std.sys.Process } {
+    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+    "\"$exe\" --host \"$host\" --app \"$app\""
+}
+
 /// Why the viewer failed, or "".
 priv fn run() -> str
-    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols, win.Icons, win.Instance, std.Unsafe,
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols, win.Icons, win.Instance, win.Relaunch, std.Unsafe,
         std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
 {
     win.dpi_aware()
@@ -77,6 +84,7 @@ priv fn run() -> str
         host: host
         token: token()
         icons: icon_script()
+        relaunch: relaunch_command(request.host, request.app)
     }
     if agent.token.len() != 32 { return "Cannot read random bytes." }
     win.app_user_model_id(app_model_id(request.host, request.app))
@@ -93,7 +101,7 @@ priv fn run() -> str
 }
 
 priv fn view(agent: Agent, app: str, factory: u64, name: str, lock: u64) -> str
-    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, win.Icons, win.Instance, std.Unsafe,
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, win.Icons, win.Instance, win.Relaunch, std.Unsafe,
         std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
 {
     let found = std.sync.Channel.new<omcore.Watched>(0)
@@ -149,7 +157,7 @@ priv fn watch_thread(move args: omcore.WindowWatch) -> u8 needs { std.sys.Proces
 
 /// The message loop. Ends when the app has no window left and none can appear.
 priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omcore.Watched>, icons: std.sync.Channel<Vec<u8>>, name: str, instance: u64) -> str
-    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, win.Icons, win.Instance, std.Unsafe,
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, win.Icons, win.Instance, win.Relaunch, std.Unsafe,
         std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
 {
     let owner = new_parking()
@@ -193,7 +201,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                             errors.push("Window limit reached for this launch.")
                         } else {
                             let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
-                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), factory, owner) is .Some(remote) {
+                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner) is .Some(remote) {
                                 windows.push_linear(remote)
                                 opened = true
                             } else {
@@ -227,7 +235,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
         }
         for i in 0u64..windows.len() {
             windows[i].set_icon(small, big)
-            if lock != 0u64 { windows[i].adopt(name) }
+            if lock != 0u64 { windows[i].adopt(name, agent.relaunch) }
         }
         // Popping twice keeps the order.
         let held = Vec.new_linear<Remote>()

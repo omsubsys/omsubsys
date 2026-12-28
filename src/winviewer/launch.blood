@@ -46,3 +46,13 @@ pub fn app_model_id(host: str, app: str) -> str {
 
 @overflow(wrap)
 priv fn fnv_step(hash: u64, b: u8) -> u64 { (hash ^ b.to_u64()) * 0x100000001b3 }
+
+/// What to call the app before it names a window: the desktop id's last part.
+pub fn app_name(app: str) -> str {
+    let end = if app.ends_with(".desktop") { app.len() - 8 } else { app.len() }
+    let start: u64 = 0
+    for i in 0..end {
+        if app.byte(i) == '.' { start = i + 1 }
+    }
+    app[start..end].clone()
+}
