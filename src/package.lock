@@ -21,7 +21,7 @@ Lock {
       name: "protocol"
       url: "https://github.com/omsubsys/x11-bridge.git"
       version: "0.1.0"
-      commit: "80d62611d839bc66b6a997d79f1bc6b101f17443"
+      commit: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
       hash: "blake3:dea28afa2d580fd8307b5c212ccb9f80dc1b675b2cdc2eb682863b437fb743a1"
       path: "src/protocol"
     }
