@@ -59,13 +59,14 @@ priv fn serve() -> u8
     let r = ui.app.Runner.open<ui.app.Main, Event>()
     let opened = false
     let quit = false
+    let showing = true
     while !quit && !r.should_exit() {
         r.sh.clear()
         let height = if opened { (r.window(ui.app.MAIN)).map({ move i => i.h }) ?? 640.0 } else { 640.0 }
         s.rows = std.num.max((height - CHROME) / ROW, 1.0).to_u64()
         let spec = ui.app.WindowSpec.standard(460.0, 640.0)
-        if s.visible { r.sh.window_with(ui.app.MAIN, "Omarchy Subsystem", spec) }
-        if s.visible { r.sh.on_close(.Plain(.Close)) }
+        r.sh.window_with(ui.app.MAIN, "Omarchy Subsystem", spec)
+        r.sh.on_close(.Plain(.Close))
         r.sh.every("poll", std.time.millis(100), .Plain(.Tick))
         r.reconcile_windows()
         if !opened {
@@ -109,9 +110,12 @@ priv fn serve() -> u8
         if asked == win.TRAY_SHOW {
             s.visible = true
             s.focus = "search"
-            let window = r.window_handle(ui.app.MAIN)
-            if window != 0u64 { win.bring_forward("Omarchy Subsystem") }
+            win.set_window_visible("Omarchy Subsystem", true)
             changed = true
+        }
+        if s.visible != showing {
+            showing = s.visible
+            win.set_window_visible("Omarchy Subsystem", showing)
         }
         if !s.launch.is_empty() {
             let program = "${s.here}\\omsubsys-viewer.exe"

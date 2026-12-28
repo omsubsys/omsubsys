@@ -37,6 +37,7 @@ pub shareable extern service Tray {
     fn get_data(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
     fn find_window(class: u64, title: u64) -> u64 = "FindWindowW";
     fn post(window: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW";
+    fn show(window: u64, command: i32) -> i32 = "ShowWindow";
     fn load_icon(instance: u64, name: u64) -> u64 = "LoadIconW";
     fn notify(message: u32, data: TrayData) -> i32 = "Shell_NotifyIconW";
     fn create_popup() -> u64 = "CreatePopupMenu";
@@ -141,9 +142,14 @@ pub fn show_running() needs { Tray, Shell, Kernel, std.Unsafe } {
     if window != 0u64 { let _ = Tray.post(window, SHOW_MESSAGE, 0u64, 0) }
 }
 
-pub fn bring_forward(title: str) needs { Tray, Shell, Kernel, std.Unsafe } {
+/// Hides or shows the window with this title. It stays open either way, so the
+/// message loop and its images live on.
+pub fn set_window_visible(title: str, visible: bool) needs { Tray, Shell, Kernel, std.Unsafe } {
     let name = wide_alloc(title)
     let window = Tray.find_window(0u64, name)
     free(name)
-    if window != 0u64 { let _ = Shell.set_foreground(window) }
+    if window == 0u64 { return }
+    // SW_SHOW or SW_HIDE
+    let _ = Tray.show(window, if visible { 5 } else { 0 })
+    if visible { let _ = Shell.set_foreground(window) }
 }
