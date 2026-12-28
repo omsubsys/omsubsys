@@ -147,9 +147,12 @@ priv fn install_prompt(mut a: client.Application, path: str) -> bool needs { cli
     let same = a.install_prompt.clone().map({ move p => p.window }) == .Some(first.window)
     if !expect(a, same && appkit.Window.is_visible(first.window) != 0, "the install prompt opens once, without holding the loop") { return false }
 
+    // Kept alive past the alert, to ask it afterwards.
+    let _ = appkit.Rt.retain_raw(first.window)
     client.Widgets.perform_click(first.cancel, 0)
     settle(mut a)
     let cancelled = a.install_prompt.is_none() && appkit.Window.is_visible(first.window) == 0
+    appkit.Rt.release(first.window)
     if !expect(a, cancelled && a.error.is_empty(), "Cancel closes the install prompt") { return false }
 
     a.show_install_prompt(.Some("/var/empty/no-password-file"))
@@ -203,13 +206,15 @@ priv fn install_prompt_machine_change(mut a: client.Application) -> bool needs {
     a.show_install_prompt(.Some("/var/empty/no-password-file"))
     let .Some(old) = a.install_prompt.clone() else { return expect(a, false, "the install prompt opens before the machine changes") }
     let .Some((reveal, _)) = old.password.clone() else { return expect(a, false, "it offers the password file") }
-    // Kept alive past the alert, to click them afterwards.
+    // Kept alive past the alert, to ask and click them afterwards.
+    let _ = appkit.Rt.retain_raw(old.window)
     let _ = appkit.Rt.retain_raw(old.terminal)
     let _ = appkit.Rt.retain_raw(old.cancel)
     let _ = appkit.Rt.retain_raw(reveal)
 
     select_target(mut a, "vm://omarchy:2222")
     let gone = a.install_prompt.is_none() && appkit.Window.is_visible(old.window) == 0
+    appkit.Rt.release(old.window)
     let closed_ok = expect(a, gone, "changing the machine closes the install prompt") && old_buttons_do_nothing(mut a, old.terminal, old.cancel, reveal)
     appkit.Rt.release(old.terminal)
     appkit.Rt.release(old.cancel)
