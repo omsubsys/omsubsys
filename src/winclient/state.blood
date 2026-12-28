@@ -21,7 +21,6 @@ pub enum Msg {
     Submit
     Escape
     OpenApp { at: u64 }
-    Typed
     Close
 }
 
@@ -29,6 +28,7 @@ pub enum Msg {
 pub enum Event {
     Plain(Msg)
     Query(str)
+    Typed(str)
     Name(str)
     Target(str)
 }
@@ -152,6 +152,7 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
                 s.apps = apps.clone()
                 s.load = .Ready
                 s.filter()
+                if !s.form { s.focus = "search" }
                 if !icon_script.is_empty() && !s.apps.is_empty() {
                     let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
                     omcore.push_shell_arg(mut remote, icon_script)
@@ -317,6 +318,12 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             s.query = text.clone()
             s.filter()
         }
+        // A character typed while a button had the keyboard.
+        .Typed(text) => {
+            s.query.push(text)
+            s.filter()
+            s.focus = "search"
+        }
         .Name(text) => s.name = text.clone()
         .Target(text) => s.target = text.clone()
         .Plain(msg) => match msg {
@@ -373,7 +380,7 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             }
             .OpenApp { at } => s.open_app(at)
             .Close => s.visible = false
-            .Tick | .Typed => {}
+            .Tick => {}
         }
     }
 }

@@ -62,3 +62,13 @@ test "a changed key is never scanned or offered" {
         assert s.load == .Failed { problem: .ChangedHostKey } && s.wanted.is_empty() && s.key_lines.is_empty()
     }
 }
+
+@target(os: "windows")
+test "a character typed on a button goes to the search" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let s = trusting()
+        s.update(.Typed("x"))
+        s.update(.Typed("y"))
+        assert s.query == "xy" && s.focus == "search"
+    }
+}

@@ -19,6 +19,17 @@ priv fn heading(mut v: ui.View<Event>, key: str, text: str) {
 priv fn press(mut v: ui.View<Event>, key: str, text: str, primary: bool, msg: Msg) {
     let kind: ui.kit.ButtonKind = if primary { .Primary } else { .Secondary }
     ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind: kind }, .Dark, Event.Plain(msg))
+    typing(mut v)
+}
+
+/// Put after each control that Tab reaches: what is typed there goes to the
+/// search, and the wheel over it scrolls the list. Enter and Space still press it.
+priv fn typing(mut v: ui.View<Event>) {
+    v.on_input({ move e => match e.kind {
+        .Text { text } => if text.trim().is_empty() { .Pass } else { .Send(Event.Typed(text.clone())) }
+        .Wheel { dy, .. } => .Send(Event.Plain(if dy > 0.0 { Msg.WheelDown } else { Msg.WheelUp }))
+        _ => .Pass
+    } })
 }
 
 priv fn boxed_field(mut v: ui.View<Event>) -> ui.StyleId {
@@ -52,11 +63,16 @@ priv fn tabs(s: State, mut v: ui.View<Event>) {
                         radius: 15.0
                         bg: .Some(if on { ui.Color.over_srgb(t.bg, t.accent, 0.28) } else { t.surface })
                         hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08))
+                        // Shown while pressed or reached by Tab.
+                        border_w: 1.5
+                        border: .Some(t.bg)
+                        pressed_border: .Some(t.text)
                     })
                     v.row_ix(i, ui.Box { w: .Hug, style: st }) { mut v =>
                         v.on_click(.Plain(.Select { at: i }))
                         label(mut v, "n", names[i], 13.0, if on { t.text } else { t.muted })
                     }
+                    typing(mut v)
                 }
                 if r == 0u64 {
                     v.spacer("fill", .Fill, .Fixed(1.0))
@@ -100,6 +116,9 @@ priv fn list(s: State, mut v: ui.View<Event>) {
                 radius: 8.0
                 bg: .Some(if on { ui.Color.over_srgb(t.bg, t.accent, 0.24) } else { t.bg })
                 hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.07))
+                border_w: 1.5
+                border: .Some(t.bg)
+                pressed_border: .Some(t.text)
             })
             v.row_ix(i, ui.Box { h: .Fixed(ROW - 2.0), gap: 12.0, align: .Center, style: st }) { mut v =>
                 v.on_click(.Plain(.OpenApp { at: i }))
@@ -117,6 +136,7 @@ priv fn list(s: State, mut v: ui.View<Event>) {
                 }
                 label(mut v, "name", s.shown[i].name, 14.0, t.text)
             }
+            typing(mut v)
         }
     }
 }
@@ -128,8 +148,10 @@ priv fn form(s: State, mut v: ui.View<Event>) {
         v.spacer("a", .Fixed(1.0), .Fixed(4.0))
         label(mut v, "tl", "SSH address", 12.0, t.muted)
         v.field("target", "user@host or SSH alias", s.target, ui.FieldSpec { style: boxed_field(mut v) }) { move text => Event.Target(text) }
+        v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
         label(mut v, "nl", "Name (optional)", 12.0, t.muted)
         v.field("name", "Name", s.name, ui.FieldSpec { style: boxed_field(mut v) }) { move text => Event.Name(text) }
+        v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
         label(mut v, "error", s.form_error, 12.0, ui.Color.over_srgb(t.text, t.accent, 0.3))
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             if s.confirm_remove {
@@ -150,7 +172,6 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
     let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
     v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
         v.key(.Escape, ui.Mods {}, .Plain(.Escape))
-        v.key(.Enter, ui.Mods {}, .Plain(.Submit))
         v.key(.Up, ui.Mods {}, .Plain(.Up))
         v.key(.Down, ui.Mods {}, .Plain(.Down))
         v.key(.F { n: 5u8 }, ui.Mods {}, .Plain(.Refresh))
@@ -163,6 +184,8 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
             tabs(s, mut v)
             let boxed = boxed_field(mut v)
             v.field("search", "Search apps", s.query, ui.FieldSpec { style: boxed }) { move text => Event.Query(text) }
+            // On the field, not the window: Enter on a focused button presses it.
+            v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
             match s.load {
                 .Loading => centred(mut v, "Connecting…", target_of(s), "", "", .Tick)
                 .Failed { problem } => if problem == .UnknownHost && !s.prints.is_empty() {
@@ -184,11 +207,7 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
                     let why: str = if s.apps.is_empty() { "No desktop apps found on this machine." } else { "No matching apps. Try another search." }
                     centred(mut v, "Nothing to show", why, "", "Refresh", .Refresh)
                 } else {
-                    v.col("wheel", ui.Box { h: .Fill }) { mut v => list(s, mut v) }
-                    v.on_input({ move e => match e.kind {
-                        .Wheel { dy, .. } => .Send(Event.Plain(if dy > 0.0 { Msg.WheelDown } else { Msg.WheelUp }))
-                        _ => .Pass
-                    } })
+                    list(s, mut v)
                     if !s.failure.is_empty() {
                         let st = omcore.wrap(s.failure, 60u64)
                         lines(mut v, "failure", st, 12.0, ui.Color.over_srgb(t.text, t.accent, 0.35))
