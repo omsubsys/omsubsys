@@ -34,3 +34,6 @@ jobs:
 
       - name: Build and check a disk image
         run: scripts/test-dmg
+
+      - name: Check the Homebrew cask script
+        run: scripts/test-make-cask

@@ -1,0 +1,57 @@
+#!/bin/sh
+# Print the Homebrew cask for a stable release, for omsubsys/homebrew-tap's
+# Casks/omsubsys.rb.
+# Usage: scripts/make-cask VERSION SHA256
+#        scripts/make-cask omsubsys-VERSION-macos.dmg
+# With a DMG, pass the file attached to the release: a rebuild hashes differently.
+set -eu
+usage() {
+    echo 'Usage: scripts/make-cask VERSION SHA256 | scripts/make-cask omsubsys-VERSION-macos.dmg' >&2
+    exit 2
+}
+case $# in
+    1)
+        [ -f "$1" ] || { echo "No such file: $1" >&2; exit 1; }
+        name=$(basename "$1")
+        case $name in omsubsys-*-macos.dmg) ;; *) usage ;; esac
+        version=${name#omsubsys-}
+        version=${version%-macos.dmg}
+        sha256=$(shasum -a 256 < "$1")
+        sha256=${sha256%% *}
+        ;;
+    2) version=$1 sha256=$2 ;;
+    *) usage ;;
+esac
+# Both go into Ruby source. Prereleases and the nightly channels are refused.
+printf '%s' "$version" | tr '\n' ' ' | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+' ||
+    { echo "Not a stable version (like 0.1.0): $version" >&2; exit 1; }
+printf '%s' "$sha256" | tr '\n' ' ' | grep -Eqx '[0-9a-f]{64}' ||
+    { echo "Not a lowercase SHA-256: $sha256" >&2; exit 1; }
+
+# Homebrew's `depends_on macos:` names major releases only, so :sonoma admits
+# 14.0 to 14.3. LSMinimumSystemVersion stops those opening the app, and the
+# caveats say 14.4. There is no uninstall or zap stanza: removing the cask
+# removes the app and leaves saved machines, VM disks and SSH keys.
+cat <<CASK
+cask "omsubsys" do
+  version "$version"
+  sha256 "$sha256"
+
+  url "https://github.com/omsubsys/omsubsys/releases/download/v#{version}/omsubsys-#{version}-macos.dmg"
+  name "omsubsys"
+  desc "Run Omarchy Linux apps in their own windows"
+  homepage "https://github.com/omsubsys/omsubsys"
+
+  depends_on arch: :arm64
+  depends_on macos: :sonoma
+
+  app "omsubsys.app"
+
+  caveats <<~EOS
+    omsubsys needs macOS 14.4 or later.
+
+    macOS blocks omsubsys the first time you open it. Open it once, then allow it
+    under System Settings → Privacy & Security → Open Anyway.
+  EOS
+end
+CASK
