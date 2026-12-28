@@ -36,32 +36,36 @@ priv fn add_answer(alert: appkit.Obj, delegate: appkit.Obj, title: str) -> appki
 pub fn open_install_prompt(delegate: appkit.Obj, password_file: Option<str>) -> InstallPrompt
     needs { appkit.Ui, PromptWidgets }
 {
-    let alert = appkit.Rt.new_object(appkit.class("NSAlert"))
-    let heading = appkit.string(HEADING)
-    let detail = appkit.string(DETAIL)
-    appkit.Dialogs.set_message(alert, heading)
-    appkit.Dialogs.set_informative(alert, detail)
-    appkit.Rt.release(heading)
-    appkit.Rt.release(detail)
-    let terminal = add_answer(alert, delegate, "Open Omarchy Terminal")
-    let cancel = add_answer(alert, delegate, "Cancel")
-    let escape = appkit.string("\u{1b}")
-    appkit.Dialogs.set_button_key(cancel, escape)
-    appkit.Rt.release(escape)
-    let password: Option<(appkit.Obj, str)> = match password_file {
-        .Some(path) => .Some((add_answer(alert, delegate, "Show guest password file"), path.clone()))
-        .None => .None
+    // AppKit autoreleases references to the alert's window as it builds and
+    // shows it; a caller's longer-lived pool would keep the window after `close`.
+    appkit.pooled() {
+        let alert = appkit.Rt.new_object(appkit.class("NSAlert"))
+        let heading = appkit.string(HEADING)
+        let detail = appkit.string(DETAIL)
+        appkit.Dialogs.set_message(alert, heading)
+        appkit.Dialogs.set_informative(alert, detail)
+        appkit.Rt.release(heading)
+        appkit.Rt.release(detail)
+        let terminal = add_answer(alert, delegate, "Open Omarchy Terminal")
+        let cancel = add_answer(alert, delegate, "Cancel")
+        let escape = appkit.string("\u{1b}")
+        appkit.Dialogs.set_button_key(cancel, escape)
+        appkit.Rt.release(escape)
+        let password: Option<(appkit.Obj, str)> = match password_file {
+            .Some(path) => .Some((add_answer(alert, delegate, "Show guest password file"), path.clone()))
+            .None => .None
+        }
+        PromptWidgets.lay_out(alert)
+        let prompt = InstallPrompt {
+            alert: alert
+            window: PromptWidgets.alert_window(alert)
+            terminal: terminal
+            cancel: cancel
+            password: password
+        }
+        prompt.show()
+        prompt
     }
-    PromptWidgets.lay_out(alert)
-    let prompt = InstallPrompt {
-        alert: alert
-        window: PromptWidgets.alert_window(alert)
-        terminal: terminal
-        cancel: cancel
-        password: password
-    }
-    prompt.show()
-    prompt
 }
 
 pub fn InstallPrompt.show(p: InstallPrompt) needs { appkit.Ui } {
@@ -70,6 +74,8 @@ pub fn InstallPrompt.show(p: InstallPrompt) needs { appkit.Ui } {
 }
 
 pub fn InstallPrompt.close(p: InstallPrompt) needs { appkit.Ui } {
-    appkit.Window.hide(p.window, 0)
-    appkit.Rt.release(p.alert)
+    appkit.pooled() {
+        appkit.Window.hide(p.window, 0)
+        appkit.Rt.release(p.alert)
+    }
 }

@@ -171,6 +171,32 @@ priv fn install_prompt(mut a: client.Application, path: str) -> bool needs { cli
     expect(a, offline && closed && back, "probing carries on behind the install prompt, and offline closes it")
 }
 
+priv fn window_count() -> u64 needs { client.Client, Probe } {
+    appkit.pooled() { appkit.Rt.count(Probe.windows(appkit.application())) }
+}
+
+/// Opens the prompt and cancels it. Opening is outside any turn of the loop, so
+/// only the prompt's own pool drains what it autoreleases.
+priv fn open_and_cancel(mut a: client.Application) -> bool needs { client.Client } {
+    a.show_install_prompt(.None)
+    let .Some(prompt) = a.install_prompt.clone() else { return false }
+    // A real click arrives inside the loop's pool.
+    appkit.pooled() { client.Widgets.perform_click(prompt.cancel, 0) }
+    settle(mut a)
+    a.install_prompt.is_none()
+}
+
+priv fn install_prompt_windows(mut a: client.Application) -> bool needs { client.Client, Probe } {
+    // The first may make windows that AppKit keeps.
+    let cycled = open_and_cancel(mut a)
+    let before = window_count()
+    for _ in 0..20 {
+        if !open_and_cancel(mut a) { cycled = false }
+    }
+    let after = window_count()
+    expect(a, cycled && after <= before, "20 install prompts leave no window behind ($before before, $after after)")
+}
+
 /// The prompt belongs to the machine it was opened for: choosing another closes
 /// it, and its buttons must not answer for the new one.
 priv fn install_prompt_machine_change(mut a: client.Application) -> bool needs { client.Client } {
@@ -262,7 +288,7 @@ fn shell_scenario(mut a: client.Application) -> bool needs { client.Client, Prob
         return false
     }
     let passed = outage(mut a, path, scratch) && refresh_and_install(mut a) &&
-        install_prompt(mut a, path) && install_prompt_machine_change(mut a) &&
+        install_prompt(mut a, path) && install_prompt_windows(mut a) && install_prompt_machine_change(mut a) &&
         lost_window(mut a, scratch.directory) &&
         wake_by_second_instance(mut a, scratch) && command_line(a)
     lock.release()
