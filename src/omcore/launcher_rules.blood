@@ -68,22 +68,6 @@ pub fn ssh_setting(config: str, key: str) -> str {
     ""
 }
 
-/// The name known_hosts files an entry under.
-pub fn known_name(host: str, port: str) -> str {
-    if port == "22" || port.is_empty() { host.clone() } else { "[$host]:$port" }
-}
-
-/// `ssh-keyscan` lines, filed under `name`; comments dropped.
-pub fn known_lines(scan: str, name: str) -> str {
-    let out = ""
-    for line in scan.lines() {
-        let fields = line.trim().split(" ")
-        if fields.len() != 3 || line.starts_with("#") { continue }
-        out.push("$name ${fields.get_cloned(1) ?? ""} ${fields.get_cloned(2) ?? ""}\n")
-    }
-    out
-}
-
 /// `existing` with `lines` added on lines of their own.
 pub fn append_known(existing: str, lines: str) -> str {
     let out: str = existing.clone()

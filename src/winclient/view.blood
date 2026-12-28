@@ -43,19 +43,20 @@ priv fn tabs(s: State, mut v: ui.View<Event>) {
     }
 }
 
+priv fn lines(mut v: ui.View<Event>, key: str, text: Vec<str>, size: f32, color: ui.Color) {
+    v.col(key, ui.Box { gap: 3.0, align: .Center }) { mut v =>
+        for i in 0u64..text.len() {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", text[i], size, color) }
+        }
+    }
+}
+
 priv fn centred(mut v: ui.View<Event>, title: str, text: str, detail: str, action: str, msg: Msg) {
     let t = ui.Theme.dark()
     v.col("state", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
         heading(mut v, "title", title)
-        let i = 0u64
-        for line in omcore.wrap(text, 52u64) {
-            v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "a", line, 13.0, t.muted) }
-            i += 1u64
-        }
-        for line in omcore.wrap(detail, 60u64) {
-            v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "d", line, 12.0, t.subtle) }
-            i += 1u64
-        }
+        lines(mut v, "advice", omcore.wrap(text, 52u64), 13.0, t.muted)
+        lines(mut v, "detail", omcore.wrap(detail, 60u64), 12.0, t.subtle)
         if !action.is_empty() {
             v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
             press(mut v, "action", action, true, msg)
@@ -133,13 +134,16 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
             centred(mut v, "No machine yet", "Add a Linux machine you can reach over SSH.", "", "Add SSH machine", .Add)
         } else {
             tabs(s, mut v)
-            v.field("search", "Search apps", s.query, ui.FieldSpec {}) { move text => Event.Query(text) }
+            let boxed = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(t.text) })
+            v.field("search", "Search apps", s.query, ui.FieldSpec { style: boxed }) { move text => Event.Query(text) }
             match s.load {
                 .Loading => centred(mut v, "Connecting…", target_of(s), "", "", .Tick)
                 .Failed { problem } => if problem == .UnknownHost && !s.prints.is_empty() {
                     centred(mut v, problem.title(), problem.advice(), s.prints, "Trust and connect", .Trust)
                 } else if problem == .UnknownHost && s.notice.is_empty() {
                     centred(mut v, "Reading the host key…", target_of(s), "", "", .Tick)
+                } else if problem == .UnknownHost {
+                    centred(mut v, "Couldn’t read the host key", "Connect to it once with ssh in a terminal to check its key.", s.notice, "Try again", .Refresh)
                 } else {
                     centred(mut v, problem.title(), problem.advice(), if s.notice.is_empty() { s.detail } else { s.notice }, "Try again", .Refresh)
                 }

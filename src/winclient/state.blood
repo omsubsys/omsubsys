@@ -73,6 +73,8 @@ pub struct State {
     pub visible: bool = true
     /// Which field takes the keyboard after this turn.
     pub focus: str = "search"
+    /// Why nothing may be written: the state folder is not private.
+    pub locked: str = ""
 }
 
 priv fn ssh_command(s: State, remote: str) -> Vec<str> {
@@ -149,12 +151,16 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
     s.load = .Failed { problem: problem }
     s.detail = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     if problem == .UnknownHost {
-        s.wanted.push(Request { gen: s.gen, work: .Scan { tools: s.tools.clone(), home: s.home.clone(), target: target_of(s) } })
+        s.wanted.push(Request { gen: s.gen, work: .Scan { tools: s.tools.clone(), home: s.home.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
     }
 }
 
 /// Writes the list and the selection; a file that cannot be read is left alone.
 pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> bool needs { std.sys.Fs } {
+    if !s.locked.is_empty() {
+        s.form_error = s.locked.clone()
+        return false
+    }
     try {
         std.sys.Fs.make_dir_all(s.paths.directory)?
         omcore.save_machines(machines_path(s), next.view_of())?

@@ -2,39 +2,20 @@
 namespace win
 
 @repr(C)
-pub struct StartupInfo {
+pub struct LaunchStartup {
     pub size: u32 = 104u32
     pub words: [u32; 25] = [0u32; 25]
 }
 
 @repr(C)
-pub struct ProcessInfo { pub process: u64, pub thread: u64, pub ids: u64 }
+pub struct LaunchInfo { pub process: u64, pub thread: u64, pub ids: u64 }
 
 pub shareable extern service Shell {
-    fn create_process(application: u64, command: u64, process_security: u64, thread_security: u64, inherit: i32, flags: u32, environment: u64, directory: u64, startup: StartupInfo, mut info: ProcessInfo) -> i32 = "CreateProcessW";
+    fn create_process(application: u64, command: u64, process_security: u64, thread_security: u64, inherit: i32, flags: u32, environment: u64, directory: u64, startup: LaunchStartup, mut info: LaunchInfo) -> i32 = "CreateProcessW";
     fn module_file_name(module: u64, @ptr mut buffer: [u16], size: u32) -> u32 = "GetModuleFileNameW";
     fn create_mutex(security: u64, owned: i32, name: u64) -> u64 = "CreateMutexW";
     fn allow_set_foreground(process: u32) -> i32 = "AllowSetForegroundWindow";
     fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
-}
-
-/// One argument as the C runtime splits a command line.
-pub fn quote_arg(mut line: str, arg: str) {
-    if !line.is_empty() { line.push(" ") }
-    line.push("\"")
-    let slashes = 0u64
-    for c in arg.chars() {
-        if c == '\\' {
-            slashes += 1u64
-            continue
-        }
-        let n = if c == '"' { slashes * 2u64 + 1u64 } else { slashes }
-        for _ in 0u64..n { line.push("\\") }
-        slashes = 0u64
-        line.push_char(c)
-    }
-    for _ in 0u64..slashes * 2u64 { line.push("\\") }
-    line.push("\"")
 }
 
 /// The folder holding this program.
@@ -51,13 +32,14 @@ pub fn exe_dir() -> str needs { Shell } {
 
 /// Starts `argv` with no shell, console or inherited handles, and lets it run on.
 pub fn launch(argv: [str]) -> bool needs { Shell, Kernel, std.Unsafe } {
-    let line = ""
-    for arg in argv { quote_arg(mut line, arg) }
+    let args = Vec.new<str>()
+    for i in 1u64..argv.len() { args.push(argv[i].clone()) }
+    let line = command_line(argv[0u64], args.view_of()) catch { _ => return false }
     let application = wide_alloc(argv[0u64])
     let command = wide_alloc(line)
-    let info = ProcessInfo { process: 0u64, thread: 0u64, ids: 0u64 }
+    let info = LaunchInfo { process: 0u64, thread: 0u64, ids: 0u64 }
     // CREATE_NO_WINDOW
-    let ok = Shell.create_process(application, command, 0u64, 0u64, 0, 0x08000000u32, 0u64, 0u64, StartupInfo {}, mut info) != 0
+    let ok = Shell.create_process(application, command, 0u64, 0u64, 0, 0x08000000u32, 0u64, 0u64, LaunchStartup {}, mut info) != 0
     if ok {
         let _ = Kernel.close_handle(info.process)
         let _ = Kernel.close_handle(info.thread)

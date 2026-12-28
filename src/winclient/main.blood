@@ -11,11 +11,16 @@ priv fn on(mut s: State, move event: Event, mut cmds: ui.Cmds<Event>) needs { st
     }
 }
 
-priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell } {
+priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure } {
     let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
     // `OMSUBSYS_CONFIG` names another target file, for a trial.
     let paths = omcore.paths()
     let s = State { paths: paths, tools: "$system\\System32\\OpenSSH", here: win.exe_dir(), home: std.sys.Env.var("USERPROFILE") ?? "" }
+    match try win.create_private_directory(s.paths.directory) {
+        .Ok(_) => {}
+        .Err(_) => s.locked = "Could not make the settings folder private."
+    }
+    s.notice = s.locked.clone()
     match try omcore.load_machines(machines_path(s)) {
         // VM profiles have no place here yet, but are kept when saving.
         .Ok(machines) => s.machines = machines.clone()
@@ -45,7 +50,7 @@ priv fn show_icons(mut s: State, reply: Reply, window: u64) needs { ui.WindowHos
 }
 
 priv fn serve() -> u8
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, win.Shell, win.Kernel, win.Tray, win.TraySymbols, std.Unsafe }
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, win.Shell, win.Kernel, win.Tray, win.TraySymbols, win.Secure, std.Unsafe }
 {
     let s = start()
     let script = std.sys.Fs.read_text("${s.here}\\icons.py") ?? ""
@@ -154,7 +159,7 @@ priv fn serve() -> u8
 }
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
-    provide { ui.WindowHost, win.Shell, win.Kernel, win.Tray, win.TraySymbols, std.Unsafe } {
+    provide { ui.WindowHost, win.Shell, win.Tray, win.TraySymbols, win.Secure, std.Unsafe } {
         if !win.first_instance("Local\\omsubsys-launcher") {
             win.show_running()
             return 0u8

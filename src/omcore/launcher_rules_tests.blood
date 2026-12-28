@@ -19,10 +19,7 @@ test "the selection stays in the list and on screen" {
 }
 
 test "known_hosts entries" {
-    assert known_name("box", "22") == "box"
-    assert known_name("box", "2222") == "[box]:2222"
     assert ssh_setting("user a\nhostname 10.0.0.2\nport 22\n", "hostname") == "10.0.0.2"
-    assert known_lines("# box:22 SSH\nbox ssh-ed25519 AAAA\n", "alias") == "alias ssh-ed25519 AAAA\n"
     assert append_known("a b c", "d e f\n") == "a b c\nd e f\n"
 }
 

@@ -12,7 +12,7 @@ pub struct Reply {
 pub enum Work {
     List { argv: Vec<str> }
     Icons { argv: Vec<str>, input: Vec<u8> }
-    Scan { tools: str, home: str, target: str }
+    Scan { tools: str, home: str, scratch: str, target: str }
 }
 
 pub struct Request { pub gen: u64, pub work: Work }
@@ -85,22 +85,21 @@ priv fn run(argv: [str], input: [u8]) -> Reply needs { std.sys.Process, std.sys.
 
 priv fn refused(error: str) -> Answer { .Scanned { prints: "", lines: "", file: "", error: error.clone() } }
 
-/// Asks the machine for its host key and works out where ssh would look for it.
-priv fn scan(tools: str, home: str, target: str) -> Answer needs { std.sys.Process, std.sys.Clock } {
+/// Learns the machine's host key into a scratch file, which ssh does before it
+/// authenticates; nothing is trusted until the user accepts. `ssh-keyscan` in
+/// Windows OpenSSH cannot negotiate with current servers.
+priv fn scan(tools: str, home: str, scratch: str, target: str) -> Answer needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let none = Vec.new<u8>()
     let config = run(["$tools\\ssh.exe", "-G", "--", target.clone()], none.view_of())
     let shown = text(config.out.view_of())
-    let host = omcore.ssh_setting(shown, "hostname")
-    let port = omcore.ssh_setting(shown, "port")
-    let jump = omcore.ssh_setting(shown, "proxyjump")
-    let proxy = omcore.ssh_setting(shown, "proxycommand")
-    if host.is_empty() || (!jump.is_empty() && jump != "none") || (!proxy.is_empty() && proxy != "none") {
-        return refused("Connect to it once with ssh in a terminal to check its key.")
-    }
-    let scanned = run(["$tools\\ssh-keyscan.exe", "-T", "8", "-p", port.clone(), "--", host.clone()], none.view_of())
-    let alias = omcore.ssh_setting(shown, "hostkeyalias")
-    let lines = omcore.known_lines(text(scanned.out.view_of()), if alias.is_empty() { omcore.known_name(host, port) } else { alias.clone() })
-    if lines.is_empty() { return refused("The machine did not give its host key.") }
+    let _ = try std.sys.Fs.remove(scratch)
+    let known: str = "-oUserKnownHostsFile=\"${scratch.replace("\\", "/")}\""
+    let asked = run(["$tools\\ssh.exe", "-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=accept-new", known,
+        "-oGlobalKnownHostsFile=NUL", "-oHashKnownHosts=no", "-oUpdateHostKeys=no", "-oPreferredAuthentications=none",
+        "-oClearAllForwardings=yes", "-oConnectTimeout=8", "--", target.clone(), "exit"], none.view_of())
+    let lines: str = std.sys.Fs.read_text(scratch) ?? ""
+    let _ = try std.sys.Fs.remove(scratch)
+    if lines.is_empty() { return refused("The machine did not give its host key. ${asked.err}") }
     let input = std.bytes.of_str(lines)
     let prints = run(["$tools\\ssh-keygen.exe", "-l", "-f", "-"], input.view_of())
     if prints.code != 0 { return refused("Could not read the fingerprint. ${prints.err}") }
@@ -116,7 +115,7 @@ priv fn scan(tools: str, home: str, target: str) -> Answer needs { std.sys.Proce
     .Scanned { prints: out.trim().clone(), lines: lines, file: file, error: "" }
 }
 
-pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock } {
+pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let Request { gen, work } = request
     let answer: Answer = match move work {
         .List { argv } => {
@@ -124,7 +123,7 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
             .Listed(run(argv.view_of(), none.view_of()))
         }
         .Icons { argv, input } => .Icons(run(argv.view_of(), input.view_of()))
-        .Scan { tools, home, target } => scan(tools, home, target)
+        .Scan { tools, home, scratch, target } => scan(tools, home, scratch, target)
     }
     Done { gen: gen, answer: answer }
 }
