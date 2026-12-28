@@ -6,15 +6,22 @@ namespace win
 struct Blob { size: u32, data: u64 }
 
 /// Plaintext bytes. It has no `Show`, so it cannot be interpolated into a log.
-pub struct Secret { priv data: Vec<u8> }
+/// Linear: every path must `wipe` it, usually by `defer Secret.wipe(move s)`.
+pub linear struct Secret { priv data: Vec<u8> }
 
 pub fn Secret.new(move data: Vec<u8>) -> Secret { Secret { data: data } }
 
 pub fn Secret.expose(secret: Secret) -> [u8] { secret.data.view_of() }
 
-/// Zeroes the plaintext; call it when done.
-pub fn Secret.wipe(mut secret: Secret) needs { Secure } {
-    wipe(mut secret.data)
+/// Whether `candidate` is this secret, without stopping at the first difference.
+pub fn Secret.matches(secret: Secret, candidate: [u8]) -> bool {
+    same_secret(secret.data.view_of(), candidate)
+}
+
+/// Zeroes the plaintext and releases the secret.
+pub fn Secret.wipe(move secret: Secret) needs { Secure } {
+    let Secret { data } = secret
+    wipe(mut data)
 }
 
 /// Zeroes a buffer through an external call, so it is not optimised away.

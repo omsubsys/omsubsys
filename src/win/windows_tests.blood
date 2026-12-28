@@ -7,7 +7,7 @@ shareable extern service TestApi {
 }
 
 priv fn temp_root() -> str needs { Secure, std.sys.Env } fails { WinError } {
-    let path = "${std.sys.Env.var("TEMP") ?? "."}\\omsubsys-test-${random_token()?}"
+    let path = "${std.sys.Env.var("TEMP") ?? "."}\\omsubsys-test-${random_name()?}"
     create_private_directory(path)?
     path
 }
@@ -27,6 +27,7 @@ priv fn cmd(script: str) -> ProcessSpec needs { std.sys.Env } {
 /// Runs to the end and returns the exit code and stdout.
 priv fn run(spec: ProcessSpec) -> (u32, str) needs { Secure } fails { WinError } {
     let child = spawn(spec)?
+    defer Child.close(move child)
     Child.close_stdin(mut child)
     let out = std.bytes.Bytes.new()
     let buffer = Vec.filled<u8>(4096u64, 0u8)
@@ -36,7 +37,6 @@ priv fn run(spec: ProcessSpec) -> (u32, str) needs { Secure } fails { WinError }
         out.push_bytes(buffer.view_of()[0u64..n])
     }
     let code = Child.wait(child, 20000u32)? ?? 999u32
-    Child.close(move child)
     (code, (try out.to_str()).ok() ?? "")
 }
 
@@ -55,7 +55,7 @@ priv fn owner_only(path: str) -> bool needs { Secure } fails { WinError } {
 @target(os: "windows")
 test "app data and private writes are owner-only" {
     provide { std.sys.Host } { provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi } {
-        let product = "omsubsys-test-${random_token()?}"
+        let product = "omsubsys-test-${random_name()?}"
         let app = AppData.open(product)?
         assert app.root == "${local_app_data_dir()?}\\$product"
         assert owner_only(app.root)?
@@ -79,6 +79,19 @@ test "app data and private writes are owner-only" {
     } }
 }
 
+/// Sets a DACL that stays open to inheritance.
+priv fn apply_unprotected(path: str, sddl: str) needs { Secure } fails { WinError } {
+    let sd = descriptor(sddl)?
+    defer release(sd)
+    let present = Vec.filled<i32>(1u64, 0)
+    let defaulted = Vec.filled<i32>(1u64, 0)
+    let dacl = Vec.filled<u64>(1u64, 0u64)
+    assert AclApi.descriptor_dacl(sd, mut present, mut dacl, mut defaulted) != 0
+    let name = wide(path)
+    // SE_FILE_OBJECT; DACL | UNPROTECTED_DACL
+    assert AclApi.set_named_security(name.view_of(), 1u32, 0x2000_0004u32, 0u64, 0u64, dacl[0u64], 0u64) == 0u32
+}
+
 @target(os: "windows")
 test "permissive, foreign and inherited ACLs are refused" {
     provide { std.sys.Host } { provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi } {
@@ -98,9 +111,23 @@ test "permissive, foreign and inherited ACLs are refused" {
             assert !path_has_owner_only_acl(file)?
             assert (try verify_owner_only(file)).is_err()
         }
-        // Unprotected, though the explicit entries are right.
         apply_sddl(file, base)?
         verify_owner_only(file)?
+
+        // Unprotected, with the right explicit entries. The parent passes
+        // nothing down, so only the protected flag differs.
+        create_private_directory("$root\\plain")?
+        apply_sddl("$root\\plain", base)?
+        let loose = "$root\\plain\\key"
+        plain_file(loose)?
+        apply_sddl(loose, base)?
+        verify_owner_only(loose)?
+        apply_unprotected(loose, base)?
+        let found = inspect_dacl(loose)?
+        assert !found.protected && found.owner == user && found.entries.len() == 2u64
+        for ace in found.entries { assert ace.flags == 0u8 }
+        assert !path_has_owner_only_acl(loose)?
+        assert (try verify_owner_only(loose)).is_err()
 
         assert (try protect_ssh_private_key(root)).is_err()
         assert (try protect_owner_only("$root\\missing")).is_err()
@@ -139,12 +166,14 @@ test "DPAPI round-trips, hides the plaintext and refuses tampering" {
         let sealed = protect_secret(plain.view_of())?
         assert !contains(sealed.view_of(), plain.view_of())
         let opened = unprotect_secret(sealed.view_of())?
+        defer Secret.wipe(move opened)
         assert same(opened.expose(), plain.view_of())
+        assert opened.matches(plain.view_of())
 
         for at in [0u64, sealed.len() / 2u64, sealed.len() - 1u64] {
             let tampered = sealed.clone()
             tampered[at] = tampered[at] ^ 0xffu8
-            assert (try unprotect_secret(tampered.view_of())).is_err()
+            assert !unprotects(tampered.view_of())
         }
 
         let root = temp_root()?
@@ -152,11 +181,23 @@ test "DPAPI round-trips, hides the plaintext and refuses tampering" {
         write_protected_secret(path, opened)?
         assert path_has_owner_only_acl(path)?
         assert !contains(read_file_bytes(path)?.view_of(), plain.view_of())
-        assert same(read_protected_secret(path)?.expose(), plain.view_of())
-        Secret.wipe(mut opened)
-        assert !same(opened.expose(), plain.view_of())
+        let restored = read_protected_secret(path)?
+        assert restored.matches(plain.view_of())
+        Secret.wipe(move restored)
+        let scratch = plain.clone()
+        wipe(mut scratch)
+        for b in scratch { assert b == 0u8 }
         delete_tree(root)?
     } }
+}
+
+priv fn unprotects(sealed: [u8]) -> bool needs { Secure } {
+    try {
+        Secret.wipe(unprotect_secret(sealed)?)
+        true
+    } catch {
+        _ => false
+    }
 }
 
 priv fn same(a: [u8], b: [u8]) -> bool {
@@ -177,7 +218,11 @@ priv fn contains(haystack: [u8], needle: [u8]) -> bool {
 test "random tokens are 256 bits and unique" {
     provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi } {
         let first = random_token()?
-        assert first.len() == 64u64 && first != random_token()?
+        defer Secret.wipe(move first)
+        let second = random_token()?
+        defer Secret.wipe(move second)
+        assert first.expose().len() == 64u64 && !first.matches(second.expose())
+        assert first.matches(first.expose()) && !first.matches(first.expose()[0u64..63u64])
         assert random_bytes(16u64)?.len() == 16u64
     }
 }
@@ -206,7 +251,7 @@ priv fn on_thread(name: str) -> u8 needs { Secure, std.sys.Threads } {
 @target(os: "windows")
 test "a named mutex excludes another thread until released" {
     provide { std.sys.Threads.Live } { provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi } {
-        let name = "Local\\omsubsys-test-${random_token()?}"
+        let name = "Local\\omsubsys-test-${random_name()?}"
         let held = NamedMutex.acquire(name, 2000u32)?
         let blocked = on_thread(name)
         NamedMutex.release(move held)
@@ -220,26 +265,59 @@ priv struct Caller { name: str }
 /// Says hello and reports whether "world" came back.
 priv fn call(move args: Caller) -> u8 needs { Secure } {
     try {
-        let connection = PipeConnection.connect(args.name)?
-        // The server checks identity before anything is written.
-        Kernel.sleep(300u32)
-        let hello = std.bytes.of_str("hello")
-        let _ = try PipeConnection.write_all(connection, hello.view_of())
-        let answer = Vec.filled<u8>(5u64, 0u8)
-        let n = try PipeConnection.read(connection, mut answer)
-        PipeConnection.close(move connection)
-        if n is .Ok(5u64) && answer[0u64] == 119u8 { 1u8 } else { 0u8 }
+        greet(args.name)?
     } catch {
         _ => 2u8
     }
 }
 
-priv fn answer(connection: PipeConnection) -> bool needs { Secure } fails { WinError } {
+priv fn greet(name: str) -> u8 needs { Secure } fails { WinError } {
+    let connection = PipeConnection.connect(name)?
+    defer PipeConnection.close(move connection)
+    // The server checks identity before anything is written.
+    Kernel.sleep(300u32)
+    let hello = std.bytes.of_str("hello")
+    PipeConnection.write_all(connection, hello.view_of())?
+    let answer = Vec.filled<u8>(5u64, 0u8)
+    let n = PipeConnection.read(connection, mut answer)?
+    if n == 5u64 && answer[0u64] == 119u8 { 1u8 } else { 0u8 }
+}
+
+priv fn answer(move server: PipeServer) -> bool needs { Secure } fails { WinError } {
+    let connection = PipeServer.accept(move server)?
+    defer PipeConnection.close(move connection)
     let buffer = Vec.filled<u8>(5u64, 0u8)
     let n = PipeConnection.read(connection, mut buffer)?
     let world = std.bytes.of_str("world")
     PipeConnection.write_all(connection, world.view_of())?
     n == 5u64 && buffer[0u64] == 104u8
+}
+
+/// Whether another instance of the pipe can be created.
+priv fn binds(endpoint: PipeEndpoint, first: bool) -> bool needs { Secure } {
+    try {
+        let server = if first { endpoint.bind_first()? } else { endpoint.bind_next()? }
+        PipeServer.close(move server)
+        true
+    } catch {
+        _ => false
+    }
+}
+
+@target(os: "windows")
+test "a single-instance pipe takes no second instance" {
+    provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi } {
+        let server = PipeServer.new("omsubsys-test")?
+        defer PipeServer.close(move server)
+        let same_name = PipeEndpoint { name: server.name.clone(), expected: current_user_sid()? }
+        assert !binds(same_name, false)
+        assert !binds(same_name, true)
+        // A shared endpoint does allow the next one.
+        let shared = PipeEndpoint.new("omsubsys-test")?
+        let first = shared.bind_first()?
+        defer PipeServer.close(move first)
+        assert binds(shared, false)
+    }
 }
 
 @target(os: "windows")
@@ -250,16 +328,29 @@ test "the current user connects to a pipe and round-trips" {
         assert endpoint.name.len() == "\\\\.\\pipe\\omsubsys-test-".len() + 64u64
         let server = endpoint.bind_first()?
         // The name cannot be taken twice as a first instance.
-        assert (try endpoint.bind_first()).is_err()
+        assert !binds(endpoint, true)
         match std.sys.Thread.spawn(move Caller { name: endpoint.name.clone() }, std.sys.Thread.Options {}, call) {
             .Ok(peer) => {
-                let served = try { answer(PipeServer.accept(move server)?)? }
+                let served = try answer(move server)
                 let heard = std.sys.Thread.join(move peer)
                 assert served? && heard == 1u8
             }
-            .Err(_) => { assert false }
+            .Err(_) => {
+                PipeServer.close(move server)
+                assert false
+            }
         }
     } }
+}
+
+priv fn refuses(move server: PipeServer) -> bool needs { Secure } {
+    try {
+        PipeConnection.close(PipeServer.accept(move server)?)
+        false
+    } catch {
+        WinError.Denied { .. } => true
+        _ => false
+    }
 }
 
 @target(os: "windows")
@@ -271,19 +362,25 @@ test "a peer with another identity is refused" {
         let server = endpoint.bind_first()?
         match std.sys.Thread.spawn(move Caller { name: endpoint.name.clone() }, std.sys.Thread.Options {}, call) {
             .Ok(peer) => {
-                let denied = try {
-                    PipeConnection.close(PipeServer.accept(move server)?)
-                    false
-                } catch {
-                    WinError.Denied { .. } => true
-                    _ => false
-                }
+                let denied = refuses(move server)
                 assert std.sys.Thread.join(move peer) != 1u8
                 assert denied
             }
-            .Err(_) => { assert false }
+            .Err(_) => {
+                PipeServer.close(move server)
+                assert false
+            }
         }
     } }
+}
+
+priv fn starts(spec: ProcessSpec) -> bool needs { Secure } {
+    try {
+        Child.close(spawn(spec)?)
+        true
+    } catch {
+        _ => false
+    }
 }
 
 @target(os: "windows")
@@ -294,7 +391,7 @@ test "a child gets exactly the environment it is given" {
         spec.env.push("OMSUBSYS_PROBE=1")
         let (code, out) = run(spec)?
         assert code == 0u32 && out.trim() == "clean"
-        assert (try spawn(ProcessSpec.new("C:\\omsubsys-definitely-missing.exe"))).is_err()
+        assert !starts(ProcessSpec.new("C:\\omsubsys-definitely-missing.exe"))
     } }
 }
 
@@ -305,6 +402,7 @@ test "arguments and stdio pipes work both ways" {
         spec.args.push("two words")
         spec.piped = true
         let child = spawn(spec)?
+        defer Child.close(move child)
         let input = std.bytes.of_str("one\r\nhas two words\r\n")
         Child.write_stdin(child, input.view_of())?
         Child.close_stdin(mut child)
@@ -312,7 +410,6 @@ test "arguments and stdio pipes work both ways" {
         let n = Child.read_stdout(child, mut buffer)?
         assert n > 0u64 && buffer[0u64] == 104u8
         assert Child.wait(child, 10000u32)? is .Some(0u32)
-        Child.close(move child)
     } }
 }
 
@@ -322,6 +419,7 @@ test "a child inherits its stdio and no other handle" {
         // An inheritable handle that a child must not receive.
         let (read, write) = stdio_pipe(false)?
         let child = spawn(cmd("ping -n 5 127.0.0.1 >nul"))?
+        defer Child.close(move child)
         let _ = Kernel.close_handle(write)
         let began = Kernel.tick_count()
         // With no other writer this ends at once.
@@ -330,7 +428,6 @@ test "a child inherits its stdio and no other handle" {
         assert Kernel.tick_count() - began < 2000u64
         assert Child.wait(child, 0u32)? is .None
         let _ = Kernel.close_handle(read)
-        Child.close(move child)
     } }
 }
 
@@ -343,6 +440,7 @@ priv fn long_child() -> Child needs { Secure, std.sys.Env } fails { WinError } {
 test "terminating or closing the job kills the child and its descendants" {
     provide { std.sys.Host } { provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi, TestApi } {
         let child = long_child()?
+        defer Child.close(move child)
         let buffer = Vec.filled<u8>(16u64, 0u8)
         assert Child.read_stdout(child, mut buffer)? > 0u64
         Kernel.sleep(500u32)
@@ -352,7 +450,6 @@ test "terminating or closing the job kills the child and its descendants" {
         // End of output only once ping, which holds the pipe too, is gone.
         while Child.read_stdout(child, mut buffer)? > 0u64 {}
         assert Kernel.tick_count() - began < 10000u64
-        Child.close(move child)
 
         let second = long_child()?
         // SYNCHRONIZE
@@ -361,5 +458,53 @@ test "terminating or closing the job kills the child and its descendants" {
         Child.close(move second)
         assert LockApi.wait_one(watch, 5000u32) == 0u32
         let _ = Kernel.close_handle(watch)
+    } }
+}
+
+/// Fails with `?` while holding a child; `watch` outlives the call.
+priv fn give_up(mut watch: u64) needs { Secure, std.sys.Env, TestApi } fails { WinError } {
+    let child = long_child()?
+    defer Child.close(move child)
+    // SYNCHRONIZE
+    watch = TestApi.open_process(0x0010_0000u32, 0, child.pid)
+    validate_product("..")?
+}
+
+@target(os: "windows")
+test "an early return through ? still kills the child" {
+    provide { std.sys.Host } { provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi, TestApi } {
+        let watch = 0u64
+        assert (try give_up(mut watch)).is_err()
+        assert watch != 0u64 && LockApi.wait_one(watch, 5000u32) == 0u32
+        let _ = Kernel.close_handle(watch)
+    } }
+}
+
+/// Holds `path` open for writing and deletion, as a concurrent writer would.
+priv fn hold(path: str, access: u32) -> u64 needs { Secure } {
+    let name = wide(path)
+    // All sharing, OPEN_EXISTING
+    FileApi.create_file(name.view_of(), access, 7u32, .None, 3u32, 0x80u32, 0u64)
+}
+
+@target(os: "windows")
+test "reads and atomic replaces work while the file is open elsewhere" {
+    provide { std.sys.Host } { provide { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi } {
+        let root = temp_root()?
+        let path = "$root\\record"
+        let old: Vec<u8> = [1u8]
+        let new: Vec<u8> = [2u8]
+        write_private_file(path, old.view_of())?
+        // GENERIC_WRITE | DELETE
+        let writer = hold(path, 0x4001_0000u32)
+        assert writer != 0xFFFF_FFFF_FFFF_FFFFu64
+        assert read_file_bytes(path)?[0u64] == 1u8
+        let _ = Kernel.close_handle(writer)
+        // GENERIC_READ: a reader that shares as `read_file_bytes` does.
+        let reader = hold(path, 0x8000_0000u32)
+        write_private_file(path, new.view_of())?
+        assert read_file_bytes(path)?[0u64] == 2u8
+        let _ = Kernel.close_handle(reader)
+        delete_tree(root)?
     } }
 }

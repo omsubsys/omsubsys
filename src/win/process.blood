@@ -138,8 +138,9 @@ pub fn environment_block(env: [str]) -> Vec<u16> fails { WinError } {
 }
 
 /// A running child. Closing it kills the child and everything it started, and
-/// so does the death of this process.
-pub struct Child {
+/// so does the death of this process. Linear: every path must `close` it,
+/// usually by `defer Child.close(move child)`.
+pub linear struct Child {
     pub pid: u32
     priv process: u64
     priv job: u64
@@ -286,9 +287,10 @@ pub fn Child.read_stderr(child: Child, mut buffer: [u8]) -> u64 needs { Secure }
 }
 
 pub fn Child.close(move child: Child) needs { Secure } {
-    close_quiet(child.job)
-    close_quiet(child.stdin)
-    close_quiet(child.stdout)
-    close_quiet(child.stderr)
-    close_quiet(child.process)
+    let Child { process, job, stdin, stdout, stderr, .. } = child
+    close_quiet(job)
+    close_quiet(stdin)
+    close_quiet(stdout)
+    close_quiet(stderr)
+    close_quiet(process)
 }

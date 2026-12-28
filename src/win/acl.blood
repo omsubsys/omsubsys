@@ -43,12 +43,15 @@ pub shareable extern service FileApi {
     fn flush(file: u64) -> i32 = "FlushFileBuffers";
     fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
     fn delete_file(@ptr name: [u16]) -> i32 = "DeleteFileW";
+    fn set_file_information(file: u64, class: u32, @ptr info: [u8], size: u32) -> i32 = "SetFileInformationByHandle";
     fn known_folder(@ptr id: [u32], flags: u32, token: u64, @ptr mut path: [u64]) -> i32 = "SHGetKnownFolderPath";
     fn task_free(block: u64) = "CoTaskMemFree";
 }
 
 pub fn os_error(op: str) -> WinError needs { Kernel } {
-    .Os { op: op.clone(), code: Kernel.get_last_error() }
+    // Read first: copying `op` may allocate, which can reset it.
+    let code = Kernel.get_last_error()
+    .Os { op: op.clone(), code: code }
 }
 
 priv fn keep<T>(_v: T) {}

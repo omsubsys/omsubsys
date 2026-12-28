@@ -29,10 +29,27 @@ pub fn encode_hex(bytes: [u8]) -> str {
     (try out.to_str()).ok() ?? ""
 }
 
-/// 256 random bits as 64 hex characters. A secret: never log it or pass it as
-/// an argument.
-pub fn random_token() -> str needs { Secure } fails { WinError } {
-    encode_hex(random_bytes(32u64)?.view_of())
+/// 256 random bits as 64 hex characters. Never log it or pass it as an argument.
+pub fn random_token() -> Secret needs { Secure } fails { WinError } {
+    let raw = random_bytes(32u64)?
+    let digits = "0123456789abcdef"
+    // Sized up front, so no unwiped copy is left by growing.
+    let out = Vec.with_capacity<u8>(64u64)
+    for b in raw {
+        out.push(digits.byte((b >> 4u8).to_u64()))
+        out.push(digits.byte((b & 15u8).to_u64()))
+    }
+    wipe(mut raw)
+    Secret.new(out)
+}
+
+/// A token as text, for a pipe or file name that is not itself a secret.
+priv fn random_name() -> str needs { Secure } fails { WinError } {
+    let token = random_token()?
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(token.expose())
+    Secret.wipe(move token)
+    (try text.to_str()).ok() ?? ""
 }
 
 /// Compares secrets without stopping at the first difference.
@@ -40,5 +57,12 @@ pub fn constant_time_eq(left: str, right: str) -> bool {
     if left.len() != right.len() { return false }
     let difference = 0u8
     for i in 0u64..left.len() { difference = difference | (left.byte(i) ^ right.byte(i)) }
+    difference == 0u8
+}
+
+priv fn same_secret(left: [u8], right: [u8]) -> bool {
+    if left.len() != right.len() { return false }
+    let difference = 0u8
+    for i in 0u64..left.len() { difference = difference | (left[i] ^ right[i]) }
     difference == 0u8
 }
