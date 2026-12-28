@@ -20,7 +20,7 @@ fn test_paths(move config: Option<str>) -> Paths {
 }
 
 test "static ssh keeps the user's configuration and strict host keys" {
-    let argv = ssh_argv(test_paths(.None), .Ssh("user@backup"), .Interactive, "true")
+    let argv = ssh_argv_on(false, test_paths(.None), .Ssh("user@backup"), .Interactive, "true")
     assert argv[0] == "/usr/bin/ssh"
     assert argv.contains("-oStrictHostKeyChecking=yes")
     assert argv.contains("-oControlMaster=auto")
@@ -32,7 +32,7 @@ test "static ssh keeps the user's configuration and strict host keys" {
 
 test "vm ssh ignores user configuration and pins the local key" {
     let host = Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
-    let argv = ssh_argv(test_paths(.Some("/w/config")), host, .Probe, "")
+    let argv = ssh_argv_on(false, test_paths(.Some("/w/config")), host, .Probe, "")
     assert argv.contains("/dev/null")
     assert argv.contains("2222")
     for option in ["-oStrictHostKeyChecking=yes", "-oHostKeyAlgorithms=ssh-ed25519", "-oUpdateHostKeys=no",
@@ -45,10 +45,32 @@ test "vm ssh ignores user configuration and pins the local key" {
 }
 
 test "the fixture config replaces the control socket" {
-    let argv = ssh_argv(test_paths(.Some("/w.d/config")), .Ssh("omsubsys-fixture"), .Interactive, "x")
+    let argv = ssh_argv_on(false, test_paths(.Some("/w.d/config")), .Ssh("omsubsys-fixture"), .Interactive, "x")
     assert argv[1] == "-S"
     assert argv[2] == "/w.d/config.sock"
     assert argv[4] == "/w.d/config"
+}
+
+test "windows ssh is the system's, strict and without a control master" {
+    for mode in [SshMode.Interactive, SshMode.Probe, SshMode.Tty] {
+        let argv = ssh_argv_on(true, test_paths(.Some("/w.d/config")), .Ssh("user@backup"), mode, "")
+        assert argv[0] == "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+        assert argv.contains("-oStrictHostKeyChecking=yes")
+        assert argv.contains("-oBatchMode=yes")
+        assert argv.contains("/w.d/config")
+        assert !argv.contains("-S")
+        for a in argv { assert !a.contains("Control") }
+    }
+    let paths = test_paths(.None)
+    paths.vm_ssh = "C:\\Users\\a b\\100%\\vm"
+    paths.ssh = "C:\\Program Files\\OpenSSH\\ssh.exe"
+    let host = Host.LocalVm { target: "vm://omarchy:2222", user: "omarchy", port: 2222 }
+    let argv = ssh_argv_on(true, paths, host, .Interactive, "true")
+    assert argv[0] == "C:\\Program Files\\OpenSSH\\ssh.exe"
+    assert argv[1] == "-F" && argv[2] == "NUL"
+    assert argv.contains("-oGlobalKnownHostsFile=NUL")
+    assert argv.contains("UserKnownHostsFile=\"C:/Users/a b/100%%/vm/known_hosts\"")
+    for a in argv { assert !a.contains("Control") && !a.contains("/dev/null") }
 }
 
 test "catalogue preserves names and rejects broken records" {

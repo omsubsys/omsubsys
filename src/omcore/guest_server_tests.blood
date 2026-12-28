@@ -272,6 +272,12 @@ test "the marker sits beside the target file" {
     }
 }
 
+@target(os: "windows")
+test "a windows marker sits beside the target file" {
+    let paths = Paths { target: "C:\\a.b\\target", directory: "C:\\a.b", vm_ssh: "v", fixture_ssh_config: .None, host_dir: .None }
+    assert guest_marker(paths) == "C:\\a.b\\target.guest-server"
+}
+
 test "the revision cannot carry shell text" {
     assert (try parse_guest_revision("b7a2b1b\n")) == .Ok("b7a2b1b")
     for bad in ["", "..", "a b", "a;rm", "$$(x)", "a/b"] {

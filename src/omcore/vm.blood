@@ -239,6 +239,8 @@ priv fn completed(argv: Vec<str>, input: [u8], cancel: std.sync.Shared<std.sync.
 /// Creates `dir` if needed and keeps it to its owner.
 priv fn owner_only(dir: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     std.sys.Fs.make_dir_all(dir)?
+    // On Windows the state directory's ACL is inherited; see `write_private`.
+    if on_windows() { return }
     let command = std.sys.command("/bin/chmod")
     std.sys.arg(mut command, "700")
     std.sys.arg(mut command, dir)
