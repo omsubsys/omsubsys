@@ -40,7 +40,7 @@ pub linear struct Remote {
     priv parent: str
     priv owner: u64
     priv owner_guest: (u32, u32)
-    /// A popup's owner has been looked for.
+    /// A popup's owner has been looked for, for this showing.
     priv decided: bool
     /// Where the pointer was, for a popup with no parent named.
     priv by_pointer: Option<(i32, i32)>
@@ -170,6 +170,10 @@ pub fn Remote.adopt(mut r: Remote, id: str, command: str) needs { win.Instance, 
 
 priv fn Remote.send_input(mut r: Remote) {
     let events = r.engine.drain()
+    r.send(move events)
+}
+
+priv fn Remote.send(mut r: Remote, move events: Vec<protocol.Input>) {
     if events.len() > 0 && input_open(r.retry_at, r.stale) { r.link.delivery.input(move events) }
 }
 
@@ -196,7 +200,7 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
         r.link.delivery.apply(update)
         if update.place is .Some(place) {
             r.place = .Some(place)
-            if !r.parent.is_empty() && r.window != 0 { win.move_popup(r.window, r.popup_at()) }
+            if !r.parent.is_empty() && r.decided && r.window != 0 { win.move_popup(r.window, r.popup_at()) }
         }
         if update.title is .Some(title) {
             r.title = if title.is_empty() { r.name.clone() } else { title.clone() }
@@ -207,6 +211,11 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
             fresh = false
             r.engine.hidden()
             if r.window != 0 { let _ = win.User.show_window(r.window, 0) }
+            // The next showing may be on another window.
+            if !r.parent.is_empty() && r.window != 0 {
+                r.decided = false
+                win.set_popup_owner(r.window, 0)
+            }
         }
         if update.frame is .Some(picture) {
             r.frame = .Some(omcore.Picture { width: picture.width, height: picture.height, pixels: picture.pixels.clone() })
@@ -227,8 +236,9 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
     let state = std.ffi.MutPtr.from_raw<u64>(r.block)
     // A popup's window waits until its owner is known.
     let popup = is_popup(r.place)
-    let waiting = popup && r.window == 0 && !r.decided
-    if !waiting && (fresh || (popup && r.window == 0 && r.frame.is_some())) {
+    let waiting = popup && !r.decided && (r.window == 0 || !r.parent.is_empty())
+    let unshown = popup && r.frame.is_some() && (r.window == 0 || (!r.parent.is_empty() && r.engine_hidden()))
+    if !waiting && (fresh || unshown) {
         fresh = true
         if r.retries > 0 && r.window != 0 { win.title_window(r.window, r.title) }
         r.retries = 0
@@ -475,14 +485,14 @@ pub fn Remote.set_icon(mut r: Remote, small: u64, big: u64) needs { win.Icons } 
 }
 
 pub fn Remote.slot(r: Remote) -> Slot needs { win.User } {
-    Slot { id: r.id.clone(), parent: r.parent.clone(), shown: r.window != 0 && r.frame.is_some() && win.User.is_visible(r.window) != 0, menu: r.is_popup() && is_menu(r.place) }
+    Slot { id: r.id.clone(), parent: if r.decided { r.parent.clone() } else { "" }, shown: r.window != 0 && r.frame.is_some() && win.User.is_visible(r.window) != 0, menu: r.is_popup() && is_menu(r.place) && input_open(r.retry_at, r.stale) }
 }
 
 pub fn Remote.is_popup(r: Remote) -> bool { !r.parent.is_empty() }
 
 /// A popup whose owner is not among `anchors` any more.
 pub fn Remote.orphaned(r: Remote, anchors: [(str, u64, (u32, u32))]) -> bool {
-    if !r.is_popup() { return false }
+    if !r.is_popup() || !r.decided { return false }
     for anchor in anchors {
         if anchor.0 == r.parent && anchor.1 == r.owner { return false }
     }
@@ -495,25 +505,41 @@ pub fn Remote.anchor(r: Remote) -> (str, u64, (u32, u32)) {
     (r.id.clone(), r.window, size)
 }
 
-/// Before its first window: makes it a popup, if the agent said so, of one of
-/// `anchors`, the windows on screen with the ordinary ones first.
+/// Hangs a popup from one of `anchors`, the windows on screen with the
+/// ordinary ones first: on each showing, and again when the agent names another
+/// parent or the owner changes size.
 pub fn Remote.adopt_owner(mut r: Remote, anchors: [(str, u64, (u32, u32))]) needs { win.User } {
-    if r.window != 0 || !r.parent.is_empty() { return }
-    r.decided = is_popup(r.place)
-    let ids = Vec.new<str>()
+    // A window already open as an ordinary one stays one.
+    if !is_popup(r.place) || (r.window != 0 && r.parent.is_empty()) { return }
+    let others = Vec.new<(str, u64, (u32, u32))>()
     for anchor in anchors {
-        if anchor.1 != 0 && anchor.0 != r.id { ids.push(anchor.0.clone()) }
+        if anchor.0 != r.id { others.push((anchor.0.clone(), anchor.1, anchor.2)) }
     }
-    let .Some(owner) = popup_owner(r.place, ids.view_of()) else { return }
-    for anchor in anchors {
-        if anchor.0 == owner.id {
-            r.owner = anchor.1
-            r.owner_guest = anchor.2
-        }
+    let old: Option<Attach> = if r.decided {
+        .Some(Attach { parent: r.parent.clone(), owner: r.owner, guest: r.owner_guest, by_pointer: r.by_pointer })
+    } else {
+        .None
     }
-    r.parent = owner.id.clone()
-    if owner.by_pointer { r.by_pointer = .Some(win.pointer_position()) }
+    let .Some(found) = attach(r.place, others.view_of(), old, win.pointer_position()) else {
+        // With nothing to hang from, a new one opens as an ordinary window.
+        if r.window == 0 { r.decided = true }
+        return
+    }
+    let changed = !r.decided || found.parent != r.parent || found.owner != r.owner ||
+        found.guest.0 != r.owner_guest.0 || found.guest.1 != r.owner_guest.1
+    r.decided = true
+    r.parent = found.parent.clone()
+    r.owner = found.owner
+    r.owner_guest = found.guest
+    r.by_pointer = found.by_pointer
+    if changed && r.window != 0 {
+        win.set_popup_owner(r.window, r.owner)
+        win.move_popup(r.window, r.popup_at())
+    }
 }
+
+/// A popup waiting, out of sight, to be shown again.
+pub fn Remote.is_idle_popup(r: Remote) -> bool { r.is_popup() && !r.decided && r.window != 0 }
 
 /// Where this popup belongs on screen.
 priv fn Remote.popup_at(r: Remote) -> (i32, i32, i32, i32) needs { win.User } {
@@ -540,19 +566,19 @@ pub fn Remote.takes_over(mut r: Remote, shown: bool) -> bool {
     true
 }
 
-/// Escape, on a menu's own stream only. A tooltip's would reach the document.
+/// Lets go of what it holds and sends Escape, on a menu's own stream only. A
+/// tooltip's would reach the document.
 pub fn Remote.escape(mut r: Remote) needs { Desktop } {
     if !r.is_popup() || !is_menu(r.place) { return }
-    let key = wininput.KeyEvent { vkey: 0x1B, scancode: 1, extended: false }
-    let _ = r.engine.key_down(key, .Nothing)
-    let _ = r.engine.key_up(key)
-    r.send_input()
+    let events = dismissal(mut r.engine)
+    r.send(move events)
 }
 
 /// Releases what is held, when a popup takes the keys from this window.
-pub fn Remote.release_keys(mut r: Remote) {
-    restart_input(mut r.engine, r.focused)
-    r.send_input()
+pub fn Remote.release_keys(mut r: Remote) needs { Desktop } {
+    let events = release_held(mut r.engine, r.focused)
+    let _ = win.User.release_capture()
+    r.send(move events)
 }
 
 pub fn Remote.asked_to_close(r: Remote) -> bool { r.asked }

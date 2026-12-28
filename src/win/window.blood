@@ -189,6 +189,13 @@ pub fn open_popup(owner: u64, rect: (i32, i32, i32, i32), block: u64) -> u64 nee
     window
 }
 
+/// Changes which window a popup is owned by; 0 for none, so that closing its
+/// last owner does not destroy a hidden popup.
+pub fn set_popup_owner(window: u64, owner: u64) needs { User } {
+    // GWLP_HWNDPARENT
+    let _ = User.set_data(window, -8, owner)
+}
+
 pub fn move_popup(window: u64, rect: (i32, i32, i32, i32)) needs { User } {
     // SWP_NOZORDER | SWP_NOACTIVATE
     let _ = User.set_window_pos(window, 0u64, rect.0, rect.1, rect.2, rect.3, 0x14u32)

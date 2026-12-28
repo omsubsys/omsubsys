@@ -171,9 +171,12 @@ pub fn deliver(mut windows: Vec<Remote>, message: win.Message) -> bool
         }
         // Another program came forward: the window's popups go.
         if message.message == win.EVENT_FOCUS && message.wparam == 0u64 {
+            // The window lets go first, so that no held Alt meets the Escape.
+            let handled = windows[i].handle(message)
             for j in 0u64..windows.len() {
                 if belongs_to(slots.view_of(), j, i) { windows[j].escape() }
             }
+            return handled
         }
         return windows[i].handle(message)
     }
@@ -191,8 +194,23 @@ priv fn arrange(mut windows: Vec<Remote>) needs { win.User, win.Kernel, win.Dire
     for i in 0u64..windows.len() {
         if windows[i].is_popup() { anchors.push(windows[i].anchor()) }
     }
+    // Windows destroys a popup's window with its owner's.
     for i in 0u64..windows.len() {
-        windows[i].adopt_owner(anchors.view_of())
+        if windows[i].orphaned(anchors.view_of()) && !windows[i].closing() {
+            windows[i].escape()
+            windows[i].close_by(win.Kernel.tick_count() + LEAVE_MS)
+        }
+    }
+    // Once no ordinary window is left, hidden popups must not hold the viewer.
+    let ordinary = false
+    for i in 0u64..windows.len() {
+        if !windows[i].is_popup() { ordinary = true }
+    }
+    for i in 0u64..windows.len() {
+        if !ordinary && windows[i].is_idle_popup() { windows[i].close_by(win.Kernel.tick_count()) }
+    }
+    for i in 0u64..windows.len() {
+        if !windows[i].closing() { windows[i].adopt_owner(anchors.view_of()) }
     }
     for i in 0u64..windows.len() {
         if !windows[i].is_popup() { continue }
@@ -206,13 +224,6 @@ priv fn arrange(mut windows: Vec<Remote>) needs { win.User, win.Kernel, win.Dire
     }
     let slots = Vec.new<Slot>()
     for i in 0u64..windows.len() { slots.push(windows[i].slot()) }
-    // Windows destroys a popup's window with its owner's.
-    for i in 0u64..windows.len() {
-        if windows[i].orphaned(anchors.view_of()) && !windows[i].closing() {
-            windows[i].escape()
-            windows[i].close_by(win.Kernel.tick_count() + LEAVE_MS)
-        }
-    }
     let now = win.Kernel.tick_count()
     for i in 0u64..windows.len() {
         if !windows[i].asked_to_close() || windows[i].closing() { continue }

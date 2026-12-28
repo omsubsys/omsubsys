@@ -32,6 +32,35 @@ pub fn is_menu(place: Option<omcore.Place>) -> bool {
     if place is .Some(p) { p.kind == protocol.PLACE_MENU } else { false }
 }
 
+/// What a shown popup hangs from: its owner's id, Win32 window and guest size,
+/// and where the pointer was if the agent named no owner.
+pub struct Attach {
+    pub parent: str
+    pub owner: u64
+    pub guest: (u32, u32)
+    pub by_pointer: Option<(i32, i32)>
+}
+
+/// `old` is what it hung from before, `.None` for a new showing.
+pub fn attach(place: Option<omcore.Place>, anchors: [(str, u64, (u32, u32))], old: Option<Attach>, pointer: (i32, i32)) -> Option<Attach> {
+    let ids = Vec.new<str>()
+    for anchor in anchors {
+        if anchor.1 != 0 { ids.push(anchor.0.clone()) }
+    }
+    let .Some(found) = popup_owner(place, ids.view_of()) else { return .None }
+    let at: Option<(i32, i32)> = if !found.by_pointer {
+        .None
+    } else if old is .Some(kept) {
+        if kept.by_pointer is .Some(was) { .Some(was) } else { .Some(pointer) }
+    } else {
+        .Some(pointer)
+    }
+    for anchor in anchors {
+        if anchor.0 == found.id { return .Some(Attach { parent: found.id.clone(), owner: anchor.1, guest: anchor.2, by_pointer: at }) }
+    }
+    .None
+}
+
 /// The owner of a window the agent calls a popup, from `ids`, the ordinary
 /// windows the viewer has. `.None` for an ordinary window. The agent is not
 /// trusted: a parent the viewer does not have counts as none.

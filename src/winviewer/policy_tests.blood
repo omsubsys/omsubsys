@@ -73,3 +73,35 @@ test "a failed clipboard write is tried again" {
     clipboard.receive(text.clone(), 1)
     assert clipboard.take_remote(1, .Some("local")) == .Some("guest")
 }
+
+priv fn holding(keys: bool, button: bool) -> wininput.Engine {
+    let engine = wininput.Engine.new(64)
+    engine.focus_gained()
+    engine.set_view((100, 100), (100, 100))
+    if keys {
+        let _ = engine.set_modifiers(wininput.Modifiers { alt: true })
+    }
+    if button {
+        let _ = engine.button(.Left, true, 10, 10)
+    }
+    let _ = engine.drain()
+    engine
+}
+
+test "a menu taking over really releases a held key" {
+    let engine = holding(true, false)
+    let want: Vec<protocol.Input> = [.Key { keysym: wininput.ALT_L, pressed: false }, .ReleaseAll]
+    assert release_held(mut engine, true) == want
+}
+
+test "a menu taking over really releases a held button" {
+    let engine = holding(false, true)
+    let want: Vec<protocol.Input> = [.Button { button: 1, pressed: false }, .ReleaseAll]
+    assert release_held(mut engine, true) == want
+}
+
+test "a dismissed menu lets go first, then gets Escape" {
+    let engine = holding(true, false)
+    let want: Vec<protocol.Input> = [.Key { keysym: wininput.ALT_L, pressed: false }, .ReleaseAll, .Key { keysym: 0xFF1B, pressed: true }, .Key { keysym: 0xFF1B, pressed: false }]
+    assert dismissal(mut engine) == want
+}

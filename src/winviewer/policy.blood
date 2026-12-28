@@ -61,6 +61,27 @@ pub fn restart_input(mut engine: wininput.Engine, focused: bool) {
     if focused { engine.focus_gained() }
 }
 
+/// What to send to let go of everything held, on a connection that stays.
+/// `restart_input` is for a new one: it throws the releases away.
+pub fn release_held(mut engine: wininput.Engine, focused: bool) -> Vec<protocol.Input> {
+    engine.focus_lost()
+    let events = engine.drain()
+    if focused { engine.focus_gained() }
+    events
+}
+
+/// What to send to dismiss a menu: let go first, or a held Alt makes it
+/// Alt+Escape.
+pub fn dismissal(mut engine: wininput.Engine) -> Vec<protocol.Input> {
+    let events = release_held(mut engine, true)
+    let key = wininput.KeyEvent { vkey: 0x1B, scancode: 1, extended: false }
+    let _ = engine.key_down(key, .Nothing)
+    let _ = engine.key_up(key)
+    let escape = engine.drain()
+    for i in 0u64..escape.len() { events.push(escape[i]) }
+    events
+}
+
 /// Whether Windows keeps a key while it moves or sizes a window: the arrows,
 /// Enter and Escape drive a move begun from the system menu.
 pub fn loop_keeps(vkey: u64) -> bool { vkey == 0x0D || vkey == 0x1B || (vkey >= 0x25 && vkey <= 0x28) }

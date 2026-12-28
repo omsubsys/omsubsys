@@ -64,3 +64,33 @@ test "a popup is placed over its parent at the parent's scale and kept on the mo
     // Whatever the agent says, it stays on the monitor.
     assert popup_rect((0, 0), (800, 600), (800, 600), (2147483647, -2147483647), (10, 10), work) == (1910, 0, 10, 10)
 }
+
+priv fn menu_of(parent: u32) -> Option<omcore.Place> {
+    .Some(omcore.Place { kind: protocol.PLACE_MENU, parent: parent, x: 0, y: 0 })
+}
+
+test "a reused menu hangs from the window it is opened on each time" {
+    let anchors: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600)), ("2", 200, (640, 480))]
+    let .Some(first) = attach(menu_of(1), anchors.view_of(), .None, (0, 0)) else { assert false; return }
+    assert first.parent == "1" && first.owner == 100
+    // The agent says it now belongs to the second document.
+    let .Some(moved) = attach(menu_of(2), anchors.view_of(), .Some(first), (0, 0)) else { assert false; return }
+    assert moved.parent == "2" && moved.owner == 200 && moved.guest.0 == 640
+}
+
+test "a popup is scaled by its owner's size as it is now" {
+    let before: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600))]
+    let .Some(first) = attach(menu_of(1), before.view_of(), .None, (0, 0)) else { assert false; return }
+    let after: Vec<(str, u64, (u32, u32))> = [("1", 100, (1024, 768))]
+    let .Some(again) = attach(menu_of(1), after.view_of(), .Some(first), (0, 0)) else { assert false; return }
+    assert again.guest.0 == 1024 && again.guest.1 == 768
+}
+
+test "a popup placed by the pointer takes it afresh each showing and keeps it meanwhile" {
+    let anchors: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600))]
+    let .Some(first) = attach(menu_of(0), anchors.view_of(), .None, (5, 5)) else { assert false; return }
+    let .Some(kept) = attach(menu_of(0), anchors.view_of(), .Some(first), (9, 9)) else { assert false; return }
+    assert kept.by_pointer == .Some((5, 5))
+    let .Some(shown_again) = attach(menu_of(0), anchors.view_of(), .None, (9, 9)) else { assert false; return }
+    assert shown_again.by_pointer == .Some((9, 9))
+}
