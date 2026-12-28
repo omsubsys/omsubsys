@@ -2,7 +2,6 @@
 /// Uses the direct agent: `open` names the windows, one SSH stream shows each.
 namespace winviewer
 
-priv const WINDOW_LIMIT: u64 = 32
 /// The longest a frame or a queued control waits for the loop.
 priv const TURN_MS: u32 = 8
 priv const TITLE: str = "omsubsys"
@@ -169,6 +168,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
     let failure = ""
     let lock = instance
     let boxes = Vec.new<u64>()
+    let said_once = Vec.new<str>()
     let small: u64 = 0
     let big: u64 = 0
     while true {
@@ -252,7 +252,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
             }
         }
         held.drain_with({ move r => r.close() })
-        let ended = windows.len() == 0 && (opened || !watching)
+        let ended = viewer_ended(windows.len(), opened, watching)
         if !errors.is_empty() {
             let text = std.text.join(errors, "\n")
             errors.clear()
@@ -262,8 +262,8 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                 failure = text
             } else {
                 std.sys.Stdio.eprintln(text)
-                // A popup that had gone before its stream started is not news.
-                if !text.contains("no longer belongs") { boxes.push(win.show_box(text)) }
+                let shown = notice(text, mut said_once)
+                if !shown.is_empty() { boxes.push(win.show_box(shown)) }
             }
         }
         if ended { break }

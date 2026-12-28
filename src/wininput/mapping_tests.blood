@@ -12,7 +12,7 @@ test "every printable ASCII character has a stroke" {
     assert stroke(0xc9) == .Some(Stroke { keysym: 0xe9, shift: true })
     assert stroke(0xd7) == .Some(Stroke { keysym: 0xd7, shift: false })
     assert stroke(0xdf) == .Some(Stroke { keysym: 0xdf, shift: false })
-    assert stroke(0x105).is_none()
+    assert stroke(0x105) == .Some(Stroke { keysym: 0x01000105, shift: false })
     assert stroke(0x7f).is_none()
     assert stroke(13).is_none()
 }

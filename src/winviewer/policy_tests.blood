@@ -1,0 +1,44 @@
+namespace winviewer
+
+test "the viewer exits when idle and siblings keep it running" {
+    assert viewer_ended(0, true, true)
+    assert viewer_ended(0, false, false)
+    assert !viewer_ended(0, false, true)
+    assert !viewer_ended(1, true, false)
+    assert WINDOW_LIMIT == 32
+}
+
+test "a shown window is retried, a ghost is closed quietly" {
+    assert lost(true, "SSH failed", 0) == .Retry(1)
+    assert lost(true, "SSH failed", 3) == .Retry(8)
+    assert lost(true, "SSH failed", 9) == .Retry(15)
+    assert lost(true, "SSH failed", 20) == .Close(true)
+    assert lost(false, "SSH failed", 0) == .Close(true)
+    assert lost(true, "Window no longer belongs to this launch.", 1) == .Close(false)
+}
+
+test "popup and character notices are shown once" {
+    let said = Vec.new<str>()
+    assert notice("x11-bridge-agent: Window no longer belongs to this launch.", mut said) == POPUP_NOTICE
+    assert notice("Window no longer belongs to this launch.", mut said) == ""
+    assert notice(UNSENT_NOTICE, mut said) == UNSENT_NOTICE
+    assert notice(UNSENT_NOTICE, mut said) == ""
+    assert notice("other", mut said) == "other"
+    assert notice("other", mut said) == "other"
+}
+
+test "key parameters carry the scan code and the extended flag" {
+    let key = key_event(0x25u64, 0x014B0001i64)
+    assert key.vkey == 0x25 && key.scancode == 0x4B && key.extended
+    let up = key_event(0x41u64, 0xC01E0001i64)
+    assert up.scancode == 0x1E && !up.extended
+}
+
+test "a failed clipboard write is tried again" {
+    let clipboard = omcore.ClipboardState {}
+    let _ = clipboard.focus(1)
+    clipboard.receive("guest", 1)
+    let .Some(text) = clipboard.take_remote(1, .Some("local")) else { assert false; return }
+    clipboard.receive(text.clone(), 1)
+    assert clipboard.take_remote(1, .Some("local")) == .Some("guest")
+}
