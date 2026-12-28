@@ -208,6 +208,65 @@ priv fn direct_part(mut a: client.Application, paths: omcore.Paths, host: omcore
     check(a, ended && a.error.is_empty(), "the remote app closing ends the session quietly")
 }
 
+priv const NEW_WINDOW_ID: str = "omsubsys-fixture-new.desktop"
+
+priv const NEW_WINDOW_ENTRY: str = "mkdir -p ~/.local/share/applications && printf '[Desktop Entry]\\nType=Application\\nName=omsubsys second window fixture\\nExec=/usr/local/bin/omsubsys-fixture\\nX-Omarchy-Dock-Click=new\\n' > ~/.local/share/applications/$NEW_WINDOW_ID"
+
+/// Selects `id` in the launcher's list and clicks Open.
+priv fn open_listed(mut a: client.Application, id: str) -> bool needs { client.Client, Probe } {
+    a.error = ""
+    let found: bool = false
+    for i in 0..a.launcher.apps.len() {
+        if a.launcher.apps[i].id == id {
+            a.launcher.select(i)
+            client.Widgets.perform_click(a.launcher.open_button, 0)
+            found = true
+        }
+    }
+    a.step()
+    found
+}
+
+/// Steps until `count` sessions each show a window that has drawn.
+priv fn wait_windows(mut a: client.Application, count: u64) -> bool needs { client.Client, Probe } {
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while std.sys.Clock.now() < until {
+        a.step()
+        let drawn: u64 = 0
+        for i in 0..a.sessions.len() {
+            if a.sessions[i].viewers.len() > 0 && a.sessions[i].viewers[0].frames > 0 { drawn += 1 }
+        }
+        if a.sessions.len() == count && drawn == count { return true }
+    }
+    false
+}
+
+/// An entry that says each opening is another window gets one, also after its
+/// Mac window has been closed.
+priv fn second_window_part(mut a: client.Application, paths: omcore.Paths, host: omcore.Host) -> bool
+    needs { client.Client, Probe }
+{
+    let _ = guest(paths, host, NEW_WINDOW_ENTRY)
+    a.launcher.load_apps(paths, host)
+    let listed = std.sys.Clock.now() + PATIENCE_NS
+    while !open_listed(mut a, NEW_WINDOW_ID) && std.sys.Clock.now() < listed { pump(mut a, 500_000_000) }
+    if !check(a, wait_windows(mut a, 1), "an app that opens new windows opens") { return false }
+    let opened = open_listed(mut a, NEW_WINDOW_ID) && wait_windows(mut a, 2)
+    if !check(a, opened && copies(paths, host) == "2", "opening it again makes a second window") { return false }
+    let window = a.sessions[1].viewers[0].window
+    Probe.perform(window, appkit.selector("performClose:"), appkit.application())
+    let until = std.sys.Clock.now() + PATIENCE_NS
+    while a.sessions.len() > 1 && std.sys.Clock.now() < until { a.step() }
+    if !check(a, a.sessions.len() == 1, "closing one Mac window leaves the other") { return false }
+    let reopened = open_listed(mut a, NEW_WINDOW_ID) && wait_windows(mut a, 2)
+    if !check(a, reopened, "opening it after a close makes a fresh window") { return false }
+    kill_fixture(paths, host)
+    let ended = wait_ended(mut a)
+    let _ = guest(paths, host, "rm -f ~/.local/share/applications/$NEW_WINDOW_ID")
+    a.launcher.load_apps(paths, host)
+    check(a, ended && a.error.is_empty(), "both windows end quietly")
+}
+
 /// Restarts the guest server and replaces the app by an unrelated window with
 /// the same title and size, which records any input it receives.
 priv const IMPOSTOR: str = "python3 -c 'import ctypes as c, os, time; x=c.CDLL(\"libX11.so.6\"); V=c.c_void_p; L=c.c_ulong; P=c.POINTER; U=c.c_uint; I=c.c_int; x.XOpenDisplay.restype=V; d=V(x.XOpenDisplay(b\":9\")); x.XDefaultRootWindow.argtypes=[V]; x.XDefaultRootWindow.restype=L; r=x.XDefaultRootWindow(d); a=L(); b=L(); k=P(L)(); n=U(); x.XQueryTree.argtypes=[V,L,P(L),P(L),P(P(L)),P(U)]; x.XQueryTree(d,r,c.byref(a),c.byref(b),c.byref(k),c.byref(n)); x.XFetchName.argtypes=[V,L,P(c.c_char_p)]; named=lambda w,s: x.XFetchName(d,w,c.byref(s)) and s.value==b\"omsubsys fixture\"; old=[w for w in k[:n.value] if named(w,c.c_char_p())][0]; x.XGetGeometry.argtypes=[V,L,P(L),P(I),P(I),P(U),P(U),P(U),P(U)]; px=I(); py=I(); wide=U(); high=U(); bw=U(); depth=U(); x.XGetGeometry(d,old,c.byref(a),c.byref(px),c.byref(py),c.byref(wide),c.byref(high),c.byref(bw),c.byref(depth)); os.system(\"pkill -TERM -f \\\"launchpad-server-[^ ]* _serve$\\\"\"); time.sleep(0.3); os.system(\"pkill -f \\\"^/usr/local/bin/omsubsys-fixture$\\\"\"); x.XCreateSimpleWindow.argtypes=[V,L,I,I,U,U,U,L,L]; x.XCreateSimpleWindow.restype=L; w=x.XCreateSimpleWindow(d,r,0,0,wide,high,0,0,0x0000ff); x.XStoreName.argtypes=[V,L,c.c_char_p]; x.XStoreName(d,w,b\"omsubsys fixture\"); x.XInternAtom.argtypes=[V,c.c_char_p,I]; x.XInternAtom.restype=L; x.XChangeProperty.argtypes=[V,L,L,L,I,I,P(L),I]; x.XChangeProperty(d,r,x.XInternAtom(d,b\"_NET_CLIENT_LIST\",0),33,32,0,c.byref(L(w)),1); x.XSelectInput.argtypes=[V,L,c.c_long]; x.XSelectInput(d,w,15); x.XMapWindow.argtypes=[V,L]; x.XMapWindow(d,w); x.XSetInputFocus.argtypes=[V,L,I,L]; x.XFlush(d); time.sleep(0.2); x.XSetInputFocus(d,w,2,0); x.XFlush(d); event=(c.c_long*24)(); x.XNextEvent.argtypes=[V,c.c_void_p]; open(\"/tmp/impostor.input\",\"w\").close(); any(x.XNextEvent(d,event) or print(c.cast(event,P(I))[0],file=open(\"/tmp/impostor.input\",\"a\")) for _ in iter(int,1))' impostor"
@@ -882,6 +941,7 @@ fn sessions_scenario(mut a: client.Application) -> bool needs { client.Client, P
     if !viewer_exits_part(a, paths) { return false }
     if !undrawn_part(a) { return false }
     if !direct_part(mut a, paths, host) { return false }
+    if !second_window_part(mut a, paths, host) { return false }
     let .Some(server) = std.sys.Env.var_non_empty("OMSUBSYS_TEST_GUEST_SERVER") else {
         std.sys.Stdio.eprintln("skip sessions: guest server (set OMSUBSYS_TEST_GUEST_SERVER)")
         return true

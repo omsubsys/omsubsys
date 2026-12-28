@@ -1,6 +1,6 @@
 #!/bin/bash
-# Build the Blood bridge agent from the x11-bridge checkout and install it on
-# a host.
+# Build the Blood bridge agents from the x11-bridge and wayland-bridge
+# checkouts and install them on a host.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -30,6 +30,7 @@ pin=$(awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\"
 if [[ $(git -C "$bridge" rev-parse HEAD 2>/dev/null) != "$pin" ]]; then
     echo "Warning: $bridge is not at $pin, the protocol revision the client is built with." >&2
 fi
+wayland_bridge=${OMSUBSYS_WAYLAND_BRIDGE_SOURCE:-../wayland-bridge}
 ssh_options=(-T -x -oBatchMode=yes -oStrictHostKeyChecking=yes -oConnectTimeout=8)
 destination=$host
 if [[ "$host" =~ ^vm://([a-zA-Z0-9_][a-zA-Z0-9_.-]*):([0-9]{1,5})$ ]]; then
@@ -64,24 +65,37 @@ cleanup() {
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
-# x11-bridge's own image: it pins the toolchain, tests the agent and links it
-# statically. Docker's cache makes an unchanged checkout immediate.
-image=omsubsys-blood-agent:${platform#linux/}
-# Docker without buildx, as under `make dev`'s own HOME, does not set TARGETARCH.
-docker build --platform "$platform" --build-arg "TARGETARCH=${platform#linux/}" -t "$image" -f "$bridge/scripts/Dockerfile.blood" "$bridge"
-container=$(docker create --platform "$platform" "$image")
-agent=$work/x11-bridge-agent
-docker cp "$container:/usr/local/bin/x11-bridge-agent" "$agent"
-digest=$(shasum -a 256 "$agent" | awk '{print $1}')
-/usr/bin/ssh "${ssh_options[@]}" -- "$destination" "sh -s -- $digest" < <(
-    printf '%s\n' 'set -eu' 'expected=$1' \
-        'dir="$HOME/.local/bin"' 'mkdir -p "$dir"' \
-        'tmp=$(mktemp "$dir/.x11-bridge-agent.XXXXXX")' \
-        'trap '\''rm -f "$tmp"'\'' EXIT HUP INT TERM' \
-        'base64 -d > "$tmp" <<'\''AGENT_DATA'\'''
-    base64 < "$agent"
-    printf '\n%s\n' 'AGENT_DATA' \
-        '[ "$(sha256sum "$tmp" | cut -d " " -f 1)" = "$expected" ] || { echo "Agent checksum mismatch" >&2; exit 1; }' \
-        'chmod 755 "$tmp"' 'mv -f "$tmp" "$dir/x11-bridge-agent"'
-)
-echo "Installed Linux agent on $host."
+# install_agent CHECKOUT NAME: build NAME in the checkout's own image, which
+# pins the toolchain, tests the agent and links it statically (Docker's cache
+# makes an unchanged checkout immediate), then copy it to the host.
+install_agent() {
+    local image agent digest
+    image=omsubsys-$2:${platform#linux/}
+    # Docker without buildx, as under `make dev`'s own HOME, does not set TARGETARCH.
+    docker build --platform "$platform" --build-arg "TARGETARCH=${platform#linux/}" -t "$image" -f "$1/scripts/Dockerfile.blood" "$1"
+    container=$(docker create --platform "$platform" "$image")
+    agent=$work/$2
+    docker cp "$container:/usr/local/bin/$2" "$agent"
+    docker rm "$container" >/dev/null
+    container=
+    digest=$(shasum -a 256 "$agent" | awk '{print $1}')
+    /usr/bin/ssh "${ssh_options[@]}" -- "$destination" "sh -s -- $digest $2" < <(
+        printf '%s\n' 'set -eu' 'expected=$1' 'name=$2' \
+            'dir="$HOME/.local/bin"' 'mkdir -p "$dir"' \
+            'tmp=$(mktemp "$dir/.$name.XXXXXX")' \
+            'trap '\''rm -f "$tmp"'\'' EXIT HUP INT TERM' \
+            'base64 -d > "$tmp" <<'\''AGENT_DATA'\'''
+        base64 < "$agent"
+        printf '\n%s\n' 'AGENT_DATA' \
+            '[ "$(sha256sum "$tmp" | cut -d " " -f 1)" = "$expected" ] || { echo "Agent checksum mismatch" >&2; exit 1; }' \
+            'chmod 755 "$tmp"' 'mv -f "$tmp" "$dir/$name"'
+    )
+}
+# The Wayland agent first: the X11 agent runs it.
+if [[ -f $wayland_bridge/src/agent/main.blood && -f $wayland_bridge/scripts/Dockerfile.blood ]]; then
+    install_agent "$wayland_bridge" wayland-bridge-agent
+else
+    echo "Warning: no Wayland agent in $wayland_bridge, so native Wayland windows will not be shown. Set OMSUBSYS_WAYLAND_BRIDGE_SOURCE." >&2
+fi
+install_agent "$bridge" x11-bridge-agent
+echo "Installed Linux agents on $host."

@@ -87,6 +87,10 @@ pub fn agent_command_sized(vm: bool, helper: str, args: [str], display: Option<(
         "agent=\"$$HOME/.local/bin/x11-bridge-agent\"; [ -x \"$$agent\" ] || agent=$$(command -v x11-bridge-agent)\n[ -x \"$$agent\" ] || { echo 'Install the current x11-bridge-agent in ~/.local/bin on Linux.' >&2; exit 1; }\n"
     }
     if vm && args.len() == 1 && args[0] == "list" { remote.push(VM_XWAYLAND_CHECK) }
+    // Ask for Wayland windows. Agents without them ignore this.
+    if args.len() > 0 && (args[0] == "open" || args[0] == "attach-app" || args[0] == "open-agent") {
+        remote.push("export X11_BRIDGE_WAYLAND=1\n")
+    }
     let wrapped = vm && !helper.is_empty() && args.len() > 0 && (args[0] == "open" || args[0] == "attach-app")
     if wrapped {
         remote.push("exec /usr/bin/python3 -c")
@@ -113,6 +117,40 @@ pub fn parse_window_id(line: str) -> std.NonZeroU32 fails { Invalid } {
         fail Invalid { message: "Invalid X11 window ID from agent." }
     }
     window
+}
+
+/// A line printed by `open` or `open-agent`.
+pub enum WatchLine {
+    /// An X11 window id, or `wl:N` for a Wayland window. `attach-app` takes it
+    /// as printed.
+    Window(str)
+    /// Opening this app again means another window.
+    DockNew
+    /// Omarchy has no default agent; `Agent` lines follow.
+    Choose
+    Agent(str)
+}
+
+pub fn parse_watch_line(line: str) -> WatchLine fails { Invalid } {
+    if line == "dock-new" { return .DockNew }
+    if line == "choose" { return .Choose }
+    if line.starts_with("agent\t") {
+        let id: str = line[6..line.len()].clone()
+        if !is_agent_id(id) { fail Invalid { message: "Invalid agent ID from agent." } }
+        return .Agent(id)
+    }
+    let number: str = if line.starts_with("wl:") { line[3..line.len()].clone() } else { line.clone() }
+    let _ = parse_window_id(number)?
+    .Window(line.clone())
+}
+
+priv fn is_agent_id(id: str) -> bool {
+    if id.is_empty() || id.len() > 64 { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { return false }
+    }
+    true
 }
 
 /// The last non-empty line of an SSH error, for the status text.

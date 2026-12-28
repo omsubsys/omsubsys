@@ -1,0 +1,29 @@
+namespace client
+
+test "each request is taken once" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/dist/request-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let directory = request_directory("$root/viewer.app")
+        assert directory == "$root/viewer.requests"
+        assert take_requests(directory) == 0
+        assert leave_request(directory).is_some()
+        assert leave_request(directory).is_some()
+        assert take_requests(directory) == 2
+        assert take_requests(directory) == 0
+        // A full directory takes no more, so clicks cannot pile up.
+        for _ in 0..8 { assert leave_request(directory).is_some() }
+        assert leave_request(directory).is_none()
+        assert take_requests(directory) == 8
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "open is repeated only while a request waits" {
+    let pending = PendingLaunch { request: "r", argv: Vec.new<str>(), since: 0, woken: 0 }
+    assert pending_step(pending, false, 0) is .Drop
+    assert pending_step(pending, true, 500_000_000) is .Wait
+    assert pending_step(pending, true, 1_000_000_000) is .Wake
+    let last = PendingLaunch { request: "r", argv: Vec.new<str>(), since: 0, woken: 3 }
+    assert pending_step(last, true, 60_000_000_000) is .Drop
+}

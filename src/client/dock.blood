@@ -57,7 +57,8 @@ pub struct DockEntry {
 }
 
 pub enum DockLaunch {
-    Opened
+    /// `open` ran. With a request left, watch that somebody takes it.
+    Opened(Option<PendingLaunch>)
     /// Not running from a bundle that can be copied: open the windows here.
     Unavailable
     Failed(str)
@@ -499,7 +500,7 @@ pub fn open_argv(executable: str, bundle: str) -> Vec<str> needs { std.sys.Env }
 
 /// Makes or updates the Dock app for `app` and opens it.
 pub fn open_in_dock(paths: omcore.Paths, host: omcore.Host, app: omcore.App, move icon: Option<Vec<u8>>) -> DockLaunch
-    needs { appkit.Ui, DockTools, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random }
+    needs { appkit.Ui, DockTools, std.sys.Env, std.sys.Process, std.sys.Fs, std.sys.Random, std.sys.Clock }
 {
     let .Ok(executable) = try std.sys.Process.self_path() else { return .Unavailable }
     // A bare development binary has no Resources to give a viewer.
@@ -509,8 +510,40 @@ pub fn open_in_dock(paths: omcore.Paths, host: omcore.Host, app: omcore.App, mov
         DockError { message } => return .Failed("Could not prepare ${app.name}: $message")
         std.sys.IoError { path, .. } => return .Failed("Could not prepare ${app.name}: cannot write $path")
     }
-    match try dock_run_tool(open_argv(executable, bundle)) {
-        .Ok(_) => .Opened
-        .Err(e) => .Failed("Could not open ${app.name}: ${e.message}")
+    // Before `open`, so that the process it starts finds the request.
+    let request = leave_request(request_directory(bundle))
+    let argv = open_argv(executable, bundle)
+    match try dock_run_tool(argv.clone()) {
+        .Ok(_) => {
+            match move request {
+                .Some(path) => .Opened(.Some(PendingLaunch { request: path.clone(), argv: argv, since: std.sys.Clock.now(), woken: 0 }))
+                .None => .Opened(.None)
+            }
+        }
+        .Err(e) => {
+            if request is .Some(path) { let _ = try std.sys.Fs.remove(path) }
+            .Failed("Could not open ${app.name}: ${e.message}")
+        }
     }
+}
+
+/// Repeats `open` for a launch nobody has taken. False when done with it.
+pub fn wake_dock_app(mut pending: PendingLaunch) -> bool needs { DockTools, std.sys.Process, std.sys.Fs, std.sys.Clock } {
+    let waiting = dock_exists(pending.request)
+    match pending_step(pending, waiting, std.sys.Clock.now()) {
+        .Wait => true
+        .Wake => {
+            let _ = try dock_run_tool(pending.argv.clone())
+            pending.woken += 1
+            true
+        }
+        .Drop => false
+    }
+}
+
+/// Where this Dock app's requests are left, "" outside a Dock app.
+pub fn own_requests() -> str needs { std.sys.Process } {
+    let executable = (try std.sys.Process.self_path()).ok() ?? ""
+    if dock_file_name(executable) != DOCK_EXECUTABLE { return "" }
+    request_directory(dock_parent_of(dock_parent_of(dock_parent_of(executable))))
 }

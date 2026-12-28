@@ -17,6 +17,16 @@ cat > "$work/bundle.tar"
 tar -xOf "$work/bundle.tar" "$agent" > "$work/agent"
 test -s "$work/agent"
 chmod 755 "$work/agent"
+# The Wayland agent is verified before anything is replaced. A bundle built
+# without it still installs the rest.
+wayland="wayland-bridge-agent-$arch"
+tar -tf "$work/bundle.tar" > "$work/names"
+if grep -qxF "$wayland" "$work/names"; then
+    tar -xOf "$work/bundle.tar" "$wayland" > "$work/$wayland"
+    tar -xOf "$work/bundle.tar" "$wayland.sha256" > "$work/$wayland.sha256"
+    (cd "$work" && sha256sum --strict --check "$wayland.sha256")
+    chmod 755 "$work/$wayland"
+fi
 if [ -n "$revision" ]; then
     server="omsubsys-server-$arch"
     tar -xOf "$work/bundle.tar" "$server" > "$work/$server"
@@ -25,4 +35,6 @@ if [ -n "$revision" ]; then
     chmod 755 "$work/$server"
     mv -f "$work/$server" "$dir/launchpad-server-$revision"
 fi
+# Before the X11 agent, which runs it.
+if [ -f "$work/$wayland" ]; then mv -f "$work/$wayland" "$dir/wayland-bridge-agent"; fi
 mv -f "$work/agent" "$dir/x11-bridge-agent"

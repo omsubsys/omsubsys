@@ -1,0 +1,35 @@
+/// The choice of default agent, when the guest has none yet.
+namespace client
+
+pub enum AgentPicker {
+    /// Show the list and wait.
+    Ask
+    /// Answer with this agent without showing anything, "" for none. An alert
+    /// blocks the main loop, so tests use this.
+    Answer(str)
+}
+
+priv fn chosen_agent(picker: AgentPicker, agents: Vec<str>) -> Option<str> needs { appkit.Ui } {
+    match picker {
+        .Answer(agent) => if agents.contains(agent) { .Some(agent.clone()) } else { .None }
+        .Ask => {
+            let buttons = agents.clone()
+            buttons.push("Cancel")
+            let index = appkit.alert(
+                "Choose an AI agent",
+                "Omarchy has no default agent yet. The one you choose becomes its default.",
+                buttons.view_of(),
+            )
+            if index < agents.len() { .Some(agents[index].clone()) } else { .None }
+        }
+    }
+}
+
+pub fn answer_agent_choice(mut session: Session, paths: omcore.Paths, picker: AgentPicker, agents: Vec<str>)
+    needs { appkit.Ui, std.sys.Process, std.sys.Threads, appkit.Rt, appkit.App }
+{
+    match chosen_agent(picker, agents) {
+        .Some(agent) => session.choose_agent(paths, agent)
+        .None => session.decline_agent()
+    }
+}
