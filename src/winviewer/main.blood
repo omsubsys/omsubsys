@@ -4,6 +4,7 @@ namespace winviewer
 
 /// The longest a frame or a queued control waits for the loop.
 priv const TURN_MS: u32 = 8
+priv const LEAVE_MS: u64 = 300
 priv const TITLE: str = "omsubsys"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } {
@@ -166,6 +167,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
     let opened = false
     let watching = true
     let failure = ""
+    let leaving: u64 = 0
     let lock = instance
     let boxes = Vec.new<u64>()
     let said_once = Vec.new<str>()
@@ -177,11 +179,20 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
         let message = win.empty_message()
         while win.User.peek_message(mut message, 0u64, 0u32, 0u32, 1u32) != 0 {
             let taken = false
+            let echo = false
             for i in 0u64..windows.len() {
                 if windows[i].window != 0 && windows[i].window == message.window {
                     taken = windows[i].handle(message)
+                    echo = taken && windows[i].secondary
                     break
                 }
+            }
+            if echo && is_key(message.message) {
+                for i in 0u64..windows.len() {
+                    if windows[i].window != message.window { windows[i].echo_key(message) }
+                }
+            } else if echo && message.message == win.EVENT_FOCUS && message.wparam == 0u64 {
+                for i in 0u64..windows.len() { windows[i].drop_echo() }
             }
             if !taken {
                 // A drag or resize starts inside this call.
@@ -201,7 +212,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                             errors.push(LIMIT_NOTICE.clone())
                         } else {
                             let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
-                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner) is .Some(remote) {
+                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner, windows.len() > 0) is .Some(remote) {
                                 windows.push_linear(remote)
                                 opened = true
                             } else {
@@ -236,6 +247,29 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
         for i in 0u64..windows.len() {
             windows[i].set_icon(small, big)
             if lock != 0u64 { windows[i].adopt(name, agent.relaunch) }
+        }
+        // Closing the last of the app's own windows takes its menus and
+        // dialogs with it.
+        let closing = false
+        let staying = false
+        for i in 0u64..windows.len() {
+            if windows[i].secondary { continue }
+            if windows[i].user_closed() { closing = true } else { staying = true }
+        }
+        if closing && !staying && leaving == 0 {
+            // A menu left open in the guest is one the next viewer is never
+            // told of: Escape closes it, and needs a moment to get there.
+            leaving = win.Kernel.tick_count()
+            if windows.len() > 1 {
+                for i in 0u64..windows.len() { windows[i].escape() }
+                leaving += LEAVE_MS
+            }
+        }
+        // Any other window the user closed goes at once; the last ones go when
+        // Escape has had its moment, menus and dialogs with them.
+        let due = leaving != 0 && win.Kernel.tick_count() >= leaving
+        for i in 0u64..windows.len() {
+            if due || (windows[i].user_closed() && (windows[i].secondary || staying)) { windows[i].dismiss() }
         }
         // Popping twice keeps the order.
         let held = Vec.new_linear<Remote>()

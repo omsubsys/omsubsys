@@ -138,6 +138,12 @@ pub fn Delivery.apply(mut d: Delivery, update: StreamUpdate) {
     }
 }
 
+/// Takes `size` as the viewport without asking the guest to match it.
+pub fn Delivery.keep_size(mut d: Delivery, size: (f64, f64)) {
+    d.viewport = size
+    d.resize_since = .None
+}
+
 /// Asks the guest to take the viewport's size once it has stopped changing.
 pub fn Delivery.sync_viewport(mut d: Delivery, size: (f64, f64), live_resize: bool, now: u64) {
     if d.frame_size.0 == 0 { return }

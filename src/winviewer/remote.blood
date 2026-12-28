@@ -30,6 +30,9 @@ pub linear struct Remote {
     priv unsent: bool
     /// The new connection has not drawn yet.
     priv stale: bool
+    /// Opened beside another window, as a dialog or a menu is: it keeps the
+    /// guest's size.
+    pub secondary: bool
     priv engine: wininput.Engine
     priv clipboard: omcore.ClipboardState
     priv frame: Option<omcore.Picture>
@@ -37,8 +40,10 @@ pub linear struct Remote {
     /// The title of a window that has none.
     priv name: str
     priv focused: bool
-    /// The user closed the window.
+    /// The window is finished.
     priv closed: bool
+    /// The user clicked close.
+    priv asked: bool
     priv has_icon: bool
 }
 
@@ -75,7 +80,7 @@ priv fn Link.close(move l: Link) needs { std.sys.Threads } {
     std.sync.Channel.release(move updates)
 }
 
-pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64) -> Option<Remote>
+pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64, secondary: bool) -> Option<Remote>
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, win.Kernel, std.Unsafe }
 {
     let .Some(link) = connect(argv.clone()) else { return .None }
@@ -95,6 +100,7 @@ pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner
         high: 0
         unsent: false
         stale: false
+        secondary: secondary
         engine: wininput.Engine.new(wininput.DEFAULT_QUEUE_CAPACITY)
         clipboard: omcore.ClipboardState {}
         frame: .None
@@ -102,6 +108,7 @@ pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner
         name: app_name(app)
         focused: false
         closed: false
+        asked: false
         has_icon: false
     })
 }
@@ -125,9 +132,9 @@ pub fn Remote.reconnect(move r: Remote) -> Remote
 {
     if r.retry_at == 0 || win.Kernel.tick_count() * 1000000u64 < r.retry_at { return r }
     let .Some(fresh) = connect(r.argv.clone()) else { return r }
-    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
+    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, secondary, engine, clipboard, frame, title, name, focused, closed, asked, has_icon, .. } = r
     link.close()
-    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, secondary: secondary, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, asked: asked, has_icon: has_icon }
 }
 
 /// Once there is a window: lets a second launch find it.
@@ -194,6 +201,7 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
     if fresh {
         if r.retries > 0 && r.window != 0 { win.title_window(r.window, r.title) }
         r.retries = 0
+        let reconnected = r.stale
         if r.stale {
             // Anything recorded while down never reached this connection.
             restart_input(mut r.engine, r.focused)
@@ -202,7 +210,8 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
         }
         let shown = r.window == 0
         if shown {
-            r.window = win.open_window(r.title, r.block)
+            let own: Option<(u32, u32)> = if r.secondary && r.frame is .Some(picture) { .Some((picture.width, picture.height)) } else { .None }
+            r.window = win.open_window(r.title, r.block, own)
             if r.window == 0 {
                 errors.push("Cannot create a window.")
                 return false
@@ -212,6 +221,11 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
             let _ = win.User.show_window(r.window, 4)
         }
         r.engine.shown()
+        // Never resize what keeps its own size, on a new connection either.
+        if r.secondary && (shown || reconnected) {
+            let client = win.client_size(r.window)
+            r.link.delivery.keep_size((client.0.to_f64(), client.1.to_f64()))
+        }
     }
     if fresh || state.read_at(win.SURFACE_LOST) != 0u64 {
         state.write_at(win.SURFACE_LOST, 0u64)
@@ -350,11 +364,44 @@ priv fn Remote.write_clipboard(mut r: Remote) needs { Desktop, std.Unsafe } {
     }
 }
 
+/// A key pressed in a secondary window, for this one's stream too. A guest
+/// menu leaves the X focus on the window that opened it, and the agent takes
+/// keys only for the focused window, so exactly one stream types each.
+pub fn Remote.echo_key(mut r: Remote, message: win.Message) needs { Desktop } {
+    r.engine.focus_gained()
+    r.key(message, message.message == win.WM_KEYDOWN || message.message == win.WM_SYSKEYDOWN)
+    r.send_input()
+}
+
+/// Presses and releases Escape in this window's stream.
+pub fn Remote.escape(mut r: Remote) needs { Desktop } {
+    if r.secondary { return }
+    let message = win.empty_message()
+    message.wparam = 0x1Bu64
+    message.lparam = 0x10001i64
+    message.message = win.WM_KEYDOWN
+    r.echo_key(message)
+    message.message = win.WM_KEYUP
+    r.echo_key(message)
+}
+
+/// The user asked to close it.
+pub fn Remote.user_closed(r: Remote) -> bool { r.asked }
+
+pub fn Remote.dismiss(mut r: Remote) { r.closed = true }
+
+/// Gives up keys echoed to a window that does not have the keyboard.
+pub fn Remote.drop_echo(mut r: Remote) {
+    if r.focused { return }
+    r.engine.focus_lost()
+    r.send_input()
+}
+
 /// A queued message for this window. False when Windows should still have it.
 pub fn Remote.handle(mut r: Remote, message: win.Message) -> bool needs { Desktop, std.Unsafe } {
     let kind = message.message
     if kind == win.EVENT_CLOSE {
-        r.closed = true
+        r.asked = true
     } else if kind == win.WM_CLIPBOARDUPDATE {
         if r.focused { r.offer_clipboard() }
     } else if kind == win.WM_CHAR {

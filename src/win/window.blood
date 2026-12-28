@@ -111,14 +111,16 @@ pub fn register_window_class(procedure: u64) -> bool needs { User, Kernel, std.U
     User.register_class(info) != 0u16
 }
 
-/// A shown window with a 960x640 logical client area, or 0. `block` is its
+/// A shown window with a client area of `size`, else 960x640 logical, or 0. `block` is its
 /// surface.
-pub fn open_window(title: str, block: u64) -> u64 needs { User, Kernel, std.Unsafe } {
+pub fn open_window(title: str, block: u64, size: Option<(u32, u32)>) -> u64 needs { User, Kernel, std.Unsafe } {
     let dpi = User.dpi_for_system().to_i32()
     let area = Rect { left: 0, top: 0, right: 1280, bottom: 720 }
     // SPI_GETWORKAREA
     let _ = User.work_area(48u32, 0u32, mut area, 0u32)
-    let outer = Rect { left: 0, top: 0, right: 960 * dpi / 96, bottom: 640 * dpi / 96 }
+    // `size` is in pixels, to show a picture as it is.
+    let client = if size is .Some(own) { (own.0.to_i32(), own.1.to_i32()) } else { (960 * dpi / 96, 640 * dpi / 96) }
+    let outer = Rect { left: 0, top: 0, right: client.0, bottom: client.1 }
     let _ = User.adjust_for_dpi(mut outer, STYLE, 0, 0u32, dpi.to_u32())
     let width = std.num.min(outer.right - outer.left, area.right - area.left)
     let height = std.num.min(outer.bottom - outer.top, area.bottom - area.top)
