@@ -4,16 +4,10 @@ namespace panels
 @derive(Copy, Eq)
 pub enum Msg {
     Tick
-    Select { at: u64 }
+    // The launcher.
     /// A row of the list was clicked.
     Pick { at: u64 }
     OpenApp { at: u64 }
-    Add
-    Edit
-    Remove
-    KeepMachine
-    Cancel
-    Save
     Refresh
     Trust
     Setup
@@ -26,6 +20,24 @@ pub enum Msg {
     Submit
     Escape
     Close
+    // Manage Machines.
+    Machine { at: u64 }
+    /// A double click on a saved machine.
+    ConnectTo { at: u64 }
+    Details
+    Back
+    AddRemote
+    EditMachine
+    Save
+    Remove
+    CancelRemove
+    Connect
+    InstallAgent
+    CloseMachines
+    MachineEscape
+    MachineEnter
+    MachineUp
+    MachineDown
 }
 
 /// Messages that carry text.
@@ -48,6 +60,8 @@ pub enum Command {
     Trust { gen: u64, target: str, file: str, lines: str }
     Install { gen: u64, target: str }
     Lock { gen: u64, target: str }
+    /// Does the machine answer? Its reply goes to `State.probed`.
+    Probe { gen: u64, target: str }
     Launch { target: str, id: str, name: str }
 }
 
@@ -106,14 +120,18 @@ pub struct State {
     pub searched: str = ""
     pub cursor: u64 = 0u64
     pub top: u64 = 0u64
-    /// The machine list is up.
-    pub managing: bool = false
-    pub form: bool = false
-    pub editing: Option<u64> = Option.None
+    pub manage: Manage = Manage {}
+    pub connection: omcore.Connection = omcore.Connection.Checking
+    /// Show the launcher once the machine answers.
+    pub show_pending: bool = false
+    /// The launcher is wanted in front; the platform clears it.
+    pub raise: bool = false
+    pub next_probe: u64 = 0u64
+    pub probing: bool = false
+    /// Turns the progress bar.
+    pub ticks: u64 = 0u64
     pub name: str = ""
     pub target: str = ""
-    pub form_error: str = ""
-    pub confirm_remove: bool = false
     pub notice: str = ""
     pub prints: str = ""
     pub key_lines: str = ""
@@ -132,22 +150,35 @@ pub struct State {
     pub locked: str = ""
 }
 
-/// Reads the saved machines and lists the selected one's apps.
+/// Reads the saved machines. With a selected machine the launcher shows once it
+/// answers; without one only Manage Machines opens.
 pub fn State.start(mut s: State) needs { std.sys.Fs } {
-    let problem = s.locked.clone()
     match try omcore.load_machines(machines_path(s)) {
         // VM profiles may have no place here, but are kept when saving.
         .Ok(machines) => s.machines = machines.clone()
-        .Err(e) => problem = e.message.clone()
+        .Err(e) => s.manage.load_error = e.message.clone()
     }
+    s.selected = s.machines.len()
     if (try omcore.load_host(s.paths.target)) is .Ok(host) {
         for i in 0u64..s.machines.len() {
             if s.machines[i].matches(host) { s.selected = i }
         }
+        if s.selected == s.machines.len() { s.machines.push(omcore.Machine.from_host(host)) }
     }
+    s.visible = false
     s.connect()
-    // After connecting, which starts with a clean footer.
-    s.notice = problem.clone()
+    if s.selected >= s.machines.len() || (is_vm(s, s.selected) && !s.caps.local_vms) {
+        s.open_machines()
+    } else if s.load == .Loading {
+        s.show_pending = true
+    } else {
+        s.visible = true
+    }
+    if !s.locked.is_empty() {
+        s.notice = s.locked.clone()
+        s.manage.say(s.locked.clone(), true)
+    }
+    if !s.manage.load_error.is_empty() { s.manage.say(s.manage.load_error.clone(), true) }
 }
 
 pub fn machines_path(s: State) -> str { omcore.beside_target(s.paths.target, "machines.json") }
@@ -186,6 +217,8 @@ pub fn State.connect(mut s: State) {
     s.installing = false
     s.focus = "search"
     let target = target_of(s)
+    s.connection = .Checking
+    s.probing = false
     if target != s.searched {
         s.query = ""
         s.searched = target.clone()
@@ -208,48 +241,150 @@ pub fn State.connect(mut s: State) {
     s.wanted.push(.List { gen: s.gen, target: target })
 }
 
-pub fn State.listed(mut s: State, reply: Reply) {
+pub fn State.listed(mut s: State, reply: Reply) needs { std.sys.Fs } {
     if reply.code == 0 {
         match try omcore.parse_catalogue(std.sys.decode_utf8_lossy(reply.out.clone())) {
             .Ok(apps) => {
                 s.apps = apps.clone()
                 s.load = .Ready
+                s.connection = .Online
                 s.filter()
-                if !s.form { s.focus = "search" }
+                s.focus = "search"
                 if !s.apps.is_empty() {
                     let ids = Vec.new<str>()
                     for app in s.apps { ids.push(app.id.clone()) }
                     s.wanted.push(.Icons { gen: s.gen, target: target_of(s), ids: ids })
                 }
+                if s.manage.connecting is .Some(_) { s.connected() }
+                if s.show_pending { s.present() }
             }
             .Err(e) => {
                 s.load = .Failed { problem: .Other }
                 s.detail = e.message.clone()
+                s.failed()
             }
         }
         return
     }
     let problem = omcore.launcher_problem(reply.code, reply.err)
     s.load = .Failed { problem: problem }
+    s.connection = if problem == .Unreachable { .Offline } else { .Online }
     // ssh's changed-key banner says nothing the title does not.
     s.detail = if problem == .ChangedHostKey {
         "ssh rejected the key ${target_of(s)} offered."
     } else {
         omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     }
-    if problem == .UnknownHost && !s.caps.trust { return }
-    if problem == .UnknownHost && !s.locked.is_empty() {
+    if problem == .UnknownHost && s.caps.trust && !s.locked.is_empty() {
         // The scan would write there.
         s.notice = UNSAFE_FOLDER
-    } else if problem == .UnknownHost {
+    } else if problem == .UnknownHost && s.caps.trust {
         s.wanted.push(.Scan { gen: s.gen, target: target_of(s) })
+    }
+    s.failed()
+}
+
+/// Manage Machines' connection worked: that machine is now the selected one.
+priv fn State.connected(mut s: State) needs { std.sys.Fs } {
+    s.manage.connecting = .None
+    s.keep_target()
+    s.manage.say("Connected to ${target_of(s)}. Found ${s.apps.len()} desktop apps.", false)
+    s.manage.open = false
+    s.show_pending = true
+}
+
+priv fn State.keep_target(mut s: State) needs { std.sys.Fs } {
+    if usable(target_of(s)) && s.locked.is_empty() {
+        let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
+    }
+}
+
+/// The machine did not list its apps. Manage Machines says so itself and keeps
+/// the machine that was selected; the launcher shows what needs the user.
+priv fn State.failed(mut s: State) needs { std.sys.Fs } {
+    let problem: omcore.Problem = if s.load is .Failed { problem } { problem } else { .Other }
+    let asks = problem == .UnknownHost && s.caps.trust
+    if s.manage.connecting is .Some(previous) {
+        s.manage.connecting = .None
+        if asks {
+            // The launcher asks about the key.
+            s.keep_target()
+            s.manage.open = false
+            s.present()
+        } else {
+            let why: str = s.detail.clone()
+            why.push(" Check SSH key login and host trust in Terminal.")
+            s.manage.say(move why, true)
+            s.restore(previous)
+        }
+        return
+    }
+    if s.show_pending {
+        // As on the Mac, an unreachable machine does not raise the launcher.
+        if problem == .Unreachable { s.show_pending = false } else { s.present() }
+    }
+}
+
+priv fn State.restore(mut s: State, previous: u64) {
+    if previous != s.selected {
+        s.selected = previous
+        s.connect()
+    }
+}
+
+pub fn State.present(mut s: State) {
+    s.show_pending = false
+    s.visible = true
+    s.raise = true
+    s.focus = "search"
+}
+
+/// The tray icon, its "Show omsubsys…", or a second start.
+pub fn State.show_launcher(mut s: State) {
+    if can_show(s) { s.present() } else { s.open_machines() }
+}
+
+pub fn can_show(s: State) -> bool {
+    s.selected < s.machines.len() && !(is_vm(s, s.selected) && !s.caps.local_vms) && s.connection != .Offline
+}
+
+/// Call each turn with a monotonic clock: probes every five seconds.
+pub fn State.tick(mut s: State, now: u64) {
+    s.ticks += 1u64
+    if s.probing || now < s.next_probe || s.load == .Loading || s.manage.connecting is .Some(_) || !usable(target_of(s)) { return }
+    s.next_probe = now + 5_000_000_000u64
+    s.probing = true
+    s.wanted.push(.Probe { gen: s.gen, target: target_of(s) })
+}
+
+/// Reloads on coming online; hides the launcher on going offline.
+pub fn State.probed(mut s: State, online: bool) {
+    s.probing = false
+    if online {
+        if s.connection == .Offline {
+            s.connect()
+        } else {
+            s.connection = .Online
+        }
+    } else if s.connection != .Offline {
+        // A key or agent screen came from a machine that did answer.
+        if s.connection == .Online && s.load != .Ready { return }
+        s.connection = .Offline
+        s.apps.clear()
+        s.shown.clear()
+        s.notice = "Omarchy is offline."
+        s.load = .Failed { problem: .Unreachable }
+        s.detail = ""
+        s.visible = false
+        s.show_pending = false
     }
 }
 
 /// Writes the list and the selection; a file that cannot be read is left alone.
 pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> bool needs { std.sys.Fs } {
-    if !s.locked.is_empty() {
-        s.form_error = s.locked.clone()
+    if !s.locked.is_empty() || !s.manage.load_error.is_empty() {
+        let why: str = if s.locked.is_empty() { s.manage.load_error.clone() } else { s.locked.clone() }
+        s.manage.say(move why, true)
         return false
     }
     try {
@@ -261,8 +396,8 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
             }
         }
     } catch {
-        omcore.Invalid { message } => { s.form_error = message.clone(); s.notice = message.clone(); return false }
-        std.sys.IoError { kind, .. } => { s.form_error = "Could not save. $kind"; return false }
+        omcore.Invalid { message } => { s.manage.say(message.clone(), true); return false }
+        std.sys.IoError { kind, .. } => { s.manage.say("Could not save. $kind", true); return false }
     }
     s.machines = move next
     s.selected = select
@@ -281,59 +416,6 @@ pub fn usable(target: str) -> bool {
 }
 
 priv const UNUSABLE: str = "This machine’s SSH address cannot be used. Edit or remove it."
-
-priv const VM_KEPT: str = "VM profiles cannot be changed here."
-
-priv fn State.submit_form(mut s: State) needs { std.sys.Fs } {
-    if s.editing is .Some(at) && is_vm(s, at) {
-        s.form_error = VM_KEPT
-        return
-    }
-    let target: str = s.target.trim().clone()
-    match try omcore.parse_host(target) {
-        .Ok(host) => {
-            if !(host is .Ssh(_)) {
-                s.form_error = "Enter an SSH alias or user@host."
-                return
-            }
-        }
-        .Err(_) => {
-            s.form_error = "Enter an SSH alias or user@host."
-            return
-        }
-    }
-    let name: str = if s.name.trim().is_empty() { target.clone() } else { s.name.trim().clone() }
-    let next = Vec.new<omcore.Machine>()
-    for i in 0u64..s.machines.len() {
-        if s.editing != .Some(i) {
-            if target_is(s.machines[i], target) {
-                s.form_error = "That machine is already in the list."
-                return
-            }
-            next.push(s.machines[i].clone())
-        }
-    }
-    let at = s.editing ?? next.len()
-    let machine = omcore.Machine { name: name, connection: .Remote { destination: target } }
-    let ordered = Vec.new<omcore.Machine>()
-    for i in 0u64..next.len() {
-        if i == at { ordered.push(machine.clone()) }
-        ordered.push(next[i].clone())
-    }
-    if at >= next.len() { ordered.push(machine.clone()) }
-    if s.save(move ordered, at) {
-        s.form = false
-        s.managing = false
-        s.connect()
-    }
-}
-
-priv fn target_is(m: omcore.Machine, target: str) -> bool {
-    match m.connection {
-        .Remote { destination } => destination == target
-        .Vm { .. } => false
-    }
-}
 
 priv const UNSAFE_FOLDER: str = "The settings folder is not private, so a new host key cannot be trusted here."
 
@@ -383,8 +465,14 @@ pub fn State.installed(mut s: State, reply: Reply) {
     s.installing = false
     if reply.code == 0 {
         s.connect()
+        if s.manage.connecting is .Some(_) { s.manage.say("Bridge agent installed. Checking desktop apps…", false) }
     } else {
         s.notice = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
+        if s.manage.connecting is .Some(previous) {
+            s.manage.connecting = .None
+            s.manage.say(s.notice.clone(), true)
+            s.restore(previous)
+        }
     }
 }
 
@@ -429,7 +517,7 @@ pub fn status(s: State) -> str {
     match s.load {
         .Loading => "Reading installed apps…"
         .Ready => if s.notice.is_empty() { omcore.matching_apps(s.apps.view_of(), s.query).message } else { s.notice.clone() }
-        .NoMachine => s.notice.clone()
+        .NoMachine => if s.notice.is_empty() { "No machine selected." } else { s.notice.clone() }
         // The screen above says it.
         .Failed { .. } => ""
     }
@@ -440,21 +528,6 @@ priv fn State.open_app(mut s: State, at: u64) {
     s.cursor = at
     s.failure = ""
     s.wanted.push(.Launch { target: target_of(s), id: s.shown[at].id.clone(), name: s.shown[at].name.clone() })
-}
-
-priv fn State.open_form(mut s: State, editing: Option<u64>) {
-    if (editing.map({ move at => is_vm(s, at) })) ?? false { return }
-    s.editing = editing
-    s.form = true
-    s.form_error = ""
-    s.confirm_remove = false
-    s.name = ""
-    s.target = ""
-    if editing is .Some(i) {
-        s.name = s.machines[i].name.clone()
-        s.target = target_of(s)
-    }
-    s.focus = "target"
 }
 
 priv fn State.search(mut s: State, move query: str) {
@@ -477,44 +550,11 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
         .Name(text) => s.name = text.clone()
         .Target(text) => s.target = text.clone()
         .Plain(msg) => match msg {
-            .Select { at } => if at < s.machines.len() && !s.form {
-                s.selected = at
-                s.managing = false
-                if usable(target_of(s)) && s.locked.is_empty() {
-                    let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
-                }
-                s.connect()
-            }
             .Pick { at } => if at < s.shown.len() { s.cursor = at }
             .OpenApp { at } => s.open_app(at)
-            .Add => s.open_form(.None)
-            .Edit => if s.selected < s.machines.len() { s.open_form(.Some(s.selected)) }
-            .Remove => {
-                if s.editing is .Some(at) && is_vm(s, at) {
-                    s.form_error = VM_KEPT
-                } else if !s.confirm_remove {
-                    s.confirm_remove = true
-                } else if s.editing is .Some(at) {
-                    let next = Vec.new<omcore.Machine>()
-                    for i in 0u64..s.machines.len() {
-                        if i != at { next.push(s.machines[i].clone()) }
-                    }
-                    if s.save(move next, 0u64) {
-                        s.form = false
-                        s.connect()
-                    }
-                }
-            }
-            .KeepMachine => s.confirm_remove = false
-            .Cancel => { s.form = false; s.focus = "search" }
-            .Save => s.submit_form()
             .Refresh => s.connect()
             .Trust => s.trust()
-            .Setup => if s.caps.agent_install && !s.installing && (s.load is .Failed { problem: .AgentMissing }) {
-                s.installing = true
-                s.gen += 1u64
-                s.wanted.push(.Install { gen: s.gen, target: target_of(s) })
-            }
+            .Setup => s.install()
             .Lock => if s.caps.lock {
                 if s.load == .Ready {
                     s.wanted.push(.Lock { gen: s.gen, target: target_of(s) })
@@ -522,34 +562,31 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
                     s.notice = "Omarchy is unavailable."
                 }
             }
-            .Machines => {
-                s.managing = !s.managing
-                s.form = false
-            }
+            .Machines => s.open_machines()
             .WheelUp | .WheelDown => {
                 s.top = omcore.wheel_top(s.top, s.shown.len(), ROWS, if msg == .WheelDown { 120.0 } else { -120.0 })
                 // Enter opens something on screen.
                 s.cursor = std.num.clamp(s.cursor, s.top, s.top + ROWS - 1u64)
                 if s.cursor >= s.shown.len() { s.cursor = if s.shown.is_empty() { 0u64 } else { s.shown.len() - 1u64 } }
             }
-            .Up | .Down => if !s.form && !s.managing {
+            .Up | .Down => {
                 s.cursor = omcore.move_cursor(s.cursor, s.shown.len(), msg == .Down)
                 s.top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), ROWS)
             }
-            .Submit => if s.form { s.submit_form() } else if !s.managing { s.open_app(s.cursor) }
-            .Escape => if s.form {
-                s.form = false
-                s.focus = "search"
-            } else if s.managing {
-                s.managing = false
-                s.focus = "search"
-            } else {
-                s.visible = false
-            }
-            .Close => s.visible = false
+            .Submit => s.open_app(s.cursor)
+            .Escape | .Close => s.visible = false
             .Tick => {}
+            _ => s.machines_update(msg)
         }
     }
+}
+
+priv fn State.install(mut s: State) {
+    if !s.caps.agent_install || s.installing || !(s.load is .Failed { problem: .AgentMissing }) { return }
+    s.installing = true
+    s.probing = false
+    s.gen += 1u64
+    s.wanted.push(.Install { gen: s.gen, target: target_of(s) })
 }
 
 /// Uploads the icons the machine sent. Icons are decoration: a malformed reply

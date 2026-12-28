@@ -65,3 +65,37 @@ test "arrows move, Enter opens and Escape hides from the search field" {
         assert !s.visible
     }
 }
+
+priv fn send_machines(mut w: ui.Scene<Event>, mut s: State, input: ui.Input) needs { std.sys.Fs } {
+    w.input_with(mut s, input, draw_machines, on_test)
+}
+
+priv fn click_machines(mut w: ui.Scene<Event>, mut s: State, x: f32, y: f32) needs { std.sys.Fs } {
+    send_machines(mut w, mut s, .Move { x, y })
+    send_machines(mut w, mut s, .Down { x, y })
+    send_machines(mut w, mut s, .Up { x, y })
+}
+
+test "Manage Machines: a click picks a row, Details opens it and Escape goes back, then closes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = listing()
+        s.machines.push(omcore.Machine { name: "two", connection: .Remote { destination: "two" } })
+        s.open_machines()
+        let w = ui.Scene.open<Event>(256, MANAGE_WIDTH.to_f32(), manage_height(s).to_f32())
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_machines)
+        // The second row: the list starts near 170, at 64 points a row.
+        click_machines(mut w, mut s, 100.0, 262.0)
+        assert s.manage.at == 1u64
+        send_machines(mut w, mut s, .Key { key: .Escape })
+        assert !s.manage.open
+        s.open_machines()
+        s.update(.Plain(.Details))
+        send_machines(mut w, mut s, .Key { key: .Escape })
+        assert screen(s) == .List && s.manage.open
+        // ×, top right.
+        click_machines(mut w, mut s, 478.0, 33.0)
+        assert !s.manage.open
+    }
+}

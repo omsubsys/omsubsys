@@ -1,0 +1,71 @@
+/// Manage Machines and the status menu.
+namespace panels
+
+priv fn in_folder(name: str) -> State needs { std.sys.Env } {
+    let temp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let dir = "$temp/omsubsys-$name-test"
+    let paths = omcore.Paths { host_dir: .None, target: "$dir/target", directory: dir.clone(), vm_ssh: "", fixture_ssh_config: .None }
+    State { paths: paths }
+}
+
+priv fn row(s: State, choice: MenuChoice) -> MenuRow {
+    for r in status_menu(s, "1.0") {
+        if r.choice == choice { return MenuRow { choice: r.choice, text: r.text.clone(), enabled: r.enabled } }
+    }
+    MenuRow { choice: choice, text: "" }
+}
+
+test "a machine is added, connected to, and removed on the second press" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let _ = try std.sys.Fs.make_dir_all(in_folder("manage").paths.directory)
+        let s = in_folder("manage")
+        let _ = try std.sys.Fs.remove(s.paths.target)
+        let _ = try std.sys.Fs.remove(machines_path(s))
+        s.start()
+        assert s.manage.open && !s.visible && screen(s) == .Empty
+        assert row(s, .Show).text == "Set Up omsubsys…"
+        s.update(.Plain(.AddRemote))
+        s.update(.Target("-oProxyCommand=x"))
+        s.update(.Plain(.Save))
+        assert s.manage.bad && s.machines.is_empty()
+        s.update(.Target("me@studio"))
+        s.update(.Plain(.Save))
+        assert screen(s) == .Details && s.machines.len() == 1u64 && s.selected == 1u64
+        assert s.manage.message == "SSH machine saved. Connect to load its apps."
+        s.update(.Plain(.Connect))
+        assert s.wanted.len() == 1u64 && s.manage.connecting is .Some(_)
+        let out = Vec.new<u8>()
+        for b in std.bytes.of_str("[]").view_of() { out.push(b) }
+        s.listed(Reply { code: 0, out: out })
+        // Whether "[]" parses is omcore's rule; either way the wait ends.
+        assert s.manage.connecting is .None
+        s.open_machines()
+        s.update(.Plain(.Details))
+        s.update(.Plain(.Remove))
+        s.update(.Plain(.CancelRemove))
+        assert s.machines.len() == 1u64
+        s.update(.Plain(.Remove))
+        s.update(.Plain(.Remove))
+        assert s.machines.is_empty() && !s.visible
+    }
+}
+
+test "going offline hides the launcher and the menu says so" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = in_folder("offline")
+        s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
+        s.connect()
+        s.present()
+        s.load = .Ready
+        s.connection = .Online
+        assert row(s, .Show).enabled && row(s, .Info).text == "●  Running"
+        s.probed(false)
+        assert !s.visible && s.notice == "Omarchy is offline." && s.apps.is_empty()
+        assert !row(s, .Show).enabled && row(s, .Info).text == "●  Offline"
+        s.show_launcher()
+        assert !s.visible && s.manage.open
+        s.wanted.clear()
+        s.probed(true)
+        assert s.load == .Loading && s.wanted.len() == 1u64
+    }
+}

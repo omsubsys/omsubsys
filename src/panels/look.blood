@@ -23,6 +23,11 @@ pub fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
 @derive(Copy)
 pub struct Area { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
 
+/// Manage Machines drags by its header, apart from its two buttons.
+pub fn machines_controls() -> [Area; 3] {
+    [Area { x: 464, y: 18, w: 28, h: 30 }, Area { x: 0, y: 18, w: 96, h: 30 }, Area { x: 0, y: 50, w: 520, h: 2000 }]
+}
+
 /// The launcher's controls. A press elsewhere may drag the window.
 pub fn launcher_controls() -> [Area; 5] {
     [Area { x: 324, y: 24, w: 28, h: 28 }, Area { x: 256, y: 57, w: 96, h: 26 }, Area { x: 24, y: 98, w: 328, h: 30 },

@@ -1,0 +1,233 @@
+/// The Manage Machines window.
+namespace panels
+
+priv const RED: u32 = 0xff453a
+priv const ERROR: u32 = 0xf1b39f
+priv const EDGE: f32 = 28.0
+
+priv fn line_of(mut v: ui.View<Event>, key: str, height: f32, text: str, width: u64, size: f32, face: u8, color: u32) {
+    let wrapped = omcore.wrap(text, width)
+    v.col(key, ui.Box { h: .Fixed(height), gap: 2.0 }) { mut v =>
+        for i in 0u64..wrapped.len() {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", wrapped[i], size, face, color) }
+        }
+    }
+}
+
+priv fn plain(mut v: ui.View<Event>, key: str, text: str, w: f32, msg: Msg) {
+    button(mut v, key, text, 13.0, w, MUTED, 0u32, msg)
+}
+
+priv fn bordered(mut v: ui.View<Event>, key: str, text: str, w: f32, msg: Msg) {
+    button(mut v, key, text, 13.0, w, TEXT, BORDER, msg)
+}
+
+priv fn head(s: State, mut v: ui.View<Event>) {
+    let shown = screen(s)
+    gap(mut v, "top", 18.0)
+    v.row("bar", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+        if shown == .Details || shown == .Add || shown == .Edit {
+            plain(mut v, "back", if s.machines.is_empty() { "‹ Setup" } else { "‹ Machines" }, 92.0, .Back)
+        }
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        button(mut v, "close", "×", 18.0, 28.0, MUTED, 0u32, .CloseMachines)
+        v.spacer("right", .Fixed(26.0), .Fixed(1.0))
+    }
+    gap(mut v, "above", 2.0)
+}
+
+priv fn title(s: State) -> str {
+    match screen(s) {
+        .Empty => "Set up omsubsys"
+        .List => "Your machines"
+        .Add => "Add a remote machine"
+        .Edit => "Edit machine"
+        .Details => omcore.short_name(s.machines[s.manage.at].name, 34u64)
+    }
+}
+
+priv fn subtitle(s: State) -> str {
+    match screen(s) {
+        .Empty => "Choose where your Linux apps will run."
+        .List => "Select a machine to open its apps or manage its settings."
+        .Add => "Connect over SSH to open apps from an Omarchy machine you already use."
+        .Edit => ""
+        .Details => "${s.machines[s.manage.at].kind()}  /  ${omcore.short_name(s.machines[s.manage.at].address(), 48u64)}"
+    }
+}
+
+priv fn feedback(s: State, mut v: ui.View<Event>, height: f32) {
+    line_of(mut v, "feedback", height, s.manage.message, 70u64, 12.0, ui.FACE_REGULAR, if s.manage.bad { ERROR } else { MUTED })
+}
+
+priv fn rule(mut v: ui.View<Event>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(BORDER)) })
+    v.col("rule", ui.Box { h: .Fixed(1.0), style: st }) { mut v => gap(mut v, "g", 1.0) }
+}
+
+priv fn saved_row(s: State, mut v: ui.View<Event>, i: u64) {
+    let on = i == s.manage.at
+    let machine = s.machines[i].clone()
+    let st = row_box(mut v, on)
+    v.row_ix(i, ui.Box { h: .Fixed(62.0), align: .Center, style: st }) { mut v =>
+        v.on_click(.Plain(.Machine { at: i }))
+        v.spacer("left", .Fixed(14.0), .Fixed(1.0))
+        v.col("names", ui.Box { gap: 4.0 }) { mut v =>
+            label(mut v, "name", omcore.short_name(machine.name, 36u64), 14.0, ui.FACE_REGULAR, TEXT)
+            label(mut v, "address", "${machine.kind()}  /  ${omcore.short_name(machine.address(), 50u64)}", 11.0, ui.FACE_REGULAR, MUTED)
+        }
+        if i == s.selected {
+            label(mut v, "current", "Current", 12.0, ui.FACE_REGULAR, GREEN)
+            v.spacer("right", .Fixed(14.0), .Fixed(1.0))
+        }
+    }
+    v.on_input({ move e => match e.kind {
+        .Down { clicks, .. } => if clicks >= 2u32 { .Send(Event.Plain(.ConnectTo { at: i })) } else { .Pass }
+        _ => .Pass
+    } })
+}
+
+priv fn saved_list(s: State, mut v: ui.View<Event>) {
+    let height = list_height(s).to_f32()
+    plain(mut v, "add", "+ Add remote", 150.0, .AddRemote)
+    gap(mut v, "above", 8.0)
+    v.scroll("saved", ui.Box { h: .Fixed(height), gap: 2.0 }) { mut v =>
+        for i in 0u64..s.machines.len() { saved_row(s, mut v, i) }
+    }
+    gap(mut v, "below", 28.0)
+    v.row("actions", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>
+        plain(mut v, "details", "Details…", 216.0, .Details)
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        if !read_only(s, s.manage.at) { bordered(mut v, "connect", "Connect", 232.0, .Connect) }
+    }
+}
+
+priv fn nothing_saved(s: State, mut v: ui.View<Event>) {
+    gap(mut v, "above", 7.0)
+    let st = v.style(ui.Style { bg: .Some(rgb(SELECTION)), radius: 9.0 })
+    v.row("ssh", ui.Box { h: .Fixed(74.0), align: .Center, style: st }) { mut v =>
+        v.spacer("left", .Fixed(16.0), .Fixed(1.0))
+        v.col("words", ui.Box { w: .Fixed(264.0), h: .Hug, gap: 4.0 }) { mut v =>
+            label(mut v, "heading", "Over SSH", 14.0, ui.FACE_SEMIBOLD, HEADING)
+            line_of(mut v, "text", 34.0, "Use an Omarchy machine you already have access to.", 40u64, 12.0, ui.FACE_REGULAR, MUTED)
+        }
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        bordered(mut v, "use", "Use SSH…", 150.0, .AddRemote)
+        v.spacer("right", .Fixed(16.0), .Fixed(1.0))
+    }
+    gap(mut v, "below", 3.0)
+    feedback(s, mut v, 42.0)
+}
+
+priv fn input(mut v: ui.View<Event>, key: str, caption: str, hint: str, value: str, send: |move str| -> Event) {
+    line_of(mut v, "${key}-caption", 18.0, caption, 60u64, 12.0, ui.FACE_REGULAR, MUTED)
+    gap(mut v, "${key}-gap", 4.0)
+    let boxed = boxed_field(mut v)
+    v.field(key, hint, value, ui.FieldSpec { h: .Fixed(28.0), style: boxed }, send)
+    v.on_key(.Enter, ui.Mods {}, .Plain(.MachineEnter))
+}
+
+priv fn form(s: State, mut v: ui.View<Event>) {
+    if s.manage.editing {
+        input(mut v, "name", "Name (optional)", "Name", s.name, { move text => Event.Name(text) })
+        gap(mut v, "between", 4.0)
+        input(mut v, "input", "SSH destination", "SSH alias or user@host", s.target, { move text => Event.Target(text) })
+        gap(mut v, "below", 26.0)
+    } else {
+        gap(mut v, "above", 6.0)
+        input(mut v, "input", "SSH destination", "SSH alias or user@host", s.target, { move text => Event.Target(text) })
+        gap(mut v, "below", 3.0)
+        line_of(mut v, "hint", 31.0, "Use an SSH alias (such as studio) or user@host. First confirm key-based login in Terminal.", 74u64, 12.0, ui.FACE_REGULAR, MUTED)
+    }
+    feedback(s, mut v, 40.0)
+    gap(mut v, "foot", 4.0)
+    rule(mut v)
+    gap(mut v, "above-save", 15.0)
+    v.row("actions", ui.Box { h: .Fixed(34.0) }) { mut v =>
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        bordered(mut v, "save", "Save Machine", 186.0, .Save)
+    }
+}
+
+/// An indeterminate bar.
+priv fn progress(s: State, mut v: ui.View<Event>) {
+    let track = v.style(ui.Style { bg: .Some(rgb(SELECTION)), radius: 3.0, clip_children: true })
+    let bar = v.style(ui.Style { bg: .Some(rgb(GREEN)), radius: 3.0 })
+    v.row("progress", ui.Box { h: .Fixed(6.0), style: track }) { mut v =>
+        v.spacer("before", .Fixed((s.ticks % 24u64).to_f32() * 16.0), .Fixed(1.0))
+        v.col("bar", ui.Box { w: .Fixed(96.0), h: .Fixed(6.0), style: bar }) { mut v => gap(mut v, "g", 1.0) }
+    }
+}
+
+priv fn details(s: State, mut v: ui.View<Event>) {
+    let at = s.manage.at
+    let kept = read_only(s, at)
+    if s.manage.connecting is .Some(_) {
+        gap(mut v, "above", 5.0)
+        line_of(mut v, "phase", 34.0, if s.installing { "Setting up app access" } else { "Loading desktop apps" }, 60u64, 16.0, ui.FACE_SEMIBOLD, HEADING)
+        progress(s, mut v)
+        gap(mut v, "between", 17.0)
+        feedback(s, mut v, 72.0)
+        rule(mut v)
+        return
+    }
+    if s.manage.confirming {
+        gap(mut v, "above", 24.0)
+        line_of(mut v, "question", 180.0, s.manage.message, 64u64, 13.0, ui.FACE_REGULAR, TEXT)
+    } else {
+        gap(mut v, "above", 4.0)
+        let hint: str = if kept {
+            "VM profiles are kept, but cannot be opened or edited here yet."
+        } else if s.caps.agent_install {
+            "If this machine needs the omsubsys bridge, choose Install agent."
+        } else {
+            "The omsubsys bridge agent must already be installed on this machine."
+        }
+        line_of(mut v, "hint", 56.0, hint, 70u64, 12.0, ui.FACE_REGULAR, MUTED)
+        v.row("edit-row", ui.Box { h: .Fixed(34.0) }) { mut v =>
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            if !kept && !is_vm(s, at) { plain(mut v, "edit", "Edit", 152.0, .EditMachine) }
+        }
+        gap(mut v, "between", 40.0)
+        feedback(s, mut v, 70.0)
+    }
+    rule(mut v)
+    gap(mut v, "foot", 15.0)
+    v.row("actions", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v =>
+        if !kept && !is_vm(s, at) {
+            button(mut v, "remove", if s.manage.confirming { "Confirm remove" } else { "Remove…" }, 13.0, 104.0, if s.manage.confirming { RED } else { MUTED }, 0u32, .Remove)
+            if s.caps.agent_install && !s.manage.confirming { plain(mut v, "install", "Install agent", 154.0, .InstallAgent) }
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            if s.manage.confirming {
+                bordered(mut v, "cancel", "Cancel", 186.0, .CancelRemove)
+            } else {
+                bordered(mut v, "connect", "Connect", 186.0, .Connect)
+            }
+        }
+    }
+}
+
+pub fn draw_machines(s: State, mut v: ui.View<Event>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(BORDER)), border_w: 2.0, corners: .Sharp })
+    v.col("machines", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Plain(.MachineEscape))
+        v.key(.Up, ui.Mods {}, .Plain(.MachineUp))
+        v.key(.Down, ui.Mods {}, .Plain(.MachineDown))
+        v.key(.Enter, ui.Mods {}, .Plain(.MachineEnter))
+        head(s, mut v)
+        let inside = v.style(ui.Style { pad: ui.Insets.xy(EDGE, 0.0) })
+        v.col("body", ui.Box { h: .Fill, style: inside }) { mut v =>
+            line_of(mut v, "title", 42.0, title(s), 40u64, 25.0, ui.FACE_SEMIBOLD, HEADING)
+            if screen(s) != .Edit { line_of(mut v, "subtitle", 34.0, subtitle(s), 68u64, 13.0, ui.FACE_REGULAR, MUTED) }
+            match screen(s) {
+                .Empty => nothing_saved(s, mut v)
+                .List => {
+                    gap(mut v, "add-gap", 6.0)
+                    saved_list(s, mut v)
+                }
+                .Add | .Edit => form(s, mut v)
+                .Details => details(s, mut v)
+            }
+        }
+    }
+}

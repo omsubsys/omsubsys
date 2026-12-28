@@ -72,20 +72,16 @@ test "a character typed on a button goes to the search" {
     }
 }
 
-test "a VM profile cannot be edited or removed" {
+test "a VM profile is read-only" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = trusting()
         s.machines.clear()
         s.machines.push(omcore.Machine { name: "vm", connection: .Vm { workspace: "", user: "u", port: 2222u16, unattended: false, specs: omcore.VmSpecs {} } })
-        s.update(.Plain(.Edit))
-        assert !s.form
-        s.editing = .Some(0u64)
-        s.form = true
-        s.target = "user@host"
-        s.update(.Plain(.Save))
-        s.update(.Plain(.Remove))
-        s.update(.Plain(.Remove))
-        assert s.machines.len() == 1u64 && is_vm(s, 0u64) && !s.form_error.is_empty()
+        s.open_machines()
+        s.update(.Plain(.Details))
+        assert screen(s) == .Details && read_only(s, 0u64)
+        for msg in [Msg.EditMachine, Msg.Remove, Msg.Remove, Msg.Connect, Msg.InstallAgent, Msg.Save] { s.update(.Plain(msg)) }
+        assert s.machines.len() == 1u64 && screen(s) == .Details && s.wanted.is_empty()
     }
 }
 
@@ -117,11 +113,18 @@ test "an unusable address runs nothing, and can still be edited and removed" {
             s.update(.Plain(.Trust))
             s.update(.Plain(.Submit))
             assert s.wanted.is_empty()
-            s.update(.Plain(.Edit))
-            assert s.form
+            s.open_machines()
+            s.update(.Plain(.Details))
+            s.update(.Plain(.Connect))
+            assert s.wanted.is_empty() && s.manage.bad
+            s.update(.Plain(.EditMachine))
+            assert screen(s) == .Edit
+            s.update(.Plain(.Back))
+            s.update(.Plain(.Details))
             s.update(.Plain(.Remove))
+            assert s.manage.confirming && s.machines.len() == 1u64
             s.update(.Plain(.Remove))
-            assert s.machines.is_empty()
+            assert s.machines.is_empty() && screen(s) == .Empty
         }
     }
 }

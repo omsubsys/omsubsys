@@ -1,0 +1,280 @@
+/// Manage Machines: the saved machines, adding, editing and removing them, and
+/// connecting. The view is in `machines_view.blood`.
+namespace panels
+
+pub struct Manage {
+    pub open: bool = false
+    /// The window is wanted in front; the platform clears it.
+    pub raise: bool = false
+    /// The highlighted machine.
+    pub at: u64 = 0u64
+    /// Its own page is up.
+    pub details: bool = false
+    pub adding: bool = false
+    pub editing: bool = false
+    /// "Remove…" was pressed once.
+    pub confirming: bool = false
+    /// The line under the controls; `bad` shows it as an error.
+    pub message: str = ""
+    pub bad: bool = false
+    /// A connection is under way; the machine to go back to if it fails.
+    pub connecting: Option<u64> = Option.None
+    /// Why the saved machines cannot be read; "" when they can.
+    pub load_error: str = ""
+}
+
+pub fn Manage.say(mut m: Manage, move text: str, bad: bool) {
+    m.message = move text
+    m.bad = bad
+}
+
+/// Which page shows.
+@derive(Copy, Eq)
+pub enum Screen {
+    /// No machine yet.
+    Empty
+    List
+    Details
+    Add
+    Edit
+}
+
+pub fn screen(s: State) -> Screen {
+    let m = s.manage
+    if m.adding { return .Add }
+    if m.editing { return .Edit }
+    if s.machines.is_empty() { return .Empty }
+    if m.details && m.at < s.machines.len() { .Details } else { .List }
+}
+
+pub const MANAGE_WIDTH: i32 = 520
+
+/// The height of the list of saved machines, at 64 points a row.
+pub fn list_height(s: State) -> i32 {
+    std.num.clamp(s.machines.len().to_i32() * 64, 80, 232)
+}
+
+/// The window's height for what it shows, as on the Mac.
+pub fn manage_height(s: State) -> i32 {
+    match screen(s) {
+        .Empty => if s.caps.local_vms { 356 } else { 272 }
+        .List => 256 + list_height(s)
+        .Add | .Edit => 330
+        .Details => if s.manage.connecting is .Some(_) { 330 } else { 400 }
+    }
+}
+
+pub fn State.open_machines(mut s: State) {
+    s.manage.open = true
+    s.manage.raise = true
+    if s.manage.connecting is .None && !s.manage.adding && !s.manage.editing {
+        s.manage.confirming = false
+        if s.selected < s.machines.len() { s.manage.at = s.selected }
+        if s.manage.at >= s.machines.len() { s.manage.at = 0u64 }
+    }
+}
+
+priv fn State.show_list(mut s: State) {
+    s.manage.details = false
+    s.manage.adding = false
+    s.manage.editing = false
+    s.manage.confirming = false
+    s.manage.say(s.manage.load_error.clone(), !s.manage.load_error.is_empty())
+}
+
+/// A VM entry is left as saved where VMs cannot be run.
+pub fn read_only(s: State, at: u64) -> bool { is_vm(s, at) && !s.caps.local_vms }
+
+pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
+    let busy = s.manage.connecting is .Some(_)
+    let shown = screen(s)
+    match msg {
+        .CloseMachines => s.manage.open = false
+        .MachineEscape => if s.manage.confirming {
+            s.machines_update(.CancelRemove)
+        } else if shown == .List || shown == .Empty || busy {
+            s.manage.open = false
+        } else {
+            s.show_list()
+        }
+        .MachineEnter => if s.manage.confirming {
+            s.machines_update(.CancelRemove)
+        } else if shown == .Add || shown == .Edit {
+            s.machines_update(.Save)
+        } else if shown == .Empty {
+            s.machines_update(.AddRemote)
+        } else {
+            s.machines_update(.Connect)
+        }
+        .MachineUp | .MachineDown => if shown == .List && !busy {
+            s.manage.at = omcore.move_cursor(s.manage.at, s.machines.len(), msg == .MachineDown)
+        }
+        .Machine { at } => if at < s.machines.len() && !busy { s.manage.at = at }
+        .ConnectTo { at } => if at < s.machines.len() && !busy {
+            s.manage.at = at
+            s.begin_connect(false)
+        }
+        .Details => if shown == .List && s.manage.at < s.machines.len() {
+            s.manage.details = true
+            s.manage.say("", false)
+        }
+        .Back => if !busy {
+            if s.manage.confirming {
+                s.manage.confirming = false
+                s.manage.say("", false)
+            } else {
+                s.show_list()
+            }
+        }
+        .AddRemote => if !busy && s.manage.load_error.is_empty() {
+            s.manage.adding = true
+            s.manage.details = true
+            s.manage.confirming = false
+            s.manage.say("", false)
+            s.target = ""
+            s.focus = "input"
+        }
+        .EditMachine => if shown == .Details && !busy && !is_vm(s, s.manage.at) {
+            s.manage.editing = true
+            s.manage.confirming = false
+            s.manage.say("", false)
+            let machine = s.machines[s.manage.at].clone()
+            s.name = machine.name.clone()
+            s.target = machine.address()
+            s.focus = "input"
+        }
+        .Save => if s.manage.adding { s.add_machine() } else if s.manage.editing { s.save_edit() }
+        .Remove => if shown == .Details && !busy && s.manage.load_error.is_empty() && !is_vm(s, s.manage.at) {
+            if s.manage.confirming {
+                s.remove_machine()
+            } else {
+                s.manage.say("Remove this machine from omsubsys’s saved machines?", false)
+                s.manage.confirming = true
+            }
+        }
+        .CancelRemove => if s.manage.confirming {
+            s.manage.confirming = false
+            s.manage.say("", false)
+        }
+        .Connect => s.begin_connect(false)
+        .InstallAgent => if s.caps.agent_install && shown == .Details { s.begin_connect(true) }
+        _ => {}
+    }
+    // Only a form has a field to give the keyboard.
+    if (!s.manage.open || (screen(s) != .Add && screen(s) != .Edit)) && s.focus != "search" { s.focus = "" }
+}
+
+/// Reads the highlighted machine's apps, installing the agent first if asked.
+priv fn State.begin_connect(mut s: State, install: bool) {
+    let at = s.manage.at
+    if s.manage.connecting is .Some(_) || s.manage.confirming || at >= s.machines.len() || read_only(s, at) || is_vm(s, at) { return }
+    let previous = s.selected
+    s.selected = at
+    s.manage.details = true
+    if !usable(target_of(s)) {
+        s.selected = previous
+        s.manage.say("This machine’s SSH address cannot be used. Edit or remove it.", true)
+        return
+    }
+    s.connect()
+    if s.load != .Loading {
+        let why: str = s.detail.clone()
+        s.selected = previous
+        s.connect()
+        s.manage.say(move why, true)
+        return
+    }
+    s.manage.connecting = .Some(previous)
+    if install {
+        // Nothing is listed until the agent is in.
+        s.wanted.clear()
+        s.installing = true
+        s.probing = false
+        s.gen += 1u64
+        s.wanted.push(.Install { gen: s.gen, target: target_of(s) })
+        s.manage.say("Installing the bridge agent on ${target_of(s)}…", false)
+    } else {
+        s.manage.say("Connecting to ${target_of(s)}…", false)
+    }
+}
+
+/// The destination typed, or why it will not do.
+priv fn destination(mut s: State) -> Option<str> {
+    let target: str = s.target.trim().clone()
+    if usable(target) { return .Some(target) }
+    s.manage.say("Enter an SSH alias or user@host.", true)
+    .None
+}
+
+priv fn State.add_machine(mut s: State) needs { std.sys.Fs } {
+    let .Some(target) = destination(mut s) else { return }
+    for i in 0u64..s.machines.len() {
+        if s.machines[i].address() == target && !is_vm(s, i) {
+            s.show_list()
+            s.manage.at = i
+            s.manage.details = true
+            s.manage.say("This SSH machine is already saved. Connect to load its apps.", false)
+            return
+        }
+    }
+    let next = Vec.new<omcore.Machine>()
+    for i in 0u64..s.machines.len() { next.push(s.machines[i].clone()) }
+    next.push(omcore.Machine.from_host(.Ssh(target.clone())))
+    let added = s.machines.len()
+    // With no machine selected, none is after saving either.
+    let current = if s.selected >= added { next.len() } else { s.selected }
+    if s.save(move next, current) {
+        s.manage.adding = false
+        s.manage.at = added
+        s.manage.details = true
+        s.manage.say("SSH machine saved. Connect to load its apps.", false)
+    }
+}
+
+priv fn State.save_edit(mut s: State) needs { std.sys.Fs } {
+    let at = s.manage.at
+    if at >= s.machines.len() || is_vm(s, at) { return }
+    let .Some(target) = destination(mut s) else { return }
+    let name: str = if s.name.trim().is_empty() { target.clone() } else { s.name.trim().clone() }
+    let next = Vec.new<omcore.Machine>()
+    for i in 0u64..s.machines.len() {
+        if i == at {
+            next.push(omcore.Machine { name: name.clone(), connection: .Remote { destination: target.clone() } })
+        } else {
+            if s.machines[i].address() == target && !is_vm(s, i) {
+                s.manage.say("That machine is already in the list.", true)
+                return
+            }
+            next.push(s.machines[i].clone())
+        }
+    }
+    let moved = at == s.selected && s.machines[at].address() != target
+    if s.save(move next, s.selected) {
+        s.manage.editing = false
+        s.manage.say("Machine saved.", false)
+        if moved { s.connect() }
+    }
+}
+
+priv fn State.remove_machine(mut s: State) needs { std.sys.Fs } {
+    let at = s.manage.at
+    let removed: str = s.machines[at].name.clone()
+    let next = Vec.new<omcore.Machine>()
+    for i in 0u64..s.machines.len() {
+        if i != at { next.push(s.machines[i].clone()) }
+    }
+    let was_current = at == s.selected
+    let current = if was_current || s.selected >= s.machines.len() { next.len() } else if s.selected > at { s.selected - 1u64 } else { s.selected }
+    s.manage.confirming = false
+    if !s.save(move next, current) { return }
+    if was_current {
+        // The file stays, so a trial's configuration stays in use.
+        let _ = try std.sys.Fs.write_atomic(s.paths.target, std.bytes.of_str("").view_of())
+        s.visible = false
+        s.show_pending = false
+        s.connect()
+    }
+    s.show_list()
+    s.manage.at = std.num.min(at, if s.machines.is_empty() { 0u64 } else { s.machines.len() - 1u64 })
+    s.manage.say("Removed $removed.", false)
+}

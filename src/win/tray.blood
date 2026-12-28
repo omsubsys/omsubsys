@@ -9,6 +9,21 @@ const SHOW_MESSAGE: u32 = 0x8002
 pub const TRAY_NONE: u64 = 0u64
 pub const TRAY_SHOW: u64 = 1u64
 pub const TRAY_QUIT: u64 = 2u64
+/// A right click: the caller shows the menu with `tray_menu`.
+pub const TRAY_MENU: u64 = 3u64
+
+/// A row of the icon's menu. `id` 0 cannot be chosen.
+pub struct TrayItem {
+    pub id: u64
+    pub text: str
+    pub enabled: bool = true
+    pub separator: bool = false
+    /// Shows the program's icon beside the words.
+    pub icon: bool = false
+}
+
+@repr(C) @derive(Copy)
+struct DibHeader { size: u32, width: i32, height: i32, planes: u16, bits: u16, compression: u32, image: u32, x: i32, y: i32, used: u32, important: u32 }
 
 @repr(C) @derive(Copy)
 pub struct TrayClass { size: u32, style: u32, procedure: u64, class_extra: i32, window_extra: i32, instance: u64, icon: u64, cursor: u64, background: u64, menu: u64, name: u64, small_icon: u64 }
@@ -45,6 +60,14 @@ pub shareable extern service Tray {
     fn track(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, rect: u64) -> i32 = "TrackPopupMenu";
     fn destroy_menu(menu: u64) -> i32 = "DestroyMenu";
     fn cursor(mut at: Point) -> i32 = "GetCursorPos";
+    fn set_bitmaps(menu: u64, item: u32, flags: u32, unchecked: u64, checked: u64) -> i32 = "SetMenuItemBitmaps";
+    fn metric(index: i32) -> i32 = "GetSystemMetrics";
+    fn memory_dc(dc: u64) -> u64 = "CreateCompatibleDC";
+    fn dib_section(dc: u64, header: DibHeader, usage: u32, bits: u64, section: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn select_object(dc: u64, object: u64) -> u64 = "SelectObject";
+    fn draw_icon(dc: u64, x: i32, y: i32, icon: u64, w: i32, h: i32, step: u32, brush: u64, flags: u32) -> i32 = "DrawIconEx";
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+    fn delete_object(object: u64) -> i32 = "DeleteObject";
 }
 
 shareable extern service TraySymbols {
@@ -52,27 +75,9 @@ shareable extern service TraySymbols {
     fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
 }
 
-priv fn menu_choice(window: u64) -> u64 needs { Tray, Shell, Kernel, std.Unsafe } {
-    let menu = Tray.create_popup()
-    let open = wide_alloc("Open Omarchy Subsystem")
-    let quit = wide_alloc("Quit")
-    let _ = Tray.append(menu, 0u32, TRAY_SHOW, open)
-    let _ = Tray.append(menu, 0u32, TRAY_QUIT, quit)
-    let at = Point { x: 0, y: 0 }
-    let _ = Tray.cursor(mut at)
-    // The menu closes on an outside click only if its owner is in front.
-    let _ = Shell.set_foreground(window)
-    // TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
-    let picked = Tray.track(menu, 0x0182u32, at.x, at.y, 0, window, 0u64)
-    let _ = Tray.destroy_menu(menu)
-    free(open)
-    free(quit)
-    if picked < 0 { 0u64 } else { picked.to_u64() }
-}
-
 @c_fn("omsubsys_tray_proc")
 pub fn tray_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
-    provide { Tray, Shell, Kernel, std.Unsafe } {
+    provide { Tray, std.Unsafe } {
         // GWLP_USERDATA holds the slot the main loop reads.
         let slot = Tray.get_data(window, -21)
         let asked = if message == SHOW_MESSAGE {
@@ -82,7 +87,7 @@ pub fn tray_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
             TRAY_SHOW
         } else if message == TRAY_MESSAGE && lparam == 0x0205 {
             // WM_RBUTTONUP
-            menu_choice(window)
+            TRAY_MENU
         } else {
             TRAY_NONE
         }
@@ -117,6 +122,52 @@ pub fn tray_open(tip: str, class: str) -> TrayIcon needs { Tray, TraySymbols, Ke
     let shown = if icon != 0u64 { icon } else { Tray.load_icon(0u64, 32512u64) }
     let _ = Tray.notify(0u32, data(window, shown, tip))
     TrayIcon { window: window, slot: slot }
+}
+
+/// The program's icon as a bitmap a menu can show, or 0.
+priv fn icon_bitmap() -> u64 needs { Tray, Kernel, std.Unsafe } {
+    let icon = Tray.load_icon(Kernel.module_handle(0u64), 1u64)
+    if icon == 0u64 { return 0u64 }
+    // SM_CXSMICON
+    let side = Tray.metric(49)
+    let dc = Tray.memory_dc(0u64)
+    let bits = alloc(8u64)
+    let header = DibHeader { size: 40u32, width: side, height: -side, planes: 1u16, bits: 32u16, compression: 0u32, image: 0u32, x: 0, y: 0, used: 0u32, important: 0u32 }
+    let bitmap = Tray.dib_section(dc, header, 0u32, bits, 0u64, 0u32)
+    let before = Tray.select_object(dc, bitmap)
+    // DI_NORMAL
+    let _ = Tray.draw_icon(dc, 0, 0, icon, side, side, 0u32, 0u64, 3u32)
+    let _ = Tray.select_object(dc, before)
+    let _ = Tray.delete_dc(dc)
+    free(bits)
+    bitmap
+}
+
+/// Shows the menu at the pointer and returns the chosen row's id, or 0.
+pub fn tray_menu(tray: TrayIcon, items: [TrayItem]) -> u64 needs { Tray, Shell, Kernel, std.Unsafe } {
+    let menu = Tray.create_popup()
+    let bitmap = icon_bitmap()
+    for i in 0u64..items.len() {
+        // MF_SEPARATOR, MF_GRAYED
+        if items[i].separator {
+            let _ = Tray.append(menu, 0x800u32, 0u64, 0u64)
+            continue
+        }
+        let text = wide_alloc(items[i].text)
+        let _ = Tray.append(menu, if items[i].enabled { 0u32 } else { 1u32 }, items[i].id, text)
+        free(text)
+        // MF_BYPOSITION
+        if items[i].icon && bitmap != 0u64 { let _ = Tray.set_bitmaps(menu, i.to_u32(), 0x400u32, bitmap, bitmap) }
+    }
+    let at = Point { x: 0, y: 0 }
+    let _ = Tray.cursor(mut at)
+    // The menu closes on an outside click only if its owner is in front.
+    let _ = Shell.set_foreground(tray.window)
+    // TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+    let picked = Tray.track(menu, 0x0182u32, at.x, at.y, 0, tray.window, 0u64)
+    let _ = Tray.destroy_menu(menu)
+    if bitmap != 0u64 { let _ = Tray.delete_object(bitmap) }
+    if picked < 0 { 0u64 } else { picked.to_u64() }
 }
 
 /// The last thing asked, then forgotten.

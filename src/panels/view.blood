@@ -1,9 +1,9 @@
 /// The launcher panel.
 namespace panels
 
-/// The id of the field `State.focus` names, as `draw` declares it.
+/// The id of the field `State.focus` names, as the views declare it.
 pub fn field_id(name: str) -> ui.Id {
-    if name == "search" { ui.key("root").child("search") } else { ui.key("root").child("body").child("form").child(name) }
+    if name == "search" { ui.key("root").child("search") } else { ui.key("machines").child("body").child(name) }
 }
 
 priv fn header(s: State, mut v: ui.View<Event>) {
@@ -98,73 +98,18 @@ priv fn list(s: State, mut v: ui.View<Event>) {
     }
 }
 
-priv fn machine_rows(s: State, mut v: ui.View<Event>) {
-    v.col("machines", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
-        for i in 0u64..s.machines.len() {
-            let st = row_box(mut v, i == s.selected)
-            v.row_ix(i, ui.Box { h: .Fixed(ROW_HEIGHT), align: .Center, style: st }) { mut v =>
-                v.on_click(.Plain(.Select { at: i }))
-                v.spacer("left", .Fixed(12.0), .Fixed(1.0))
-                label(mut v, "name", omcore.short_name(s.machines[i].name, 36u64), 14.0, ui.FACE_REGULAR, if i == s.selected { GREEN } else { TEXT })
-            }
-            typing(mut v)
-        }
-        v.spacer("fill", .Fixed(1.0), .Fill)
-        v.row("edit", ui.Box { gap: 8.0 }) { mut v =>
-            button(mut v, "add", "+ Add remote", 13.0, 130.0, TEXT, BORDER, .Add)
-            if s.selected < s.machines.len() && !is_vm(s, s.selected) { button(mut v, "change", "Edit", 13.0, 70.0, TEXT, BORDER, .Edit) }
-        }
-    }
-}
-
 priv fn boxed_field(mut v: ui.View<Event>) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(rgb(SELECTION)), border: .Some(rgb(BORDER)), border_w: 1.0, radius: 3.0, pad: ui.Insets.xy(8.0, 4.0), color: .Some(rgb(TEXT)), caret_ink: .Some(rgb(TEXT)) })
 }
 
-priv fn form(s: State, mut v: ui.View<Event>) {
-    v.col("form", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
-        label(mut v, "title", if s.editing is .Some(_) { "Edit machine" } else { "Add a remote machine" }, 16.0, ui.FACE_SEMIBOLD, HEADING)
-        gap(mut v, "a", 4.0)
-        label(mut v, "tl", "SSH destination", 12.0, ui.FACE_REGULAR, MUTED)
-        let target = boxed_field(mut v)
-        v.field("target", "user@host or SSH alias", s.target, ui.FieldSpec { style: target }) { move text => Event.Target(text) }
-        v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
-        label(mut v, "nl", "Name (optional)", 12.0, ui.FACE_REGULAR, MUTED)
-        let name = boxed_field(mut v)
-        v.field("name", "Name", s.name, ui.FieldSpec { style: name }) { move text => Event.Name(text) }
-        v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
-        lines(mut v, "error", s.form_error, 50u64, 12.0, ui.FACE_REGULAR, TEXT)
-        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
-            if s.confirm_remove {
-                button(mut v, "remove", "Confirm remove", 13.0, 130.0, TEXT, BORDER, .Remove)
-                button(mut v, "keep", "Keep", 13.0, 70.0, TEXT, BORDER, .KeepMachine)
-            } else {
-                if s.editing is .Some(_) { button(mut v, "remove", "Remove…", 13.0, 90.0, MUTED, 0u32, .Remove) }
-                v.spacer("fill", .Fill, .Fixed(1.0))
-                button(mut v, "cancel", "Cancel", 13.0, 70.0, MUTED, 0u32, .Cancel)
-                button(mut v, "save", "Save Machine", 13.0, 120.0, TEXT, BORDER, .Save)
-            }
-        }
-    }
-}
-
 /// What fills the list's place.
 priv fn body(s: State, mut v: ui.View<Event>) {
-    if s.form {
-        form(s, mut v)
-    } else if s.managing {
-        machine_rows(s, mut v)
-    } else {
-        match s.load {
-            .NoMachine => if is_vm(s, s.selected) {
-                centred(mut v, "A local VM", "VM profiles are kept, but cannot be opened or edited here yet.", "", "", .Tick)
-            } else {
-                centred(mut v, "Set up omsubsys", "Choose where your Linux apps will run.", "", "Use SSH…", .Add)
-            }
-            .Loading => gap(mut v, "loading", 1.0)
-            .Failed { problem } => failure(s, mut v, problem)
-            .Ready => list(s, mut v)
-        }
+    match s.load {
+        // Manage Machines takes over with no machine.
+        .NoMachine => gap(mut v, "none", 1.0)
+        .Loading => gap(mut v, "loading", 1.0)
+        .Failed { problem } => failure(s, mut v, problem)
+        .Ready => list(s, mut v)
     }
 }
 

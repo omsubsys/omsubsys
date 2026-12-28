@@ -2,11 +2,14 @@
 namespace winclient
 
 priv const TITLE: str = "omsubsys"
+priv const MACHINES_TITLE: str = "Manage Machines"
+// COLORREF of panels.BORDER.
+priv const EDGE: i32 = 0x5B3F3A
 
 priv fn on(mut s: panels.State, move event: panels.Event) needs { std.sys.Fs } { s.update(move event) }
 
 /// What carrying out a command needs from this machine.
-priv struct Host { tools: str, home: str, program_data: str, here: str, script: str, installer: str }
+priv struct Host { tools: str, home: str, program_data: str, here: str, script: str, installer: str, version: str }
 
 priv fn start(mut host: Host) -> panels.State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure } {
     let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
@@ -16,6 +19,7 @@ priv fn start(mut host: Host) -> panels.State needs { std.sys.Env, std.sys.Fs, w
     host.program_data = std.sys.Env.var("ProgramData") ?? "C:\\ProgramData"
     host.script = std.sys.Fs.read_text("${host.here}\\icons.py") ?? ""
     host.installer = std.sys.Fs.read_text("${host.here}\\install-linux.sh") ?? ""
+    host.version = (std.sys.Fs.read_text("${host.here}\\VERSION") ?? "dev").trim().clone()
     let install = !host.installer.is_empty() && (try std.sys.Fs.lstat("${host.here}\\linux-agents.tar")).is_ok()
     // `OMSUBSYS_CONFIG` names another target file, for a trial.
     let paths = omcore.paths()
@@ -65,8 +69,28 @@ priv fn request(s: panels.State, host: Host, move command: panels.Command) -> Op
             .Some(Request { gen: gen, work: .Install { argv: ssh_command(s, target, remote), archive: "${host.here}\\linux-agents.tar" } })
         }
         .Lock { gen, target } => .Some(Request { gen: gen, work: .Lock { argv: ssh_command(s, target, omcore.lock_session_command()) } })
+        .Probe { gen, target } => .Some(Request { gen: gen, work: .Probe { argv: omcore.ssh_argv(s.paths, .Ssh(target.clone()), .Probe, "") } })
         .Launch { .. } => .None
     }
+}
+
+priv fn holes(controls: [panels.Area]) -> Vec<win.Hole> {
+    let holes = Vec.new<win.Hole>()
+    for i in 0u64..controls.len() {
+        holes.push(win.Hole { x: controls[i].x, y: controls[i].y, w: controls[i].w, h: controls[i].h })
+    }
+    holes
+}
+
+/// The tray menu; `.Show` and the rest come back as their place in it.
+priv fn status_menu(mut s: panels.State, host: Host, tray: win.TrayIcon) -> panels.MenuChoice needs { win.Tray, win.Shell, win.Kernel, std.Unsafe } {
+    let rows = panels.status_menu(s, host.version)
+    let items = Vec.new<win.TrayItem>()
+    for i in 0u64..rows.len() {
+        items.push(win.TrayItem { id: i + 1u64, text: rows[i].text.clone(), enabled: rows[i].enabled || rows[i].choice == .Header, separator: rows[i].choice == .Separator, icon: rows[i].choice == .Header })
+    }
+    let picked = win.tray_menu(tray, items.view_of())
+    if picked == 0u64 || picked > rows.len() { .Info } else { rows[picked - 1u64].choice }
 }
 
 priv struct Pending { process: win.Launched, name: str }
@@ -83,35 +107,47 @@ priv fn instance_suffix(config: str) -> str {
 priv fn serve(class: str) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, win.Shell, win.Kernel, win.Tray, win.TraySymbols, win.Secure, win.User, win.Panel, std.Unsafe }
 {
-    let host = Host { tools: "", home: "", program_data: "", here: "", script: "", installer: "" }
+    let host = Host { tools: "", home: "", program_data: "", here: "", script: "", installer: "", version: "" }
     let s = start(mut host)
     let launched = Vec.new<Pending>()
     let jobs = Vec.new_linear<std.sys.Thread<Done>>()
-    let tray = win.tray_open(TITLE, class)
-    let r = ui.app.Runner.open<ui.app.Main, panels.Event>()
+    let tray = win.tray_open("Omarchy", class)
+    let r = ui.app.Runner.open<panels.Pane, panels.Event>()
     let opened = false
     let quit = false
     let showing = true
     let was_active = false
+    let manager = 0u64
+    let manager_height = 0
     while !quit && !r.should_exit() {
         r.sh.clear()
         let spec = ui.app.WindowSpec.standard(panels.WIDTH.to_f32(), panels.HEIGHT.to_f32())
-        r.sh.window_with(ui.app.MAIN, TITLE, spec)
+        r.sh.window_with(.Launcher, TITLE, spec)
         r.sh.on_close(.Plain(.Close))
+        let height = panels.manage_height(s)
+        if s.manage.open {
+            r.sh.window_with(.Machines, MACHINES_TITLE, ui.app.WindowSpec.standard(panels.MANAGE_WIDTH.to_f32(), height.to_f32()))
+            r.sh.on_close(.Plain(.CloseMachines))
+        }
         r.sh.every("poll", std.time.millis(100), .Plain(.Tick))
         r.reconcile_windows()
         if !opened {
-            if !r.is_open(ui.app.MAIN) { break }
+            if !r.is_open(.Launcher) { break }
             opened = true
             let window = win.own_window(TITLE)
             win.set_window_icon(window)
-            let controls = panels.launcher_controls()
-            let holes = Vec.new<win.Hole>()
-            for i in 0u64..controls.len() {
-                holes.push(win.Hole { x: controls[i].x, y: controls[i].y, w: controls[i].w, h: controls[i].h })
-            }
-            // COLORREF of panels.BORDER.
-            win.make_panel(window, panels.WIDTH, panels.HEIGHT, holes.view_of(), 0x5B3F3A)
+            win.make_panel(window, panels.WIDTH, panels.HEIGHT, holes(panels.launcher_controls()).view_of(), EDGE)
+        }
+        if !r.is_open(.Machines) {
+            manager = 0u64
+        } else if manager == 0u64 {
+            manager = win.own_window(MACHINES_TITLE)
+            manager_height = height
+            win.set_window_icon(manager)
+            win.make_panel(manager, panels.MANAGE_WIDTH, height, holes(panels.machines_controls()).view_of(), EDGE)
+        } else if manager_height != height {
+            manager_height = height
+            win.resize_panel(manager, panels.MANAGE_WIDTH, height)
         }
         let pump = r.begin_pre_shell()
         loop {
@@ -129,10 +165,15 @@ priv fn serve(class: str) -> u8
                     pump = r.poll_and_begin_route()
                 }
                 .Draw { slot } => {
+                    let pane: panels.Pane = r.slot_id(slot)
                     let leased = r.take_slot(slot)
                     if move leased is .Some(lw) {
                         defer r.restore_slot(slot, move lw)
-                        panels.draw(s, mut lw.session.scene.draft)
+                        if pane == .Launcher {
+                            panels.draw(s, mut lw.session.scene.draft)
+                        } else {
+                            panels.draw_machines(s, mut lw.session.scene.draft)
+                        }
                     }
                     pump = r.after_draw()
                 }
@@ -146,16 +187,30 @@ priv fn serve(class: str) -> u8
         }
         let changed = panels.keep_focus(mut s, mut r, mut was_active)
         let asked = win.tray_take(tray)
-        if asked == win.TRAY_QUIT { quit = true }
-        if asked == win.TRAY_SHOW {
-            s.visible = true
-            s.focus = "search"
-            win.set_window_visible(TITLE, true)
+        if asked == win.TRAY_SHOW { s.show_launcher(); changed = true }
+        if asked == win.TRAY_MENU {
+            match status_menu(mut s, host, tray) {
+                .Show => s.show_launcher()
+                .Manage => s.open_machines()
+                .Quit => quit = true
+                _ => {}
+            }
             changed = true
         }
+        s.tick(std.sys.Clock.now())
+        if s.manage.connecting is .Some(_) { changed = true }
         if s.visible != showing {
             showing = s.visible
             win.set_window_visible(TITLE, showing)
+        }
+        if s.raise {
+            s.raise = false
+            if s.visible { win.set_window_visible(TITLE, true) }
+        }
+        // A window opened this turn is raised on the next.
+        if s.manage.raise && manager != 0u64 {
+            s.manage.raise = false
+            win.set_window_visible(MACHINES_TITLE, true)
         }
         while !s.wanted.is_empty() {
             let .Ok(command) = try s.wanted.pop() else { break }
@@ -208,9 +263,10 @@ priv fn serve(class: str) -> u8
             changed = true
             match move answer {
                 .Listed(reply) => s.listed(reply)
-                .Icons(reply) => s.show_icons(reply, r.window_handle(ui.app.MAIN))
+                .Icons(reply) => s.show_icons(reply, r.window_handle(.Launcher))
                 .Installed(reply) => s.installed(reply)
                 .Locked(reply) => s.lock_done(reply)
+                .Probed(online) => s.probed(online)
                 .Scanned { prints, lines, file, error, on_record } => s.scanned(prints, lines, file, error, on_record)
                 .Trusted(outcome) => s.saved(outcome)
             }

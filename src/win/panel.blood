@@ -69,6 +69,14 @@ pub fn make_panel(window: u64, width: i32, height: i32, holes: [Hole], colour: i
     let _ = User.set_window_pos(window, 0u64, x, y, w, h, 0x24u32)
 }
 
+/// Gives a panel a new size in points, leaving its corner where it is.
+pub fn resize_panel(window: u64, width: i32, height: i32) needs { Panel, User } {
+    if window == 0u64 { return }
+    let dpi = std.num.max(Panel.dpi_for_window(window).to_i32(), 96)
+    // SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE
+    let _ = User.set_window_pos(window, 0u64, 0, 0, (width * dpi + 48) / 96, (height * dpi + 48) / 96, 0x16u32)
+}
+
 priv fn signed(word: i64) -> i32 {
     let low = word & 0xFFFFi64
     (if low >= 0x8000i64 { low - 0x10000i64 } else { low }).to_i32()

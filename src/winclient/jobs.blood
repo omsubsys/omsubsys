@@ -9,6 +9,7 @@ pub enum Work {
     Trust { ssh: Vec<str>, tools: str, home: str, program_data: str, target: str, file: str, lines: str }
     Install { argv: Vec<str>, archive: str }
     Lock { argv: Vec<str> }
+    Probe { argv: Vec<str> }
 }
 
 pub struct Request { pub gen: u64, pub work: Work }
@@ -18,6 +19,7 @@ pub enum Answer {
     Icons(panels.Reply)
     Installed(panels.Reply)
     Locked(panels.Reply)
+    Probed(bool)
     /// `lines` go into `file` if the user accepts the fingerprints.
     Scanned { prints: str, lines: str, file: str, error: str, on_record: bool }
     Trusted(panels.Saved)
@@ -219,6 +221,14 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
         .Lock { argv } => {
             let none = Vec.new<u8>()
             .Locked(run(argv.view_of(), none.view_of()))
+        }
+        .Probe { argv } => {
+            let none = Vec.new<u8>()
+            let ran = try run_child(argv.view_of(), none.view_of(), 5u64)
+            .Probed(match move ran {
+                .Ok(reply) => reply.code == 0
+                .Err(_) => false
+            })
         }
     }
     Done { gen: gen, answer: answer }
