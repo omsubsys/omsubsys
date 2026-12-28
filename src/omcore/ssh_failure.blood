@@ -1,0 +1,53 @@
+/// Why SSH ended, from its exit status and what it printed. Port of
+/// `classify_failure` in `crates/omsubsys-windows-ssh/src/error.rs`.
+namespace omcore
+
+@derive(Copy, Eq)
+pub enum SshFailure {
+    HostKeyChanged
+    HostKeyUnknown
+    Authentication
+    TimedOut
+    Connection
+    /// SSH connected; the command itself failed.
+    RemoteCommand
+}
+
+/// `code` is SSH's exit status, -1 when it was stopped.
+pub fn classify_ssh_failure(code: i32, stderr: str) -> SshFailure {
+    let lower = std.text.lower(stderr)
+    // OpenSSH says "verification failed" for a changed key too, so changed is
+    // looked for first: it must never pass for a merely unknown one.
+    if lower.contains("remote host identification has changed") || lower.contains("host key has changed") {
+        return .HostKeyChanged
+    }
+    let unknown = false
+    for line in lower.lines() {
+        if line.contains("host key for") && line.contains("has changed") { return .HostKeyChanged }
+        if line.starts_with("no ") && line.contains("host key is known") { unknown = true }
+    }
+    if unknown || lower.contains("host key verification failed") || lower.contains("host key not found") ||
+        lower.contains("does not match the host key") {
+        return .HostKeyUnknown
+    }
+    if account_refused(stderr) || lower.contains("load key") { return .Authentication }
+    if lower.contains("connection timed out") || lower.contains("operation timed out") ||
+        lower.contains("timed out during banner exchange") || lower.contains("timeout, server") {
+        return .TimedOut
+    }
+    if code == 255 || code == -1 { .Connection } else { .RemoteCommand }
+}
+
+/// What to show: what happened, then what SSH said.
+pub fn ssh_failure_message(host: str, code: i32, stderr: str) -> str {
+    let summary: str = match classify_ssh_failure(code, stderr) {
+        .HostKeyChanged => "Host key for $host changed and was rejected"
+        .HostKeyUnknown => "Host key for $host is not in the known_hosts files"
+        .Authentication => "SSH key authentication to $host failed"
+        .TimedOut => "Connection to $host timed out"
+        .Connection => "SSH connection to $host failed (exit code $code)"
+        .RemoteCommand => "Remote command on $host failed (exit code $code)"
+    }
+    let said = alert_text(stderr)
+    if said.is_empty() { summary } else { "$summary: $said" }
+}

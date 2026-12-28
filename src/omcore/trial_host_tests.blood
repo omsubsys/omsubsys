@@ -44,7 +44,8 @@ test "only a trial rewrites ssh commands" {
     let host = Host.Ssh("studio")
     let command = agent_command(false, "", ["list"])
     assert remote_of(ssh_argv(trial_paths(.None), host, .Interactive, command)) == command
-    let trial = ssh_argv(trial_paths(.Some(TRIAL)), host, .Interactive, command)
+    // The shared connection is the Mac's; Windows has none.
+    let trial = ssh_argv_on(false, trial_paths(.Some(TRIAL)), host, .Interactive, command)
     assert remote_of(trial).contains("/.omsubsys-try/bin/x11-bridge-agent")
     // Its own shared connection, not the installed client's.
     assert trial.contains("-oControlPath=~/.ssh/omsubsys-try-z-%C")

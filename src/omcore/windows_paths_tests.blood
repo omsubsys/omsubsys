@@ -1,0 +1,16 @@
+namespace omcore
+
+@target(os: "windows")
+test "windows state is where the rust client kept it and ssh is the system's" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs } {
+        let found = paths()
+        let local = std.sys.Env.var("LOCALAPPDATA") ?? ""
+        if std.sys.Env.var("OMSUBSYS_CONFIG").is_none() && std.sys.Env.var("OMARCHY_LAUNCHPAD_CONFIG").is_none() {
+            assert found.target == "$local\\omsubsys\\$TARGET_FILE"
+        }
+        assert found.directory == "$local\\omsubsys"
+        assert found.vm_ssh == "$local\\omsubsys\\ssh\\vm"
+        assert found.ssh.ends_with("\\OpenSSH\\ssh.exe")
+        assert std.sys.Fs.exists(found.ssh)?
+    }
+}

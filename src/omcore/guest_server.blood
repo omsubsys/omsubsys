@@ -47,20 +47,7 @@ pub fn GuestFault.text(f: GuestFault) -> str {
 
 /// The file whose presence turns guest server mode on: the target file with the
 /// extension `guest-server`.
-pub fn guest_marker(paths: Paths) -> str {
-    let target = paths.target
-    let name: u64 = 0
-    for i in 0..target.len() {
-        if target.byte(i) == '/' { name = i + 1 }
-    }
-    let dot = target.len()
-    // A leading dot names a hidden file, not an extension.
-    for i in name + 1..target.len() {
-        if target.byte(i) == '.' { dot = i }
-    }
-    let stem = target[0..dot].clone()
-    "$stem.guest-server"
-}
+pub fn guest_marker(paths: Paths) -> str { beside_target(paths.target, "guest-server") }
 
 /// The revision from `.github/guest-server-rev`. It becomes part of a remote
 /// shell command, so only the characters the installer accepts pass.

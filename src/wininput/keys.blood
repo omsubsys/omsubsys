@@ -104,10 +104,10 @@ pub fn compose_dead(dead: u32, base: u32) -> Option<u32> {
     }
 }
 
-/// The Shift, Ctrl, Alt, Win, Caps Lock and Num Lock keys, sided or not.
+/// Modifier and lock keys, sided or not: none is sent as a key.
 pub fn is_modifier_vkey(vkey: u16) -> bool {
     (vkey >= 0x10 && vkey <= 0x12) || vkey == 0x14 || vkey == 0x5B || vkey == 0x5C ||
-        vkey == 0x90 || (vkey >= 0xA0 && vkey <= 0xA5)
+        vkey == 0x90 || vkey == 0x91 || (vkey >= 0xA0 && vkey <= 0xA5)
 }
 
 /// Shift and Caps Lock leave a dead key pending; other modifiers cancel it.
@@ -145,7 +145,6 @@ pub fn named_keysym(vkey: u16) -> Option<u32> {
         0x6D => 0xFFAD
         0x6E => 0x2E
         0x6F => 0xFFAF
-        0x91 => 0xFF14
         _ => 0
     }
     if keysym == 0 { .None } else { .Some(keysym) }

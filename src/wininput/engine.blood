@@ -247,7 +247,9 @@ priv fn Engine.hold_silently(mut e: Engine, key: KeyEvent) {
 /// the Mac client does. Modifiers go through `set_modifiers` only.
 pub fn Engine.key_down(mut e: Engine, key: KeyEvent, translation: Translation) -> Option<Refused> {
     if e.refusal() is .Some(why) { return .Some(why) }
-    if e.composing { return .Some(.Composing) }
+    // VK_PROCESSKEY is the IME's; VK_PACKET's character arrives in WM_CHAR.
+    if e.composing || key.vkey == 0xE5 { return .Some(.Composing) }
+    if key.vkey == 0xE7 { return .None }
     if e.find(key) is .Some(at) {
         let held = e.keys[at]
         if !held.emitted { return .None }
@@ -285,6 +287,7 @@ pub fn Engine.key_down(mut e: Engine, key: KeyEvent, translation: Translation) -
 
 pub fn Engine.key_up(mut e: Engine, key: KeyEvent) -> Option<Refused> {
     if e.refusal() is .Some(why) { return .Some(why) }
+    if key.vkey == 0xE5 || key.vkey == 0xE7 { return .None }
     if is_modifier_vkey(key.vkey) {
         if !preserves_pending_dead_key(key.vkey) { e.dead = .None }
         return .None
