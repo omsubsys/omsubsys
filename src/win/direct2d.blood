@@ -15,7 +15,9 @@ pub const SURFACE_LOST: u64 = 4
 pub const SURFACE_OWNER: u64 = 5
 /// 1 while the user is moving or resizing the window.
 pub const SURFACE_SIZING: u64 = 6
-pub const SURFACE_SLOTS: u64 = 7
+/// The key hook while Windows runs its move and size loop.
+pub const SURFACE_HOOK: u64 = 7
+pub const SURFACE_SLOTS: u64 = 8
 
 priv const RECREATE_TARGET: i32 = -2003238900
 
