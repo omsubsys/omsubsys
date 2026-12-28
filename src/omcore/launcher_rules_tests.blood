@@ -55,7 +55,8 @@ test "the name looked up is the alias, else the host with its port" {
 test "every listed known_hosts file is checked, or none is trusted" {
     let config = "userknownhostsfile ~/.ssh/known_hosts NUL\nglobalknownhostsfile __PROGRAMDATA__\\ssh/ssh_known_hosts\n"
     assert known_files(config, "C:\\Users\\me", "C:\\ProgramData") == .Some(["C:\\Users\\me/.ssh/known_hosts", "C:\\ProgramData\\ssh/ssh_known_hosts"])
-    assert known_files("userknownhostsfile C:/Users/John Smith/kh\n", "h", "p").is_none()
+    assert known_files("userknownhostsfile C:\\Users\\John Smith/kh\n", "C:\\Users\\John Smith", "p") == .Some(["C:\\Users\\John Smith/kh"])
+    assert known_files("userknownhostsfile C:/Keys Folder/kh\n", "C:/h", "p").is_none()
     assert known_files("userknownhostsfile ~/%h\n", "C:/h", "p").is_none()
     assert known_files("userknownhostsfile ~/a\nknownhostscommand x\n", "C:/h", "p").is_none()
     assert known_files("", "C:/h", "p").is_none()

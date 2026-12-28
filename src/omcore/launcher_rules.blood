@@ -103,7 +103,10 @@ pub fn known_files(config: str, home: str, program_data: str) -> Option<Vec<str>
     let user = ssh_setting(config, "userknownhostsfile")
     if user.is_empty() { return .None }
     let files = Vec.new<str>()
-    for listed in "$user ${ssh_setting(config, "globalknownhostsfile")}".split(" ") {
+    let lists: str = "$user ${ssh_setting(config, "globalknownhostsfile")}"
+    // ssh prints the home folder in full, and its name may hold a space.
+    if !home.is_empty() { lists = lists.replace("$home/", "~/").replace("$home\\", "~\\") }
+    for listed in lists.split(" ") {
         if listed.is_empty() { continue }
         let lower = std.text.lower(listed)
         if lower == "nul" || lower == "/dev/null" || lower == "none" { continue }
