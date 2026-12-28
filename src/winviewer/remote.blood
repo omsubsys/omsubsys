@@ -279,8 +279,3 @@ pub fn Remote.close(move r: Remote) needs { Desktop, std.Unsafe } {
     win.surface_discard(block)
     win.free(block)
 }
-
-/// Before an alert holds the loop.
-pub fn Remote.release_input(mut r: Remote) needs { Desktop, std.Unsafe } {
-    if r.focused { r.focus(false) }
-}
