@@ -29,9 +29,10 @@ download both, run `scripts/windows/provision-tools.ps1`, then:
   and `scripts/windows/build.ps1`.
 - arm64: `scripts/windows/build.ps1 -Target windows-arm64` with the x64 Blood
   emulated and native ARM64 Clang. It runs no tests: `blood test` takes no
-  `--target`. The launcher step may fail: Blood 0.0.23 compiles the `ui`
+  `--target`. The launcher does not build yet, so the ARM64 upload has no
+  `omsubsys.exe` although its step is allowed to fail: Blood 0.0.23 compiles the `ui`
   package's C with `-fno-gnu-inline-asm`, and Clang 22's ARM64 `intrin.h` needs
-  inline assembly. That was seen cross-building on x64.
+  inline assembly.
 
 Each uploads its build folder as `omsubsys-blood-windows-<arch>` (7 days): the
 programs, `icons.py`, `install-linux.sh` and `linux-agents.tar`, which the

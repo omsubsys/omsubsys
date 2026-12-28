@@ -143,7 +143,8 @@ jobs:
           ${{ matrix.name == 'arm64' && '-Target windows-arm64' || '' }}
 
       # Blood 0.0.23 compiles `ui`'s C with -fno-gnu-inline-asm, which the ARM64
-      # Windows headers in Clang 22 refuse. Allowed to fail on ARM64 only.
+      # Windows headers in Clang 22 refuse, so the ARM64 launcher does not build
+      # yet. Allowed to fail on ARM64 only.
       - name: Build the launcher
         continue-on-error: ${{ matrix.name == 'arm64' }}
         shell: pwsh
