@@ -1,0 +1,15 @@
+#!/bin/sh
+# Make a virtual environment with the disk image tools, at the hashes in
+# packaging/dmg/requirements.txt. They are used to build and check the image and
+# never go into the app.
+# Usage: scripts/dmg-venv DIRECTORY
+# Needs Python 3.11 or later (PYTHON names another one).
+set -eu
+[ $# -eq 1 ] || { echo 'Usage: scripts/dmg-venv DIRECTORY' >&2; exit 2; }
+python=${PYTHON:-python3}
+"$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
+    { echo "$python is older than Python 3.11; set PYTHON." >&2; exit 1; }
+"$python" -m venv "$1"
+"$1/bin/pip" install --quiet --disable-pip-version-check --no-deps \
+    --only-binary=:all: --require-hashes \
+    -r "$(dirname "$0")/../packaging/dmg/requirements.txt"

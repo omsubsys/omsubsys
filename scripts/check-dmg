@@ -1,0 +1,49 @@
+#!/bin/sh
+# Check a built disk image: the app and its signature, the Applications
+# shortcut, the background, the volume's name and icon, and that the window
+# layout is what packaging/dmg/settings.py says.
+# Mounts it read-only and hidden from Finder, and always detaches.
+# Usage: scripts/check-dmg DMG
+set -eu
+[ $# -eq 1 ] || { echo 'Usage: scripts/check-dmg DMG' >&2; exit 2; }
+fail() { echo "Bad disk image: $*" >&2; exit 1; }
+
+dmg=$(cd "$(dirname "$1")" && pwd)/$(basename "$1")
+repository=$(cd "$(dirname "$0")/.." && pwd)
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/omsubsys-check-dmg.XXXXXX")
+volume=$work/volume
+mounted=
+cleanup() {
+    if [ -n "$mounted" ]; then
+        hdiutil detach -quiet "$volume" || hdiutil detach -quiet -force "$volume" ||
+            { echo "Could not detach $volume" >&2; return; }
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+"$repository/scripts/dmg-venv" "$work/venv"
+mkdir "$volume"
+hdiutil attach -quiet -nobrowse -readonly -noautoopen -mountpoint "$volume" "$dmg"
+mounted=1
+
+app=$volume/omsubsys.app
+[ -d "$app" ] || fail 'omsubsys.app is missing.'
+[ -L "$volume/Applications" ] && [ "$(readlink "$volume/Applications")" = /Applications ] ||
+    fail 'Applications is not a link to /Applications.'
+[ -s "$volume/.background.tiff" ] || fail 'the background is missing.'
+[ -s "$volume/.DS_Store" ] || fail 'the window layout (.DS_Store) is missing.'
+[ -s "$volume/.VolumeIcon.icns" ] || fail 'the volume icon is missing.'
+[ "$(GetFileInfo -aC "$volume")" = 1 ] || fail 'the volume is not set to show its icon.'
+diskutil info -plist "$volume" > "$work/info.plist"
+name=$(plutil -extract VolumeName raw "$work/info.plist")
+[ "$name" = omsubsys ] || fail "the volume is called $name, not omsubsys."
+icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist") ||
+    fail 'the app names no icon.'
+[ -s "$app/Contents/Resources/${icon%.icns}.icns" ] || fail 'the app icon is missing.'
+codesign --verify --strict "$app" || fail 'the app signature does not verify.'
+"$work/venv/bin/python" -I -B "$repository/packaging/dmg/check-layout.py" "$volume"
+echo "Checked $1."
