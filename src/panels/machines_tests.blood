@@ -128,3 +128,16 @@ test "a connect result applies only to the machine it was started for" {
         assert s.selected == 1u64 && s.manage.message == "Connected to b. Found 1 desktop apps."
     }
 }
+
+test "a probe that finds nothing new asks for no redraw" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = in_folder("quiet")
+        s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
+        s.connect()
+        s.load = .Ready
+        assert s.probed(true)
+        assert !s.probed(true)
+        assert s.probed(false)
+        assert !s.probed(false)
+    }
+}

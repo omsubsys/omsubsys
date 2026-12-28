@@ -383,8 +383,15 @@ pub fn State.tick(mut s: State, now: u64) {
     s.wanted.push(.Probe { gen: s.gen, target: target_of(s) })
 }
 
-/// Reloads on coming online; hides the launcher on going offline.
-pub fn State.probed(mut s: State, online: bool) {
+/// Reloads on coming online; hides the launcher on going offline. True when
+/// that changes what is shown, so an unchanged answer draws nothing.
+pub fn State.probed(mut s: State, online: bool) -> bool {
+    let before = s.connection
+    s.answer(online)
+    s.connection != before
+}
+
+priv fn State.answer(mut s: State, online: bool) {
     s.probing = false
     if online {
         if s.connection == .Offline {
