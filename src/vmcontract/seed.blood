@@ -1,0 +1,129 @@
+/// The one-use first-boot seed: no plaintext password, and the guest host
+/// private key travels as a separate file in the seed media.
+namespace vmcontract
+
+pub const SEED_SCHEMA_VERSION: u64 = 1
+pub const SEED_MANIFEST_FILE: str = "seed.json"
+pub const SEED_HOST_PRIVATE_KEY_FILE: str = "ssh_host_ed25519_key"
+pub const GUEST_HOST_KEY_PATH: str = "/etc/ssh/ssh_host_ed25519_key"
+
+/// `sudo.scheme` (`sha512-crypt`) and the host key algorithm (`ssh-ed25519`)
+/// admit one value each.
+pub struct FirstBootSeed {
+    pub schema_version: u64
+    /// A lowercase UUID v4, unique for this provisioning run.
+    pub provisioning_id: str
+    pub username: str
+    pub hostname: str
+    pub authorized_ssh_public_key: str
+    pub password_hash: str
+    pub sshd_enabled: bool
+    pub password_authentication: bool
+    pub permit_root_login: bool
+    pub host_public_key: str
+    pub private_key_file: str
+}
+
+/// Parses and validates a seed.
+pub fn parse_seed(json: [u8]) -> FirstBootSeed fails { ContractError } {
+    let doc = parse_json(json)?
+    let root = doc.root()
+    exact_object(root, ["schema_version", "provisioning_id", "guest", "sudo", "sshd", "guest_host_key"])?
+    let .Some(guest) = root.get("guest") else { fail malformed("missing guest") }
+    let .Some(sudo) = root.get("sudo") else { fail malformed("missing sudo") }
+    let .Some(sshd) = root.get("sshd") else { fail malformed("missing sshd") }
+    let .Some(host) = root.get("guest_host_key") else { fail malformed("missing guest_host_key") }
+    exact_object(guest, ["username", "hostname", "authorized_ssh_public_key"])?
+    exact_object(sudo, ["scheme", "password_hash"])?
+    exact_object(sshd, ["enabled", "password_authentication", "permit_root_login"])?
+    exact_object(host, ["algorithm", "public_key", "private_key_file"])?
+    fixed_field(sudo, "scheme", "sha512-crypt")?
+    fixed_field(host, "algorithm", "ssh-ed25519")?
+    let seed = FirstBootSeed {
+        schema_version: u32_field(root, "schema_version")?
+        provisioning_id: text_field(root, "provisioning_id")?
+        username: text_field(guest, "username")?
+        hostname: text_field(guest, "hostname")?
+        authorized_ssh_public_key: text_field(guest, "authorized_ssh_public_key")?
+        password_hash: text_field(sudo, "password_hash")?
+        sshd_enabled: bool_field(sshd, "enabled")?
+        password_authentication: bool_field(sshd, "password_authentication")?
+        permit_root_login: bool_field(sshd, "permit_root_login")?
+        host_public_key: text_field(host, "public_key")?
+        private_key_file: text_field(host, "private_key_file")?
+    }
+    seed.validate()?
+    seed
+}
+
+priv fn bad_seed(field: str, reason: str) -> ContractError {
+    .InvalidField { field: field.clone(), reason: reason.clone() }
+}
+
+pub fn FirstBootSeed.validate(s: FirstBootSeed) fails { ContractError } {
+    if s.schema_version != SEED_SCHEMA_VERSION {
+        fail ContractError.UnsupportedSchemaVersion { found: s.schema_version, expected: SEED_SCHEMA_VERSION }
+    }
+    validate_provisioning_id(s.provisioning_id)?
+    if !is_guest_username(s.username) {
+        fail bad_seed("guest.username", "expected 1-31 lowercase ASCII characters from [a-z0-9_-], starting [a-z_], and not root")
+    }
+    if !is_guest_hostname(s.hostname) {
+        fail bad_seed("guest.hostname", "expected 1-63 lowercase ASCII letters, digits or hyphens, not starting or ending with '-'")
+    }
+    let client = parse_ssh_ed25519_public_key("guest.authorized_ssh_public_key", s.authorized_ssh_public_key)?
+    let hash = sha512_crypt_problem(s.password_hash)
+    if !hash.is_empty() { fail bad_seed("sudo.password_hash", hash) }
+    if !s.sshd_enabled { fail bad_seed("sshd.enabled", "sshd must be enabled") }
+    if s.password_authentication {
+        fail bad_seed("sshd.password_authentication", "password authentication must be disabled; only the seeded SSH key may log in")
+    }
+    if s.permit_root_login { fail bad_seed("sshd.permit_root_login", "root login must be disabled") }
+    let host = parse_ssh_ed25519_public_key("guest_host_key.public_key", s.host_public_key)?
+    if host.base64 == client.base64 {
+        fail bad_seed("guest_host_key.public_key", "must differ from the authorized client key")
+    }
+    if s.private_key_file != SEED_HOST_PRIVATE_KEY_FILE {
+        fail bad_seed("guest_host_key.private_key_file", "must be the fixed seed media file name `ssh_host_ed25519_key`")
+    }
+}
+
+/// The seed as JSON; it holds no private key.
+pub fn FirstBootSeed.to_json(s: FirstBootSeed) -> str {
+    let guest = "{\"username\":${json_string(s.username)},\"hostname\":${json_string(s.hostname)},\"authorized_ssh_public_key\":${json_string(s.authorized_ssh_public_key)}}"
+    let sudo = "{\"scheme\":\"sha512-crypt\",\"password_hash\":${json_string(s.password_hash)}}"
+    let sshd = "{\"enabled\":${s.sshd_enabled},\"password_authentication\":${s.password_authentication},\"permit_root_login\":${s.permit_root_login}}"
+    let host = "{\"algorithm\":\"ssh-ed25519\",\"public_key\":${json_string(s.host_public_key)},\"private_key_file\":${json_string(s.private_key_file)}}"
+    "{\"schema_version\":${s.schema_version},\"provisioning_id\":${json_string(s.provisioning_id)},\"guest\":$guest,\"sudo\":$sudo,\"sshd\":$sshd,\"guest_host_key\":$host}"
+}
+
+priv fn all_crypt_chars(text: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !(is_alnum(b) || b == '.' || b == '/') { return false }
+    }
+    true
+}
+
+/// "" for a glibc `$6$[rounds=N$]salt$digest` hash.
+pub fn sha512_crypt_problem(hash: str) -> str {
+    if hash.is_empty() || hash.len() > 256 { return "must be a non-empty SHA-512 crypt hash of at most 256 bytes" }
+    if has_control(hash) { return "must not contain control characters" }
+    if !hash.starts_with("$$6$$") { return "expected a glibc SHA-512 crypt hash starting with `$$6$$`" }
+    let rest = hash[3..hash.len()].clone()
+    let parts = rest.split("$$")
+    if parts.len() == 3 {
+        let rounds = parts[0].clone()
+        if !rounds.starts_with("rounds=") { return "expected `rounds=N` before the salt" }
+        let count = rounds[7..rounds.len()].clone()
+        let number = number_at(count, 0, std.num.min(count.len(), 9)) ?? 0
+        if count.len() > 9 || number < 1000 { return "rounds must be an integer between 1000 and 999999999" }
+    } else if parts.len() != 2 {
+        return "unexpected number of `$$`-separated fields"
+    }
+    let salt = parts[parts.len() - 2].clone()
+    let digest = parts[parts.len() - 1].clone()
+    if salt.len() == 0 || salt.len() > 16 || !all_crypt_chars(salt) { return "salt must be 1-16 characters from [./0-9A-Za-z]" }
+    if digest.len() != 86 || !all_crypt_chars(digest) { return "digest must be 86 characters from [./0-9A-Za-z]" }
+    ""
+}

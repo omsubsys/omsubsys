@@ -1,0 +1,7 @@
+/// The local VM contracts: signed image manifest, disk, first-boot seed, SSH
+/// pins and guest signals. No FFI; its tests run headless. See docs/contracts.
+Package {
+    name: "vmcontract"
+    version: "0.1.0"
+    deps: [Dep { name: "omcore" }]
+}
