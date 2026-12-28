@@ -1,0 +1,174 @@
+/// Fetching the signed manifest, delivery policy and image selection.
+namespace winvm
+
+pub const MAX_MANIFEST_BYTES: u64 = 262144
+
+/// Anti-rollback floor, revocations and a size cap; trusted keys are separate.
+pub struct ManifestPolicy {
+    /// "" for no floor.
+    pub minimum_image_version: str = ""
+    pub revoked_image_versions: Vec<str> = []
+    pub revoked_sha256: Vec<str> = []
+    /// 0 for the contract's cap.
+    pub max_image_bytes: u64 = 0
+}
+
+pub struct VerifiedManifest {
+    pub manifest: vmcontract.Manifest
+    pub key_id: str
+}
+
+priv fn violation(reason: str) -> ImageError { .ManifestPolicyViolation(reason.clone()) }
+
+priv fn check_policy(policy: ManifestPolicy, manifest: vmcontract.Manifest) fails { ImageError } {
+    let version = manifest.image_version.clone()
+    let floor = policy.minimum_image_version.clone()
+    if !floor.is_empty() && compare_versions(version, floor) < 0 {
+        fail violation("image_version `$version` is older than minimum accepted `$floor`")
+    }
+    if policy.revoked_image_versions.contains(version) { fail violation("image_version `$version` is revoked") }
+    let cap = vmcontract.MAX_IMAGE_SIZE_BYTES
+    let max = if policy.max_image_bytes == 0 { cap } else { std.num.min(policy.max_image_bytes, cap) }
+    for image in [manifest.x86_64.clone(), manifest.aarch64.clone()] {
+        let .Some(entry) = image else { continue }
+        if policy.revoked_sha256.contains(entry.sha256) { fail violation("image sha256 `${entry.sha256}` is revoked") }
+        if entry.size_bytes > max { fail violation("image size ${entry.size_bytes} bytes exceeds policy maximum $max bytes") }
+    }
+}
+
+priv fn contract_error(e: vmcontract.ContractError) -> ImageError {
+    match e {
+        .SignatureVerificationFailed => .InvalidSignature
+        .UnknownSigningKey(key_id) => .UnknownKey(key_id.clone())
+        _ => .InvalidManifest(e.message())
+    }
+}
+
+/// Parses, verifies the signature and applies `policy`.
+pub fn parse_verified_manifest(json: [u8], trusted: vmcontract.TrustedKeys, policy: ManifestPolicy) -> VerifiedManifest
+    fails { ImageError }
+{
+    let checked = try {
+        let signed = vmcontract.parse_signed_manifest(json)?
+        signed.verify(trusted)?
+        signed
+    }
+    match move checked {
+        .Ok(signed) => {
+            check_policy(policy, signed.manifest)?
+            let vmcontract.SignedManifest { manifest, key_id, .. } = move signed
+            VerifiedManifest { manifest: manifest, key_id: key_id }
+        }
+        .Err(e) => fail contract_error(e)
+    }
+}
+
+pub fn select_image(manifest: vmcontract.Manifest, arch: vmcontract.Architecture) -> vmcontract.BaseImageRef
+    fails { ImageError }
+{
+    try { vmcontract.base_image_from_manifest(manifest, arch)? } catch {
+        e => fail contract_error(e)
+    }
+}
+
+/// The machine's architecture, not the process's: x64 under ARM64 emulation
+/// must still get the ARM64 image.
+pub fn native_host_architecture() -> Option<vmcontract.Architecture> needs { std.sys.Env } {
+    for variable in ["PROCESSOR_ARCHITEW6432", "PROCESSOR_ARCHITECTURE"] {
+        let value = std.sys.Env.var(variable) ?? ""
+        if value == "ARM64" || value == "ARM64EC" || value == "arm64" { return .Some(.Aarch64) }
+        if value == "AMD64" || value == "x86_64" { return .Some(.X86_64) }
+    }
+    .None
+}
+
+pub fn select_image_for_host(manifest: vmcontract.Manifest, requested: vmcontract.Architecture) -> vmcontract.BaseImageRef
+    needs { std.sys.Env }
+    fails { ImageError }
+{
+    let .Some(host) = native_host_architecture() else { fail ImageError.UnsupportedArchitecture }
+    if requested != host { fail ImageError.WrongArchitecture { requested: requested.name(), host: host.name() } }
+    select_image(manifest, requested)?
+}
+
+// Fetching.
+
+priv fn cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    cancel.with({ flag => std.sync.Atomic.load(flag, .SeqCst) })
+}
+
+priv fn check_cancel(cancel: std.sync.Shared<std.sync.Atomic<bool>>) fails { ImageError } {
+    if cancelled(cancel) { fail ImageError.Cancelled }
+}
+
+priv fn sleep_cancellable(ms: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Clock } fails { ImageError } {
+    let deadline = std.sys.Clock.now() + ms * 1000000
+    loop {
+        check_cancel(cancel)?
+        if std.sys.Clock.now() >= deadline { return }
+        std.sys.Clock.sleep(std.time.millis(std.num.min(ms, 20).to_i64()))
+    }
+}
+
+priv struct Fetched {
+    pub json: Vec<u8>
+    /// Why to try again; "" when `json` is the document.
+    pub retry: str
+}
+
+priv fn read_manifest_body(reply: win.HttpReply, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Fetched
+    needs { win.HttpApi, win.Kernel }
+    fails { ImageError }
+{
+    let status = reply.status.to_u64()
+    if status != 200 {
+        let message = "HTTP $status while fetching manifest"
+        if is_transient_status(status) { return Fetched { json: [], retry: message } }
+        fail ImageError.Http { status: status, message: message }
+    }
+    let json = Vec.new<u8>()
+    let buffer = Vec.filled<u8>(16384, 0)
+    loop {
+        check_cancel(cancel)?
+        let read = match try win.http_read(reply, mut buffer) {
+            .Ok(n) => n
+            .Err(e) => return Fetched { json: [], retry: "manifest read interrupted: ${e.message}" }
+        }
+        if read == 0 { break }
+        if json.len() + read > MAX_MANIFEST_BYTES {
+            fail ImageError.InvalidManifest("manifest exceeds $MAX_MANIFEST_BYTES bytes")
+        }
+        for i in 0..read { json.push(buffer[i]) }
+    }
+    Fetched { json: json, retry: "" }
+}
+
+/// Downloads and verifies the manifest, retrying transient failures.
+/// `loopback_http` is for tests only.
+pub fn fetch_verified_manifest(url: str, trusted: vmcontract.TrustedKeys, policy: ManifestPolicy, retry: RetryPolicy,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>, loopback_http: bool) -> VerifiedManifest
+    needs { win.HttpApi, win.Kernel, std.sys.Clock }
+    fails { ImageError }
+{
+    let failures: u64 = 0
+    loop {
+        check_cancel(cancel)?
+        let fetched = match try win.http_get(url, .None, loopback_http) {
+            .Ok(reply) => {
+                let body = try read_manifest_body(reply, cancel)
+                win.http_close(reply)
+                body?
+            }
+            .Err(e) => {
+                if !e.transient { fail ImageError.Http { status: 0, message: e.message.clone() } }
+                Fetched { json: [], retry: e.message.clone() }
+            }
+        }
+        if fetched.retry.is_empty() { return parse_verified_manifest(fetched.json.view_of(), trusted, policy)? }
+        failures += 1
+        if failures >= retry.attempts() {
+            fail ImageError.RetryExhausted { attempts: retry.attempts(), last: fetched.retry.clone() }
+        }
+        sleep_cancellable(retry.backoff_ms(failures), cancel)?
+    }
+}

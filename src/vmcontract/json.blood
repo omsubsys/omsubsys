@@ -11,7 +11,7 @@ pub fn parse_json(json: [u8]) -> std.json.Doc fails { ContractError } {
 priv fn malformed(reason: str) -> ContractError { .MalformedJson(reason.clone()) }
 
 /// Requires an object with exactly the fields in `names`, each once.
-priv fn exact_object(node: std.json.DocNode, names: [str]) fails { ContractError } {
+pub fn exact_object(node: std.json.DocNode, names: [str]) fails { ContractError } {
     if !node.is_object() { fail malformed("expected an object") }
     let seen = Vec.new<str>()
     let fields = node.fields()
@@ -30,13 +30,13 @@ priv fn exact_object(node: std.json.DocNode, names: [str]) fails { ContractError
     }
 }
 
-priv fn text_field(node: std.json.DocNode, name: str) -> str fails { ContractError } {
+pub fn text_field(node: std.json.DocNode, name: str) -> str fails { ContractError } {
     let .Some(value) = node.get(name) else { fail malformed("missing field `$name`") }
     let .Some(text) = value.as_str() else { fail malformed("`$name` must be a string") }
     text
 }
 
-priv fn u64_field(node: std.json.DocNode, name: str) -> u64 fails { ContractError } {
+pub fn u64_field(node: std.json.DocNode, name: str) -> u64 fails { ContractError } {
     let .Some(value) = node.get(name) else { fail malformed("missing field `$name`") }
     let .Some(number) = value.as_u64() else { fail malformed("`$name` must be an unsigned integer") }
     number

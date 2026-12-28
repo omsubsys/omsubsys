@@ -5,6 +5,6 @@ Package {
     deps: [Dep { name: "wininput" }]
     ffi: Ffi {
         symbols: ["*", "@indirect"]
-        windows: Link { libs: ["kernel32", "user32", "gdi32", "ntdll", "d2d1", "ole32", "oleaut32", "shlwapi", "advapi32", "shell32", "crypt32", "bcrypt"] }
+        windows: Link { libs: ["kernel32", "user32", "gdi32", "ntdll", "d2d1", "ole32", "oleaut32", "shlwapi", "advapi32", "shell32", "crypt32", "bcrypt", "winhttp"] }
     }
 }

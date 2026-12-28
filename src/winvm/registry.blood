@@ -1,0 +1,123 @@
+/// `<cache>/state/installed.json`: which verified base images are installed.
+namespace winvm
+
+priv const REGISTRY_SCHEMA_VERSION: u64 = 1
+pub const REGISTRY_FILE_NAME: str = "installed.json"
+
+pub struct InstalledImage {
+    pub image_version: str
+    pub architecture: vmcontract.Architecture
+    pub sha256: str
+    pub size_bytes: u64
+    pub path: str
+    pub installed_at_unix_secs: u64
+}
+
+pub struct ImageRegistry {
+    pub images: Vec<InstalledImage> = []
+}
+
+pub enum UpdateState {
+    NotInstalled
+    UpToDate { image_version: str }
+    UpdateAvailable { installed_version: str, available_version: str }
+    /// A stale or rolled-back manifest.
+    InstalledNewer { installed_version: str, available_version: str }
+}
+
+/// Highest version, then latest installed. Older bases stay listed because
+/// existing differencing disks still use them.
+pub fn ImageRegistry.current_for(r: ImageRegistry, arch: vmcontract.Architecture) -> Option<InstalledImage> {
+    let best: Option<InstalledImage> = .None
+    for image in r.images {
+        if image.architecture != arch { continue }
+        let newer = match best {
+            .None => true
+            .Some(b) => {
+                let order = compare_versions(image.image_version, b.image_version)
+                order > 0 || (order == 0 && image.installed_at_unix_secs >= b.installed_at_unix_secs)
+            }
+        }
+        if newer { best = .Some(image.clone()) }
+    }
+    best
+}
+
+/// Idempotent for one `(architecture, sha256)`; the first install time stays.
+pub fn ImageRegistry.record(mut r: ImageRegistry, base: vmcontract.BaseImageRef, path: str, now: u64) {
+    let kept = Vec.new<InstalledImage>()
+    let at = now
+    for image in r.images {
+        if image.architecture == base.architecture && image.sha256 == base.sha256 { at = image.installed_at_unix_secs }
+        else { kept.push(image.clone()) }
+    }
+    kept.push(InstalledImage {
+        image_version: base.image_version.clone()
+        architecture: base.architecture
+        sha256: base.sha256.clone()
+        size_bytes: base.size_bytes
+        path: path.clone()
+        installed_at_unix_secs: at
+    })
+    r.images = move kept
+}
+
+pub fn ImageRegistry.update_state(r: ImageRegistry, manifest: vmcontract.Manifest, arch: vmcontract.Architecture) -> UpdateState
+    fails { ImageError }
+{
+    let available = select_image(manifest, arch)?
+    let .Some(installed) = r.current_for(arch) else { return .NotInstalled }
+    if installed.image_version == available.image_version && installed.sha256 == available.sha256 {
+        return .UpToDate(installed.image_version.clone())
+    }
+    if compare_versions(installed.image_version, available.image_version) > 0 {
+        .InstalledNewer { installed_version: installed.image_version.clone(), available_version: available.image_version.clone() }
+    } else {
+        .UpdateAvailable { installed_version: installed.image_version.clone(), available_version: available.image_version.clone() }
+    }
+}
+
+pub fn ImageRegistry.to_json(r: ImageRegistry) -> str {
+    let entries = Vec.new<str>()
+    for i in r.images {
+        entries.push("{\"image_version\":${vmcontract.json_string(i.image_version)},\"architecture\":\"${i.architecture.name()}\",\"sha256\":${vmcontract.json_string(i.sha256)},\"size_bytes\":${i.size_bytes},\"path\":${vmcontract.json_string(i.path)},\"installed_at_unix_secs\":${i.installed_at_unix_secs}}")
+    }
+    "{\"schema_version\":$REGISTRY_SCHEMA_VERSION,\"images\":[${std.text.join(entries, ",")}]}"
+}
+
+priv fn bad_registry(reason: str) -> ImageError { .InvalidRegistry(reason.clone()) }
+
+priv fn invalid_json(reason: str) -> vmcontract.ContractError { .MalformedJson(reason.clone()) }
+
+pub fn parse_registry(json: [u8]) -> ImageRegistry fails { ImageError } {
+    try { read_registry(json)? } catch {
+        e => fail bad_registry(e.message())
+    }
+}
+
+priv fn read_registry(json: [u8]) -> ImageRegistry fails { vmcontract.ContractError } {
+    let doc = vmcontract.parse_json(json)?
+    let root = doc.root()
+    vmcontract.exact_object(root, ["schema_version", "images"])?
+    let version = vmcontract.u64_field(root, "schema_version")?
+    if version != REGISTRY_SCHEMA_VERSION { fail invalid_json("unsupported registry schema_version $version") }
+    let .Some(list) = root.get("images") else { fail invalid_json("missing images") }
+    if !list.is_array() { fail invalid_json("images must be an array") }
+    let images = Vec.new<InstalledImage>()
+    for i in 0..list.len() {
+        let .Some(node) = list.at(i) else { fail invalid_json("missing image") }
+        vmcontract.exact_object(node, ["image_version", "architecture", "sha256", "size_bytes", "path", "installed_at_unix_secs"])?
+        let arch = vmcontract.text_field(node, "architecture")?
+        images.push(InstalledImage {
+            image_version: vmcontract.text_field(node, "image_version")?
+            architecture: if arch == "x86_64" { vmcontract.Architecture.X86_64 }
+                else if arch == "aarch64" { vmcontract.Architecture.Aarch64 }
+                else { fail invalid_json("unknown architecture `$arch`") }
+            sha256: vmcontract.text_field(node, "sha256")?
+            size_bytes: vmcontract.u64_field(node, "size_bytes")?
+            path: vmcontract.text_field(node, "path")?
+            installed_at_unix_secs: vmcontract.u64_field(node, "installed_at_unix_secs")?
+        })
+    }
+    ImageRegistry { images: images }
+}
