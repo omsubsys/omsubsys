@@ -69,6 +69,7 @@ pub struct State {
     pub prints: str = ""
     pub key_lines: str = ""
     pub key_file: str = ""
+    pub program_data: str = ""
     pub gen: u64 = 0u64
     /// Started by the main loop, which owns the threads.
     pub wanted: Vec<Request> = Vec.new()
@@ -178,7 +179,7 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
         omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     }
     if problem == .UnknownHost {
-        s.wanted.push(Request { gen: s.gen, work: .Scan { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
+        s.wanted.push(Request { gen: s.gen, work: .Scan { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(), program_data: s.program_data.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
     }
 }
 
@@ -251,39 +252,42 @@ priv fn target_is(m: omcore.Machine, target: str) -> bool {
     }
 }
 
-priv fn State.trust(mut s: State) needs { std.sys.Fs } {
+priv fn State.trust(mut s: State) {
     // Only ever for an unknown host whose fingerprint is on screen.
     if !(s.load is .Failed { problem: .UnknownHost }) || s.key_lines.is_empty() || s.prints.is_empty() { return }
-    let existing = ""
-    if (try std.sys.Fs.lstat(s.key_file)).is_ok() {
-        // An existing file that cannot be read is never replaced.
-        let found: Option<str> = try std.sys.Fs.read_text(s.key_file)
-        let .Some(text) = found else {
-            s.notice = "Could not read known_hosts."
-            return
-        }
-        existing = text.clone()
-    }
-    if omcore.host_key_conflicts(existing, s.key_lines) {
-        s.prints = ""
-        s.key_lines = ""
-        s.load = .Failed { problem: .ChangedHostKey }
-        s.detail = "known_hosts has another key for this host."
+    s.wanted.push(Request { gen: s.gen, work: .Trust { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(),
+        program_data: s.program_data.clone(), target: target_of(s), file: s.key_file.clone(), lines: s.key_lines.clone() } })
+    s.prints = ""
+    s.key_lines = ""
+    s.notice = ""
+}
+
+/// The host has a key on record that is not the one offered: never offer it.
+priv fn State.on_record(mut s: State) {
+    s.prints = ""
+    s.key_lines = ""
+    s.notice = ""
+    s.load = .Failed { problem: .KeyOnRecord }
+    s.detail = ""
+}
+
+pub fn State.scanned(mut s: State, prints: str, lines: str, file: str, error: str, on_record: bool) {
+    if on_record {
+        s.on_record()
         return
     }
-    let cut = 0u64
-    for i in 0u64..s.key_file.len() {
-        if s.key_file.byte(i) == '/' || s.key_file.byte(i) == '\\' { cut = i }
+    s.prints = prints.clone()
+    s.key_lines = lines.clone()
+    s.key_file = file.clone()
+    s.notice = error.clone()
+}
+
+pub fn State.saved(mut s: State, outcome: Saved) {
+    match outcome {
+        .Written => s.connect()
+        .OnRecord => s.on_record()
+        .Failed(why) => s.notice = why.clone()
     }
-    let contents = std.bytes.of_str(omcore.append_known(existing, s.key_lines))
-    try {
-        std.sys.Fs.make_dir_all(s.key_file[0u64..cut].clone())?
-        std.sys.Fs.write_atomic(s.key_file, contents.view_of())?
-    } catch {
-        std.sys.IoError { kind, .. } => { s.notice = "Could not save the host key. $kind"; return }
-    }
-    s.key_lines = ""
-    s.connect()
 }
 
 priv fn State.open_app(mut s: State, at: u64) {

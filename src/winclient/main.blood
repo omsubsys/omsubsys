@@ -15,7 +15,7 @@ priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure 
     let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
     // `OMSUBSYS_CONFIG` names another target file, for a trial.
     let paths = omcore.paths()
-    let s = State { paths: paths, tools: "$system\\System32\\OpenSSH", here: win.exe_dir(), home: std.sys.Env.var("USERPROFILE") ?? "" }
+    let s = State { paths: paths, tools: "$system\\System32\\OpenSSH", here: win.exe_dir(), home: std.sys.Env.var("USERPROFILE") ?? "", program_data: std.sys.Env.var("ProgramData") ?? "C:\\ProgramData" }
     match try win.create_private_directory(s.paths.directory) {
         .Ok(_) => {}
         .Err(_) => s.locked = "Could not make the settings folder private."
@@ -218,12 +218,8 @@ priv fn serve(class: str) -> u8
                         s.notice = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
                     }
                 }
-                .Scanned { prints, lines, file, error } => {
-                    s.prints = prints.clone()
-                    s.key_lines = lines.clone()
-                    s.key_file = file.clone()
-                    s.notice = error.clone()
-                }
+                .Scanned { prints, lines, file, error, on_record } => s.scanned(prints, lines, file, error, on_record)
+                .Trusted(outcome) => s.saved(outcome)
             }
         }
         running.drain_with({ move job => jobs.push_linear(job) })

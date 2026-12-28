@@ -7,6 +7,8 @@ pub enum Problem {
     KeyRefused
     UnknownHost
     ChangedHostKey
+    /// Unknown to ssh for the key type offered, yet known_hosts lists the host.
+    KeyOnRecord
     AgentMissing
     Other
 }
@@ -28,6 +30,7 @@ pub fn Problem.title(p: Problem) -> str {
         .KeyRefused => "Your SSH key was refused"
         .UnknownHost => "New machine"
         .ChangedHostKey => "The host key has changed"
+        .KeyOnRecord => "A key is already on record"
         .AgentMissing => "The guest agent is missing"
         .Other => "Couldn’t list apps"
     }
@@ -39,6 +42,7 @@ pub fn Problem.advice(p: Problem) -> str {
         .KeyRefused => "Add your public key to ~/.ssh/authorized_keys on the machine, or load it into ssh-agent."
         .UnknownHost => "Compare this fingerprint with the machine’s own before you trust it."
         .ChangedHostKey => "This can mean someone is intercepting the connection. If you reinstalled the machine, remove its old line from known_hosts."
+        .KeyOnRecord => "known_hosts already lists this host, with another kind of key, an older one or a revoked one. Someone may be intercepting the connection, so nothing is trusted here. If you reinstalled the machine, remove the old entry with ssh-keygen -R."
         .AgentMissing => "Install x11-bridge-agent in ~/.local/bin on the machine."
         .Other => ""
     }
@@ -66,6 +70,58 @@ pub fn ssh_setting(config: str, key: str) -> str {
         }
     }
     ""
+}
+
+/// The names ssh looks up in known_hosts, from `ssh -G` output: HostKeyAlias,
+/// else the host, as `[host]:port` and (ssh falls back to it) bare for another
+/// port. Empty when there is no host to look up.
+pub fn lookup_names(config: str) -> Vec<str> {
+    let names = Vec.new<str>()
+    let alias = ssh_setting(config, "hostkeyalias")
+    if !alias.is_empty() {
+        names.push(alias.clone())
+        return names
+    }
+    let host = std.text.lower(ssh_setting(config, "hostname"))
+    if host.is_empty() { return names }
+    let port = ssh_setting(config, "port")
+    if !port.is_empty() && port != "22" { names.push("[$host]:$port") }
+    names.push(host.clone())
+    names
+}
+
+priv fn absolute(path: str) -> bool {
+    path.starts_with("/") || path.starts_with("\\") || (path.len() > 2u64 && path.byte(1u64) == ':' && (path.byte(2u64) == '/' || path.byte(2u64) == '\\'))
+}
+
+/// Every known_hosts file `ssh -G` names, the user's first, as full paths.
+/// None when that cannot be told for certain: an unexpanded token, a path with
+/// a space (the list is split on them), or keys that come from a command.
+pub fn known_files(config: str, home: str, program_data: str) -> Option<Vec<str>> {
+    let command = ssh_setting(config, "knownhostscommand")
+    if !command.is_empty() && command != "none" { return .None }
+    let user = ssh_setting(config, "userknownhostsfile")
+    if user.is_empty() { return .None }
+    let files = Vec.new<str>()
+    for listed in "$user ${ssh_setting(config, "globalknownhostsfile")}".split(" ") {
+        if listed.is_empty() { continue }
+        let lower = std.text.lower(listed)
+        if lower == "nul" || lower == "/dev/null" || lower == "none" { continue }
+        let path: str = if listed.starts_with("~/") || listed.starts_with("~\\") {
+            "$home${listed[1u64..listed.len()]}"
+        } else {
+            listed.replace("__PROGRAMDATA__", program_data)
+        }
+        if !absolute(path) || path.contains("%") || path.contains("$${") || path.contains("__") { return .None }
+        files.push(path.clone())
+    }
+    .Some(files)
+}
+
+/// What `ssh-keygen -F` said: listed, not listed, or None for a failed lookup.
+pub fn lookup_verdict(code: i32, out: str) -> Option<bool> {
+    if code == 0 { return .Some(true) }
+    if code == 1 && out.trim().is_empty() { .Some(false) } else { .None }
 }
 
 /// `existing` with `lines` added on lines of their own.

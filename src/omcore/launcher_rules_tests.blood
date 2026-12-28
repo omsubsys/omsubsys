@@ -44,3 +44,26 @@ test "the wheel scrolls within the list and tiles have a letter" {
     assert tile_letter(" mousepad") == "M"
     assert tile_letter("") == "?"
 }
+
+test "the name looked up is the alias, else the host with its port" {
+    assert lookup_names("hostname Box.Example\nport 22\n") == ["box.example"]
+    assert lookup_names("hostname box\nport 2222\n") == ["[box]:2222", "box"]
+    assert lookup_names("hostname box\nport 2222\nhostkeyalias vm\n") == ["vm"]
+    assert lookup_names("port 22\n").is_empty()
+}
+
+test "every listed known_hosts file is checked, or none is trusted" {
+    let config = "userknownhostsfile ~/.ssh/known_hosts NUL\nglobalknownhostsfile __PROGRAMDATA__\\ssh/ssh_known_hosts\n"
+    assert known_files(config, "C:\\Users\\me", "C:\\ProgramData") == .Some(["C:\\Users\\me/.ssh/known_hosts", "C:\\ProgramData\\ssh/ssh_known_hosts"])
+    assert known_files("userknownhostsfile C:/Users/John Smith/kh\n", "h", "p").is_none()
+    assert known_files("userknownhostsfile ~/%h\n", "C:/h", "p").is_none()
+    assert known_files("userknownhostsfile ~/a\nknownhostscommand x\n", "C:/h", "p").is_none()
+    assert known_files("", "C:/h", "p").is_none()
+}
+
+test "only a clean miss counts as not listed" {
+    assert lookup_verdict(0, "# Host box found: line 1\n") == .Some(true)
+    assert lookup_verdict(1, "") == .Some(false)
+    assert lookup_verdict(255, "").is_none()
+    assert lookup_verdict(-1, "").is_none()
+}

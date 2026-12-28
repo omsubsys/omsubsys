@@ -12,7 +12,8 @@ pub struct Reply {
 pub enum Work {
     List { argv: Vec<str> }
     Icons { argv: Vec<str>, input: Vec<u8> }
-    Scan { ssh: Vec<str>, tools: str, home: str, scratch: str, target: str }
+    Scan { ssh: Vec<str>, tools: str, home: str, program_data: str, scratch: str, target: str }
+    Trust { ssh: Vec<str>, tools: str, home: str, program_data: str, target: str, file: str, lines: str }
     Install { argv: Vec<str>, archive: str }
 }
 
@@ -23,7 +24,14 @@ pub enum Answer {
     Icons(Reply)
     Installed(Reply)
     /// `lines` go into `file` if the user accepts the fingerprints.
-    Scanned { prints: str, lines: str, file: str, error: str }
+    Scanned { prints: str, lines: str, file: str, error: str, on_record: bool }
+    Trusted(Saved)
+}
+
+pub enum Saved {
+    Written
+    OnRecord
+    Failed(str)
 }
 
 pub struct Done { pub gen: u64, pub answer: Answer }
@@ -93,7 +101,7 @@ priv fn install(argv: [str], archive: str) -> Reply needs { std.sys.Process, std
     }
 }
 
-priv fn refused(error: str) -> Answer { .Scanned { prints: "", lines: "", file: "", error: error.clone() } }
+priv fn refused(error: str) -> Answer { .Scanned { prints: "", lines: "", file: "", error: error.clone(), on_record: false } }
 
 /// The program and its `-F`, if any, followed by `rest`.
 priv fn with(ssh: [str], rest: [str]) -> Vec<str> {
@@ -103,13 +111,90 @@ priv fn with(ssh: [str], rest: [str]) -> Vec<str> {
     argv
 }
 
+const UNCHECKED: str = "Could not check known_hosts for this host, so it cannot be trusted here."
+
+/// Whether any known_hosts file lists the host in `config`, hashed or not and
+/// with any key or marker. None when that could not be checked.
+priv fn on_record(config: str, files: [str], tools: str) -> Option<bool> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let names = omcore.lookup_names(config)
+    if names.is_empty() { return .None }
+    let none = Vec.new<u8>()
+    for file in files {
+        // A file that is there but unreadable may hold anything.
+        match try std.sys.Fs.read(file) {
+            .Ok(_) => {}
+            .Err(e) => {
+                if e.kind is .NotFound { continue }
+                return .None
+            }
+        }
+        for name in names {
+            let found = run(["$tools\\ssh-keygen.exe", "-F", name.clone(), "-f", file.clone()], none.view_of())
+            match omcore.lookup_verdict(found.code, text(found.out.view_of())) {
+                .Some(listed) => { if listed { return .Some(true) } }
+                .None => return .None
+            }
+        }
+    }
+    .Some(false)
+}
+
+/// `ssh -G`, or "" when it failed.
+priv fn configuration(ssh: [str], target: str) -> str needs { std.sys.Process, std.sys.Clock } {
+    let none = Vec.new<u8>()
+    let asked = run(with(ssh, ["-G", "--", target.clone()]).view_of(), none.view_of())
+    if asked.code == 0 { text(asked.out.view_of()) } else { "" }
+}
+
+/// Saves the accepted `lines`, looking the host up again first.
+priv fn save(ssh: Vec<str>, tools: str, home: str, program_data: str, target: str, file: str, lines: str) -> Saved
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    let config = configuration(ssh.view_of(), target)
+    let .Some(files) = omcore.known_files(config, home, program_data) else { return .Failed(UNCHECKED) }
+    match on_record(config, files.view_of(), tools) {
+        .Some(listed) => { if listed { return .OnRecord } }
+        .None => return .Failed(UNCHECKED)
+    }
+    if lines.is_empty() || files.is_empty() || files[0u64] != file { return .Failed("The SSH settings changed. Try again.") }
+    let existing = ""
+    match try std.sys.Fs.read(file) {
+        .Ok(found) => {
+            let parsed = try std.text.from_utf8_slice(found.view_of())
+            let .Ok(decoded) = move parsed else { return .Failed("Could not read known_hosts.") }
+            existing = decoded.clone()
+        }
+        // An existing file that cannot be read is never replaced.
+        .Err(e) => { if !(e.kind is .NotFound) { return .Failed("Could not read known_hosts.") } }
+    }
+    // A revoked key counts under any name.
+    if omcore.host_key_conflicts(existing, lines) { return .OnRecord }
+    let cut = 0u64
+    for i in 0u64..file.len() {
+        if file.byte(i) == '/' || file.byte(i) == '\\' { cut = i }
+    }
+    let contents = std.bytes.of_str(omcore.append_known(existing, lines))
+    try {
+        std.sys.Fs.make_dir_all(file[0u64..cut].clone())?
+        std.sys.Fs.write_atomic(file, contents.view_of())?
+    } catch {
+        std.sys.IoError { kind, .. } => return .Failed("Could not save the host key. $kind")
+    }
+    .Written
+}
+
 /// Learns the machine's host key into a scratch file, which ssh does before it
 /// authenticates; nothing is trusted until the user accepts. `ssh-keyscan` in
 /// Windows OpenSSH cannot negotiate with current servers.
-priv fn scan(ssh: Vec<str>, tools: str, home: str, scratch: str, target: str) -> Answer needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn scan(ssh: Vec<str>, tools: str, home: str, program_data: str, scratch: str, target: str) -> Answer needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let none = Vec.new<u8>()
-    let config = run(with(ssh.view_of(), ["-G", "--", target.clone()]).view_of(), none.view_of())
-    let shown = text(config.out.view_of())
+    let config = configuration(ssh.view_of(), target)
+    let .Some(files) = omcore.known_files(config, home, program_data) else { return refused(UNCHECKED) }
+    match on_record(config, files.view_of(), tools) {
+        .Some(listed) => { if listed { return .Scanned { prints: "", lines: "", file: "", error: "", on_record: true } } }
+        .None => return refused(UNCHECKED)
+    }
+    if files.is_empty() { return refused("The SSH settings name no known_hosts file to save to.") }
     let _ = try std.sys.Fs.remove(scratch)
     let known: str = "-oUserKnownHostsFile=\"${scratch.replace("\\", "/")}\""
     let asked = run(with(ssh.view_of(), ["-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=accept-new", known,
@@ -128,10 +213,7 @@ priv fn scan(ssh: Vec<str>, tools: str, home: str, scratch: str, target: str) ->
         let fields = line.split(" ")
         if fields.len() >= 3u64 { out.push("${(fields.get_cloned(fields.len() - 1u64) ?? "").replace("(", "").replace(")", "")}\n${fields.get_cloned(1u64) ?? ""}\n") }
     }
-    let files = omcore.ssh_setting(shown, "userknownhostsfile")
-    let first = files.split(" ").get_cloned(0u64) ?? "~/.ssh/known_hosts"
-    let file: str = if first.starts_with("~") { "$home${first[1u64..first.len()]}" } else { first.clone() }
-    .Scanned { prints: out.trim().clone(), lines: lines, file: file, error: "" }
+    .Scanned { prints: out.trim().clone(), lines: lines, file: files[0u64].clone(), error: "", on_record: false }
 }
 
 pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
@@ -142,7 +224,8 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
             .Listed(run(argv.view_of(), none.view_of()))
         }
         .Icons { argv, input } => .Icons(run(argv.view_of(), input.view_of()))
-        .Scan { ssh, tools, home, scratch, target } => scan(ssh, tools, home, scratch, target)
+        .Scan { ssh, tools, home, program_data, scratch, target } => scan(ssh, tools, home, program_data, scratch, target)
+        .Trust { ssh, tools, home, program_data, target, file, lines } => .Trusted(save(ssh, tools, home, program_data, target, file, lines))
         .Install { argv, archive } => .Installed(install(argv.view_of(), archive))
     }
     Done { gen: gen, answer: answer }
