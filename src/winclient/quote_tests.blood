@@ -1,0 +1,9 @@
+namespace winclient
+
+@target(os: "windows")
+test "arguments are quoted for the C runtime" {
+    let line = ""
+    win.quote_arg(mut line, "a b")
+    win.quote_arg(mut line, "say \"hi\"\\")
+    assert line == r#""a b" "say \"hi\"\\""#
+}

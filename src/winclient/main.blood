@@ -1,17 +1,159 @@
 /// The Windows launcher.
 namespace winclient
 
-@derive(Copy, Eq) pub enum Msg { Flip }
-@derive(Copy) pub struct Prefs { checked: bool = false }
-
-fn draw(s: Prefs, mut v: ui.View<Msg>) {
-    v.col("s", ui.Box { gap: 8.0 }) { mut v => ui.kit.switch(mut v, "s", "Omarchy Subsystem", s.checked, Msg.Flip, .Dark) }
+priv fn on(mut s: State, move event: Event, mut cmds: ui.Cmds<Event>) needs { std.sys.Fs } {
+    let tick = event is .Plain(.Tick)
+    s.update(move event)
+    if !tick && !s.focus.is_empty() {
+        let inside = if s.focus == "search" { ui.key("root").child("search") } else { ui.key("root").child("form").child(s.focus) }
+        cmds.focus(inside)
+        s.focus = ""
+    }
 }
 
-fn on(mut s: Prefs, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
-    match move msg { Msg.Flip => s.checked = !s.checked }
+priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell } {
+    let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    // A trial keeps its list elsewhere.
+    let directory = std.sys.Env.var_non_empty("OMSUBSYS_CONFIG_DIR") ?? "${std.sys.Env.var("APPDATA") ?? "."}\\omsubsys"
+    let s = State { directory: directory, tools: "$system\\System32\\OpenSSH", here: win.exe_dir(), home: std.sys.Env.var("USERPROFILE") ?? "" }
+    match try omcore.load_machines("${s.directory}/machines.json") {
+        // VM profiles have no place here yet, but are kept when saving.
+        .Ok(machines) => s.machines = machines.clone()
+        .Err(e) => s.notice = e.message.clone()
+    }
+    s.connect()
+    s
 }
 
-pub fn main() -> u8 {
-    provide { ui.WindowHost } { ui.app.run("Omarchy Subsystem", 420.0, 560.0, Prefs {}, draw, on) }
+priv fn show_icons(mut s: State, reply: Reply, window: u64) needs { ui.WindowHost } {
+    if reply.code != 0 { return }
+    let icons = omcore.parse_icons(reply.out.view_of()) catch { _ => return }
+    for old in s.icons { let _ = ui.WindowHost.release_image(window, 0u64) }
+    s.icons.clear()
+    for icon in icons {
+        if omcore.decode_png(icon.png.view_of()) is .Some(p) {
+            let raw = ui.WindowHost.image(window, 0u64, p.rgba.view_of(), p.w, p.h)
+            let image = ui.ImageId { raw: raw.to_u32() }
+            s.icons.push(IconImage { id: icon.id.clone(), image: image })
+        }
+    }
+}
+
+priv fn serve() -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, win.Shell, win.Kernel, win.Tray, win.TraySymbols, std.Unsafe }
+{
+    let s = start()
+    let script = std.sys.Fs.read_text("${s.here}\\icons.py") ?? ""
+    let jobs = Vec.new_linear<std.sys.Thread<Done>>()
+    let tray = win.tray_open("Omarchy Subsystem")
+    let r = ui.app.Runner.open<ui.app.Main, Event>()
+    let opened = false
+    let quit = false
+    while !quit && !r.should_exit() {
+        r.sh.clear()
+        let height = if opened { (r.window(ui.app.MAIN)).map({ move i => i.h }) ?? 640.0 } else { 640.0 }
+        s.rows = std.num.max((height - CHROME) / ROW, 1.0).to_u64()
+        let spec = ui.app.WindowSpec.standard(460.0, 640.0)
+        if s.visible { r.sh.window_with(ui.app.MAIN, "Omarchy Subsystem", spec) }
+        if s.visible { r.sh.on_close(.Plain(.Close)) }
+        r.sh.every("poll", std.time.millis(100), .Plain(.Tick))
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { break }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { quit = true; break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on(mut s, move msg, mut sink)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => pump = .Done
+            }
+        }
+        let changed = false
+        let asked = win.tray_take(tray)
+        if asked == win.TRAY_QUIT { quit = true }
+        if asked == win.TRAY_SHOW {
+            s.visible = true
+            s.focus = "search"
+            let window = r.window_handle(ui.app.MAIN)
+            if window != 0u64 { win.bring_forward("Omarchy Subsystem") }
+            changed = true
+        }
+        if !s.launch.is_empty() {
+            let program = "${s.here}\\omsubsys-viewer.exe"
+            let ok = win.launch([program, "--host", target_of(s), "--app", s.launch.clone()])
+            s.notice = if ok { "Opening…" } else { "Could not start omsubsys-viewer.exe." }
+            s.launch = ""
+            changed = true
+        }
+        while !s.wanted.is_empty() {
+            if (try s.wanted.pop()) is .Ok(request) {
+                match std.sys.Thread.spawn(move request, std.sys.Thread.Options {}, perform) {
+                    .Ok(thread) => jobs.push_linear(thread)
+                    .Err(_) => s.notice = "Could not start a worker thread."
+                }
+            }
+        }
+        let running = Vec.new_linear<std.sys.Thread<Done>>()
+        while jobs.len() > 0 {
+            let job = jobs.pop_linear() catch { std.NotFound { .. } => break }
+            if !job.is_finished() {
+                running.push_linear(job)
+                continue
+            }
+            let Done { gen, answer } = std.sys.Thread.join(move job)
+            if gen != s.gen { continue }
+            changed = true
+            match move answer {
+                .Listed(reply) => s.listed(reply, script)
+                .Icons(reply) => show_icons(mut s, reply, r.window_handle(ui.app.MAIN))
+                .Scanned { prints, lines, file, error } => {
+                    s.prints = prints.clone()
+                    s.key_lines = lines.clone()
+                    s.key_file = file.clone()
+                    s.notice = error.clone()
+                }
+            }
+        }
+        running.drain_with({ move job => jobs.push_linear(job) })
+        if changed { r.invalidate_all() }
+    }
+    jobs.drain_with({ move job => let _ = std.sys.Thread.join(move job) })
+    r.close()
+    win.tray_close(tray)
+    if opened { 0u8 } else { 2u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    provide { ui.WindowHost, win.Shell, win.Kernel, win.Tray, win.TraySymbols, std.Unsafe } {
+        if !win.first_instance("Local\\omsubsys-launcher") {
+            win.show_running()
+            return 0u8
+        }
+        serve()
+    }
 }

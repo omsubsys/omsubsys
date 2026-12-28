@@ -1,0 +1,110 @@
+/// The launcher's state rules, with no window or process in them.
+namespace omcore
+
+@derive(Copy, Eq)
+pub enum Problem {
+    Unreachable
+    KeyRefused
+    UnknownHost
+    ChangedHostKey
+    AgentMissing
+    Other
+}
+
+/// What a failed `ssh ... list` means. `code` is -1 when it was stopped.
+pub fn classify(code: i32, stderr: str) -> Problem {
+    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") { return .ChangedHostKey }
+    if stderr.contains("Host key verification failed") { return .UnknownHost }
+    if stderr.contains("x11-bridge-agent") { return .AgentMissing }
+    if account_refused(stderr) { return .KeyRefused }
+    if code == 255 || code == -1 { return .Unreachable }
+    .Other
+}
+
+pub fn Problem.title(p: Problem) -> str {
+    match p {
+        .Unreachable => "Can’t reach this machine"
+        .KeyRefused => "Your SSH key was refused"
+        .UnknownHost => "New machine"
+        .ChangedHostKey => "The host key has changed"
+        .AgentMissing => "The guest agent is missing"
+        .Other => "Couldn’t list apps"
+    }
+}
+
+pub fn Problem.advice(p: Problem) -> str {
+    match p {
+        .Unreachable => "Check the address, that the machine is on and that SSH is running."
+        .KeyRefused => "Add your public key to ~/.ssh/authorized_keys on the machine, or load it into ssh-agent."
+        .UnknownHost => "Compare this fingerprint with the machine’s own before you trust it."
+        .ChangedHostKey => "This can mean someone is intercepting the connection. If you reinstalled the machine, remove its old line from known_hosts."
+        .AgentMissing => "Install x11-bridge-agent in ~/.local/bin on the machine."
+        .Other => ""
+    }
+}
+
+/// The selection after an arrow, kept inside the list.
+pub fn move_cursor(cursor: u64, count: u64, down: bool) -> u64 {
+    if count == 0u64 { return 0u64 }
+    if down { std.num.min(cursor + 1u64, count - 1u64) } else if cursor == 0u64 { 0u64 } else { std.num.min(cursor, count) - 1u64 }
+}
+
+/// The first row shown, moved as little as keeps `cursor` in the `rows` visible.
+pub fn scroll_top(top: u64, cursor: u64, count: u64, rows: u64) -> u64 {
+    let rows = std.num.max(rows, 1u64)
+    let most = if count > rows { count - rows } else { 0u64 }
+    let low = if cursor + 1u64 > rows { cursor + 1u64 - rows } else { 0u64 }
+    std.num.min(std.num.clamp(top, low, std.num.max(low, cursor)), most)
+}
+
+/// The value of `key` in `ssh -G` output.
+pub fn ssh_setting(config: str, key: str) -> str {
+    for line in config.lines() {
+        if line.starts_with(key) && line.len() > key.len() && line.byte(key.len()) == ' ' {
+            return line[key.len() + 1u64..line.len()].trim().clone()
+        }
+    }
+    ""
+}
+
+/// The name known_hosts files an entry under.
+pub fn known_name(host: str, port: str) -> str {
+    if port == "22" || port.is_empty() { host.clone() } else { "[$host]:$port" }
+}
+
+/// `ssh-keyscan` lines, filed under `name`; comments dropped.
+pub fn known_lines(scan: str, name: str) -> str {
+    let out = ""
+    for line in scan.lines() {
+        let fields = line.trim().split(" ")
+        if fields.len() != 3 || line.starts_with("#") { continue }
+        out.push("$name ${fields.get_cloned(1) ?? ""} ${fields.get_cloned(2) ?? ""}\n")
+    }
+    out
+}
+
+/// `existing` with `lines` added on lines of their own.
+pub fn append_known(existing: str, lines: str) -> str {
+    let out: str = existing.clone()
+    if !out.is_empty() && !out.ends_with("\n") { out.push("\n") }
+    out.push(lines)
+    out
+}
+
+/// `text` in lines of about `width` characters, broken at spaces.
+pub fn wrap(text: str, width: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for paragraph in text.lines() {
+        let line = ""
+        for word in paragraph.split(" ") {
+            if !line.is_empty() && line.len() + word.len() + 1u64 > width {
+                out.push(line.clone())
+                line = ""
+            }
+            if !line.is_empty() { line.push(" ") }
+            line.push(word)
+        }
+        if !line.is_empty() { out.push(line.clone()) }
+    }
+    out
+}

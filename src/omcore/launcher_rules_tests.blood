@@ -1,0 +1,28 @@
+namespace omcore
+
+test "failures are told apart" {
+    assert classify(255, "Host key verification failed.") == .UnknownHost
+    assert classify(255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.") == .ChangedHostKey
+    assert classify(255, "a@b: Permission denied (publickey).") == .KeyRefused
+    assert classify(1, "Install the current x11-bridge-agent in ~/.local/bin on Linux.") == .AgentMissing
+    assert classify(255, "ssh: connect to host x port 22: Connection refused") == .Unreachable
+    assert classify(-1, "") == .Unreachable
+}
+
+test "the selection stays in the list and on screen" {
+    assert move_cursor(0, 3, false) == 0u64
+    assert move_cursor(2, 3, true) == 2u64
+    assert move_cursor(0, 0, true) == 0u64
+    assert scroll_top(0, 7, 20, 5) == 3u64
+    assert scroll_top(10, 2, 20, 5) == 2u64
+    assert scroll_top(10, 0, 3, 5) == 0u64
+}
+
+test "known_hosts entries" {
+    assert known_name("box", "22") == "box"
+    assert known_name("box", "2222") == "[box]:2222"
+    assert ssh_setting("user a\nhostname 10.0.0.2\nport 22\n", "hostname") == "10.0.0.2"
+    assert known_lines("# box:22 SSH\nbox ssh-ed25519 AAAA\n", "alias") == "alias ssh-ed25519 AAAA\n"
+    assert append_known("a b c", "d e f\n") == "a b c\nd e f\n"
+}
+
