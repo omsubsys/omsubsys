@@ -131,8 +131,13 @@ pub fn State.connect(mut s: State) {
     s.installing = false
     s.focus = "search"
     let target = target_of(s)
-    if target.is_empty() {
+    if s.selected >= s.machines.len() || is_vm(s, s.selected) {
         s.load = .NoMachine
+        return
+    }
+    if !usable(target) {
+        s.load = .Failed { problem: .Other }
+        s.detail = UNUSABLE
         return
     }
     s.load = .Loading
@@ -197,7 +202,7 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
         std.sys.Fs.make_dir_all(s.paths.directory)?
         omcore.save_machines(machines_path(s), next.view_of())?
         if select < next.len() {
-            if next[select].connection is .Remote { destination } {
+            if next[select].connection is .Remote { destination } && usable(destination) {
                 omcore.save_host(s.paths.target, .Ssh(destination.clone()))?
             }
         }
@@ -214,6 +219,14 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
 pub fn is_vm(s: State, at: u64) -> bool {
     at < s.machines.len() && (s.machines[at].connection is .Vm { .. })
 }
+
+/// Whether a saved destination may reach ssh or the viewer. The file may hold
+/// anything (it is shared and hand-edited), so each use asks.
+pub fn usable(target: str) -> bool {
+    target.trim() == target && ((try omcore.parse_host(target)) is .Ok(.Ssh(_)))
+}
+
+priv const UNUSABLE: str = "This machine’s SSH address cannot be used. Edit or remove it."
 
 priv const VM_KEPT: str = "VM profiles cannot be changed here."
 
@@ -270,6 +283,7 @@ priv fn target_is(m: omcore.Machine, target: str) -> bool {
 priv const UNSAFE_FOLDER: str = "The settings folder is not private, so a new host key cannot be trusted here."
 
 priv fn State.trust(mut s: State) {
+    if !usable(target_of(s)) { return }
     if !s.locked.is_empty() {
         s.notice = UNSAFE_FOLDER
         return
@@ -312,7 +326,7 @@ pub fn State.saved(mut s: State, outcome: Saved) {
 }
 
 priv fn State.open_app(mut s: State, at: u64) {
-    if at >= s.shown.len() { return }
+    if at >= s.shown.len() || !usable(target_of(s)) { return }
     s.cursor = at
     s.failure = ""
     s.launch = s.shown[at].id.clone()
@@ -350,7 +364,7 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
         .Plain(msg) => match msg {
             .Select { at } => if at < s.machines.len() && !s.form {
                 s.selected = at
-                if !target_of(s).is_empty() && s.locked.is_empty() {
+                if usable(target_of(s)) && s.locked.is_empty() {
                     let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
                 }
                 s.connect()

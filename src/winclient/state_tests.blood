@@ -28,6 +28,7 @@ priv fn trusting() -> State {
     let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
     let s = State { paths: paths }
     s.load = .Failed { problem: .UnknownHost }
+    s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
     s
 }
 
@@ -55,7 +56,6 @@ test "trust sends the shown key once, and a host on record is never offered" {
 test "a changed key is never scanned or offered" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let s = trusting()
-        s.machines.push(omcore.Machine { name: "b", connection: .Remote { destination: "box" } })
         s.connect()
         s.wanted.clear()
         s.listed(Reply { code: 255, err: "REMOTE HOST IDENTIFICATION HAS CHANGED!" }, "")
@@ -77,6 +77,7 @@ test "a character typed on a button goes to the search" {
 test "a VM profile cannot be edited or removed" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let s = trusting()
+        s.machines.clear()
         s.machines.push(omcore.Machine { name: "vm", connection: .Vm { workspace: "", user: "u", port: 2222u16, unattended: false, specs: omcore.VmSpecs {} } })
         s.update(.Plain(.Edit))
         assert !s.form
@@ -95,11 +96,35 @@ test "an unsafe settings folder is never scanned into or trusted from" {
     provide { std.sys.FsSys, std.sys.SystemFs } {
         let s = trusting()
         s.locked = "open"
-        s.machines.push(omcore.Machine { name: "b", connection: .Remote { destination: "box" } })
         s.listed(Reply { code: 255, err: "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed." }, "")
         assert s.load == .Failed { problem: .UnknownHost } && s.wanted.is_empty() && !s.notice.is_empty()
         s.scanned("ED25519", "box ssh-ed25519 BBBB\n", "C:/kh", "", false)
         s.update(.Plain(.Trust))
         assert s.wanted.is_empty()
+    }
+}
+
+@target(os: "windows")
+test "an unusable address runs nothing, and can still be edited and removed" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = "${std.sys.Env.var("TEMP") ?? "."}\\omsubsys-address-test"
+        for bad in ["vm://u:2222", "-oProxyCommand=x", " box", "a\nb", ""] {
+            let paths = omcore.Paths { host_dir: .None, target: "$dir\\target", directory: dir.clone(), vm_ssh: "", fixture_ssh_config: .None }
+            let s = State { paths: paths }
+            s.machines.push(omcore.Machine { name: "bad", connection: .Remote { destination: bad.clone() } })
+            s.connect()
+            assert s.wanted.is_empty() && s.load == .Failed { problem: .Other } && !s.detail.is_empty()
+            s.prints = "ED25519"
+            s.key_lines = "box ssh-ed25519 BBBB\n"
+            s.load = .Failed { problem: .UnknownHost }
+            s.update(.Plain(.Trust))
+            s.update(.Plain(.Submit))
+            assert s.wanted.is_empty() && s.launch.is_empty()
+            s.update(.Plain(.Edit))
+            assert s.form
+            s.update(.Plain(.Remove))
+            s.update(.Plain(.Remove))
+            assert s.machines.is_empty()
+        }
     }
 }

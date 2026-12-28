@@ -456,12 +456,11 @@ priv fn port_of(m: Machine) -> Port {
 
 priv fn one(port: Port) -> Vec<Port> { [port] }
 
-test "a saved destination that ssh could read as more than a host is refused" {
-    for bad in ["-oProxyCommand=x", "a b", " host", "host\\n", "a\\u0001b", "u@-h", "vm://u:22"] {
-        let text = "[{\"name\":\"a\",\"kind\":\"remote\",\"destination\":\"$bad\"}]"
-        assert (try parse_machines(text)) is .Err(_)
-    }
-    assert parse_machines("[{\"name\":\"a\",\"kind\":\"remote\",\"destination\":\"user@host\"}]")?.len() == 1
+test "a remote entry holding a vm address loads with the others intact" {
+    let loaded = parse_machines("[{\"name\":\"a\",\"kind\":\"remote\",\"destination\":\"vm://u:2222\"},{\"name\":\"b\",\"kind\":\"remote\",\"destination\":\"user@host\"}]")?
+    assert loaded.len() == 2
+    assert loaded[0].connection == .Remote { destination: "vm://u:2222" }
+    assert loaded[1].connection == .Remote { destination: "user@host" }
 }
 
 @target(os: "macos")

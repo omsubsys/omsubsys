@@ -365,17 +365,6 @@ priv fn parse_machine(node: std.json.DocNode) -> Machine fails { Invalid } {
     let kind = text_value(required(object, "kind")?, "kind")?
     if kind == "remote" {
         let destination = text_value(required(object, "destination")?, "destination")?
-        // It reaches ssh's command line: no leading dash, space or control byte.
-        // An empty one names nothing, and released files may hold it.
-        if destination.is_empty() {
-            return Machine { name: name, connection: .Remote { destination: destination }, extra: unknown(object, ["name", "kind", "destination"]) }
-        }
-        let plain = try { parse_host(destination)? } catch {
-            Invalid { .. } => fail unreadable_profile("A machine has an invalid SSH destination.")
-        }
-        if !(plain is .Ssh(_)) || destination.trim() != destination {
-            fail unreadable_profile("A machine has an invalid SSH destination.")
-        }
         return Machine {
             name: name
             connection: .Remote { destination: destination }
