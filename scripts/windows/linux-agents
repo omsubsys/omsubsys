@@ -56,7 +56,7 @@ New-Item -ItemType Directory -Force C:\dev\tools\linux-agents.part | Out-Null'
         "$work"/agents/* "${WINDEV_USER:-scott}@127.0.0.1:C:/dev/tools/linux-agents.part/"
     "$VM" ps 'Remove-Item -Recurse -Force C:\dev\tools\linux-agents -EA SilentlyContinue
 Rename-Item C:\dev\tools\linux-agents.part linux-agents'
-    echo 'The agents are in C:\dev\tools\linux-agents.'
+    printf '%s\n' 'The agents are in C:\dev\tools\linux-agents.'
 }
 
 case "$#:${1:-}:${2:-}" in
