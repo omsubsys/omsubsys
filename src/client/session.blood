@@ -448,6 +448,10 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
 /// Whether opening the app again should make another window.
 pub fn Session.opens_again(s: Session) -> bool { s.again }
 
+/// Whether another can be started for the next opening. Not before this one has
+/// a window: it may still be about to ask for an agent, and so would the other.
+pub fn Session.another_may_start(s: Session) -> bool { s.again && s.opened }
+
 /// Whether a window has ever opened.
 pub fn Session.has_opened(s: Session) -> bool { s.opened }
 

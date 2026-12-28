@@ -399,8 +399,6 @@ priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mu
     while held.len() > 0 {
         let session = held.pop_linear() catch { std.NotFound { .. } => break }
         let before = out.len()
-        let agents = session.agent_choice()
-        if !agents.is_empty() { answer_agent_choice(mut session, a.paths, a.agent_picker.clone(), agents) }
         if session.tick(a.paths, a.delegate, events, mut out) {
             a.sessions.push_linear(session)
         } else {
@@ -418,6 +416,13 @@ priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mu
 pub fn Application.step(mut a: Application) needs { Client } {
     appkit.run_once(IDLE_SECONDS)
     a.turn()
+    a.choose_agents()
+}
+
+/// Asks for an agent if a session here is waiting for one. Not part of `turn`,
+/// which the menu timer also runs.
+pub fn Application.choose_agents(mut a: Application) needs { Client } {
+    answer_agent_choices(mut a.sessions, a.paths, a.agent_picker)
 }
 
 /// Everything `step` does after waiting; the menu timer does just this.

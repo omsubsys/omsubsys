@@ -77,20 +77,18 @@ pub fn new_viewer_app(paths: omcore.Paths, delegate: appkit.Obj, move entry: Doc
 }
 
 /// Another window for an app that opens one each time, else the one there is
-/// brought forward. Requests wait until the guest has said which it is.
+/// brought forward. Requests wait until the guest has said which it is, and
+/// each until the one before it has a window.
 priv fn ViewerApp.answer_requests(mut v: ViewerApp) needs { Client } {
     if !v.requests.is_empty() { v.extra += take_requests(v.requests) }
     let count = v.session.len()
     if v.extra == 0 || count == 0 { return }
-    if v.session[count - 1].opens_again() {
-        if !v.session[count - 1].agent_choice().is_empty() { return }
-        while v.extra > 0 {
-            v.extra -= 1
-            if start_session_in(v.paths, v.host.clone(), v.app.clone(), v.guest_server) is .Some(started) {
-                v.session.push_linear(started)
-            }
+    if v.session[count - 1].another_may_start() {
+        v.extra -= 1
+        if start_session_in(v.paths, v.host.clone(), v.app.clone(), v.guest_server) is .Some(started) {
+            v.session.push_linear(started)
         }
-    } else if v.session[count - 1].has_opened() {
+    } else if !v.session[count - 1].opens_again() && v.session[count - 1].has_opened() {
         v.extra = 0
         v.session[count - 1].reopen()
     }
@@ -297,14 +295,9 @@ pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Pasteboard, appkit.Ui, 
     session.drain_with({ move s => s.close() })
 }
 
-/// Asks for an agent if a session is waiting for one. An alert blocks, so
-/// this is not for the menu's timer, and tests choose no agent.
+/// Asks for an agent if a session is waiting for one. Tests choose no agent.
 priv fn choose_agent_for(mut v: ViewerApp, alerts: Alerts) needs { Client } {
-    let picker: AgentPicker = if alerts.modal { .Ask } else { .Answer("") }
-    for i in 0..v.session.len() {
-        let agents = v.session[i].agent_choice()
-        if !agents.is_empty() { answer_agent_choice(mut v.session[i], v.paths, picker, agents) }
-    }
+    answer_agent_choices(mut v.session, v.paths, if alerts.modal { .Ask } else { .Answer("") })
 }
 
 priv const DETAIL_HEAD: u64 = 300

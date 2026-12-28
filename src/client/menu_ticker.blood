@@ -120,6 +120,7 @@ pub fn MenuTicker.step(t: MenuTicker, move a: Application) -> Application needs 
     appkit.run_once(0.05)
     let back = t.unpark()
     if !back.quit { back.turn() }
+    if !back.quit { back.choose_agents() }
     back
 }
 

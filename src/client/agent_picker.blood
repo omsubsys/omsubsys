@@ -25,11 +25,19 @@ priv fn chosen_agent(picker: AgentPicker, agents: Vec<str>) -> Option<str> needs
     }
 }
 
-pub fn answer_agent_choice(mut session: Session, paths: omcore.Paths, picker: AgentPicker, agents: Vec<str>)
+/// Asks for an agent for each session waiting for one. An alert holds the loop
+/// until it is dismissed, so what is held in any window is released first, and
+/// this is not for the menus' timers.
+pub fn answer_agent_choices(mut sessions: Vec<Session>, paths: omcore.Paths, picker: AgentPicker)
     needs { appkit.Ui, std.sys.Process, std.sys.Threads, appkit.Rt, appkit.App }
 {
-    match chosen_agent(picker, agents) {
-        .Some(agent) => session.choose_agent(paths, agent)
-        .None => session.decline_agent()
+    for i in 0..sessions.len() {
+        let agents = sessions[i].agent_choice()
+        if agents.is_empty() { continue }
+        for n in 0..sessions.len() { sessions[n].release_input() }
+        match chosen_agent(picker, agents) {
+            .Some(agent) => sessions[i].choose_agent(paths, agent)
+            .None => sessions[i].decline_agent()
+        }
     }
 }
