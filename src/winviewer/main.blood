@@ -61,7 +61,7 @@ priv fn icon_script() -> str needs { std.sys.Process, std.sys.Fs } {
 
 priv fn relaunch_command(host: str, app: str) -> str needs { std.sys.Process } {
     let exe = (try std.sys.Process.self_path()).ok() ?? ""
-    "\"$exe\" --host \"$host\" --app \"$app\""
+    relaunch_line(exe, host, app)
 }
 
 /// Why the viewer failed, or "".
@@ -198,7 +198,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                 .Line(line) => match line {
                     .Window(id) => {
                         if windows.len() >= WINDOW_LIMIT {
-                            errors.push("Window limit reached for this launch.")
+                            errors.push(LIMIT_NOTICE.clone())
                         } else {
                             let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
                             if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner) is .Some(remote) {
@@ -255,6 +255,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
         let ended = viewer_ended(windows.len(), opened, watching)
         if !errors.is_empty() {
             let text = std.text.join(errors, "\n")
+            let shown = if ended { "" } else { notice(errors.view_of(), mut said_once) }
             errors.clear()
             // The last word is main's to show. While other windows work, it has
             // its own box, so that they keep running.
@@ -262,7 +263,6 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                 failure = text
             } else {
                 std.sys.Stdio.eprintln(text)
-                let shown = notice(text, mut said_once)
                 if !shown.is_empty() { boxes.push(win.show_box(shown)) }
             }
         }

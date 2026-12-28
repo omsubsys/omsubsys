@@ -26,3 +26,28 @@ test "mouse parameters are two signed halves" {
     assert at.0 == 5 && at.1 == -2
     assert signed16(0x0078u64) == 120 && signed16(0xFF88u64) == -120
 }
+
+test "a repeated option is refused" {
+    assert parse_args(["--host", "a", "--app", "b", "--host", "c"]).is_none()
+    assert parse_args(["--app", "b", "--host", "a", "--app", "c"]).is_none()
+}
+
+test "a display name never starts with an at sign" {
+    assert app_name("x.@shell32.dll,-1.desktop") == "dll,-1"
+    assert app_name("@evil.desktop") == "evil"
+}
+
+@target(os: "windows")
+test "a hostile app id stays one argument of the relaunch command" {
+    provide { std.Unsafe } { provide { win.Instance, win.Kernel } {
+        let exe = "C:\\Program Files\\omsubsys\\omsubsys-viewer.exe"
+        let back = "\\"
+        for app in ["a\" --host \"other", "say \"hi\"", "two words", "-leading", "ends\\", "q\\\"", "--host"] {
+            for host in ["box", "me@box$back"] {
+                let line = relaunch_line(exe, host, app)
+                let got = win.split_command_line(line)
+                assert got.len() == 5 && got[0] == exe && got[2] == host && got[4] == app
+            }
+        }
+    } }
+}

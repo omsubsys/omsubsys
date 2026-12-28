@@ -41,8 +41,10 @@ pub fn set_relaunch(window: u64, id: str, command: str, name: str) needs { Relau
     if Relaunch.property_store(window, iid, mut out) != 0 || out[0] == 0u64 { return }
     let store = out[0]
     // Command, display name, and the id last, which applies them.
-    set_string(store, 2u8, command)
-    set_string(store, 4u8, name)
+    if !command.is_empty() {
+        set_string(store, 2u8, command)
+        set_string(store, 4u8, name)
+    }
     set_string(store, 5u8, id)
     let _ = Relaunch.commit(slot(store, 7u64), store)
     let _ = Relaunch.release_store(slot(store, 2u64), store)

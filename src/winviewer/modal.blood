@@ -92,7 +92,8 @@ pub fn viewer_proc_imp(window: u64, message: u32, wparam: u64, lparam: i64) -> i
             if message == 0x0231u32 || message == 0x0211u32 {
                 state.write_at(win.SURFACE_SIZING, 1u64)
                 let _ = win.User.set_timer(window, 1u64, 10u32, 0u64)
-                if state.read_at(win.SURFACE_HOOK) == 0u64 {
+                // Not in a menu, whose keys are its own.
+                if message == 0x0231u32 && state.read_at(win.SURFACE_HOOK) == 0u64 {
                     // WH_GETMESSAGE: the move loop keeps keys to itself.
                     state.write_at(win.SURFACE_HOOK, win.Instance.set_hook(3, Symbols.key_hook().raw(), 0u64, win.Instance.thread_id()))
                 }
@@ -112,8 +113,8 @@ pub fn viewer_proc_imp(window: u64, message: u32, wparam: u64, lparam: i64) -> i
     } }
 }
 
-/// Takes the keys a move or size loop reads, before it can swallow them.
-/// Escape stays: it cancels the move.
+/// Takes the keys a move or size loop reads, before it can swallow them, but
+/// for those that drive the loop.
 @c_fn("omsubsys_viewer_keys")
 pub fn viewer_keys_imp(code: i32, removed: u64, lparam: i64) -> i64 {
     provide { std.Unsafe } { provide { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Instance } {
@@ -123,7 +124,7 @@ pub fn viewer_keys_imp(code: i32, removed: u64, lparam: i64) -> i64 {
             let window = fields.read_at(0u64)
             let kind = (fields.read_at(1u64) & 0xFFFF_FFFFu64).to_u32()
             let key = kind == win.WM_KEYDOWN || kind == win.WM_KEYUP || kind == win.WM_SYSKEYDOWN || kind == win.WM_SYSKEYUP
-            if key && window != 0u64 && fields.read_at(2u64) != 0x1Bu64 {
+            if key && window != 0u64 && !loop_keeps(fields.read_at(2u64)) {
                 let block = win.User.get_data(window, -21)
                 let owner = if block != 0u64 { std.ffi.MutPtr.from_raw<u64>(block).read_at(win.SURFACE_OWNER) } else { 0u64 }
                 let sent = win.Message { window: window, message: kind, wparam: fields.read_at(2u64), lparam: std.ffi.MutPtr.from_raw<i64>(lparam.to_u64()).read_at(3u64), time: 0u32, at: win.Point { x: 0, y: 0 }, private: 0u32 }

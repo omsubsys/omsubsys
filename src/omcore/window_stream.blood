@@ -266,7 +266,7 @@ pub fn run_stream(move args: StreamArgs) -> u8 needs { std.sys.Process, std.sys.
     let failure = try { stream_child(move argv, updates, controls, mut pending)? } catch {
         std.sys.IoError { kind, path } => "Cannot reach the host: ${std.sys.IoError { kind: kind, path: path }}"
         protocol.Error.Invalid | protocol.Error.Closed | protocol.Error.Unsupported | protocol.Error.Blocked =>
-            "The bridge agent sent an invalid stream. StreamUpdate the Linux agent."
+            "The bridge agent sent an invalid stream. Update the Linux agent."
     }
     pending.failed = failure
     // The last word has to arrive, unless the viewer has stopped listening.

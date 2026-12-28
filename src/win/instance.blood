@@ -4,6 +4,8 @@ namespace win
 pub const WM_CLIPBOARDUPDATE: u32 = 0x031D
 
 pub shareable extern service Instance {
+    fn split_command(line: u64, @ptr mut count: [i32]) -> u64 = "CommandLineToArgvW";
+    fn local_free(block: u64) -> u64 = "LocalFree";
     fn create_mutex(security: u64, owned: i32, name: u64) -> u64 = "CreateMutexW";
     fn find_next(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
     fn set_prop(window: u64, name: u64, value: u64) -> i32 = "SetPropW";
@@ -97,4 +99,19 @@ pub fn viewer_box_imp(body: u64) -> u32 {
         free(body)
     } }
     0u32
+}
+
+/// `line` as Windows splits it.
+pub fn split_command_line(line: str) -> Vec<str> needs { Instance, Kernel, std.Unsafe } {
+    let wide_line = wide_alloc(line)
+    let count = [0i32]
+    let list = Instance.split_command(wide_line, mut count)
+    let out = Vec.new<str>()
+    if list != 0u64 {
+        let items = std.ffi.Ptr.from_raw<u64>(list)
+        for i in 0u64..count[0].to_u64() { out.push(wide_at(items.read_at(i))) }
+        let _ = Instance.local_free(list)
+    }
+    free(wide_line)
+    out
 }

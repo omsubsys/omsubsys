@@ -13,8 +13,8 @@ pub const TRAY_QUIT: u64 = 2u64
 @repr(C) @derive(Copy)
 pub struct TrayClass { size: u32, style: u32, procedure: u64, class_extra: i32, window_extra: i32, instance: u64, icon: u64, cursor: u64, background: u64, menu: u64, name: u64, small_icon: u64 }
 
-/// NOTIFYICONDATAW up to the tip, as 32-bit words: 40 bytes of header and 128
-/// UTF-16 units. Shell accepts this as version 1's `size`.
+/// NOTIFYICONDATAW: 40 bytes of header, 128 UTF-16 units of tip, and the rest,
+/// unused, as 32-bit words.
 @repr(C)
 pub struct TrayData {
     size: u32
@@ -26,7 +26,7 @@ pub struct TrayData {
     pad2: u32 = 0u32
     icon: u64
     tip: [u16; 128]
-    rest: [u32; 156] = [0u32; 156]
+    rest: [u32; 170] = [0u32; 170]
 }
 
 pub shareable extern service Tray {
@@ -97,7 +97,7 @@ priv fn data(window: u64, icon: u64, tip: str) -> TrayData {
     let text = [0u16; 128]
     for i in 0u64..std.num.min(units.len(), 127u64) { text[i] = units[i] }
     // NIF_MESSAGE | NIF_ICON | NIF_TIP
-    TrayData { size: 936u32, window: window, id: 1u32, flags: 7u32, message: TRAY_MESSAGE, icon: icon, tip: text }
+    TrayData { size: std.mem.size_of<TrayData>().to_u32(), window: window, id: 1u32, flags: 7u32, message: TRAY_MESSAGE, icon: icon, tip: text }
 }
 
 /// The hidden window and the slot it writes to.

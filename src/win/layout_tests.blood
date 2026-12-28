@@ -1,0 +1,16 @@
+namespace win
+
+// Sizes as the Windows SDK has them on x64.
+test "structures that state their size are the size Windows expects" {
+    assert std.mem.size_of<TrayData>() == 976u64
+    assert std.mem.size_of<TrayClass>() == 80u64
+    assert std.mem.size_of<WindowClass>() == 80u64
+    assert std.mem.size_of<MonitorInfo>() == 40u64
+    assert std.mem.size_of<LaunchStartup>() == 104u64
+    assert std.mem.size_of<StartupInfo>() == 112u64
+    assert std.mem.size_of<SecurityAttributes>() == 24u64
+    assert std.mem.size_of<Blob>() == 16u64
+    assert std.mem.size_of<JobLimits>() == 144u64
+    assert std.mem.size_of<Message>() == 48u64
+    assert std.mem.size_of<PaintStruct>() == 72u64
+}
