@@ -69,8 +69,10 @@ pub fn open_install_prompt(delegate: appkit.Obj, password_file: Option<str>) -> 
 }
 
 pub fn InstallPrompt.show(p: InstallPrompt) needs { appkit.Ui } {
-    appkit.Window.show(p.window, 0)
-    appkit.App.activate(appkit.application(), 1)
+    appkit.pooled() {
+        appkit.Window.show(p.window, 0)
+        appkit.App.activate(appkit.application(), 1)
+    }
 }
 
 pub fn InstallPrompt.close(p: InstallPrompt) needs { appkit.Ui } {
