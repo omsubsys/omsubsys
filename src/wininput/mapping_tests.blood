@@ -1,0 +1,99 @@
+namespace wininput
+
+test "every printable ASCII character has a stroke" {
+    for c in 32u32..127u32 {
+        let .Some(s) = stroke(c) else { assert false; return }
+        assert s.keysym >= 32 && s.keysym <= 126
+        assert !(s.keysym >= 65 && s.keysym <= 90)
+    }
+    assert stroke(33) == .Some(Stroke { keysym: 0x31, shift: true })
+    assert stroke(65) == .Some(Stroke { keysym: 0x61, shift: true })
+    assert stroke(0xe9).is_none()
+    assert stroke(13).is_none()
+}
+
+test "fixtures need the matching scan code" {
+    assert fixture("us", 0x1e, 0x41, Modifiers {}) == .Text("a")
+    assert fixture("us", 0x1f, 0x41, Modifiers {}) == .Nothing
+    assert fixture("french", 0x10, 0x41, Modifiers {}) == .Text("a")
+    assert fixture("german", 0x09, 0x38, Modifiers { alt_gr: true }) == .Text("[")
+    assert fixture("german", 0x1b, 0xdd, Modifiers {}) == .Dead(0xb4)
+}
+
+test "shortcuts are translated without their modifiers" {
+    let held = Modifiers { shift: true, control: true, caps_lock: true }
+    assert translation_modifiers(held) == Modifiers { shift: true }
+    let altgr = Modifiers { control: true, alt: true, alt_gr: true }
+    assert !is_shortcut(altgr)
+    assert translation_modifiers(altgr) == altgr
+}
+
+test "dead accents compose" {
+    assert compose_dead(0xb4, 101) == .Some(0xe9)
+    assert compose_dead(0x301, 69) == .Some(0xc9)
+    assert compose_dead(0x5e, 111) == .Some(0xf4)
+    assert compose_dead(0xa8, 85) == .Some(0xdc)
+    assert compose_dead(0x7e, 110) == .Some(0xf1)
+    assert compose_dead(0xb8, 99) == .Some(0xe7)
+    assert compose_dead(0xb4, 32) == .Some(0xb4)
+    assert compose_dead(0xb4, 98).is_none()
+    assert normalize_dead(0x308) == 0xa8
+}
+
+test "queue: motion replaces the tail and batches are atomic" {
+    let q = Queue.new(3)
+    q.push_motion(1, 2)
+    q.push_motion(3, 4)
+    assert q.push_batch([press(1), press(2)])
+    assert !q.push_batch([press(4)])
+    q.push_motion(10, 20)
+    q.push_motion(30, 40)
+    assert !q.push_batch([click(2, true)])
+    assert q.drain() == [at(3, 4), press(1), press(2), at(30, 40)]
+    assert q.len() == 0
+
+    let pending = Queue.new(1)
+    assert pending.push_batch([press(1)])
+    pending.push_motion(7, 8)
+    pending.push_priority(release(1))
+    pending.push_priority(.ReleaseAll)
+    pending.mark_overflowed()
+    assert pending.drain() == [press(1), release(1), .ReleaseAll, at(7, 8)]
+    assert !pending.is_overflowed()
+}
+
+fn point(frame: (u32, u32), client: (u32, u32), x: i32, y: i32, clamp: bool) -> Option<(u32, u32)> {
+    map_point(frame, client, x, y, clamp)
+}
+
+fn is_at(found: Option<(u32, u32)>, x: u32, y: u32) -> bool {
+    let .Some(p) = found else { return false }
+    p.0 == x && p.1 == y
+}
+
+test "exact fit, letterbox, pillarbox, scale and empty geometry" {
+    assert is_at(point((320, 200), (320, 200), 319, 199, false), 319, 199)
+    assert is_at(point((320, 200), (320, 200), 1000, 1000, true), 319, 199)
+
+    let wide = (640u32, 360u32)
+    let client = (800u32, 600u32)
+    assert fit(640, 360, 800, 600) == .Some(Rect { x: 0, y: 75, width: 800, height: 450 })
+    assert is_at(point(wide, client, 799, 524, false), 639, 359)
+    assert point(wide, client, 400, 74, false).is_none()
+    assert point(wide, client, 400, 525, false).is_none()
+    assert point(wide, client, 0 - 1, 300, false).is_none()
+    assert is_at(point(wide, client, 400, 0 - 100, true), 320, 0)
+    assert is_at(point(wide, client, 0 - 50, 300, true), 0, 180)
+
+    let tall = (300u32, 600u32)
+    assert point(tall, client, 249, 100, false).is_none()
+    assert is_at(point(tall, client, 250, 0, false), 0, 0)
+    assert point(tall, client, 550, 100, false).is_none()
+    assert is_at(point(tall, client, 2000, 100, true), 299, 100)
+
+    assert is_at(point(wide, (1600, 1200), 800, 600, false), 320, 180)
+    assert point(wide, (1600, 1200), 800, 149, false).is_none()
+
+    assert point((0, 360), client, 400, 300, true).is_none()
+    assert point(wide, (0, 0), 0, 0, true).is_none()
+}
