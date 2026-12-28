@@ -103,9 +103,10 @@ test "an unsafe settings folder is never scanned into or trusted from" {
 
 test "an unusable address runs nothing, and can still be edited and removed" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
-        let dir = "${std.sys.Env.var("TEMP") ?? "."}\\omsubsys-address-test"
+        let temp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let dir = "$temp/omsubsys-address-test"
         for bad in ["vm://u:2222", "-oProxyCommand=x", " box", "a\nb", ""] {
-            let paths = omcore.Paths { host_dir: .None, target: "$dir\\target", directory: dir.clone(), vm_ssh: "", fixture_ssh_config: .None }
+            let paths = omcore.Paths { host_dir: .None, target: "$dir/target", directory: dir.clone(), vm_ssh: "", fixture_ssh_config: .None }
             let s = State { paths: paths, caps: Caps { trust: true } }
             s.machines.push(omcore.Machine { name: "bad", connection: .Remote { destination: bad.clone() } })
             s.connect()
