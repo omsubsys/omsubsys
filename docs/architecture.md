@@ -13,7 +13,9 @@ Everything is written in Blood and lives in the workspace under `src/`
 | `wininput` | Pure key and pointer mapping | Windows |
 | `winclient` | `omsubsys.exe`, the launcher | Windows |
 | `winviewer` | `omsubsys-viewer.exe`, one process per remote app | Windows |
-| `winhyperv` | `omsubsys-hyperv-helper.exe`: probes the host and, elevated, sets up Hyper-V | Windows |
+| `winhyperv` | Probes the host and, elevated, sets up Hyper-V | Windows |
+| `winhyperv_helper` | `omsubsys-hyperv-helper.exe`, the elevated program around `winhyperv` | Windows |
+| `winvm` | Delivers the signed VM base image: resumable download, verification, cache and registry | No program yet |
 | `vmcontract` | The signed VM image manifest, disk, first-boot seed, host key pin and guest signal contracts | No program yet; see [contracts](contracts/) |
 | `smoke`, `proof` | End-to-end scenarios and AppKit checks, never packaged | macOS tests |
 

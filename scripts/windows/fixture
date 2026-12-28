@@ -3,11 +3,11 @@
 #   scripts/windows/fixture up|down|status
 # One container on the Windows VM's Linux host, published on that host's
 # loopback only, which the VM reaches as 10.0.2.2. The client key is made in the
-# VM and stays there. See docs/windows-testing.md.
+# VM and stays there. Needs WINDEV_HOST and WINDEV_VM; see docs/windows-testing.md.
 set -eu
 cd "$(dirname "$0")/../.."
-HOST=${WINDEV_HOST:-scott@192.168.1.70}
-VM=${WINDEV_VM:-$HOME/Documents/github/mstack/.agents/skills/omsubsys-windows/vm.sh}
+HOST=${WINDEV_HOST:?set WINDEV_HOST to the Linux host of the Windows VM, as user@host}
+VM=${WINDEV_VM:?set WINDEV_VM to the script that runs PowerShell in the VM, as: SCRIPT ps CODE}
 NAME=omsubsys-win-fixture
 PORT=12322
 

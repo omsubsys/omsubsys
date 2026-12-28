@@ -55,7 +55,7 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Name them by their pinned revisions
+      - name: Name them by their pinned revisions and build recipe
         id: pins
         env:
           ARCH: ${{ matrix.arch }}
@@ -63,12 +63,12 @@ jobs:
           name=$(scripts/windows/linux-agents name "$ARCH")
           echo "name=$name" >> "$GITHUB_OUTPUT"
 
-      - name: Cache by revision
+      - name: Cache by that name
         id: cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: dist/linux-agents
-          key: ${{ steps.pins.outputs.name }}-${{ hashFiles('scripts/build-guest-binaries', 'scripts/Dockerfile.guest-build') }}
+          key: ${{ steps.pins.outputs.name }}
 
       - name: Build and checksum
         if: steps.cache.outputs.cache-hit != 'true'
