@@ -1,0 +1,47 @@
+/// Locking the Omarchy session over SSH.
+namespace omcore
+
+/// Runs Omarchy's own lock command and waits for Hyprland to say it is locked.
+/// The text is the Mac client's `lock_command`, byte for byte; the test holds it
+/// to that.
+pub fn lock_session_command() -> str {
+    let hyprland = "
+signature=$$(systemctl --user show-environment | sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p')
+if [ -n \"$$signature\" ]; then export HYPRLAND_INSTANCE_SIGNATURE=\"$$signature\"; fi
+"
+    let locked = "hyprctl -j locked | grep -Eq '\"locked\"[[:space:]]*:[[:space:]]*true'"
+    let script = "
+locker=$$(command -v omarchy-system-lock) ||
+    { echo 'Omarchy’s lock command is unavailable on this host.' >&2; exit 1; }
+systemd-run --user --quiet --wait --pipe --collect \"$$locker\" || exit
+for attempt in 1 2 3 4 5 6 7 8 9 10; do
+    if $locked; then exit 0; fi
+    sleep 0.3
+done
+echo 'Omarchy did not confirm the lock.' >&2
+exit 1
+"
+    "$hyprland\n$script"
+}
+
+// The text of the string literal that follows `marker`, as the compiler reads it.
+priv fn literal(source: str, marker: str) -> str {
+    let parts = source.split(marker)
+    let rest = parts.get_cloned(1u64) ?? ""
+    let end = 0u64
+    while end < rest.len() && !(rest.byte(end) == '"' && (end == 0u64 || rest.byte(end - 1u64) != '\\')) { end += 1u64 }
+    let text: str = "${rest[0u64..end]}".replace("\\\"", "\"").replace("$$$$", "$$")
+    "$text"
+}
+
+test "the lock script is the Mac client's lock_command, byte for byte" {
+    provide { std.sys.SystemFs } {
+        // Read from src, where the tests run; a missing file fails the assert.
+        let mac = (try std.sys.Fs.read_text("client/unlock.blood")).ok() ?? ""
+        let after = mac.split("pub fn lock_command()").get_cloned(1u64) ?? ""
+        let hyprland = literal(mac, "priv const UNLOCK_HYPRLAND: str = \"")
+        let locked = literal(mac, "priv const UNLOCK_IS_LOCKED: str = \"")
+        let script = literal(after, "let script = \"").replace("$$UNLOCK_IS_LOCKED", locked)
+        assert !hyprland.is_empty() && !locked.is_empty() && lock_session_command() == "$hyprland\n$script"
+    }
+}

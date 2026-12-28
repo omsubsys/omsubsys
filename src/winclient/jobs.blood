@@ -2,36 +2,27 @@
 /// standard library gives piped children no console and ends them with us.
 namespace winclient
 
-pub struct Reply {
-    /// -1 when stopped or never started.
-    pub code: i32 = -1
-    pub out: Vec<u8> = Vec.new()
-    pub err: str = ""
-}
-
 pub enum Work {
     List { argv: Vec<str> }
     Icons { argv: Vec<str>, input: Vec<u8> }
     Scan { ssh: Vec<str>, tools: str, home: str, program_data: str, scratch: str, target: str }
     Trust { ssh: Vec<str>, tools: str, home: str, program_data: str, target: str, file: str, lines: str }
     Install { argv: Vec<str>, archive: str }
+    Lock { argv: Vec<str> }
+    Probe { argv: Vec<str> }
 }
 
 pub struct Request { pub gen: u64, pub work: Work }
 
 pub enum Answer {
-    Listed(Reply)
-    Icons(Reply)
-    Installed(Reply)
+    Listed(panels.Reply)
+    Icons(panels.Reply)
+    Installed(panels.Reply)
+    Locked(panels.Reply)
+    Probed(bool)
     /// `lines` go into `file` if the user accepts the fingerprints.
     Scanned { prints: str, lines: str, file: str, error: str, on_record: bool }
-    Trusted(Saved)
-}
-
-pub enum Saved {
-    Written
-    OnRecord
-    Failed(str)
+    Trusted(panels.Saved)
 }
 
 pub struct Done { pub gen: u64, pub answer: Answer }
@@ -65,7 +56,7 @@ priv fn text(bytes: [u8]) -> str {
     std.sys.decode_utf8_lossy(copy).trim().clone()
 }
 
-priv fn run_child(argv: [str], input: [u8], seconds: u64) -> Reply needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+priv fn run_child(argv: [str], input: [u8], seconds: u64) -> panels.Reply needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
     let deadline = std.sys.Clock.now() + seconds * 1_000_000_000u64
     let command = std.sys.command(argv[0u64])
     for i in 1u64..argv.len() { command.args.push(argv[i].clone()) }
@@ -74,7 +65,7 @@ priv fn run_child(argv: [str], input: [u8], seconds: u64) -> Reply needs { std.s
     let err = std.bytes.Bytes.new()
     if !exchange(mut child, input, mut out, mut err, deadline) {
         child.abort()
-        return Reply { err: text(err.view_of()) }
+        return panels.Reply { err: text(err.view_of()) }
     }
     let output = child.close()?
     err.push_bytes(std.bytes.of_str(output.stderr).view_of())
@@ -84,20 +75,20 @@ priv fn run_child(argv: [str], input: [u8], seconds: u64) -> Reply needs { std.s
     }
     let bytes = Vec.new<u8>()
     for b in out.view_of() { bytes.push(b) }
-    Reply { code: code, out: bytes, err: text(err.view_of()) }
+    panels.Reply { code: code, out: bytes, err: text(err.view_of()) }
 }
 
-priv fn run(argv: [str], input: [u8]) -> Reply needs { std.sys.Process, std.sys.Clock } {
+priv fn run(argv: [str], input: [u8]) -> panels.Reply needs { std.sys.Process, std.sys.Clock } {
     try { run_child(argv, input, 30u64)? } catch {
-        std.sys.IoError { kind, .. } => Reply { err: "Cannot start ${argv[0u64]}: $kind" }
+        std.sys.IoError { kind, .. } => panels.Reply { err: "Cannot start ${argv[0u64]}: $kind" }
     }
 }
 
-priv fn install(argv: [str], archive: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn install(argv: [str], archive: str) -> panels.Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let found = try std.sys.Fs.read(archive)
-    let .Ok(bytes) = move found else { return Reply { err: "Cannot read the Linux agents beside the program." } }
+    let .Ok(bytes) = move found else { return panels.Reply { err: "Cannot read the Linux agents beside the program." } }
     try { run_child(argv, bytes.view_of(), 600u64)? } catch {
-        std.sys.IoError { kind, .. } => Reply { err: "Cannot start SSH: $kind" }
+        std.sys.IoError { kind, .. } => panels.Reply { err: "Cannot start SSH: $kind" }
     }
 }
 
@@ -147,7 +138,7 @@ priv fn configuration(ssh: [str], target: str) -> str needs { std.sys.Process, s
 }
 
 /// Saves the accepted `lines`, looking the host up again first.
-priv fn save(ssh: Vec<str>, tools: str, home: str, program_data: str, target: str, file: str, lines: str) -> Saved
+priv fn save(ssh: Vec<str>, tools: str, home: str, program_data: str, target: str, file: str, lines: str) -> panels.Saved
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     let config = configuration(ssh.view_of(), target)
@@ -227,6 +218,18 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
         .Scan { ssh, tools, home, program_data, scratch, target } => scan(ssh, tools, home, program_data, scratch, target)
         .Trust { ssh, tools, home, program_data, target, file, lines } => .Trusted(save(ssh, tools, home, program_data, target, file, lines))
         .Install { argv, archive } => .Installed(install(argv.view_of(), archive))
+        .Lock { argv } => {
+            let none = Vec.new<u8>()
+            .Locked(run(argv.view_of(), none.view_of()))
+        }
+        .Probe { argv } => {
+            let none = Vec.new<u8>()
+            let ran = try run_child(argv.view_of(), none.view_of(), 5u64)
+            .Probed(match move ran {
+                .Ok(reply) => reply.code == 0
+                .Err(_) => false
+            })
+        }
     }
     Done { gen: gen, answer: answer }
 }

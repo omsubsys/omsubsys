@@ -1,0 +1,146 @@
+/// These run on every platform; the views are driven with no window.
+namespace panels
+
+test "search filters, arrows stay inside, Escape hides and keeps the search" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
+        let s = State { paths: paths }
+        // Opening needs a machine to open on.
+        s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
+        s.apps.push(omcore.App { id: "files", name: "Files" })
+        s.apps.push(omcore.App { id: "mpv", name: "mpv" })
+        s.filter()
+        s.update(.Plain(.Down))
+        s.update(.Plain(.Down))
+        assert s.cursor == 1u64
+        s.update(.Query("fil"))
+        assert s.shown.len() == 1u64 && s.cursor == 0u64
+        s.update(.Plain(.Submit))
+        assert s.wanted.len() == 1u64 && launched(s.wanted[0]) == "files"
+        s.update(.Plain(.Escape))
+        assert !s.visible
+    }
+}
+
+priv fn launched(command: Command) -> str {
+    if command is .Launch { id, .. } { id.clone() } else { "" }
+}
+
+priv fn trusting() -> State {
+    let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
+    let s = State { paths: paths, caps: Caps { trust: true } }
+    s.load = .Failed { problem: .UnknownHost }
+    s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
+    s
+}
+
+test "trust sends the shown key once, and a host on record is never offered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = trusting()
+        s.scanned("ED25519", "box ssh-ed25519 BBBB\n", "C:/kh", "", false)
+        s.update(.Plain(.Trust))
+        assert s.wanted.len() == 1u64 && s.key_lines.is_empty()
+        s.update(.Plain(.Trust))
+        assert s.wanted.len() == 1u64
+        let known = trusting()
+        known.scanned("", "", "", "", true)
+        assert known.load == .Failed { problem: .KeyOnRecord }
+        known.update(.Plain(.Trust))
+        assert known.wanted.is_empty()
+        let late = trusting()
+        late.saved(.OnRecord)
+        assert late.load == .Failed { problem: .KeyOnRecord } && late.wanted.is_empty()
+    }
+}
+
+test "a changed key is never scanned or offered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = trusting()
+        s.connect()
+        s.wanted.clear()
+        s.listed(Reply { code: 255, err: "REMOTE HOST IDENTIFICATION HAS CHANGED!" })
+        assert s.load == .Failed { problem: .ChangedHostKey } && s.wanted.is_empty() && s.key_lines.is_empty()
+    }
+}
+
+test "a character typed on a button goes to the search" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = trusting()
+        s.update(.Typed("x"))
+        s.update(.Typed("y"))
+        assert s.query == "xy" && s.focus == "search"
+    }
+}
+
+test "a VM profile is read-only" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = trusting()
+        s.machines.clear()
+        s.machines.push(omcore.Machine { name: "vm", connection: .Vm { workspace: "", user: "u", port: 2222u16, unattended: false, specs: omcore.VmSpecs {} } })
+        s.open_machines()
+        s.update(.Plain(.Details))
+        assert screen(s) == .Details && read_only(s, 0u64)
+        for msg in [Msg.EditMachine, Msg.Remove, Msg.Remove, Msg.Connect, Msg.InstallAgent, Msg.Save] { s.update(.Plain(msg)) }
+        assert s.machines.len() == 1u64 && screen(s) == .Details && s.wanted.is_empty()
+        // The state refuses to save an edit of it, however the form was reached.
+        s.manage.editing = true
+        s.target = "user@host"
+        s.update(.Plain(.Save))
+        assert s.machines.len() == 1u64 && is_vm(s, 0u64) && s.machines[0u64].name == "vm"
+    }
+}
+
+test "an unsafe settings folder is never scanned into or trusted from" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = trusting()
+        s.locked = "open"
+        s.listed(Reply { code: 255, err: "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed." })
+        assert s.load == .Failed { problem: .UnknownHost } && s.wanted.is_empty() && !s.notice.is_empty()
+        s.scanned("ED25519", "box ssh-ed25519 BBBB\n", "C:/kh", "", false)
+        s.update(.Plain(.Trust))
+        assert s.wanted.is_empty()
+    }
+}
+
+test "an unusable address runs nothing, and can still be edited and removed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let temp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+        let dir = "$temp/omsubsys-address-test"
+        for bad in ["vm://u:2222", "-oProxyCommand=x", " box", "a\nb", ""] {
+            let paths = omcore.Paths { host_dir: .None, target: "$dir/target", directory: dir.clone(), vm_ssh: "", fixture_ssh_config: .None }
+            let s = State { paths: paths, caps: Caps { trust: true } }
+            s.machines.push(omcore.Machine { name: "bad", connection: .Remote { destination: bad.clone() } })
+            s.connect()
+            assert s.wanted.is_empty() && s.load == .Failed { problem: .Other } && !s.detail.is_empty()
+            s.prints = "ED25519"
+            s.key_lines = "box ssh-ed25519 BBBB\n"
+            s.load = .Failed { problem: .UnknownHost }
+            s.update(.Plain(.Trust))
+            s.update(.Plain(.Submit))
+            assert s.wanted.is_empty()
+            s.open_machines()
+            s.update(.Plain(.Details))
+            s.update(.Plain(.Connect))
+            assert s.wanted.is_empty() && s.manage.bad
+            s.update(.Plain(.EditMachine))
+            assert screen(s) == .Edit
+            s.update(.Plain(.Back))
+            s.update(.Plain(.Details))
+            s.update(.Plain(.Remove))
+            assert s.manage.confirming && s.machines.len() == 1u64
+            s.update(.Plain(.Remove))
+            assert s.machines.is_empty() && screen(s) == .Empty
+        }
+    }
+}
+
+test "without ssh nothing is probed, and the panel stays to say so" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = trusting()
+        s.caps = Caps { ssh_missing: true }
+        s.connect()
+        s.present()
+        s.tick(1u64)
+        assert s.wanted.is_empty() && s.visible && s.detail == omcore.SSH_NOT_FOUND
+    }
+}

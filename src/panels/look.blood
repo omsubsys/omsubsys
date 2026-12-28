@@ -1,0 +1,90 @@
+/// The palette, sizes and controls both windows are drawn with.
+namespace panels
+
+pub const WIDTH: i32 = 376
+pub const HEIGHT: i32 = 556
+pub const INSET: f32 = 24.0
+pub const ROW_HEIGHT: f32 = 40.0
+pub const LIST_HEIGHT: f32 = 320.0
+/// Whole rows the list shows; an eighth is cut off at the bottom.
+pub const ROWS: u64 = 7u64
+
+pub const PANEL: u32 = 0x1d1f29
+pub const BORDER: u32 = 0x3a3f5b
+pub const SELECTION: u32 = 0x272936
+pub const TEXT: u32 = 0xb5bfe2
+pub const MUTED: u32 = 0x969fc2
+pub const GREEN: u32 = 0x9dbb61
+pub const HEADING: u32 = 0xe4e9fb
+
+pub fn rgb(value: u32) -> ui.Color { ui.Color.from_rgb(value, 1.0) }
+
+/// A rectangle in points.
+@derive(Copy)
+pub struct Area { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+/// Manage Machines drags by its header, apart from its two buttons.
+pub fn machines_controls() -> [Area; 3] {
+    [Area { x: 464, y: 18, w: 28, h: 30 }, Area { x: 0, y: 18, w: 96, h: 30 }, Area { x: 0, y: 50, w: 520, h: 2000 }]
+}
+
+/// The launcher's controls. A press elsewhere may drag the window.
+pub fn launcher_controls() -> [Area; 5] {
+    [Area { x: 324, y: 24, w: 28, h: 31 }, Area { x: 256, y: 57, w: 96, h: 26 }, Area { x: 24, y: 98, w: 328, h: 30 },
+        Area { x: 24, y: 138, w: 328, h: 320 }, Area { x: 24, y: 508, w: 328, h: 30 }]
+}
+
+/// A tooltip over part of a window, in the Mac's words. The platform shows it.
+pub struct Tip { pub area: Area, pub text: str }
+
+pub fn launcher_tips() -> [Tip; 4] {
+    [Tip { area: Area { x: 24, y: 98, w: 328, h: 30 }, text: "Search by app name or desktop ID" },
+        Tip { area: Area { x: 324, y: 24, w: 28, h: 31 }, text: "Close launcher" },
+        Tip { area: Area { x: 24, y: 508, w: 60, h: 30 }, text: "Refresh apps" },
+        Tip { area: Area { x: 92, y: 508, w: 48, h: 30 }, text: "Lock Omarchy" }]
+}
+
+pub fn machines_tips() -> [Tip; 1] {
+    [Tip { area: Area { x: 464, y: 18, w: 28, h: 30 }, text: "Close machines" }]
+}
+
+fn label(mut v: ui.View<Event>, key: str, text: str, size: f32, face: u8, color: u32) {
+    let st = v.style(ui.Style { color: .Some(rgb(color)), font: ui.Font.sized(size, face) })
+    v.text(key, text, st)
+}
+
+fn gap(mut v: ui.View<Event>, key: str, height: f32) {
+    v.spacer(key, .Fixed(1.0), .Fixed(height))
+}
+
+/// Put after each control that Tab reaches: what is typed there goes to the
+/// search, and the wheel over it scrolls the list. Enter and Space still press it.
+fn typing(mut v: ui.View<Event>) {
+    v.on_input({ move e => passed_on(e) })
+}
+
+fn passed_on(e: ui.InputEvent) -> ui.Reply<Event> {
+    match e.kind {
+        .Text { text } => if text.trim().is_empty() { .Pass } else { .Send(Event.Typed(text.clone())) }
+        .Wheel { dy, .. } => .Send(Event.Plain(if dy > 0.0 { Msg.WheelDown } else { Msg.WheelUp }))
+        _ => .Pass
+    }
+}
+
+/// Text that is a button. `fill` 0 leaves it bare.
+fn button(mut v: ui.View<Event>, key: str, text: str, size: f32, w: f32, color: u32, fill: u32, msg: Msg) {
+    let back = if fill == 0u32 { PANEL } else { fill }
+    let st = v.style(ui.Style {
+        radius: 6.0
+        bg: .Some(rgb(back))
+        border_w: 1.5
+        border: .Some(rgb(back))
+        // Shown while pressed or reached by Tab.
+        pressed_border: .Some(rgb(GREEN))
+    })
+    v.row(key, ui.Box { w: .Fixed(w), h: .Fixed(30.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.Plain(msg))
+        v.row("t", ui.Box { w: .Hug }) { mut v => label(mut v, "l", text, size, ui.FACE_REGULAR, color) }
+    }
+    typing(mut v)
+}

@@ -18,9 +18,9 @@ case $mode in unit|e2e|all) ;; *) echo "Usage: scripts/test-blood [unit|e2e|all]
 (cd src && "$BLOOD" pkg fetch >/dev/null)
 if [ "$mode" != e2e ]; then
     scripts/test-check-shipping
-    (cd src && "$BLOOD" check && "$BLOOD" lint && "$BLOOD" test omcore --all-reaching && "$BLOOD" test client --all-reaching)
+    (cd src && "$BLOOD" check && "$BLOOD" lint && "$BLOOD" test omcore --all-reaching && "$BLOOD" test panels --all-reaching && "$BLOOD" test client --all-reaching)
     # The Windows client's packages; their Windows-only tests are skipped here.
-    for package in vmcontract winvm win wininput winviewer winclient winhyperv; do
+    for package in vmcontract winvm win wininput winviewer winhyperv; do
         (cd src && "$BLOOD" test "$package")
     done
     # A command line action must run and exit, never open the app. The config

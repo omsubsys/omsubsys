@@ -13,6 +13,7 @@ try {
     if ($LASTEXITCODE) { throw 'blood pkg fetch failed' }
     # The launcher sends this to the machine to read app icons.
     Copy-Item remote\icons.py $Out
+    Copy-Item ..\VERSION $Out
     # Set up access needs the installer and the Linux agents beside the launcher.
     Copy-Item remote\install-linux.sh $Out
     Remove-Item "$Out\linux-agents.tar" -ErrorAction SilentlyContinue
