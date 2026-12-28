@@ -307,7 +307,7 @@ pub fn process_is_elevated() -> bool needs { win.AclApi, win.Kernel } {
         defer win.Kernel.close_handle(token)
         token_elevated(token)?
     } catch {
-        _ => false
+        ProbeError { .. } => false
     }
 }
 

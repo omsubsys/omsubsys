@@ -1,0 +1,12 @@
+/// `omsubsys-hyperv-helper.exe`, the elevated one-time Hyper-V setup program.
+/// `winhyperv` stays a library for the launcher to use once it has a screen (OMS-21).
+Package {
+    name: "winhyperv_helper"
+    version: "0.1.0"
+    entry: "winhyperv_helper.main"
+    deps: [
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "winhyperv", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["*", "@indirect"] }
+}

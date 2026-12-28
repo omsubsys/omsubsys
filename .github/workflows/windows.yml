@@ -77,7 +77,7 @@ jobs:
         shell: pwsh
         run: >
           .\scripts\windows\build.ps1 -Out "$env:RUNNER_TEMP\out"
-          -Program winviewer.main=omsubsys-viewer.exe,winhyperv.main=omsubsys-hyperv-helper.exe
+          -Program winviewer.main=omsubsys-viewer.exe,winhyperv_helper.main=omsubsys-hyperv-helper.exe
           ${{ matrix.name == 'arm64' && '-Target windows-arm64' || '' }}
 
       # Blood 0.0.23 compiles `ui`'s C with -fno-gnu-inline-asm, which the ARM64

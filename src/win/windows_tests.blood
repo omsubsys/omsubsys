@@ -173,7 +173,7 @@ test "DPAPI round-trips, hides the plaintext and refuses tampering" {
         for at in [0u64, sealed.len() / 2u64, sealed.len() - 1u64] {
             let tampered = sealed.clone()
             tampered[at] = tampered[at] ^ 0xffu8
-            assert !unprotects(tampered.view_of())
+            assert !unprotects(tampered.view_of())?
         }
 
         let root = temp_root()?
@@ -191,12 +191,13 @@ test "DPAPI round-trips, hides the plaintext and refuses tampering" {
     } }
 }
 
-priv fn unprotects(sealed: [u8]) -> bool needs { Secure } {
+priv fn unprotects(sealed: [u8]) -> bool needs { Secure } fails { WinError } {
     try {
         Secret.wipe(unprotect_secret(sealed)?)
         true
     } catch {
-        _ => false
+        WinError.Os { .. } => false
+        _ => ?
     }
 }
 
@@ -237,7 +238,7 @@ priv fn contend(move args: Contender) -> u8 needs { Secure } {
         0u8
     } catch {
         WinError.TimedOut => 1u8
-        _ => 2u8
+        WinError.Os { .. } | WinError.Denied { .. } | WinError.Invalid { .. } => 2u8
     }
 }
 
@@ -267,7 +268,7 @@ priv fn call(move args: Caller) -> u8 needs { Secure } {
     try {
         greet(args.name)?
     } catch {
-        _ => 2u8
+        WinError.Os { .. } | WinError.Denied { .. } | WinError.Invalid { .. } | WinError.TimedOut => 2u8
     }
 }
 
@@ -294,13 +295,14 @@ priv fn answer(move server: PipeServer) -> bool needs { Secure } fails { WinErro
 }
 
 /// Whether another instance of the pipe can be created.
-priv fn binds(endpoint: PipeEndpoint, first: bool) -> bool needs { Secure } {
+priv fn binds(endpoint: PipeEndpoint, first: bool) -> bool needs { Secure } fails { WinError } {
     try {
         let server = if first { endpoint.bind_first()? } else { endpoint.bind_next()? }
         PipeServer.close(move server)
         true
     } catch {
-        _ => false
+        WinError.Os { .. } => false
+        _ => ?
     }
 }
 
@@ -310,13 +312,13 @@ test "a single-instance pipe takes no second instance" {
         let server = PipeServer.new("omsubsys-test")?
         defer PipeServer.close(move server)
         let same_name = PipeEndpoint { name: server.name.clone(), expected: current_user_sid()? }
-        assert !binds(same_name, false)
-        assert !binds(same_name, true)
+        assert !binds(same_name, false)?
+        assert !binds(same_name, true)?
         // A shared endpoint does allow the next one.
         let shared = PipeEndpoint.new("omsubsys-test")?
         let first = shared.bind_first()?
         defer PipeServer.close(move first)
-        assert binds(shared, false)
+        assert binds(shared, false)?
     }
 }
 
@@ -328,7 +330,7 @@ test "the current user connects to a pipe and round-trips" {
         assert endpoint.name.len() == "\\\\.\\pipe\\omsubsys-test-".len() + 64u64
         let server = endpoint.bind_first()?
         // The name cannot be taken twice as a first instance.
-        assert !binds(endpoint, true)
+        assert (try binds(endpoint, true)) is .Ok(false)
         match std.sys.Thread.spawn(move Caller { name: endpoint.name.clone() }, std.sys.Thread.Options {}, call) {
             .Ok(peer) => {
                 let served = try answer(move server)
@@ -343,13 +345,13 @@ test "the current user connects to a pipe and round-trips" {
     } }
 }
 
-priv fn refuses(move server: PipeServer) -> bool needs { Secure } {
+priv fn refuses(move server: PipeServer) -> bool needs { Secure } fails { WinError } {
     try {
         PipeConnection.close(PipeServer.accept(move server)?)
         false
     } catch {
         WinError.Denied { .. } => true
-        _ => false
+        _ => ?
     }
 }
 
@@ -362,9 +364,9 @@ test "a peer with another identity is refused" {
         let server = endpoint.bind_first()?
         match std.sys.Thread.spawn(move Caller { name: endpoint.name.clone() }, std.sys.Thread.Options {}, call) {
             .Ok(peer) => {
-                let denied = refuses(move server)
+                let denied = try refuses(move server)
                 assert std.sys.Thread.join(move peer) != 1u8
-                assert denied
+                assert denied?
             }
             .Err(_) => {
                 PipeServer.close(move server)
@@ -374,12 +376,13 @@ test "a peer with another identity is refused" {
     } }
 }
 
-priv fn starts(spec: ProcessSpec) -> bool needs { Secure } {
+priv fn starts(spec: ProcessSpec) -> bool needs { Secure } fails { WinError } {
     try {
         Child.close(spawn(spec)?)
         true
     } catch {
-        _ => false
+        WinError.Os { .. } => false
+        _ => ?
     }
 }
 
@@ -391,7 +394,7 @@ test "a child gets exactly the environment it is given" {
         spec.env.push("OMSUBSYS_PROBE=1")
         let (code, out) = run(spec)?
         assert code == 0u32 && out.trim() == "clean"
-        assert !starts(ProcessSpec.new("C:\\omsubsys-definitely-missing.exe"))
+        assert !starts(ProcessSpec.new("C:\\omsubsys-definitely-missing.exe"))?
     } }
 }
 

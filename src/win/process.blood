@@ -109,7 +109,7 @@ priv fn key_of(entry: str) -> str fails { WinError } {
     for c in entry.chars() {
         if c == 0u32 { fail .Invalid { why: "environment entry contains NUL" } }
     }
-    let at = try { entry.find("=")? } catch { _ => 0u64 }
+    let at = try { entry.find("=")? } catch { NotFound => 0u64 }
     if at == 0u64 { fail .Invalid { why: "environment entry needs a name and '='" } }
     let key = std.bytes.Bytes.new()
     for i in 0u64..at {

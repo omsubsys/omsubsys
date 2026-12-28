@@ -3,7 +3,6 @@
 Package {
     name: "winhyperv"
     version: "0.1.0"
-    entry: "winhyperv.main"
     deps: [
         Dep { name: "win", allow_ffi: true }
     ]

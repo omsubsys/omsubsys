@@ -102,14 +102,16 @@ pub fn feature_state(dism: Dism, session: u32, name: str) -> i32 needs { DismApi
     (win.word_at(info[0u64] + 8u64) & 0xFFFF_FFFFu64).to_u32().to_i32()
 }
 
-priv fn all_installed(dism: Dism, session: u32) -> bool needs { DismApi, win.AclApi } {
+priv fn all_installed(dism: Dism, session: u32) -> bool needs { DismApi, win.AclApi } fails { HelperError } {
     try {
         for name in required_features() {
             if feature_state(dism, session, name)? != DISM_STATE_INSTALLED { return false }
         }
         true
     } catch {
-        _ => false
+        // An unreadable state means a restart is assumed.
+        HelperError.EnableFailed { .. } => false
+        _ => ?
     }
 }
 
@@ -156,12 +158,13 @@ priv fn enable_in(dism: Dism, session: u32) -> EnableOutcome needs { DismApi, Ho
     if result != 0 && result != HRESULT_REBOOT_REQUIRED {
         fail enable_failed("DismEnableFeature($PARENT_FEATURE) failed: ${hresult(result)}")
     }
-    let reboot = result == HRESULT_REBOOT_REQUIRED || !all_installed(dism, session)
+    let reboot = result == HRESULT_REBOOT_REQUIRED || !all_installed(dism, session)?
     if !reboot {
         reboot = try {
             feature_state(dism, session, PARENT_FEATURE)? != DISM_STATE_INSTALLED
         } catch {
-            _ => true
+            HelperError.EnableFailed { .. } => true
+            _ => ?
         }
     }
     if !reboot { start_services()? }

@@ -1,5 +1,5 @@
 # Build a Windows program: scripts\windows\build.ps1 [-Out DIR] [-Target windows-arm64] [ENTRY=NAME.exe ...]
-param([string]$Out = 'C:\dev\target\omsubsys-blood', [string]$Target, [string[]]$Program = @('winclient.main=omsubsys.exe', 'winviewer.main=omsubsys-viewer.exe', 'winhyperv.main=omsubsys-hyperv-helper.exe'))
+param([string]$Out = 'C:\dev\target\omsubsys-blood', [string]$Target, [string[]]$Program = @('winclient.main=omsubsys.exe', 'winviewer.main=omsubsys-viewer.exe', 'winhyperv_helper.main=omsubsys-hyperv-helper.exe'))
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 # Runs on x86-64 processors older than v3 too.

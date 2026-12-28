@@ -34,7 +34,9 @@ pub fn exe_dir() -> str needs { Shell } {
 pub fn launch(argv: [str]) -> bool needs { Shell, Kernel, std.Unsafe } {
     let args = Vec.new<str>()
     for i in 1u64..argv.len() { args.push(argv[i].clone()) }
-    let line = command_line(argv[0u64], args.view_of()) catch { _ => return false }
+    let line = command_line(argv[0u64], args.view_of()) catch {
+        WinError.Os { .. } | WinError.Denied { .. } | WinError.Invalid { .. } | WinError.TimedOut => return false
+    }
     let application = wide_alloc(argv[0u64])
     let command = wide_alloc(line)
     let info = LaunchInfo { process: 0u64, thread: 0u64, ids: 0u64 }

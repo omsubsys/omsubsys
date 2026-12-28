@@ -120,7 +120,7 @@ test "the sanitized environment drops credentials" {
     }
     assert std.text.join(env, ",") == "SystemRoot=x,PATH=x"
     // A lookup that has everything still yields only the allowlist.
-    let all = sanitized_from() { (name: str) -> Option<str> => .Some("v") }
+    let all = sanitized_from() { (_name: str) -> Option<str> => .Some("v") }
     for entry in all {
         for bad in ["TOKEN", "SECRET", "PASSWORD", "AWS", "SSH_AUTH_SOCK", "USERNAME="] { assert !entry.contains(bad) }
     }

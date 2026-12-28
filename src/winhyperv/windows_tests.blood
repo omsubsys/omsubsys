@@ -47,16 +47,24 @@ test "the group name comes from its SID and the session has a user" {
     }
 }
 
+priv fn round_trip_in(app: win.AppData) needs { win.Secure } fails { win.WinError } {
+    let written = win.AppData.write_file(app, SETUP_STATE_FILE, std.bytes.of_str(encode_record(new_record())).view_of())?
+    win.verify_owner_only(written)?
+    let back = try parse_record(win.AppData.read_file(app, SETUP_STATE_FILE)?.view_of())
+    let fresh = match back { .Ok(r) => r.state == SetupState.NotChecked, .Err(_) => false }
+    assert fresh
+}
+
 @target(os: "windows")
 test "a state record round-trips through the owner-only app data file" {
-    provide { std.Unsafe } {
+    provide { std.sys.Host } { provide { std.Unsafe } {
         provide { win.Secure } {
             // A scratch product directory, so the real state file is left alone.
             let app = win.AppData.open("omsubsys-hyperv-test")?
-            let record = new_record()
-            let written = win.AppData.write_file(app, SETUP_STATE_FILE, std.bytes.of_str(encode_record(record)).view_of())?
-            win.verify_owner_only(written)?
-            assert parse_record(win.AppData.read_file(app, SETUP_STATE_FILE)?.view_of())?.state == SetupState.NotChecked
+            let done = try round_trip_in(app)
+            std.sys.Fs.remove_tree(app.root)?
+            assert !std.sys.Fs.exists(app.root)?
+            done?
         }
-    }
+    } }
 }
