@@ -1,0 +1,144 @@
+/// Direct2D drawing of one BGRA frame into a window, letterboxed. The window's
+/// state is a heap block, so the window procedure can paint inside the modal
+/// move and resize loops, when the program's own loop is not running.
+namespace win
+
+/// Slots of the per-window block.
+pub const SURFACE_FACTORY: u64 = 0
+pub const SURFACE_TARGET: u64 = 1
+pub const SURFACE_BITMAP: u64 = 2
+/// Frame size, width in the low half.
+pub const SURFACE_SIZE: u64 = 3
+/// Set when the device was lost: the owner uploads its frame again.
+pub const SURFACE_LOST: u64 = 4
+pub const SURFACE_SLOTS: u64 = 5
+
+priv const RECREATE_TARGET: i32 = -2003238900
+
+@repr(C) @derive(Copy)
+struct PixelFormat { format: u32, alpha: u32 }
+@repr(C) @derive(Copy)
+struct TargetProperties { kind: u32, pixels: PixelFormat, dpi_x: f32, dpi_y: f32, usage: u32, level: u32 }
+@repr(C) @derive(Copy)
+struct HwndProperties { window: u64, width: u32, height: u32, present: u32 }
+@repr(C) @derive(Copy)
+struct BitmapProperties { pixels: PixelFormat, dpi_x: f32, dpi_y: f32 }
+@repr(C) @derive(Copy)
+struct ColorF { r: f32, g: f32, b: f32, a: f32 }
+@repr(C) @derive(Copy)
+struct RectF { left: f32, top: f32, right: f32, bottom: f32 }
+
+pub shareable extern service Direct2D {
+    fn create_factory(kind: u32, @ptr iid: [u8], options: u64, @ptr mut out: [u64]) -> i32 = "D2D1CreateFactory";
+    @indirect fn create_hwnd_target(fp: u64, factory: u64, target: TargetProperties, window: HwndProperties, @ptr mut out: [u64]) -> i32;
+    @indirect fn create_bitmap(fp: u64, target: u64, size: u64, @ptr data: [u8], pitch: u32, properties: BitmapProperties, @ptr mut out: [u64]) -> i32;
+    @indirect fn copy_from_memory(fp: u64, bitmap: u64, rect: u64, @ptr data: [u8], pitch: u32) -> i32;
+    @indirect fn begin_draw(fp: u64, target: u64);
+    @indirect fn clear(fp: u64, target: u64, color: ColorF);
+    @indirect fn draw_bitmap(fp: u64, target: u64, bitmap: u64, dest: RectF, opacity: f32, mode: u32, source: u64);
+    @indirect fn end_draw(fp: u64, target: u64, tag1: u64, tag2: u64) -> i32;
+    @indirect fn resize(fp: u64, target: u64, @ptr size: [u32]) -> i32;
+    @indirect fn release(fp: u64, object: u64) -> u32;
+}
+
+/// The function pointer in slot `n` of a COM object's vtable.
+priv fn method(object: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(n)
+}
+
+priv fn drop_object(object: u64) needs { Direct2D, std.Unsafe } {
+    if object != 0u64 { let _ = Direct2D.release(method(object, 2u64), object) }
+}
+
+/// The process's factory, or 0.
+pub fn d2d_factory() -> u64 needs { Direct2D } {
+    // IID_ID2D1Factory
+    let iid: [u8; 16] = [0x47u8, 0x22u8, 0x15u8, 0x06u8, 0x50u8, 0x6fu8, 0x5au8, 0x46u8, 0x92u8, 0x45u8, 0x11u8, 0x8bu8, 0xfdu8, 0x3bu8, 0x60u8, 0x07u8]
+    let out = Vec.filled<u64>(1u64, 0u64)
+    if Direct2D.create_factory(0u32, iid, 0u64, mut out) != 0 { return 0u64 }
+    out[0u64]
+}
+
+priv fn target_of(state: std.ffi.MutPtr<u64>, window: u64, width: u32, height: u32) -> u64 needs { Direct2D, std.Unsafe } {
+    if state.read_at(SURFACE_TARGET) != 0u64 { return state.read_at(SURFACE_TARGET) }
+    let factory = state.read_at(SURFACE_FACTORY)
+    if factory == 0u64 { return 0u64 }
+    // 96 DPI, so one Direct2D unit is one pixel on every monitor.
+    let properties = TargetProperties { kind: 0u32, pixels: PixelFormat { format: 0u32, alpha: 0u32 }, dpi_x: 96.0f32, dpi_y: 96.0f32, usage: 0u32, level: 0u32 }
+    let surface = HwndProperties { window: window, width: width, height: height, present: 0u32 }
+    let out = Vec.filled<u64>(1u64, 0u64)
+    if Direct2D.create_hwnd_target(method(factory, 14u64), factory, properties, surface, mut out) != 0 { return 0u64 }
+    state.write_at(SURFACE_TARGET, out[0u64])
+    out[0u64]
+}
+
+/// Releases what belongs to the device.
+pub fn surface_discard(block: u64) needs { Direct2D, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(block)
+    drop_object(state.read_at(SURFACE_BITMAP))
+    drop_object(state.read_at(SURFACE_TARGET))
+    state.write_at(SURFACE_BITMAP, 0u64)
+    state.write_at(SURFACE_TARGET, 0u64)
+    state.write_at(SURFACE_SIZE, 0u64)
+}
+
+/// Takes a premultiplied BGRA frame of `width` x `height`. False when there is
+/// no device to hold it.
+pub fn surface_upload(block: u64, window: u64, client: (u32, u32), width: u32, height: u32, bgra: [u8]) -> bool
+    needs { Direct2D, std.Unsafe }
+{
+    if bgra.len() != width.to_u64() * height.to_u64() * 4u64 || width == 0u32 { return false }
+    let state = std.ffi.MutPtr.from_raw<u64>(block)
+    let target = target_of(state, window, client.0, client.1)
+    if target == 0u64 { return false }
+    let size = width.to_u64() | (height.to_u64() << 32u64)
+    let bitmap = state.read_at(SURFACE_BITMAP)
+    if bitmap != 0u64 && state.read_at(SURFACE_SIZE) == size {
+        return Direct2D.copy_from_memory(method(bitmap, 10u64), bitmap, 0u64, bgra, width * 4u32) == 0
+    }
+    drop_object(bitmap)
+    state.write_at(SURFACE_BITMAP, 0u64)
+    // DXGI_FORMAT_B8G8R8A8_UNORM, premultiplied
+    let format = BitmapProperties { pixels: PixelFormat { format: 87u32, alpha: 1u32 }, dpi_x: 96.0f32, dpi_y: 96.0f32 }
+    let out = Vec.filled<u64>(1u64, 0u64)
+    if Direct2D.create_bitmap(method(target, 4u64), target, size, bgra, width * 4u32, format, mut out) != 0 { return false }
+    state.write_at(SURFACE_BITMAP, out[0u64])
+    state.write_at(SURFACE_SIZE, size)
+    true
+}
+
+/// Black, then the frame.
+pub fn surface_draw(block: u64, window: u64, client: (u32, u32)) needs { Direct2D, std.Unsafe } {
+    let state = std.ffi.MutPtr.from_raw<u64>(block)
+    if client.0 == 0u32 || client.1 == 0u32 { return }
+    let target = target_of(state, window, client.0, client.1)
+    if target == 0u64 { return }
+    Direct2D.begin_draw(method(target, 48u64), target)
+    Direct2D.clear(method(target, 47u64), target, ColorF { r: 0.0f32, g: 0.0f32, b: 0.0f32, a: 1.0f32 })
+    let bitmap = state.read_at(SURFACE_BITMAP)
+    if bitmap != 0u64 {
+        let size = state.read_at(SURFACE_SIZE)
+        // Where the pointer mapping expects it.
+        if wininput.fit((size & 0xFFFFFFFFu64).to_u32(), (size >> 32u64).to_u32(), client.0, client.1) is .Some(at) {
+            let dest = RectF { left: at.x.to_f32(), top: at.y.to_f32(), right: (at.x + at.width).to_f32(), bottom: (at.y + at.height).to_f32() }
+            // Linear, which is exact at 1:1 and readable while a resize settles.
+            Direct2D.draw_bitmap(method(target, 26u64), target, bitmap, dest, 1.0f32, 1u32, 0u64)
+        }
+    }
+    if Direct2D.end_draw(method(target, 49u64), target, 0u64, 0u64) == RECREATE_TARGET {
+        surface_discard(block)
+        state.write_at(SURFACE_LOST, 1u64)
+    }
+}
+
+pub fn surface_resize(block: u64, client: (u32, u32)) needs { Direct2D, std.Unsafe } {
+    let target = std.ffi.MutPtr.from_raw<u64>(block).read_at(SURFACE_TARGET)
+    if target == 0u64 || client.0 == 0u32 || client.1 == 0u32 { return }
+    let size: [u32; 2] = [client.0, client.1]
+    // ID2D1HwndRenderTarget::Resize
+    if Direct2D.resize(method(target, 58u64), target, size) != 0 {
+        surface_discard(block)
+        std.ffi.MutPtr.from_raw<u64>(block).write_at(SURFACE_LOST, 1u64)
+    }
+}

@@ -1,0 +1,12 @@
+/// Which taskbar button the process's windows group under.
+namespace win
+
+pub shareable extern service Shell {
+    fn set_app_id(id: u64) -> i32 = "SetCurrentProcessExplicitAppUserModelID";
+}
+
+pub fn app_user_model_id(id: str) needs { Shell, Kernel, std.Unsafe } {
+    let text = wide_alloc(id)
+    let _ = Shell.set_app_id(text)
+    free(text)
+}

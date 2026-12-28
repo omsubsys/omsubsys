@@ -1,0 +1,87 @@
+/// Reads the lines of the agent's `open` watch on its own thread.
+namespace omcore
+
+pub enum Watched {
+    Line(WatchLine)
+    /// `open` ended; "" for a clean end.
+    Done(str)
+}
+
+pub struct WindowWatch {
+    pub argv: Vec<str>
+    pub found: std.sync.Sink<Watched>
+    /// Closed by the owner to end the watch.
+    pub stop: std.sync.Channel<u8>
+}
+
+priv const WATCH_LINE_LIMIT: u64 = 70
+
+pub fn run_window_watch(move args: WindowWatch) -> u8 needs { std.sys.Process } {
+    let WindowWatch { argv, found, stop } = args
+    let message = try { watch_windows(move argv, found, stop)? } catch {
+        std.sys.IoError { kind, path } => "Cannot reach the host: ${std.sys.IoError { kind: kind, path: path }}"
+        Invalid { message } => message
+    }
+    let _ = found.send(.Done(message))
+    std.sync.Sink.release(move found)
+    std.sync.Channel.close(stop)
+    std.sync.Channel.release(move stop)
+    0
+}
+
+priv fn watch_windows(move argv: Vec<str>, found: std.sync.Sink<Watched>, stop: std.sync.Channel<u8>) -> str
+    needs { std.sys.Process }
+    fails { std.sys.IoError, Invalid }
+{
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let stopped = try { read_watch(mut child, found, stop)? } catch {
+        std.sys.IoError { kind, path } => {
+            child.abort()
+            fail std.sys.IoError { kind: kind, path: path }
+        }
+        Invalid { message } => {
+            child.abort()
+            fail Invalid { message: message }
+        }
+    }
+    if stopped {
+        child.abort()
+        return ""
+    }
+    let output = child.close()?
+    if output.status == (.Code { code: 0 }) { return "" }
+    let detail = last_line(printable(output.stderr))
+    if detail.is_empty() { "Cannot open the app on the host. Check SSH access." } else { detail }
+}
+
+/// True when told to stop, false at the child's end of output.
+priv fn read_watch(mut child: std.sys.IoChild, found: std.sync.Sink<Watched>, stop: std.sync.Channel<u8>) -> bool
+    fails { std.sys.IoError, Invalid }
+{
+    let input = std.bytes.Bytes.new()
+    loop {
+        if stop.try_recv() == .Err(.Closed) { return true }
+        match try child.read_stdout_within(mut input, 50_000_000) {
+            .Ok(n) => {
+                if n == 0 {
+                    if !input.is_empty() { fail Invalid { message: "Invalid X11 window ID from agent." } }
+                    return false
+                }
+            }
+            .Err(e) => {
+                if e.kind is .TimedOut { continue }
+                fail e
+            }
+        }
+        loop {
+            let end: u64 = 0
+            while end < input.len() && input.view_of()[end] != '\n' { end += 1 }
+            if end == input.len() { break }
+            if end > WATCH_LINE_LIMIT { fail Invalid { message: "Invalid X11 window ID from agent." } }
+            let line = std.text.from_utf8_slice(input.view_of()[0..end]) ?? ""
+            let _ = found.send(.Line(parse_watch_line(line)?))
+            input.consume(end + 1)
+        }
+        if input.len() > WATCH_LINE_LIMIT { fail Invalid { message: "Invalid X11 window ID from agent." } }
+    }
+}

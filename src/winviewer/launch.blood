@@ -1,0 +1,69 @@
+/// The command line and the names derived from it. No Win32 here.
+namespace winviewer
+
+pub struct Request {
+    pub host: str
+    pub app: str
+}
+
+pub const USAGE: str = "Usage: omsubsys-viewer.exe --host TARGET --app DESKTOP_ID"
+
+pub fn parse_args(args: [str]) -> Option<Request> {
+    let host = ""
+    let app = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 >= args.len() { return .None }
+        if args[i] == "--host" {
+            host = args[i + 1].clone()
+        } else if args[i] == "--app" {
+            app = args[i + 1].clone()
+        } else {
+            return .None
+        }
+        i += 2
+    }
+    if host.is_empty() || app.is_empty() { return .None }
+    .Some(Request { host: host, app: app })
+}
+
+/// The taskbar identity of one app of one host, at most 128 characters.
+pub fn app_model_id(host: str, app: str) -> str {
+    // FNV-1a over both, so that equal cleaned names stay apart.
+    let hash: u64 = 0xcbf29ce484222325
+    let both = "$host\n$app"
+    for i in 0..both.len() { hash = fnv_step(hash, both.byte(i)) }
+    let name: str = ""
+    for i in 0..app.len() {
+        let b = app.byte(i)
+        if name.len() >= 80 { break }
+        if (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '.' || b == '-' {
+            name.push_byte(b)
+        }
+    }
+    "Omsubsys.Viewer.$hash.$name"
+}
+
+@overflow(wrap)
+priv fn fnv_step(hash: u64, b: u8) -> u64 { (hash ^ b.to_u64()) * 0x100000001b3 }
+
+/// `omcore.ssh_argv` for Windows: its OpenSSH has no control master, and lives
+/// under the system directory. Goes away when `omcore` does this itself.
+pub fn windows_ssh(argv: Vec<str>, system_root: str) -> Vec<str> {
+    if argv.len() == 0 || argv[0] != "/usr/bin/ssh" { return argv.clone() }
+    let out: Vec<str> = Vec.new<str>()
+    out.push("$system_root\\System32\\OpenSSH\\ssh.exe")
+    let i: u64 = 1
+    let options = true
+    while i < argv.len() {
+        let a = argv[i]
+        if a == "--" { options = false }
+        if options && a == "-S" {
+            i += 2
+            continue
+        }
+        if !(options && a.starts_with("-oControl")) { out.push(a.clone()) }
+        i += 1
+    }
+    out
+}

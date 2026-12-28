@@ -1,0 +1,23 @@
+namespace winviewer
+
+test "both options are required, in either order" {
+    let .Some(r) = parse_args(["--app", "a.desktop", "--host", "me@box"]) else { assert false; return }
+    assert r.host == "me@box" && r.app == "a.desktop"
+    assert parse_args(["--host", "box"]).is_none()
+    assert parse_args(["--host", "box", "--app"]).is_none()
+    assert parse_args(["--host", "box", "--app", "a", "--x", "y"]).is_none()
+}
+
+test "each app of each host has its own short identity" {
+    let a = app_model_id("box", "org.gnome.Text Editor.desktop")
+    assert a.starts_with("Omsubsys.Viewer.") && !a.contains(" ")
+    assert a == app_model_id("box", "org.gnome.Text Editor.desktop")
+    assert a != app_model_id("other", "org.gnome.Text Editor.desktop")
+}
+
+test "Windows ssh drops control options and keeps the command" {
+    let argv: Vec<str> = ["/usr/bin/ssh", "-S", "x.sock", "-oControlMaster=auto", "-T", "--", "box", "-S"]
+    let out = windows_ssh(argv, "C:\\Windows")
+    let want: Vec<str> = ["C:\\Windows\\System32\\OpenSSH\\ssh.exe", "-T", "--", "box", "-S"]
+    assert out == want
+}

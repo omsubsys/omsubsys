@@ -1,4 +1,189 @@
 /// The viewer process: `omsubsys-viewer.exe --host TARGET --app DESKTOP_ID`.
+/// Uses the direct agent: `open` names the windows, one SSH stream shows each.
 namespace winviewer
 
-pub fn main() -> u8 { 0u8 }
+priv const WINDOW_LIMIT: u64 = 32
+/// The longest a frame or a queued control waits for the loop.
+priv const TURN_MS: u32 = 8
+priv const TITLE: str = "omsubsys"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } {
+    provide { std.sys.Host } { provide { std.Unsafe } {
+        provide { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Shell, win.WindowSymbols } {
+            let failure = run()
+            if failure.is_empty() { return 0u8 }
+            std.sys.Stdio.eprintln(failure)
+            win.error_box(TITLE, failure)
+            1u8
+        }
+    } }
+}
+
+priv fn token() -> str needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(16)).ok() ?? Vec.new<u8>()
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()))
+        out.push_byte(digits.byte((b & 15).to_u64()))
+    }
+    out
+}
+
+priv struct Agent {
+    paths: omcore.Paths
+    host: omcore.Host
+    system_root: str
+    token: str
+}
+
+priv fn Agent.argv(a: Agent, args: [str]) -> Vec<str> {
+    let command = omcore.agent_command(false, "", args)
+    windows_ssh(omcore.ssh_argv(a.paths, a.host, .Interactive, command), a.system_root)
+}
+
+/// Why the viewer failed, or "".
+priv fn run() -> str
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Shell, win.WindowSymbols, std.Unsafe,
+        std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    win.dpi_aware()
+    let .Some(request) = parse_args(std.os.args().view_of()) else { return USAGE }
+    let parsed = try omcore.parse_host(request.host)
+    let host = match move parsed {
+        .Ok(host) => host.clone()
+        .Err(e) => return e.message.clone()
+    }
+    if host is .LocalVm { .. } { return "Local VMs are not supported on Windows." }
+    let agent = Agent {
+        paths: omcore.paths()
+        host: host
+        system_root: std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        token: token()
+    }
+    if agent.token.len() != 32 { return "Cannot read random bytes." }
+    win.app_user_model_id(app_model_id(request.host, request.app))
+    let factory = win.d2d_factory()
+    if factory == 0u64 || !win.register_window_class() { return "Cannot start Direct2D." }
+    view(agent, request.app, factory)
+}
+
+priv fn view(agent: Agent, app: str, factory: u64) -> str
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.WindowSymbols, std.Unsafe,
+        std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let found = std.sync.Channel.new<omcore.Watched>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let open: Vec<str> = ["open", agent.token.clone(), app.clone()]
+    let args = omcore.WindowWatch { argv: agent.argv(open.view_of()), found: found.sink(), stop: stop }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, watch_thread) {
+        .Ok(watch) => {
+            let failure = serve(agent, app, factory, found)
+            std.sync.Sink.close(stopper)
+            std.sync.Sink.release(move stopper)
+            let _ = std.sys.Thread.join(move watch)
+            std.sync.Channel.release(move found)
+            failure
+        }
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let omcore.WindowWatch { found: sender, stop: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move stopper)
+            std.sync.Channel.release(move found)
+            "Cannot start SSH."
+        }
+    }
+}
+
+priv fn watch_thread(move args: omcore.WindowWatch) -> u8 needs { std.sys.Process } {
+    omcore.run_window_watch(move args)
+}
+
+/// The message loop. Ends when the app has no window left and none can appear.
+priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omcore.Watched>) -> str
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.WindowSymbols, std.Unsafe,
+        std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let windows = Vec.new_linear<Remote>()
+    let errors = Vec.new<str>()
+    let opened = false
+    let watching = true
+    let failure = ""
+    while true {
+        // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+        let _ = win.User.wait_messages(0u32, 0u64, TURN_MS, 0x04FFu32, 4u32)
+        let message = win.empty_message()
+        while win.User.peek_message(mut message, 0u64, 0u32, 0u32, 1u32) != 0 {
+            let taken = false
+            for i in 0u64..windows.len() {
+                if windows[i].window != 0 && windows[i].window == message.window {
+                    taken = windows[i].handle(message)
+                    break
+                }
+            }
+            if !taken { let _ = win.User.dispatch(message) }
+        }
+        while watching {
+            let .Ok(seen) = found.try_recv() else { break }
+            match move seen {
+                .Line(line) => match line {
+                    .Window(id) => {
+                        if windows.len() >= WINDOW_LIMIT {
+                            errors.push("Window limit reached for this launch.")
+                        } else {
+                            let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
+                            if open_remote(agent.argv(attach.view_of()), factory) is .Some(remote) {
+                                windows.push_linear(remote)
+                                opened = true
+                            } else {
+                                errors.push("Cannot open another window.")
+                            }
+                        }
+                    }
+                    .Choose => errors.push("Choose a default agent on the Linux host, then open this app again.")
+                    _ => {}
+                }
+                .Done(said) => {
+                    watching = false
+                    if !said.is_empty() {
+                        errors.push(omcore.alert_text(said))
+                    } else if !opened && errors.is_empty() {
+                        errors.push("No capturable windows opened for $app.")
+                    }
+                }
+            }
+        }
+        // Popping twice keeps the order.
+        let held = Vec.new_linear<Remote>()
+        while windows.len() > 0 {
+            held.push_linear(windows.pop_linear() catch { std.NotFound { .. } => break })
+        }
+        while held.len() > 0 {
+            let remote = held.pop_linear() catch { std.NotFound { .. } => break }
+            if remote.tick(mut errors) {
+                windows.push_linear(remote)
+            } else {
+                remote.close()
+            }
+        }
+        held.drain_with({ move r => r.close() })
+        let ended = windows.len() == 0 && (opened || !watching)
+        if !errors.is_empty() {
+            let text = std.text.join(errors, "\n")
+            errors.clear()
+            // The last word is main's to show.
+            if ended {
+                failure = text
+            } else {
+                for i in 0u64..windows.len() { windows[i].release_input() }
+                win.error_box(TITLE, text)
+            }
+        }
+        if ended { break }
+    }
+    windows.drain_with({ move r => r.close() })
+    failure
+}
