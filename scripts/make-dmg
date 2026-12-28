@@ -1,0 +1,24 @@
+#!/bin/sh
+# Put APP in a disk image whose window shows it beside an Applications shortcut.
+# Usage: scripts/make-dmg APP DMG
+# Needs Python 3.11 or later (PYTHON names another one). dmgbuild goes into a
+# temporary virtual environment, at the hashes in packaging/dmg/requirements.txt.
+set -eu
+[ $# -eq 2 ] || { echo 'Usage: scripts/make-dmg APP DMG' >&2; exit 2; }
+# dmgbuild runs from the repository root, so make the arguments absolute.
+app=$(cd "$1" && pwd)
+dmg=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+cd "$(dirname "$0")/.."
+
+python=${PYTHON:-python3}
+"$python" -c 'import sys; sys.exit(sys.version_info < (3, 11))' ||
+    { echo "$python is older than Python 3.11; set PYTHON." >&2; exit 1; }
+
+venv=$(mktemp -d "${TMPDIR:-/tmp}/omsubsys-dmg.XXXXXX")
+trap 'rm -rf "$venv"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+"$python" -m venv "$venv"
+"$venv/bin/pip" install --quiet --disable-pip-version-check --no-deps \
+    --only-binary=:all: --require-hashes -r packaging/dmg/requirements.txt
+"$venv/bin/dmgbuild" -s packaging/dmg/settings.py -D "app=$app" omsubsys "$dmg"

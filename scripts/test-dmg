@@ -1,0 +1,11 @@
+#!/bin/sh
+# Build and check a disk image from a stand-in app, so that a pull request tests
+# the packaging without a shipping build (which needs current x11-bridge).
+set -eu
+cd "$(dirname "$0")/.."
+rm -rf dist/test-dmg
+mkdir -p dist/test-dmg
+scripts/bundle-blood /usr/bin/true dist/test-dmg/omsubsys.app omsubsys dev.omarchy.omsubsys.dmg-test
+scripts/make-dmg dist/test-dmg/omsubsys.app dist/test-dmg/omsubsys.dmg
+scripts/check-dmg dist/test-dmg/omsubsys.dmg
+rm -rf dist/test-dmg
