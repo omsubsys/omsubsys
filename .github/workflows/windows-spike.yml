@@ -42,6 +42,7 @@ jobs:
         run: .\spike\windows-blood\run.ps1 -Blood $env:BLOOD -Clang "$env:LLVM\clang.exe"
 
       - name: Drive the window as a desktop user would (informational)
+        if: ${{ !cancelled() }}
         continue-on-error: true
         timeout-minutes: 3
         shell: pwsh
@@ -50,6 +51,7 @@ jobs:
           exit $LASTEXITCODE
 
       - name: Cross-compile the probes for ARM64
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: >
           .\spike\windows-blood\run.ps1 -Blood $env:BLOOD -Clang "$env:LLVM\clang.exe"
@@ -63,6 +65,7 @@ jobs:
           retention-days: 3
 
       - name: CPU requirement
+        if: ${{ !cancelled() }}
         shell: pwsh
         run: >
           .\spike\windows-blood\cpu.ps1 -Blood $env:BLOOD -Clang "$env:LLVM\clang.exe"
@@ -110,3 +113,7 @@ jobs:
           & $blood --version
           $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\blood-cache"
           .\spike\windows-blood\run.ps1 -Blood $blood -Clang $clang -Target windows-arm64
+          $failed = $LASTEXITCODE
+          "-- what was built"
+          & (Join-Path (Split-Path $clang) llvm-readobj.exe) --file-headers .\spike\windows-blood\out\window.exe | Select-String 'Machine:'
+          exit $failed

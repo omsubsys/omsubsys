@@ -100,6 +100,7 @@ shareable extern service Gdi {
     fn select(dc: u64, object: u64) -> u64 = "SelectObject";
     fn delete(object: u64) -> i32 = "DeleteObject";
     fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+    fn blit(dest: u64, x: i32, y: i32, w: i32, h: i32, source: u64, sx: i32, sy: i32, operation: u32) -> i32 = "BitBlt";
 }
 
 shareable extern service Clock {
@@ -294,6 +295,18 @@ priv fn read_back(window: u64, width: i32, height: i32, points: [winspike.Point]
     out
 }
 
+/// The same from the window's device context.
+priv fn blit_back(window: u64, width: i32, height: i32, points: [winspike.Point]) -> Vec<u32> needs { User, Gdi, std.Unsafe } {
+    let screen = User.window_dc(window)
+    let c = canvas(width, height)
+    // SRCCOPY
+    let copied = Gdi.blit(c[0u64], 0, 0, width, height, screen, 0, 0, 0x00CC0020u32)
+    let out = if copied != 0 { sample(c[3u64], width, points) } else { Vec.new<u32>() }
+    discard(c)
+    let _ = User.release_dc(window, screen)
+    out
+}
+
 priv fn close(a: u32, b: u32) -> bool {
     for shift in [0u32, 8u32, 16u32] {
         let x = (a >> shift) & 0xFFu32
@@ -405,8 +418,26 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError
         pump()
         if state.read_at(PAINTS) > 0u64 {
             winspike.check(mut failures, "WM_PAINT drew the frame", state.read_at(DRAW_RESULT) == 0u64, "${state.read_at(PAINTS)} paint(s), EndDraw ${state.read_at(DRAW_RESULT)}")?
+            let method = "PrintWindow"
             let seen = read_back(window, WIDTH, HEIGHT, points)
-            winspike.check(mut failures, "pixels read back from the window", quadrants(seen.view_of()), colours(seen.view_of()))?
+            if !quadrants(seen.view_of()) {
+                method = "BitBlt"
+                seen = blit_back(window, WIDTH, HEIGHT, points)
+            }
+            if !quadrants(seen.view_of()) && state.read_at(DC_MODE) == 0u64 {
+                // Without a compositor a swap chain may leave nothing GDI can
+                // read. Repaint through the DC target and read that instead.
+                std.sys.Stdio.write_out("NOTE  nothing readable from the HwndRenderTarget here: ${colours(seen.view_of())}\n")?
+                method = "BitBlt of a DC-target paint"
+                state.write_at(TARGET, offscreen[0u64])
+                state.write_at(BITMAP, bitmap[0u64])
+                state.write_at(DC_MODE, 1u64)
+                let _ = User.invalidate(window, 0u64, 0)
+                let _ = User.update_window(window)
+                pump()
+                seen = blit_back(window, WIDTH, HEIGHT, points)
+            }
+            winspike.check(mut failures, "pixels read back from the window", quadrants(seen.view_of()), "$method: ${colours(seen.view_of())}")?
         } else {
             std.sys.Stdio.write_out("SKIP  WM_PAINT and window read-back: no desktop, Windows sent no paint\n")?
         }
