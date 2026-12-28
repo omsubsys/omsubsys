@@ -388,8 +388,8 @@ priv fn view_until_done(move viewer: ViewerApp, mut alerts: Alerts) -> u8 needs 
         let ViewerState { app, errors, alive } = next
         for error in errors { std.sys.Stdio.eprintln(error) }
         if !alive {
-            app.drop_requests()
             if !errors.is_empty() {
+                app.drop_requests()
                 failed = true
                 show_error(mut alerts, std.text.join(errors, "\n"))
                 // Opening it again brought the alert forward.

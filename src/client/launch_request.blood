@@ -8,8 +8,8 @@
 /// repeated while a request is waiting, as when the Dock process was quitting.
 ///
 /// Nothing waits for long: the launcher removes a request it gives up on, and a
-/// Dock process those waiting when it ends, since the user has seen it end. A
-/// Dock process from before requests takes none, and must not be opened again
+/// Dock process those waiting when it ends with an error or no agent chosen,
+/// since the user has seen it end. A Dock process from before requests takes none, and must not be opened again
 /// after the user quits it, so each that does take them says so.
 namespace client
 
