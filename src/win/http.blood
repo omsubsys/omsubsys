@@ -118,7 +118,7 @@ priv fn set_option(handle: u64, option: u32, value: u32) needs { HttpApi, Kernel
 
 pub const MAX_REDIRECTS: u64 = 10
 
-/// Where a redirect from `from` to `location` leads. As the Rust did, any host
+/// Where a redirect from `from` to `location` leads. Any host
 /// may be followed, but every hop must be https: the target goes through the
 /// same check as the first URL, and https is never left.
 pub fn redirect_url(from: str, location: str, loopback_http: bool) -> str fails { HttpError } {

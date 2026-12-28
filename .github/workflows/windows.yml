@@ -1,6 +1,6 @@
 name: Windows
 
-# Two jobs per architecture: the Blood client, and the Rust crates it replaces.
+# Tests the Blood client on x64 and builds it for x64 and ARM64.
 # See docs/windows-testing.md for tests that require hardware or a desktop session.
 # Keep credentials, VM images, seed files and signed artifacts out of the cache.
 
@@ -30,8 +30,8 @@ jobs:
         env:
           REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
-          x64='{"name":"x64","runner":"windows-2025","target":"x86_64-pc-windows-msvc"}'
-          arm64='{"name":"arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}'
+          x64='{"name":"x64","runner":"windows-2025"}'
+          arm64='{"name":"arm64","runner":"windows-11-arm"}'
           if [ "$REPOSITORY_VISIBILITY" = "public" ]; then
             echo "include=[$x64,$arm64]" >> "$GITHUB_OUTPUT"
           else
@@ -160,44 +160,3 @@ jobs:
           path: ${{ runner.temp }}\out
           if-no-files-found: error
           retention-days: 7
-
-  rust:
-    name: Rust ${{ matrix.name }}
-    needs: plan
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.include) }}
-    steps:
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
-        with:
-          persist-credentials: false
-
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy,rustfmt
-          targets: ${{ matrix.target }}
-
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-        with:
-          workspaces: .
-          key: ${{ matrix.target }}
-          cache-on-failure: false
-
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
-      - name: Check workspace crates
-        run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
-
-      - name: Lint workspace crates
-        run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
-
-      - name: Build workspace crates
-        run: cargo build --workspace --locked --target ${{ matrix.target }}
-
-      - name: Test workspace crates (non-interactive)
-        run: cargo test --workspace --locked --target ${{ matrix.target }}
