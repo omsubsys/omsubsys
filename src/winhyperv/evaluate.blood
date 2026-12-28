@@ -1,0 +1,148 @@
+/// Turns a host snapshot into a capability report. SSH machines stay available.
+namespace winhyperv
+
+priv fn issue(mut issues: Vec<CapabilityIssue>, code: IssueCode, explanation: str, next_action: str) {
+    issues.push(CapabilityIssue { code: code, explanation: explanation.clone(), next_action: next_action.clone() })
+}
+
+priv fn report(status: CapabilityStatus, move issues: Vec<CapabilityIssue>, s: HostSnapshot) -> CapabilityReport {
+    CapabilityReport {
+        status: status,
+        issues: issues,
+        ssh_machines_available: true,
+        local_vms_available: status == CapabilityStatus.Ready,
+        can_manage_vms: s.user.can_manage_vms(),
+    }
+}
+
+pub fn evaluate_host(s: HostSnapshot) -> CapabilityReport {
+    let issues = Vec.new<CapabilityIssue>()
+
+    if s.edition == WindowsEdition.Home {
+        issue(mut issues, .WindowsEditionHome,
+            "Windows 11 Home does not include Hyper-V. This PC can connect to SSH machines, but local VMs are unavailable.",
+            "Use an SSH machine, or upgrade this PC to Windows 11 Pro or Enterprise to use local VMs.")
+    } else if !s.edition.supports_local_vms() {
+        issue(mut issues, .WindowsEditionUnsupported,
+            "Windows edition `${s.edition.label()}` is not supported for local VMs. This PC can still connect to SSH machines, but local VMs require Windows 11 Pro or Enterprise.",
+            "Use an SSH machine, or run local VMs on Windows 11 Pro or Enterprise.")
+    }
+    if s.architecture is .Other { .. } {
+        issue(mut issues, .UnsupportedArchitecture,
+            "Windows architecture `${s.architecture.label()}` is not supported for local VMs. This PC can still connect to SSH machines, but local VMs require x86_64 or ARM64 Windows 11 Pro or Enterprise.",
+            "Use an SSH machine or a supported x86_64 or ARM64 PC.")
+    }
+    if s.build < MIN_WINDOWS_BUILD {
+        issue(mut issues, .UnsupportedWindowsBuild,
+            "Windows build ${s.build} is older than the minimum local-VM build $MIN_WINDOWS_BUILD (Windows 11). This PC can still connect to SSH machines.",
+            "Update Windows to a supported Windows 11 build, or use an SSH machine.")
+    }
+    if issues.len() > 0u64 { return report(.Unsupported, issues, s) }
+
+    if s.policy.local_vm_creation_denied {
+        issue(mut issues, .VmCreationDeniedByPolicy,
+            "Local VM creation is blocked by machine policy on this PC. SSH machines remain available.",
+            "Ask your administrator to allow Hyper-V and local VMs, or use an SSH machine.")
+    }
+    if s.policy.applocker_blocks_hyperv {
+        issue(mut issues, .AppLockerBlocksHyperV,
+            "Application control policy (AppLocker/WDAC) blocks Hyper-V on this PC. SSH machines remain available.",
+            "Ask your administrator to allow Hyper-V, or use an SSH machine.")
+    }
+    if issues.len() > 0u64 { return report(.Unsupported, issues, s) }
+
+    if !s.firmware_virtualization_enabled {
+        issue(mut issues, .FirmwareVirtualizationDisabled,
+            "Hardware virtualization (Intel VT-x/AMD-V or ARM virtualization) is disabled in firmware, so Hyper-V cannot run. SSH machines remain available.",
+            "Enable virtualization in UEFI/BIOS firmware, save, and restart Windows.")
+    }
+    if s.memory.total_bytes < MIN_TOTAL_MEMORY_BYTES || s.memory.available_bytes < MIN_AVAILABLE_MEMORY_BYTES {
+        issue(mut issues, .LowMemory,
+            "This PC has ${gib_text(s.memory.total_bytes)} GiB total and ${gib_text(s.memory.available_bytes)} GiB available RAM; local VMs require at least ${gib_text(MIN_TOTAL_MEMORY_BYTES)} GiB total and ${gib_text(MIN_AVAILABLE_MEMORY_BYTES)} GiB available.",
+            "Close memory-heavy applications or add RAM, then reopen omsubsys.")
+    }
+    if s.disk.available_bytes < MIN_FREE_DISK_BYTES {
+        issue(mut issues, .LowDisk,
+            "Only ${gib_text(s.disk.available_bytes)} GiB is free on the LocalAppData volume; local VMs require at least ${gib_text(MIN_FREE_DISK_BYTES)} GiB free for the base image and VM disks.",
+            "Free disk space on the LocalAppData volume, then reopen omsubsys.")
+    }
+    if issues.len() > 0u64 { return report(.Unsupported, issues, s) }
+
+    // Finish a pending restart before checking feature state.
+    if s.pending_reboot {
+        issue(mut issues, .RebootPending,
+            "Windows has a pending restart that must finish before local VMs can be used.",
+            "Restart Windows, then reopen omsubsys to resume setup.")
+        return report(.RebootRequired, issues, s)
+    }
+
+    let disabled = Vec.new<str>()
+    let pending = Vec.new<str>()
+    let unknown = Vec.new<str>()
+    for name in required_features() {
+        match s.feature_state(name) {
+            .Some(.Enabled) => {}
+            .Some(.EnablePendingReboot) => pending.push(name.clone())
+            .Some(.Disabled) => disabled.push(name.clone())
+            _ => unknown.push(name.clone())
+        }
+    }
+    let features_missing = disabled.len() > 0u64
+    let features_pending = pending.len() > 0u64
+    let features_unknown = unknown.len() > 0u64
+    if features_missing {
+        issue(mut issues, .HyperVFeaturesMissing,
+            "Required Hyper-V features are not enabled: ${std.text.join(disabled, ", ")}.",
+            "Run the one-time Hyper-V setup and approve the Windows UAC prompt; restart if prompted.")
+    }
+    if features_unknown {
+        issue(mut issues, .HyperVFeatureStateUnknown,
+            "Could not determine the state of required Hyper-V features: ${std.text.join(unknown, ", ")}.",
+            "Check Windows Optional Features, then reopen omsubsys.")
+    }
+    if features_pending {
+        issue(mut issues, .HyperVFeatureEnablePendingReboot,
+            "Hyper-V features are enabled but waiting for a restart: ${std.text.join(pending, ", ")}.",
+            "Restart Windows to finish enabling Hyper-V, then reopen omsubsys.")
+    }
+    // Unknown state must not turn into a UAC prompt.
+    if features_unknown { return report(.Unknown, issues, s) }
+    // A disabled feature still needs setup, so it outranks a pending restart.
+    if !features_missing && features_pending { return report(.RebootRequired, issues, s) }
+    let needs_setup = features_missing
+
+    if !features_missing {
+        let stopped = Vec.new<str>()
+        for name in required_services() {
+            match s.service_state(name) {
+                .Some(.Running) => {}
+                .Some(state) => stopped.push("$name (${state.label()})")
+                .None => stopped.push("$name (unknown)")
+            }
+        }
+        if stopped.len() > 0u64 {
+            issue(mut issues, .RequiredServiceNotRunning,
+                "Required Hyper-V services are not running: ${std.text.join(stopped, ", ")}.",
+                "Restart Windows, or run the one-time Hyper-V setup to start the services.")
+            needs_setup = true
+        }
+    }
+
+    let needs_sign_out = false
+    if !s.user.can_manage_vms() {
+        if s.user.in_hyperv_administrators_group {
+            issue(mut issues, .SignOutPending,
+                "Your account is in the Hyper-V Administrators group, but this Windows sign-in session has not picked up the new group membership yet.",
+                "Sign out of Windows and sign back in, then reopen omsubsys.")
+            needs_sign_out = true
+        } else {
+            issue(mut issues, .UserLacksVmManagementRights,
+                "Your Windows account cannot manage Hyper-V VMs. The launcher must stay unelevated, so it needs membership in Hyper-V Administrators granted by the one-time setup helper.",
+                "Run the one-time Hyper-V setup and approve the Windows UAC prompt; sign out and back in if prompted.")
+            needs_setup = true
+        }
+    }
+
+    let status: CapabilityStatus = if needs_setup { .SetupRequired } else if needs_sign_out { .SignOutRequired } else { .Ready }
+    report(status, issues, s)
+}

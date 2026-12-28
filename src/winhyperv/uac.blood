@@ -1,0 +1,103 @@
+/// Starts the helper with the UAC `runas` verb and one fixed flag.
+namespace winhyperv
+
+@derive(Eq, Show)
+pub enum UacError {
+    InvalidProgram { why: str }
+    Cancelled
+    Spawn { why: str }
+    Wait { why: str }
+}
+
+pub fn UacError.message(e: UacError) -> str {
+    match e {
+        .InvalidProgram { why } => "invalid helper program path: $why",
+        .Cancelled => "the user cancelled the Windows UAC prompt",
+        .Spawn { why } => "elevated helper launch failed: $why",
+        .Wait { why } => "waiting for the elevated helper failed: $why",
+    }
+}
+
+/// A validated launch. Only `build_uac_launch` makes one.
+pub struct UacLaunch { priv program: str, priv parameters: str }
+
+pub fn UacLaunch.verb(l: UacLaunch) -> str { "runas" }
+pub fn UacLaunch.program(l: UacLaunch) -> str { l.program.clone() }
+pub fn UacLaunch.parameters(l: UacLaunch) -> str { l.parameters.clone() }
+
+priv fn refused(why: str) -> UacError { .InvalidProgram { why: why.clone() } }
+
+/// A local absolute drive path to an `.exe`: no UNC or device paths, no `.`/`..`.
+priv fn validate_program(path: str) fails { UacError } {
+    if path.is_empty() || path.len() > 32_760u64 { fail refused("path is empty or too long") }
+    for c in path.chars() {
+        // Controls (NUL included) and " < > | ? *
+        if c < 32u32 || (c >= 127u32 && c < 160u32) || c == 34u32 || c == 60u32 || c == 62u32 || c == 124u32 || c == 63u32 || c == 42u32 {
+            fail refused("path contains a forbidden character")
+        }
+    }
+    let drive = path.len() >= 3u64 && std.text.is_ascii_lower(std.text.ascii_lower(path.byte(0u64)))
+        && path.byte(1u64) == 58u8 && (path.byte(2u64) == 92u8 || path.byte(2u64) == 47u8)
+    if !drive { fail refused("path must be a local absolute Windows drive path (UNC/network/device paths are rejected)") }
+    for part in std.text.split(path.replace("/", "\\"), "\\") {
+        if part == ".." || part == "." { fail refused("path must not contain relative components") }
+    }
+    if !std.text.lower(path).ends_with(".exe") || std.text.lower(path).ends_with("\\.exe") {
+        fail refused("helper program must be an .exe file")
+    }
+}
+
+pub fn build_uac_launch(helper_path: str, command: HelperCommand) -> UacLaunch fails { UacError } {
+    validate_program(helper_path)?
+    UacLaunch { program: helper_path.clone(), parameters: command.flag() }
+}
+
+/// SHELLEXECUTEINFOW.
+@repr(C) @derive(Copy)
+struct ShellExecute { size: u32, mask: u32, window: u64, verb: u64, file: u64, parameters: u64, directory: u64, show: i32, instance: u64, id_list: u64, class: u64, class_key: u64, hot_key: u32, monitor: u64, process: u64 }
+
+pub shareable extern service UacApi {
+    fn shell_execute(mut info: ShellExecute) -> i32 = "ShellExecuteExW";
+    fn wait_for(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn process_exit_code(process: u64, @ptr mut code: [u32]) -> i32 = "GetExitCodeProcess";
+}
+
+/// A running helper. Linear: `close` it on every path, which leaves the helper running.
+pub linear struct ElevatedProcess { priv handle: u64 }
+
+/// Raises the UAC prompt. The strings live on the process heap for the call.
+pub fn UacLaunch.launch(l: UacLaunch) -> ElevatedProcess needs { UacApi, win.Kernel, std.Unsafe } fails { UacError } {
+    let verb = win.wide_alloc(l.verb())
+    defer win.free(verb)
+    let file = win.wide_alloc(l.program)
+    defer win.free(file)
+    let parameters = win.wide_alloc(l.parameters)
+    defer win.free(parameters)
+    // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC, SW_SHOWNORMAL
+    let info = ShellExecute { size: std.mem.size_of<ShellExecute>().to_u32(), mask: 0x140u32, window: 0u64, verb: verb, file: file, parameters: parameters, directory: 0u64, show: 1, instance: 0u64, id_list: 0u64, class: 0u64, class_key: 0u64, hot_key: 0u32, monitor: 0u64, process: 0u64 }
+    if UacApi.shell_execute(mut info) == 0 {
+        let code = win.Kernel.get_last_error()
+        // ERROR_CANCELLED
+        if code == 1223u32 { fail .Cancelled }
+        fail .Spawn { why: "Windows error $code" }
+    }
+    if info.process == 0u64 { fail .Spawn { why: "ShellExecuteExW returned no process handle" } }
+    ElevatedProcess { handle: info.process }
+}
+
+/// Waits up to 15 minutes; run it off the UI thread. After a timeout the helper
+/// may still be running, so call again rather than prompting a second time.
+pub fn ElevatedProcess.wait_exit_code(p: ElevatedProcess) -> i32 needs { UacApi, win.Kernel } fails { UacError } {
+    let waited = UacApi.wait_for(p.handle, 900_000u32)
+    // WAIT_TIMEOUT, WAIT_FAILED
+    if waited == 258u32 { fail .Wait { why: "Hyper-V setup is still running after 15 minutes" } }
+    if waited == 0xFFFF_FFFFu32 { fail .Wait { why: "Windows error ${win.Kernel.get_last_error()}" } }
+    let code = Vec.filled<u32>(1u64, 0u32)
+    if UacApi.process_exit_code(p.handle, mut code) == 0 { fail .Wait { why: "Windows error ${win.Kernel.get_last_error()}" } }
+    code[0u64].to_i32()
+}
+
+pub fn ElevatedProcess.close(move p: ElevatedProcess) needs { win.Kernel } {
+    let ElevatedProcess { handle } = p
+    let _ = win.Kernel.close_handle(handle)
+}

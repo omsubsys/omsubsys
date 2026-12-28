@@ -1,0 +1,168 @@
+/// The setup state machine and its saved record.
+namespace winhyperv
+
+priv fn report_with(status: CapabilityStatus) -> CapabilityReport {
+    let s = ready_snapshot()
+    match status {
+        .Ready => {}
+        .SetupRequired => s.hyperv_features[0u64].state = .Disabled
+        .RebootRequired => s.pending_reboot = true
+        .SignOutRequired => s.user = UserStatus { in_hyperv_administrators_group: true }
+        .Unsupported => s.edition = .Home
+        .Unknown => s.hyperv_features[0u64].state = .Unknown
+    }
+    evaluate_host(s)
+}
+
+priv fn enabling() -> SetupMachine fails { SetupError } {
+    let m = SetupMachine.new()
+    m.on_probe(report_with(.SetupRequired))
+    m.begin_setup()?
+    m
+}
+
+priv fn flags(m: SetupMachine) -> (bool, bool) { (m.record.reboot_required, m.record.sign_out_required) }
+
+test "unsupported reports keep their reason" {
+    let m = SetupMachine.new()
+    assert m.record.state == SetupState.NotChecked
+    let s = ready_snapshot()
+    s.edition = .Home
+    m.on_probe(evaluate_host(s))
+    assert m.record.state == SetupState.Unsupported { reason: .WindowsEditionHome }
+    let p = ready_snapshot()
+    p.policy = PolicyStatus { local_vm_creation_denied: true }
+    m.on_probe(evaluate_host(p))
+    assert m.record.state == SetupState.Unsupported { reason: .PolicyBlocked }
+    let d = ready_snapshot()
+    d.disk.available_bytes = 1u64
+    m.on_probe(evaluate_host(d))
+    assert m.record.state == SetupState.Unsupported { reason: .LowDisk }
+    m.on_probe(report_with(.Unknown))
+    assert m.record.state is .Error { code: .ProbeFailed, .. }
+}
+
+test "a restart is awaited and then setup finishes" {
+    let m = enabling()?
+    m.on_probe(report_with(.SetupRequired))
+    assert m.record.state == SetupState.Enabling
+    assert (try m.begin_setup()).is_err()
+    m.on_helper_exit_code(EXIT_REBOOT_REQUIRED)?
+    assert m.record.state == SetupState.AwaitingReboot && flags(m) == (true, false)
+    m.on_probe(report_with(.RebootRequired))
+    assert m.record.state == SetupState.AwaitingReboot
+    m.on_probe(report_with(.Ready))
+    assert m.record.state == SetupState.Ready && flags(m) == (false, false)
+    // Ready never launches another prompt.
+    assert (try m.begin_setup()).is_err()
+    assert (try m.on_helper_exit(exit_success(false, false))).is_err()
+}
+
+test "a pending sign-out does not prompt again" {
+    let m = enabling()?
+    m.on_helper_exit_code(EXIT_SIGN_OUT_REQUIRED)?
+    assert m.record.state == SetupState.AwaitingSignOut && flags(m) == (false, true)
+    let s = ready_snapshot()
+    s.user = UserStatus {}
+    m.on_probe(evaluate_host(s))
+    assert m.record.state == SetupState.AwaitingSignOut
+    m.on_probe(report_with(.SignOutRequired))
+    assert m.record.state == SetupState.AwaitingSignOut
+    // A service-only problem still needs the helper.
+    let stopped = ready_snapshot()
+    stopped.services[0u64].state = .Stopped
+    m.on_probe(evaluate_host(stopped))
+    assert m.record.state == SetupState.NeedsElevation && flags(m) == (false, false)
+}
+
+test "restart then sign-out, or restart with work remaining" {
+    let m = enabling()?
+    m.on_helper_exit_code(EXIT_REBOOT_AND_SIGN_OUT_REQUIRED)?
+    assert m.record.state == SetupState.AwaitingReboot && flags(m) == (true, true)
+    m.on_probe(report_with(.RebootRequired))
+    assert flags(m) == (true, true)
+    m.on_probe(report_with(.SignOutRequired))
+    assert m.record.state == SetupState.AwaitingSignOut && flags(m) == (false, true)
+    m.on_probe(report_with(.Ready))
+    assert m.record.state == SetupState.Ready
+
+    let again = enabling()?
+    again.on_helper_exit_code(EXIT_REBOOT_AND_SIGN_OUT_REQUIRED)?
+    again.on_probe(report_with(.SetupRequired))
+    assert again.record.state == SetupState.NeedsElevation && flags(again) == (false, false)
+    again.begin_setup()?
+    again.on_helper_exit_code(EXIT_OK)?
+    assert again.record.state == SetupState.Ready
+}
+
+priv fn code_of(state: SetupState) -> Option<SetupErrorCode> {
+    match state { .Error { code, message } => if message.is_empty() { .None } else { .Some(code) }, _ => .None }
+}
+
+test "each helper exit and launch failure has its own error code" {
+    let exits: Vec<(i32, SetupErrorCode)> = [(EXIT_USAGE, .HelperUsage), (EXIT_NOT_ELEVATED, .HelperNotElevated),
+        (EXIT_UNSUPPORTED_HOST, .HelperUnsupportedHost), (EXIT_ENABLE_FAILED, .EnableFailed),
+        (EXIT_GRANT_FAILED, .GrantFailed), (EXIT_POLICY_BLOCKED, .HelperPolicyBlocked),
+        (EXIT_PROBE_FAILED, .ProbeFailed), (9_999, .HelperUnknownExitCode)]
+    for (exit, expected) in exits {
+        let m = enabling()?
+        m.on_helper_exit_code(exit)?
+        assert code_of(m.record.state) == .Some(expected) && flags(m) == (false, false)
+    }
+    let launches: Vec<(UacError, SetupErrorCode)> = [(.Cancelled, .HelperCancelled),
+        (.InvalidProgram { why: "bad" }, .HelperInvalidProgram), (.Spawn { why: "no" }, .HelperSpawnFailed),
+        (.Wait { why: "no" }, .HelperWaitFailed)]
+    for (error, expected) in launches {
+        let m = enabling()?
+        m.on_launch_failure(error)?
+        assert code_of(m.record.state) == .Some(expected)
+    }
+    let failed = enabling()?
+    failed.on_helper_exit(HelperExitStatus { success: false, reboot_required: true, sign_out_required: true })?
+    assert code_of(failed.record.state) == .Some(.EnableFailed) && flags(failed) == (false, false)
+    // A fresh probe recovers.
+    failed.on_probe(report_with(.SetupRequired))
+    assert failed.record.state == SetupState.NeedsElevation
+
+    let idle = SetupMachine.new()
+    assert (try idle.begin_setup()).is_err()
+    assert (try idle.on_helper_exit_code(EXIT_ENABLE_FAILED)).is_err()
+    assert (try idle.on_launch_failure(.Cancelled)).is_err()
+}
+
+priv fn rejected(text: str) -> bool {
+    (try parse_record(std.bytes.of_str(text).view_of())).is_err()
+}
+
+test "the record reads the Rust JSON and refuses anything else" {
+    let r = parse_record(std.bytes.of_str("{\n  \"schema_version\": 1,\n  \"state\": { \"kind\": \"error\", \"code\": \"helper_cancelled\", \"message\": \"a \\\"b\\\"\" },\n  \"reboot_required\": false,\n  \"sign_out_required\": true\n}").view_of())?
+    assert r.state == SetupState.Error { code: .HelperCancelled, message: "a \"b\"" } && r.sign_out_required
+    let text = encode_record(r)
+    let again = parse_record(std.bytes.of_str(text).view_of())?
+    assert again.state == r.state
+
+    assert rejected("{not json")
+    assert rejected("{\"schema_version\":99,\"state\":{\"kind\":\"ready\"},\"reboot_required\":false,\"sign_out_required\":false}")
+    assert rejected("{\"schema_version\":1,\"state\":{\"kind\":\"ready\"},\"reboot_required\":false,\"sign_out_required\":false,\"extra\":true}")
+    assert rejected("{\"schema_version\":1,\"state\":{\"kind\":\"gone\"},\"reboot_required\":false,\"sign_out_required\":false}")
+    assert rejected("{\"schema_version\":1,\"state\":{\"kind\":\"ready\"},\"reboot_required\":false}")
+}
+
+priv fn round_trip(path: str) -> bool needs { std.sys.Fs } fails { SetupError } {
+    if !(load_record_file(path)? is .None) { return false }
+    let m = enabling()?
+    m.on_helper_exit_code(EXIT_REBOOT_REQUIRED)?
+    save_record_file(path, m.record)?
+    let .Some(saved) = load_record_file(path)? else { return false }
+    let resumed = SetupMachine.from_record(move saved)?
+    resumed.record.state == SetupState.AwaitingReboot && resumed.record.reboot_required
+}
+
+test "a state file round-trips through an atomic write" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("omsubsys-hyperv")?
+        let done = try round_trip("${dir.path()}/nested/state.json")
+        dir.close()?
+        assert done?
+    }
+}

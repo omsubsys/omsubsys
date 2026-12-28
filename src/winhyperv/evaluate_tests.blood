@@ -1,0 +1,179 @@
+/// Capability evaluation, ported from tests/hyperv_setup.rs.
+namespace winhyperv
+
+pub fn ready_snapshot() -> HostSnapshot {
+    let features = Vec.new<FeatureStatus>()
+    for name in required_features() { features.push(FeatureStatus { name: name.clone(), state: .Enabled }) }
+    let services = Vec.new<ServiceStatus>()
+    for name in required_services() { services.push(ServiceStatus { name: name.clone(), state: .Running }) }
+    HostSnapshot {
+        edition: .Pro,
+        edition_id: "Professional",
+        product_name: .Some("Windows 11 Pro"),
+        build: 22_631u32,
+        ubr: 1u32,
+        architecture: .X86_64,
+        hyperv_features: features,
+        firmware_virtualization_enabled: true,
+        services: services,
+        memory: MemoryStatus { total_bytes: 16u64 * GIB, available_bytes: 8u64 * GIB },
+        disk: DiskStatus { total_bytes: 512u64 * GIB, available_bytes: 200u64 * GIB },
+        pending_reboot: false,
+        policy: PolicyStatus {},
+        user: UserStatus { has_hyperv_admin_token: true, in_hyperv_administrators_group: true },
+    }
+}
+
+pub fn has_issue(r: CapabilityReport, code: IssueCode) -> bool {
+    for i in r.issues { if i.code == code { return true } }
+    false
+}
+
+/// Blocked, with SSH still offered and every issue explained.
+priv fn blocked(r: CapabilityReport, code: IssueCode) -> bool {
+    for i in r.issues {
+        if i.explanation.is_empty() || i.next_action.is_empty() { return false }
+    }
+    !r.is_ready() && !r.local_vms_available && r.ssh_machines_available && has_issue(r, code)
+        && (try r.require_local_vm_ready()).is_err()
+}
+
+test "Pro and Enterprise with everything in place are ready" {
+    let s = ready_snapshot()
+    for edition in 0u64..2u64 {
+        if edition == 1u64 { s.edition = .Enterprise }
+        let r = evaluate_host(s)
+        assert r.status == CapabilityStatus.Ready && r.issues.len() == 0u64
+        assert r.local_vms_available && r.ssh_machines_available && r.can_manage_vms
+        r.require_local_vm_ready()?
+    }
+}
+
+test "editions are classified" {
+    assert classify_edition("Core", "") == WindowsEdition.Home
+    assert classify_edition("CoreSingleLanguage", "") == WindowsEdition.Home
+    assert classify_edition("Professional", "") == WindowsEdition.Pro
+    assert classify_edition("Enterprise", "") == WindowsEdition.Enterprise
+    assert classify_edition("Education", "") == WindowsEdition.Education
+    assert classify_edition("ServerDatacenter", "") == WindowsEdition.Server
+    assert classify_edition("", "Windows 11 Home") == WindowsEdition.Home
+    assert classify_edition("Mystery", "") == WindowsEdition.Other { raw: "Mystery" }
+    let pro: WindowsEdition = .Pro
+    let home: WindowsEdition = .Home
+    assert pro.supports_local_vms() && !home.supports_local_vms()
+}
+
+test "Home, other editions, architectures and old builds are unsupported" {
+    let s = ready_snapshot()
+    s.edition = .Home
+    let r = evaluate_host(s)
+    assert r.status == CapabilityStatus.Unsupported && blocked(r, .WindowsEditionHome)
+    assert r.issues[0u64].explanation.contains("Windows 11 Home") && r.issues[0u64].explanation.contains("SSH machines")
+    assert r.issues[0u64].next_action.contains("SSH machine")
+
+    s.edition = .Education
+    assert blocked(evaluate_host(s), .WindowsEditionUnsupported)
+
+    let a = ready_snapshot()
+    a.architecture = .Other { raw: "x86" }
+    assert blocked(evaluate_host(a), .UnsupportedArchitecture)
+
+    let b = ready_snapshot()
+    b.build = 19_045u32
+    let old = evaluate_host(b)
+    assert blocked(old, .UnsupportedWindowsBuild)
+    assert old.issues[0u64].explanation.contains("19045") && old.issues[0u64].explanation.contains("22000")
+}
+
+test "firmware, policy, memory and disk block with their own action" {
+    let s = ready_snapshot()
+    s.firmware_virtualization_enabled = false
+    let r = evaluate_host(s)
+    assert r.status == CapabilityStatus.Unsupported && blocked(r, .FirmwareVirtualizationDisabled)
+    assert r.issues[0u64].next_action.contains("UEFI") && r.issues[0u64].next_action.contains("restart")
+
+    let p = ready_snapshot()
+    p.policy = PolicyStatus { local_vm_creation_denied: true }
+    let denied = evaluate_host(p)
+    assert blocked(denied, .VmCreationDeniedByPolicy) && denied.issues[0u64].next_action.contains("administrator")
+    p.policy = PolicyStatus { applocker_blocks_hyperv: true }
+    assert blocked(evaluate_host(p), .AppLockerBlocksHyperV)
+
+    let m = ready_snapshot()
+    m.memory = MemoryStatus { total_bytes: 4u64 * GIB, available_bytes: 2u64 * GIB }
+    assert blocked(evaluate_host(m), .LowMemory)
+    m.memory = MemoryStatus { total_bytes: 16u64 * GIB, available_bytes: GIB / 2u64 }
+    let low = evaluate_host(m)
+    assert blocked(low, .LowMemory) && low.issues[0u64].explanation.contains("0.5 GiB available")
+
+    let d = ready_snapshot()
+    d.disk.available_bytes = 5u64 * GIB
+    let full = evaluate_host(d)
+    assert blocked(full, .LowDisk) && full.issues[0u64].explanation.contains("5.0 GiB")
+}
+
+test "a pending restart comes before feature state" {
+    let s = ready_snapshot()
+    s.pending_reboot = true
+    let r = evaluate_host(s)
+    assert r.status == CapabilityStatus.RebootRequired && blocked(r, .RebootPending)
+
+    let f = ready_snapshot()
+    f.hyperv_features[0u64].state = .EnablePendingReboot
+    let pending = evaluate_host(f)
+    assert pending.status == CapabilityStatus.RebootRequired && blocked(pending, .HyperVFeatureEnablePendingReboot)
+}
+
+test "missing features need setup and unknown ones are never offered it" {
+    let s = ready_snapshot()
+    s.hyperv_features[0u64].state = .Disabled
+    let r = evaluate_host(s)
+    assert r.status == CapabilityStatus.SetupRequired && blocked(r, .HyperVFeaturesMissing)
+    assert r.issues[0u64].explanation.contains("Microsoft-Hyper-V-Hypervisor")
+
+    let missing = ready_snapshot()
+    missing.hyperv_features.truncate(2u64)
+    let m = evaluate_host(missing)
+    assert m.status == CapabilityStatus.Unknown && blocked(m, .HyperVFeatureStateUnknown)
+
+    s.hyperv_features[0u64].state = .EnablePendingReboot
+    s.hyperv_features[1u64].state = .EnablePendingReboot
+    s.hyperv_features[2u64].state = .Disabled
+    let mixed = evaluate_host(s)
+    assert mixed.status == CapabilityStatus.SetupRequired && has_issue(mixed, .HyperVFeatureEnablePendingReboot)
+}
+
+test "stopped or missing services need setup" {
+    let s = ready_snapshot()
+    s.services[0u64].state = .Stopped
+    s.services[1u64].state = .NotInstalled
+    let r = evaluate_host(s)
+    assert r.status == CapabilityStatus.SetupRequired && blocked(r, .RequiredServiceNotRunning)
+    assert r.issues[0u64].explanation.contains("vmms (stopped), hvhost (not installed)")
+    s.services.truncate(0u64)
+    assert blocked(evaluate_host(s), .RequiredServiceNotRunning)
+}
+
+test "rights are granted by setup, then picked up by signing out" {
+    let s = ready_snapshot()
+    s.user = UserStatus {}
+    let r = evaluate_host(s)
+    assert r.status == CapabilityStatus.SetupRequired && blocked(r, .UserLacksVmManagementRights)
+    assert !r.can_manage_vms && r.issues[0u64].next_action.contains("UAC")
+
+    s.user = UserStatus { in_hyperv_administrators_group: true }
+    let out = evaluate_host(s)
+    assert out.status == CapabilityStatus.SignOutRequired && blocked(out, .SignOutPending)
+    assert out.issues[0u64].next_action.contains("Sign out")
+}
+
+test "helper JSON keeps the Rust names" {
+    let s = ready_snapshot()
+    let json = result_json(.Status { status: HelperStatus { snapshot: ready_snapshot(), report: evaluate_host(s) } })
+    let _ = std.json.decode_value_bytes(std.bytes.of_str(json).view_of(), 16u64)?
+    assert json.contains("\"edition\":{\"kind\":\"pro\"}") && json.contains("\"architecture\":{\"kind\":\"x86_64\"}")
+    assert json.contains("\"status\":\"ready\"") && json.contains("\"state\":\"enabled\"")
+    let bad = error_json(.UnsupportedHost { why: "a \"quoted\" reason" })
+    assert bad == "{\"error\":\"unsupported_host\",\"message\":\"a \\\"quoted\\\" reason\"}"
+    assert snake(IssueCode.HyperVFeaturesMissing) == "hyper_v_features_missing"
+}

@@ -1,0 +1,149 @@
+/// The fixed argument surface and dispatch, with the Rust tests' fake operations,
+/// and the UAC launch's validation.
+namespace winhyperv
+
+/// The operations reached, one digit each: 1 status, 2 probe, 3 enable, 4 grant.
+service Calls {
+    fn record(digit: u64);
+    fn seen() -> u64;
+}
+
+layer Calls.Memory: Calls {
+    let log: std.cell.Cell<u64> = std.cell.Cell.new(0u64)
+    fn record(digit: u64) { log.set(log.get() * 10u64 + digit) }
+    fn seen() -> u64 { log.get() }
+}
+
+/// `scenario` picks what the fake host looks like and which call fails.
+layer HelperOps.Fake(move scenario: str): HelperOps needs { Calls } {
+    fn is_elevated() -> bool { scenario != "unelevated" }
+    fn status() -> HelperStatus fails { HelperError } {
+        Calls.record(1u64)
+        HelperStatus { snapshot: ready_snapshot(), report: evaluate_host(fake_host(scenario)) }
+    }
+    fn probe_report() -> CapabilityReport fails { HelperError } {
+        Calls.record(2u64)
+        if scenario == "probe-fails" { fail .ProbeFailed { why: "wmi failed" } }
+        let report = evaluate_host(fake_host(scenario))
+        if scenario == "policy-added" {
+            report.issues.push(CapabilityIssue { code: .VmCreationDeniedByPolicy, explanation: "denied", next_action: "ask" })
+        }
+        report
+    }
+    fn enable_hyperv() -> EnableOutcome fails { HelperError } {
+        Calls.record(3u64)
+        if scenario == "enable-fails" { fail .EnableFailed { why: "dism failed" } }
+        EnableOutcome { already_enabled: false, reboot_required: true }
+    }
+    fn grant_user() -> GrantOutcome fails { HelperError } {
+        Calls.record(4u64)
+        if scenario == "grant-fails" { fail .GrantFailed { why: "netapi failed" } }
+        GrantOutcome { already_member: false, sign_out_required: true }
+    }
+}
+
+priv fn fake_host(scenario: str) -> HostSnapshot {
+    let s = ready_snapshot()
+    s.hyperv_features[0u64].state = .Disabled
+    if scenario == "home" { s.edition = .Home }
+    if scenario == "policy" { s.policy = PolicyStatus { local_vm_creation_denied: true } }
+    if scenario == "reboot" { s.pending_reboot = true }
+    if scenario == "unknown" { s.hyperv_features[0u64].state = .Unknown }
+    s
+}
+
+/// The exit code and the operations reached.
+priv fn attempt(scenario: str, args: [str]) -> (i32, u64) {
+    provide { Calls.Memory } {
+        provide { HelperOps = HelperOps.Fake(scenario.clone()) } {
+            let code = match try execute_helper(args) {
+                .Ok(result) => result.exit_code(),
+                .Err(e) => e.exit_code(),
+            }
+            (code, Calls.seen())
+        }
+    }
+}
+
+priv fn run(scenario: str, flag: str) -> (i32, u64) {
+    let args: Vec<str> = [flag.clone()]
+    attempt(scenario, args.view_of())
+}
+
+test "only the four exact flags parse" {
+    for command in helper_commands() {
+        let args: Vec<str> = [command.flag()]
+        assert parse_helper_args(args.view_of())? == command
+    }
+    let cases: Vec<Vec<str>> = [[], ["--setup", "--status"], ["--enable-hyperv", "extra"], ["--status", "--"],
+        ["--grant-user=S-1-5-32-578"], ["--setup=true"], ["cmd"], ["cmd", "/c", "whoami"],
+        ["powershell", "-Command", "Start-Process x"], ["C:\\Windows\\System32\\cmd.exe"],
+        ["--grant-user", "Administrator"], ["--status "], ["--STATUS"], ["--status\0--setup"]]
+    for args in cases {
+        let code = match try parse_helper_args(args.view_of()) { .Ok(_) => 0, .Err(e) => e.exit_code() }
+        assert code == EXIT_USAGE
+    }
+}
+
+test "nothing runs without elevation or with bad arguments" {
+    assert run("unelevated", "--setup") == (EXIT_NOT_ELEVATED, 0u64)
+    assert run("", "--bogus") == (EXIT_USAGE, 0u64)
+}
+
+test "each command runs its own operations after the preflight" {
+    assert run("", "--setup") == (EXIT_REBOOT_AND_SIGN_OUT_REQUIRED, 234u64)
+    assert run("", "--enable-hyperv") == (EXIT_REBOOT_REQUIRED, 23u64)
+    assert run("", "--grant-user") == (EXIT_SIGN_OUT_REQUIRED, 24u64)
+    assert run("", "--status") == (EXIT_OK, 1u64)
+}
+
+test "the preflight blocks without changing anything" {
+    assert run("home", "--setup") == (EXIT_UNSUPPORTED_HOST, 2u64)
+    assert run("policy", "--setup") == (EXIT_POLICY_BLOCKED, 2u64)
+    assert run("policy-added", "--setup") == (EXIT_POLICY_BLOCKED, 2u64)
+    assert run("reboot", "--setup") == (EXIT_UNSUPPORTED_HOST, 2u64)
+    assert run("unknown", "--setup") == (EXIT_PROBE_FAILED, 2u64)
+    assert run("probe-fails", "--setup") == (EXIT_PROBE_FAILED, 2u64)
+}
+
+test "action failures keep their exit codes" {
+    assert run("enable-fails", "--enable-hyperv") == (EXIT_ENABLE_FAILED, 23u64)
+    assert run("enable-fails", "--setup") == (EXIT_ENABLE_FAILED, 23u64)
+    assert run("grant-fails", "--grant-user") == (EXIT_GRANT_FAILED, 24u64)
+}
+
+test "exit codes decode back" {
+    let good: Vec<i32> = [EXIT_OK, EXIT_REBOOT_REQUIRED, EXIT_SIGN_OUT_REQUIRED, EXIT_REBOOT_AND_SIGN_OUT_REQUIRED]
+    for code in good { assert decode_exit_code(code)?.exit_code() == code }
+    let bad: Vec<i32> = [EXIT_USAGE, EXIT_NOT_ELEVATED, EXIT_UNSUPPORTED_HOST, EXIT_POLICY_BLOCKED,
+        EXIT_ENABLE_FAILED, EXIT_GRANT_FAILED, EXIT_PROBE_FAILED, EXIT_UNKNOWN_FAILURE]
+    for code in bad {
+        let back = match try decode_exit_code(code) { .Ok(_) => 0, .Err(e) => e.exit_code() }
+        assert back == code
+    }
+    assert (try decode_exit_code(9_999)) is .Err(.UnknownExitCode { .. })
+}
+
+test "account names and NetAPI results are checked" {
+    assert valid_account_component("alice") && valid_account_component("AzureAD")
+    for bad in ["", "DOMAIN\\user", "DOMAIN/user", "bad\nuser"] { assert !valid_account_component(bad) }
+    assert !grant_status_outcome(0u32, "D\\u")?.already_member
+    assert grant_status_outcome(1378u32, "D\\u")?.already_member
+    let codes: Vec<u32> = [1376u32, 2220u32, 1317u32, 2221u32, 5u32]
+    for code in codes { assert (try grant_status_outcome(code, "D\\u")).is_err() }
+}
+
+test "the launch is runas with one fixed flag on a local exe" {
+    let helper = "C:\\Program Files\\omsubsys\\omsubsys-hyperv-helper.exe"
+    for command in helper_commands() {
+        let launch = build_uac_launch(helper, command)?
+        assert launch.verb() == "runas" && launch.program() == helper && launch.parameters() == command.flag()
+    }
+    for path in ["", "omsubsys-hyperv-helper.exe", ".\\helper.exe", "C:helper.exe",
+        "\\\\server\\share\\helper.exe", "\\\\?\\C:\\omsubsys\\helper.exe", "\\\\.\\C:\\omsubsys\\helper.exe",
+        "C:\\omsubsys\\helper.bat", "C:\\omsubsys\\helper.cmd", "C:\\omsubsys\\helper.ps1", "C:\\omsubsys\\..\\evil.exe",
+        "C:\\omsubsys\\bad\"quote.exe", "/usr/local/bin/helper.exe", "C:\\omsubsys\\helper.exe\n",
+        "C:\\omsubsys\\helper.exe\0"] {
+        assert (try build_uac_launch(path, .Setup)).is_err()
+    }
+}

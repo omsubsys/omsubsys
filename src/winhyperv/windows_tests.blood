@@ -1,0 +1,59 @@
+/// Read-only checks against the real host. Nothing here changes Windows.
+namespace winhyperv
+
+@target(os: "windows")
+test "the probe reads the host and evaluates it" {
+    provide { std.Unsafe } {
+        provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, HostApi } {
+            let s = probe_host()?
+            let r = evaluate_host(s)
+            let _ = dbg(snapshot_json(s))
+            let _ = dbg(report_json(r))
+            assert s.build >= 22_000u32 && s.memory.total_bytes > 0u64 && s.disk.available_bytes > 0u64
+            assert s.hyperv_features.len() == 3u64 && s.services.len() == 2u64 && r.ssh_machines_available
+            // The same answers twice: the group SIDs are compared while their buffer lives.
+            let again = probe_host()?
+            assert again.user.in_hyperv_administrators_group == s.user.in_hyperv_administrators_group
+            assert again.user.is_admin == s.user.is_admin
+        }
+    }
+}
+
+@target(os: "windows")
+test "dismapi loads and, when elevated, reads a feature without changing it" {
+    provide { std.Unsafe } {
+        provide { win.Secure, SetupApi, DismApi } {
+            let path = dismapi_path()?
+            assert std.text.lower(path).ends_with("\\system32\\dismapi.dll")
+            let dism = load_dism()?
+            if process_is_elevated() {
+                let _ = dbg(read_feature_states(dism)?)
+            }
+        }
+    }
+}
+
+@target(os: "windows")
+test "the group name comes from its SID and the session has a user" {
+    provide { std.Unsafe } {
+        provide { win.Secure, HostApi, SetupApi } {
+            assert !win.narrow(group_name_of(HYPERV_ADMIN_GROUP_SID)?.view_of()).is_empty()
+            // An SSH session has no WTS user; a desktop one does. Either is a clean answer.
+            let _ = dbg(try interactive_user())
+        }
+    }
+}
+
+@target(os: "windows")
+test "a state record round-trips through the owner-only app data file" {
+    provide { std.Unsafe } {
+        provide { win.Secure } {
+            // A scratch product directory, so the real state file is left alone.
+            let app = win.AppData.open("omsubsys-hyperv-test")?
+            let record = new_record()
+            let written = win.AppData.write_file(app, SETUP_STATE_FILE, std.bytes.of_str(encode_record(record)).view_of())?
+            win.verify_owner_only(written)?
+            assert parse_record(win.AppData.read_file(app, SETUP_STATE_FILE)?.view_of())?.state == SetupState.NotChecked
+        }
+    }
+}

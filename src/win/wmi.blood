@@ -1,0 +1,116 @@
+/// Read-only WMI queries.
+namespace win
+
+/// VARIANT on 64-bit Windows: the tag, then a 16-byte union.
+@repr(C) @derive(Copy)
+struct Variant { kind: u16, r1: u16, r2: u16, r3: u16, value: u64, extra: u64 }
+
+pub shareable extern service VariantApi {
+    fn bstr_alloc(@ptr text: [u16]) -> u64 = "SysAllocString";
+    fn bstr_free(bstr: u64) = "SysFreeString";
+    fn variant_clear(mut value: Variant) -> i32 = "VariantClear";
+}
+
+pub shareable extern service WbemApi {
+    @indirect fn wbem_connect(fp: u64, locator: u64, namespace_: u64, user: u64, password: u64, locale: u64, flags: i32, authority: u64, context: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn wbem_query(fp: u64, services: u64, language: u64, query: u64, flags: i32, context: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn wbem_next(fp: u64, enumerator: u64, timeout: i32, count: u32, @ptr mut objects: [u64], @ptr mut returned: [u32]) -> i32;
+    @indirect fn wbem_get(fp: u64, object: u64, @ptr name: [u16], flags: i32, mut value: Variant, cim: u64, flavor: u64) -> i32;
+}
+
+pub bundle Wmi = { Kernel, AclApi, ComApi, VariantApi, WbemApi }
+
+@derive(Eq, Show)
+pub enum WmiValue { Text { text: str }, Int { number: i64 }, Missing }
+
+priv fn com_check(op: str, result: i32) fails { WinError } {
+    if result < 0 { fail .Os { op: op.clone(), code: result.to_u32() } }
+}
+
+priv fn bstr(text: str) -> u64 needs { VariantApi } {
+    let units = wide(text)
+    VariantApi.bstr_alloc(units.view_of())
+}
+
+priv fn property(object: u64, name: str) -> WmiValue needs { Wmi } fails { WinError } {
+    let wanted = wide(name)
+    let value = Variant { kind: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, value: 0u64, extra: 0u64 }
+    com_check("IWbemClassObject::Get", WbemApi.wbem_get(com_slot(object, 4u64), object, wanted.view_of(), 0, mut value, 0u64, 0u64))?
+    // VT_BSTR, VT_I4
+    let out: WmiValue = if value.kind == 8u16 {
+        // A BSTR is NUL-terminated UTF-16.
+        .Text { text: string_at_bstr(value.value) }
+    } else if value.kind == 3u16 {
+        .Int { number: (value.value & 0xFFFF_FFFFu64).to_u32().to_i32().to_i64() }
+    } else {
+        .Missing
+    }
+    let _ = VariantApi.variant_clear(mut value)
+    out
+}
+
+priv fn string_at_bstr(address: u64) -> str needs { AclApi } {
+    if address == 0u64 { return "" }
+    let units = AclApi.wide_length(address).to_u64()
+    let bytes = Vec.filled<u8>(units * 2u64, 0u8)
+    AclApi.copy_out(mut bytes, address, units * 2u64)
+    let text = Vec.new<u16>()
+    for i in 0u64..units { text.push(bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8u16)) }
+    narrow(text.view_of())
+}
+
+priv fn read_rows(enumerator: u64, properties: [str]) -> Vec<Vec<WmiValue>> needs { Wmi } fails { WinError } {
+    let rows = Vec.new<Vec<WmiValue>>()
+    loop {
+        let object = Vec.filled<u64>(1u64, 0u64)
+        let returned = Vec.filled<u32>(1u64, 0u32)
+        // WBEM_INFINITE
+        com_check("IEnumWbemClassObject::Next", WbemApi.wbem_next(com_slot(enumerator, 4u64), enumerator, -1, 1u32, mut object, mut returned))?
+        if returned[0u64] == 0u32 || object[0u64] == 0u64 { break }
+        defer com_free(object[0u64])
+        let row = Vec.new<WmiValue>()
+        for name in properties { row.push(property(object[0u64], name)?) }
+        rows.push(row)
+    }
+    rows
+}
+
+priv fn query_services(services: u64, wql: str, properties: [str]) -> Vec<Vec<WmiValue>> needs { Wmi } fails { WinError } {
+    // WINNT authentication, call level, impersonate.
+    com_check("CoSetProxyBlanket", ComApi.co_set_blanket(services, 10u32, 0u32, 0u64, 3u32, 3u32, 0u64, 0u32))?
+    let language = bstr("WQL")
+    defer VariantApi.bstr_free(language)
+    let body = bstr(wql)
+    defer VariantApi.bstr_free(body)
+    let enumerator = Vec.filled<u64>(1u64, 0u64)
+    // WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY
+    com_check("IWbemServices::ExecQuery", WbemApi.wbem_query(com_slot(services, 20u64), services, language, body, 0x30, 0u64, mut enumerator))?
+    defer com_free(enumerator[0u64])
+    read_rows(enumerator[0u64], properties)?
+}
+
+priv fn connect_and_query(path: str, wql: str, properties: [str]) -> Vec<Vec<WmiValue>> needs { Wmi } fails { WinError } {
+    // CLSID_WbemLocator and IID_IWbemLocator
+    let class: Vec<u32> = [0x4590f811u32, 0x11d01d3au32, 0xaa001f89u32, 0x242e4b00u32]
+    let iid: Vec<u32> = [0xdc12a687u32, 0x11cf737fu32, 0xaa004d88u32, 0x242e4b00u32]
+    let locator = Vec.filled<u64>(1u64, 0u64)
+    // CLSCTX_INPROC_SERVER
+    com_check("CoCreateInstance(WbemLocator)", ComApi.co_create(class.view_of(), 0u64, 1u32, iid.view_of(), mut locator))?
+    defer com_free(locator[0u64])
+    let name = bstr(path)
+    defer VariantApi.bstr_free(name)
+    let services = Vec.filled<u64>(1u64, 0u64)
+    com_check("IWbemLocator::ConnectServer", WbemApi.wbem_connect(com_slot(locator[0u64], 3u64), locator[0u64], name, 0u64, 0u64, 0u64, 0, 0u64, 0u64, mut services))?
+    defer com_free(services[0u64])
+    query_services(services[0u64], wql, properties)?
+}
+
+/// One row per object, one value per property, in the order asked.
+pub fn wmi_query(path: str, wql: str, properties: [str]) -> Vec<Vec<WmiValue>> needs { Wmi } fails { WinError } {
+    // COINIT_MULTITHREADED; RPC_E_CHANGED_MODE means COM is already usable.
+    let init = ComApi.co_initialize(0u64, 0u32)
+    if init != -2147417850 { com_check("CoInitializeEx", init)? }
+    let rows = try connect_and_query(path, wql, properties)
+    if init >= 0 { ComApi.co_uninitialize() }
+    rows?
+}

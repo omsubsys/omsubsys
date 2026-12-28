@@ -1,0 +1,110 @@
+/// The helper's JSON output, in the shape the Rust helper printed.
+namespace winhyperv
+
+priv fn quoted(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    std.json.push_str(mut out, text)
+    (try out.to_str()).ok() ?? ""
+}
+
+/// `CapabilityStatus.SetupRequired` as `setup_required`.
+pub fn snake<T: std.Show>(value: T) -> str {
+    let out = std.bytes.Bytes.new()
+    let name = "$value"
+    let start = 0u64
+    for i in 0u64..name.len() {
+        if name.byte(i) == 46u8 { start = i + 1u64 }
+    }
+    for i in start..name.len() {
+        let b = name.byte(i)
+        if b >= 65u8 && b <= 90u8 {
+            if i > start { out.push_byte(95u8) }
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn list(items: Vec<str>) -> str { "[${std.text.join(items, ",")}]" }
+
+priv fn tagged(kind: str, detail: Option<str>) -> str {
+    match detail {
+        .Some(d) => "{\"kind\":\"$kind\",\"detail\":${quoted(d)}}",
+        .None => "{\"kind\":\"$kind\"}",
+    }
+}
+
+priv fn edition_json(e: WindowsEdition) -> str {
+    match e {
+        .Other { raw } => tagged("other", .Some(raw.clone())),
+        _ => tagged(std.text.lower(e.label()), .None),
+    }
+}
+
+priv fn architecture_json(a: HostArchitecture) -> str {
+    match a {
+        .Other { raw } => tagged("other", .Some(raw.clone())),
+        _ => tagged(a.label(), .None),
+    }
+}
+
+pub fn snapshot_json(s: HostSnapshot) -> str {
+    let features = Vec.new<str>()
+    for f in s.hyperv_features { features.push("{\"name\":${quoted(f.name)},\"state\":\"${snake(f.state)}\"}") }
+    let services = Vec.new<str>()
+    for v in s.services { services.push("{\"name\":${quoted(v.name)},\"state\":\"${snake(v.state)}\"}") }
+    let product: str = "null"
+    if s.product_name is .Some(name) { product = quoted(name) }
+    let m = s.memory
+    let d = s.disk
+    let p = s.policy
+    let u = s.user
+    let head = "{\"edition\":${edition_json(s.edition)},\"edition_id\":${quoted(s.edition_id)},\"product_name\":$product,\"build\":${s.build},\"ubr\":${s.ubr},\"architecture\":${architecture_json(s.architecture)}"
+    let middle = "\"hyperv_features\":${list(features)},\"firmware_virtualization_enabled\":${s.firmware_virtualization_enabled},\"services\":${list(services)}"
+    let memory = "\"memory\":{\"total_bytes\":${m.total_bytes},\"available_bytes\":${m.available_bytes}},\"disk\":{\"total_bytes\":${d.total_bytes},\"available_bytes\":${d.available_bytes}}"
+    let policy = "\"pending_reboot\":${s.pending_reboot},\"policy\":{\"local_vm_creation_denied\":${p.local_vm_creation_denied},\"applocker_blocks_hyperv\":${p.applocker_blocks_hyperv}}"
+    let user = "\"user\":{\"is_elevated\":${u.is_elevated},\"is_admin\":${u.is_admin},\"has_hyperv_admin_token\":${u.has_hyperv_admin_token},\"in_hyperv_administrators_group\":${u.in_hyperv_administrators_group}}"
+    "$head,$middle,$memory,$policy,$user}"
+}
+
+priv fn issue_code_json(code: IssueCode) -> str {
+    match code {
+        .AppLockerBlocksHyperV => "app_locker_blocks_hyper_v",
+        _ => snake(code),
+    }
+}
+
+pub fn report_json(r: CapabilityReport) -> str {
+    let issues = Vec.new<str>()
+    for i in r.issues {
+        issues.push("{\"code\":\"${issue_code_json(i.code)}\",\"explanation\":${quoted(i.explanation)},\"next_action\":${quoted(i.next_action)}}")
+    }
+    "{\"status\":\"${snake(r.status)}\",\"issues\":${list(issues)},\"ssh_machines_available\":${r.ssh_machines_available},\"local_vms_available\":${r.local_vms_available},\"can_manage_vms\":${r.can_manage_vms}}"
+}
+
+pub fn result_json(r: HelperResult) -> str {
+    match r {
+        .Status { status } => "{\"result\":\"status\",\"status\":{\"snapshot\":${snapshot_json(status.snapshot)},\"report\":${report_json(status.report)}}}",
+        .Enable { outcome } => "{\"result\":\"enable\",\"already_enabled\":${outcome.already_enabled},\"reboot_required\":${outcome.reboot_required}}",
+        .Grant { outcome } => "{\"result\":\"grant\",\"already_member\":${outcome.already_member},\"sign_out_required\":${outcome.sign_out_required}}",
+        .Setup { enable, grant } => "{\"result\":\"setup\",\"already_enabled\":${enable.already_enabled},\"reboot_required\":${enable.reboot_required},\"already_member\":${grant.already_member},\"sign_out_required\":${grant.sign_out_required}}",
+    }
+}
+
+pub fn error_json(e: HelperError) -> str {
+    match e {
+        .NotElevated => "{\"error\":\"not_elevated\"}",
+        .UnsupportedPlatform => "{\"error\":\"unsupported_platform\"}",
+        .UnknownExitCode { code } => "{\"error\":\"unknown_exit_code\",\"message\":$code}",
+        .InvalidArguments { why } => error_with("invalid_arguments", why),
+        .UnsupportedHost { why } => error_with("unsupported_host", why),
+        .PolicyBlocked { why } => error_with("policy_blocked", why),
+        .ProbeFailed { why } => error_with("probe_failed", why),
+        .EnableFailed { why } => error_with("enable_failed", why),
+        .GrantFailed { why } => error_with("grant_failed", why),
+    }
+}
+
+priv fn error_with(kind: str, why: str) -> str { "{\"error\":\"$kind\",\"message\":${quoted(why)}}" }

@@ -1,0 +1,28 @@
+/// Just enough COM to call a vtable slot with `@indirect`.
+namespace win
+
+pub shareable extern service ComApi {
+    fn co_initialize(reserved: u64, flags: u32) -> i32 = "CoInitializeEx";
+    fn co_uninitialize() = "CoUninitialize";
+    fn co_create(@ptr class: [u32], outer: u64, context: u32, @ptr iid: [u32], @ptr mut out: [u64]) -> i32 = "CoCreateInstance";
+    fn co_set_blanket(proxy: u64, authn: u32, authz: u32, principal: u64, level: u32, imp: u32, identity: u64, caps: u32) -> i32 = "CoSetProxyBlanket";
+    @indirect fn com_release(fp: u64, object: u64) -> u32;
+}
+
+/// The 64-bit word at `address`, which Windows owns.
+pub fn word_at(address: u64) -> u64 needs { AclApi } {
+    let bytes = Vec.filled<u8>(8u64, 0u8)
+    AclApi.copy_out(mut bytes, address, 8u64)
+    let out = 0u64
+    for i in 0u64..8u64 { out = out | (bytes[i].to_u64() << (i * 8u64)) }
+    out
+}
+
+/// The function pointer in slot `n` of the object's vtable.
+pub fn com_slot(object: u64, n: u64) -> u64 needs { AclApi } {
+    word_at(word_at(object) + n * 8u64)
+}
+
+pub fn com_free(object: u64) needs { AclApi, ComApi } {
+    if object != 0u64 { let _ = ComApi.com_release(com_slot(object, 2u64), object) }
+}

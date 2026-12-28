@@ -1,0 +1,274 @@
+/// The only changes made to the machine, run by the elevated helper: enable the
+/// fixed Hyper-V feature, start the two fixed services, and add the interactive
+/// session's user to Hyper-V Administrators. Nothing persistent is installed.
+namespace winhyperv
+
+pub shareable extern service SetupApi {
+    fn start_service(service: u64, count: u32, arguments: u64) -> i32 = "StartServiceW";
+    fn current_process_id() -> u32 = "GetCurrentProcessId";
+    fn process_session(process: u32, @ptr mut session: [u32]) -> i32 = "ProcessIdToSessionId";
+    fn session_information(server: u64, session: u32, class: u32, @ptr mut buffer: [u64], @ptr mut bytes: [u32]) -> i32 = "WTSQuerySessionInformationW";
+    fn session_free(block: u64) = "WTSFreeMemory";
+    fn add_members(server: u64, @ptr group: [u16], level: u32, @ptr members: [u64], count: u32) -> u32 = "NetLocalGroupAddMembers";
+    fn system_directory(@ptr mut buffer: [u16], size: u32) -> u32 = "GetSystemDirectoryW";
+    fn load_library(@ptr path: [u16], file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn symbol(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn copy_wide(to: u64, @ptr from: [u16], bytes: u64) = "RtlMoveMemory";
+}
+
+pub shareable extern service DismApi {
+    @indirect fn dism_initialize(fp: u64, log_level: i32, log_path: u64, scratch: u64) -> i32;
+    @indirect fn dism_shutdown(fp: u64) -> i32;
+    @indirect fn dism_open_session(fp: u64, @ptr image: [u16], windows: u64, drive: u64, @ptr mut session: [u32]) -> i32;
+    @indirect fn dism_close_session(fp: u64, session: u32) -> i32;
+    @indirect fn dism_feature_info(fp: u64, session: u32, @ptr name: [u16], identifier: u64, kind: i32, @ptr mut info: [u64]) -> i32;
+    @indirect fn dism_enable_feature(fp: u64, session: u32, @ptr name: [u16], identifier: u64, kind: i32, limit_access: i32, sources: u64, source_count: u32, enable_all: i32, cancel: u64, progress: u64, user_data: u64) -> i32;
+    @indirect fn dism_delete(fp: u64, block: u64) -> i32;
+}
+
+const ONLINE_IMAGE: str = "DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}"
+const PARENT_FEATURE: str = "Microsoft-Hyper-V"
+pub const DISM_STATE_INSTALLED: i32 = 4
+pub const DISM_STATE_INSTALL_PENDING: i32 = 5
+/// HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED), 0x80070BC2.
+const HRESULT_REBOOT_REQUIRED: i32 = -2147021886
+
+priv fn hresult(value: i32) -> str {
+    let v = value.to_u32()
+    let bytes: Vec<u8> = [(v >> 24u32).to_u8(), (v >> 16u32).to_u8(), (v >> 8u32).to_u8(), v.to_u8()]
+    "HRESULT 0x${win.encode_hex(bytes.view_of())}"
+}
+
+priv fn enable_failed(why: str) -> HelperError { .EnableFailed { why: why.clone() } }
+
+/// The exports of System32's dismapi.dll, loaded at run time.
+pub struct Dism {
+    initialize: u64
+    shutdown: u64
+    open_session: u64
+    close_session: u64
+    feature_info: u64
+    enable_feature: u64
+    delete: u64
+}
+
+/// The full path, so the elevated helper never searches the current directory or PATH.
+pub fn dismapi_path() -> str needs { SetupApi, win.Kernel } fails { HelperError } {
+    let buffer = Vec.filled<u16>(32768u64, 0u16)
+    let length = SetupApi.system_directory(mut buffer, 32768u32)
+    if length == 0u32 || length >= 32768u32 {
+        fail enable_failed("GetSystemDirectoryW failed: Windows error ${win.Kernel.get_last_error()}")
+    }
+    "${win.narrow(buffer.view_of())}\\dismapi.dll"
+}
+
+priv fn export(module: u64, name: std.ffi.CStr, text: str) -> u64 needs { SetupApi } fails { HelperError } {
+    let address = SetupApi.symbol(module, name)
+    if address == 0u64 { fail enable_failed("dismapi.dll is missing required export `$text`") }
+    address
+}
+
+pub fn load_dism() -> Dism needs { SetupApi, win.Kernel } fails { HelperError } {
+    let path = win.wide(dismapi_path()?)
+    // LOAD_LIBRARY_SEARCH_SYSTEM32. Kept loaded until exit.
+    let module = SetupApi.load_library(path.view_of(), 0u64, 0x800u32)
+    if module == 0u64 {
+        let code = win.Kernel.get_last_error()
+        let why = "could not load dismapi.dll from System32 (Windows DISM servicing API unavailable or blocked): Windows error $code"
+        // ERROR_ACCESS_DENIED
+        if code == 5u32 { fail .PolicyBlocked { why: why } }
+        fail enable_failed(why)
+    }
+    Dism {
+        initialize: export(module, c"DismInitialize", "DismInitialize")?,
+        shutdown: export(module, c"DismShutdown", "DismShutdown")?,
+        open_session: export(module, c"DismOpenSession", "DismOpenSession")?,
+        close_session: export(module, c"DismCloseSession", "DismCloseSession")?,
+        feature_info: export(module, c"DismGetFeatureInfo", "DismGetFeatureInfo")?,
+        enable_feature: export(module, c"DismEnableFeature", "DismEnableFeature")?,
+        delete: export(module, c"DismDelete", "DismDelete")?,
+    }
+}
+
+/// The feature's state. dismapi.h packs its structures, so the state follows the
+/// name pointer at offset 8. `RestartRequired` is not read: it says what enabling
+/// may need, not that a restart is pending.
+pub fn feature_state(dism: Dism, session: u32, name: str) -> i32 needs { DismApi, win.AclApi } fails { HelperError } {
+    let wide = win.wide(name)
+    let info = Vec.filled<u64>(1u64, 0u64)
+    let result = DismApi.dism_feature_info(dism.feature_info, session, wide.view_of(), 0u64, 0, mut info)
+    defer if info[0u64] != 0u64 { let _ = DismApi.dism_delete(dism.delete, info[0u64]) }
+    if result != 0 || info[0u64] == 0u64 { fail enable_failed("DismGetFeatureInfo($name): ${hresult(result)}") }
+    (win.word_at(info[0u64] + 8u64) & 0xFFFF_FFFFu64).to_u32().to_i32()
+}
+
+priv fn all_installed(dism: Dism, session: u32) -> bool needs { DismApi, win.AclApi } {
+    try {
+        for name in required_features() {
+            if feature_state(dism, session, name)? != DISM_STATE_INSTALLED { return false }
+        }
+        true
+    } catch {
+        _ => false
+    }
+}
+
+priv fn start_services() needs { HostApi, SetupApi, win.Kernel } fails { HelperError } {
+    let manager = HostApi.open_manager(0u64, 0u64, 1u32)
+    if manager == 0u64 { fail enable_failed("OpenSCManagerW failed: Windows error ${win.Kernel.get_last_error()}") }
+    defer HostApi.close_service(manager)
+    for name in required_services() {
+        let wide = win.wide(name)
+        // SERVICE_START | SERVICE_QUERY_STATUS
+        let service = HostApi.open_service(manager, wide.view_of(), 0x14u32)
+        if service == 0u64 { fail enable_failed("OpenServiceW($name) failed: Windows error ${win.Kernel.get_last_error()}") }
+        defer HostApi.close_service(service)
+        if SetupApi.start_service(service, 0u32, 0u64) == 0 {
+            // ERROR_SERVICE_ALREADY_RUNNING
+            let code = win.Kernel.get_last_error()
+            if code != 1056u32 { fail enable_failed("StartServiceW($name) failed: Windows error $code") }
+        }
+    }
+}
+
+priv fn enable_in(dism: Dism, session: u32) -> EnableOutcome needs { DismApi, HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+    let installed = true
+    let needs_enable = false
+    let pending = false
+    for name in required_features() {
+        let state = feature_state(dism, session, name)?
+        if state == DISM_STATE_INSTALL_PENDING {
+            installed = false
+            pending = true
+        } else if state != DISM_STATE_INSTALLED {
+            installed = false
+            needs_enable = true
+        }
+    }
+    if !needs_enable && pending { return EnableOutcome { already_enabled: true, reboot_required: true } }
+    if installed {
+        start_services()?
+        return EnableOutcome { already_enabled: true, reboot_required: false }
+    }
+    let feature = win.wide(PARENT_FEATURE)
+    // DismPackageNone, LimitAccess, EnableAll.
+    let result = DismApi.dism_enable_feature(dism.enable_feature, session, feature.view_of(), 0u64, 0, 1, 0u64, 0u32, 1, 0u64, 0u64, 0u64)
+    if result != 0 && result != HRESULT_REBOOT_REQUIRED {
+        fail enable_failed("DismEnableFeature($PARENT_FEATURE) failed: ${hresult(result)}")
+    }
+    let reboot = result == HRESULT_REBOOT_REQUIRED || !all_installed(dism, session)
+    if !reboot {
+        reboot = try {
+            feature_state(dism, session, PARENT_FEATURE)? != DISM_STATE_INSTALLED
+        } catch {
+            _ => true
+        }
+    }
+    if !reboot { start_services()? }
+    EnableOutcome { already_enabled: false, reboot_required: reboot }
+}
+
+priv fn in_session(dism: Dism) -> EnableOutcome needs { DismApi, HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+    let image = win.wide(ONLINE_IMAGE)
+    let session = Vec.filled<u32>(1u64, 0u32)
+    let opened = DismApi.dism_open_session(dism.open_session, image.view_of(), 0u64, 0u64, mut session)
+    if opened != 0 { fail enable_failed("DismOpenSession failed: ${hresult(opened)}") }
+    defer DismApi.dism_close_session(dism.close_session, session[0u64])
+    enable_in(dism, session[0u64])?
+}
+
+/// Each required feature's state, for tests; reads only.
+pub fn read_feature_states(dism: Dism) -> Vec<i32> needs { DismApi, win.AclApi } fails { HelperError } {
+    // DismLogErrorsWarningsInfo
+    let started = DismApi.dism_initialize(dism.initialize, 2, 0u64, 0u64)
+    if started != 0 { fail enable_failed("DismInitialize failed: ${hresult(started)}") }
+    defer DismApi.dism_shutdown(dism.shutdown)
+    let image = win.wide(ONLINE_IMAGE)
+    let session = Vec.filled<u32>(1u64, 0u32)
+    let opened = DismApi.dism_open_session(dism.open_session, image.view_of(), 0u64, 0u64, mut session)
+    if opened != 0 { fail enable_failed("DismOpenSession failed: ${hresult(opened)}") }
+    defer DismApi.dism_close_session(dism.close_session, session[0u64])
+    let out = Vec.new<i32>()
+    for name in required_features() { out.push(feature_state(dism, session[0u64], name)?) }
+    out
+}
+
+priv fn enable_native() -> EnableOutcome needs { DismApi, HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+    let dism = load_dism()?
+    // DismLogErrorsWarningsInfo; default log and scratch paths.
+    let started = DismApi.dism_initialize(dism.initialize, 2, 0u64, 0u64)
+    if started != 0 { fail enable_failed("DismInitialize failed: ${hresult(started)}") }
+    defer DismApi.dism_shutdown(dism.shutdown)
+    in_session(dism)?
+}
+
+priv fn grant_failed(why: str) -> HelperError { .GrantFailed { why: why.clone() } }
+
+priv fn session_text(session: u32, class: u32) -> str needs { SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+    let buffer = Vec.filled<u64>(1u64, 0u64)
+    let bytes = Vec.filled<u32>(1u64, 0u32)
+    let ok = SetupApi.session_information(0u64, session, class, mut buffer, mut bytes)
+    defer if buffer[0u64] != 0u64 { SetupApi.session_free(buffer[0u64]) }
+    if ok == 0 || buffer[0u64] == 0u64 {
+        fail grant_failed("WTSQuerySessionInformationW failed: Windows error ${win.Kernel.get_last_error()}")
+    }
+    let raw = Vec.filled<u8>(bytes[0u64].to_u64(), 0u8)
+    win.AclApi.copy_out(mut raw, buffer[0u64], bytes[0u64].to_u64())
+    let units = Vec.new<u16>()
+    for i in 0u64..raw.len() / 2u64 { units.push(raw[i * 2u64].to_u16() | (raw[i * 2u64 + 1u64].to_u16() << 8u16)) }
+    win.narrow(units.view_of())
+}
+
+/// The user of the session the helper runs in, as WTS reports it: not the
+/// administrator typed into an over-the-shoulder UAC prompt, and never an argument.
+pub fn interactive_user() -> str needs { SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+    let session = Vec.filled<u32>(1u64, 0u32)
+    if SetupApi.process_session(SetupApi.current_process_id(), mut session) == 0 {
+        fail grant_failed("ProcessIdToSessionId failed: Windows error ${win.Kernel.get_last_error()}")
+    }
+    // WTSUserName, WTSDomainName
+    let user = session_text(session[0u64], 5u32)?
+    let domain = session_text(session[0u64], 7u32)?
+    if !valid_account_component(user) || (!domain.is_empty() && !valid_account_component(domain)) {
+        fail grant_failed("interactive session user or domain is invalid")
+    }
+    if domain.is_empty() { user } else { "$domain\\$user" }
+}
+
+priv fn grant_native() -> GrantOutcome needs { HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+    let user = interactive_user()?
+    let group = try {
+        group_name_of(HYPERV_ADMIN_GROUP_SID)?
+    } catch {
+        e => fail grant_failed(e.message)
+    }
+    let name = win.wide(user)
+    let block = win.alloc(name.len() * 2u64)
+    if block == 0u64 { fail grant_failed("out of memory") }
+    defer win.free(block)
+    SetupApi.copy_wide(block, name.view_of(), name.len() * 2u64)
+    // LOCALGROUP_MEMBERS_INFO_3 is one pointer to DOMAIN\user.
+    let members: Vec<u64> = [block]
+    let status = SetupApi.add_members(0u64, group.view_of(), 3u32, members.view_of(), 1u32)
+    grant_status_outcome(status, user)?
+}
+
+priv fn probed() -> HostSnapshot needs { Probing } fails { HelperError } {
+    try {
+        probe_host()?
+    } catch {
+        e => fail .ProbeFailed { why: e.message.clone() }
+    }
+}
+
+pub layer HelperOps.Native: HelperOps needs { Probing, SetupApi, DismApi } {
+    fn is_elevated() -> bool { process_is_elevated() }
+    fn status() -> HelperStatus fails { HelperError } {
+        let snapshot = probed()?
+        let report = evaluate_host(snapshot)
+        HelperStatus { snapshot: snapshot, report: report }
+    }
+    fn probe_report() -> CapabilityReport fails { HelperError } { evaluate_host(probed()?) }
+    fn enable_hyperv() -> EnableOutcome fails { HelperError } { enable_native()? }
+    fn grant_user() -> GrantOutcome fails { HelperError } { grant_native()? }
+}

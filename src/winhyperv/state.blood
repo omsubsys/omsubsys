@@ -1,0 +1,370 @@
+/// Setup state kept across restart and sign-out, saved as versioned JSON.
+namespace winhyperv
+
+pub const SETUP_RECORD_SCHEMA_VERSION: u64 = 1
+pub const SETUP_STATE_FILE: str = "hyperv-setup.json"
+
+@derive(Copy, Eq, Show)
+pub enum UnsupportedReason {
+    WindowsEditionHome, WindowsEditionUnsupported, UnsupportedArchitecture, UnsupportedWindowsBuild,
+    PolicyBlocked, FirmwareVirtualizationDisabled, LowMemory, LowDisk, Other,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SetupErrorCode {
+    HelperNotElevated, HelperCancelled, HelperUsage, HelperUnsupportedHost, HelperUnsupportedPlatform,
+    HelperPolicyBlocked, HelperInvalidProgram, HelperSpawnFailed, HelperWaitFailed, HelperUnknownExitCode,
+    EnableFailed, GrantFailed, ProbeFailed, StateIo, InvalidState, InvalidTransition,
+}
+
+@derive(Eq, Show)
+pub enum SetupState {
+    NotChecked
+    Unsupported { reason: UnsupportedReason }
+    NeedsElevation
+    Enabling
+    AwaitingReboot
+    AwaitingSignOut
+    Ready
+    Error { code: SetupErrorCode, message: str }
+}
+
+pub struct SetupRecord {
+    pub schema_version: u64
+    pub state: SetupState
+    pub reboot_required: bool
+    pub sign_out_required: bool
+}
+
+@derive(Eq, Show)
+pub enum SetupError {
+    InvalidRecord { why: str }
+    Io { why: str }
+    InvalidTransition { from: SetupState, action: str }
+}
+
+pub fn new_record() -> SetupRecord {
+    SetupRecord { schema_version: SETUP_RECORD_SCHEMA_VERSION, state: .NotChecked, reboot_required: false, sign_out_required: false }
+}
+
+priv fn check_schema(version: u64) fails { SetupError } {
+    if version != SETUP_RECORD_SCHEMA_VERSION {
+        fail .InvalidRecord { why: "unsupported setup record schema_version $version, expected $SETUP_RECORD_SCHEMA_VERSION" }
+    }
+}
+
+priv fn unsupported_reasons() -> Vec<UnsupportedReason> {
+    [.WindowsEditionHome, .WindowsEditionUnsupported, .UnsupportedArchitecture, .UnsupportedWindowsBuild,
+        .PolicyBlocked, .FirmwareVirtualizationDisabled, .LowMemory, .LowDisk, .Other]
+}
+
+priv fn error_codes() -> Vec<SetupErrorCode> {
+    [.HelperNotElevated, .HelperCancelled, .HelperUsage, .HelperUnsupportedHost, .HelperUnsupportedPlatform,
+        .HelperPolicyBlocked, .HelperInvalidProgram, .HelperSpawnFailed, .HelperWaitFailed, .HelperUnknownExitCode,
+        .EnableFailed, .GrantFailed, .ProbeFailed, .StateIo, .InvalidState, .InvalidTransition]
+}
+
+pub fn encode_record(r: SetupRecord) -> str {
+    let kind: str = match r.state {
+        .NotChecked => "\"kind\":\"not_checked\"",
+        .Unsupported { reason } => "\"kind\":\"unsupported\",\"reason\":\"${snake(reason)}\"",
+        .NeedsElevation => "\"kind\":\"needs_elevation\"",
+        .Enabling => "\"kind\":\"enabling\"",
+        .AwaitingReboot => "\"kind\":\"awaiting_reboot\"",
+        .AwaitingSignOut => "\"kind\":\"awaiting_sign_out\"",
+        .Ready => "\"kind\":\"ready\"",
+        .Error { code, message } => {
+            let out = std.bytes.Bytes.new()
+            std.json.push_str(mut out, message)
+            let text = (try out.to_str()).ok() ?? "\"\""
+            "\"kind\":\"error\",\"code\":\"${snake(code)}\",\"message\":$text"
+        }
+    }
+    "{\"schema_version\":${r.schema_version},\"state\":{$kind},\"reboot_required\":${r.reboot_required},\"sign_out_required\":${r.sign_out_required}}"
+}
+
+priv fn bad(why: str) -> SetupError { .InvalidRecord { why: "malformed JSON: $why" } }
+
+priv fn text_field(object: std.json.Value, key: str) -> str fails { SetupError } {
+    if object.get_view(key) is .Some(v) {
+        match v { std.json.Value.Str { value } => return value.clone(), _ => {} }
+    }
+    fail bad("`$key` must be a string")
+}
+
+priv fn bool_field(object: std.json.Value, key: str) -> bool fails { SetupError } {
+    if object.get_view(key) is .Some(v) {
+        match v { std.json.Value.Bool { value } => return value, _ => {} }
+    }
+    fail bad("`$key` must be a boolean")
+}
+
+priv fn number_field(object: std.json.Value, key: str) -> u64 fails { SetupError } {
+    if object.get_view(key) is .Some(v) {
+        match v {
+            std.json.Value.Number { value } => {
+                try { return std.num.parse_u64(value.text)? } catch { _ => fail bad("`$key` is out of range") }
+            }
+            _ => {}
+        }
+    }
+    fail bad("`$key` must be a number")
+}
+
+priv fn parse_state(object: std.json.Value) -> SetupState fails { SetupError } {
+    let kind = text_field(object, "kind")?
+    if kind == "not_checked" { return .NotChecked }
+    if kind == "needs_elevation" { return .NeedsElevation }
+    if kind == "enabling" { return .Enabling }
+    if kind == "awaiting_reboot" { return .AwaitingReboot }
+    if kind == "awaiting_sign_out" { return .AwaitingSignOut }
+    if kind == "ready" { return .Ready }
+    if kind == "unsupported" {
+        let name = text_field(object, "reason")?
+        for reason in unsupported_reasons() {
+            if snake(reason) == name { return .Unsupported { reason: reason } }
+        }
+    }
+    if kind == "error" {
+        let name = text_field(object, "code")?
+        for code in error_codes() {
+            if snake(code) == name { return .Error { code: code, message: text_field(object, "message")? } }
+        }
+    }
+    fail bad("unknown setup state")
+}
+
+/// Fails closed on bad JSON, another schema version or an unknown field.
+pub fn parse_record(bytes: [u8]) -> SetupRecord fails { SetupError } {
+    let root = try {
+        std.json.decode_value_bytes(bytes, 8u64)?
+    } catch {
+        std.json.Bad { .. } => fail bad("not valid JSON")
+    }
+    let known: Vec<str> = ["schema_version", "state", "reboot_required", "sign_out_required"]
+    match root {
+        std.json.Value.Object { keys, values } => {
+            for i in 0u64..keys.len() {
+                if !known.contains(keys[i]) {
+                    fail bad("unknown field `${keys[i]}`")
+                }
+            }
+        }
+        _ => fail bad("not an object")
+    }
+    let version = number_field(root, "schema_version")?
+    check_schema(version)?
+    let state = if root.get_view("state") is .Some(v) { parse_state(v)? } else { fail bad("missing `state`") }
+    SetupRecord {
+        schema_version: version,
+        state: state,
+        reboot_required: bool_field(root, "reboot_required")?,
+        sign_out_required: bool_field(root, "sign_out_required")?,
+    }
+}
+
+priv fn io_error(e: std.sys.IoError) -> SetupError { .Io { why: "$e" } }
+
+/// A state file at a path the caller chose, replaced atomically.
+pub fn load_record_file(path: str) -> Option<SetupRecord> needs { std.sys.Fs } fails { SetupError } {
+    try {
+        let bytes = std.sys.Fs.read(path)?
+        .Some(parse_record(bytes.view_of())?)
+    } catch {
+        std.sys.IoError { path: at, kind } => match kind {
+            .NotFound => .None,
+            _ => fail io_error(std.sys.IoError { path: at.clone(), kind: kind }),
+        }
+        e => fail e
+    }
+}
+
+pub fn save_record_file(path: str, record: SetupRecord) needs { std.sys.Fs } fails { SetupError } {
+    check_schema(record.schema_version)?
+    try {
+        let parent = std.path.parent(path) ?? ""
+        if !parent.is_empty() { std.sys.Fs.make_dir_all(parent)? }
+        let text = encode_record(record)
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+    } catch {
+        e => fail io_error(e)
+    }
+}
+
+/// `%LOCALAPPDATA%\omsubsys\hyperv-setup.json`, owner-only.
+pub fn load_app_record() -> Option<SetupRecord> needs { win.Secure } fails { SetupError } {
+    try {
+        let app = win.AppData.open("omsubsys")?
+        let bytes = win.AppData.read_file(app, SETUP_STATE_FILE)?
+        .Some(parse_record(bytes.view_of())?)
+    } catch {
+        // ERROR_FILE_NOT_FOUND
+        win.WinError.Os { op, code } => if code == 2u32 { .None } else { fail .Io { why: "$op: Windows error $code" } }
+        win.WinError.Denied { why } => fail .Io { why: why.clone() }
+        win.WinError.Invalid { why } => fail .Io { why: why.clone() }
+        win.WinError.TimedOut => fail .Io { why: "timed out" }
+        e => fail e
+    }
+}
+
+pub fn save_app_record(record: SetupRecord) needs { win.Secure } fails { SetupError } {
+    check_schema(record.schema_version)?
+    try {
+        let app = win.AppData.open("omsubsys")?
+        let text = encode_record(record)
+        let _ = win.AppData.write_file(app, SETUP_STATE_FILE, std.bytes.of_str(text).view_of())?
+    } catch {
+        e => fail .Io { why: "$e" }
+    }
+}
+
+pub struct SetupMachine { pub record: SetupRecord, priv helper_in_flight: bool }
+
+pub fn SetupMachine.new() -> SetupMachine {
+    SetupMachine { record: new_record(), helper_in_flight: false }
+}
+
+pub fn SetupMachine.from_record(move record: SetupRecord) -> SetupMachine fails { SetupError } {
+    check_schema(record.schema_version)?
+    SetupMachine { record: record, helper_in_flight: false }
+}
+
+/// Ignored while the helper runs.
+pub fn SetupMachine.on_probe(mut m: SetupMachine, report: CapabilityReport) {
+    if m.helper_in_flight { return }
+    let next = next_record(m.record, report)
+    m.record = next
+}
+
+/// Allowed only from `NeedsElevation`, so there is never a second UAC prompt.
+pub fn SetupMachine.begin_setup(mut m: SetupMachine) fails { SetupError } {
+    if m.record.state != SetupState.NeedsElevation {
+        fail .InvalidTransition { from: m.record.state.clone(), action: "begin_setup" }
+    }
+    m.record.state = .Enabling
+    m.helper_in_flight = true
+}
+
+priv fn require_enabling(state: SetupState, action: str) fails { SetupError } {
+    if state != SetupState.Enabling { fail .InvalidTransition { from: state.clone(), action: action.clone() } }
+}
+
+priv fn settle(mut m: SetupMachine, move state: SetupState, reboot: bool, sign_out: bool) {
+    m.helper_in_flight = false
+    m.record.state = state
+    m.record.reboot_required = reboot
+    m.record.sign_out_required = sign_out
+}
+
+pub fn SetupMachine.on_helper_exit(mut m: SetupMachine, status: HelperExitStatus) fails { SetupError } {
+    require_enabling(m.record.state, "on_helper_exit")?
+    if !status.success {
+        m.on_failure(.EnableFailed, "helper reported failure exit status")
+    } else if status.reboot_required {
+        settle(mut m, .AwaitingReboot, true, status.sign_out_required)
+    } else if status.sign_out_required {
+        settle(mut m, .AwaitingSignOut, false, true)
+    } else {
+        settle(mut m, .Ready, false, false)
+    }
+}
+
+pub fn SetupMachine.on_failure(mut m: SetupMachine, code: SetupErrorCode, message: str) {
+    settle(mut m, .Error { code: code, message: message.clone() }, false, false)
+}
+
+pub fn SetupMachine.on_helper_exit_code(mut m: SetupMachine, code: i32) fails { SetupError } {
+    require_enabling(m.record.state, "on_helper_exit_code")?
+    match try decode_exit_code(code) {
+        .Ok(status) => m.on_helper_exit(status)?
+        .Err(e) => m.on_failure(helper_setup_code(e), e.message())
+    }
+}
+
+pub fn SetupMachine.on_launch_failure(mut m: SetupMachine, error: UacError) fails { SetupError } {
+    require_enabling(m.record.state, "on_launch_failure")?
+    m.on_failure(uac_setup_code(error), error.message())
+}
+
+pub fn helper_setup_code(e: HelperError) -> SetupErrorCode {
+    match e {
+        .InvalidArguments { .. } => .HelperUsage,
+        .NotElevated => .HelperNotElevated,
+        .UnsupportedPlatform => .HelperUnsupportedPlatform,
+        .UnsupportedHost { .. } => .HelperUnsupportedHost,
+        .PolicyBlocked { .. } => .HelperPolicyBlocked,
+        .ProbeFailed { .. } => .ProbeFailed,
+        .EnableFailed { .. } => .EnableFailed,
+        .GrantFailed { .. } => .GrantFailed,
+        .UnknownExitCode { .. } => .HelperUnknownExitCode,
+    }
+}
+
+pub fn uac_setup_code(e: UacError) -> SetupErrorCode {
+    match e {
+        .InvalidProgram { .. } => .HelperInvalidProgram,
+        .Cancelled => .HelperCancelled,
+        .Spawn { .. } => .HelperSpawnFailed,
+        .Wait { .. } => .HelperWaitFailed,
+    }
+}
+
+pub fn unsupported_reason(report: CapabilityReport) -> Option<UnsupportedReason> {
+    if report.status != CapabilityStatus.Unsupported { return .None }
+    for i in report.issues {
+        match i.code {
+            .WindowsEditionHome => return .Some(.WindowsEditionHome)
+            .WindowsEditionUnsupported => return .Some(.WindowsEditionUnsupported)
+            .UnsupportedArchitecture => return .Some(.UnsupportedArchitecture)
+            .UnsupportedWindowsBuild => return .Some(.UnsupportedWindowsBuild)
+            .VmCreationDeniedByPolicy | .AppLockerBlocksHyperV => return .Some(.PolicyBlocked)
+            .FirmwareVirtualizationDisabled => return .Some(.FirmwareVirtualizationDisabled)
+            .LowMemory => return .Some(.LowMemory)
+            .LowDisk => return .Some(.LowDisk)
+            _ => {}
+        }
+    }
+    .Some(.Other)
+}
+
+priv fn record(move state: SetupState, reboot: bool, sign_out: bool) -> SetupRecord {
+    SetupRecord { schema_version: SETUP_RECORD_SCHEMA_VERSION, state: state, reboot_required: reboot, sign_out_required: sign_out }
+}
+
+priv fn next_record(previous: SetupRecord, report: CapabilityReport) -> SetupRecord {
+    if unsupported_reason(report) is .Some(reason) { return record(.Unsupported { reason: reason }, false, false) }
+    match report.status {
+        .Ready => record(.Ready, false, false),
+        .SetupRequired => {
+            // Rights granted but the token not refreshed yet: don't prompt again.
+            let waiting = false
+            let other = false
+            for i in report.issues {
+                match i.code {
+                    .UserLacksVmManagementRights | .SignOutPending => waiting = true
+                    .RequiredServiceNotRunning => {}
+                    _ => other = true
+                }
+            }
+            if previous.state == SetupState.AwaitingSignOut && previous.sign_out_required && waiting && !other {
+                record(.AwaitingSignOut, false, true)
+            } else {
+                record(.NeedsElevation, false, false)
+            }
+        }
+        .RebootRequired => {
+            // A pending sign-out survives the restart.
+            let keep = previous.state == SetupState.AwaitingReboot && previous.sign_out_required
+            record(.AwaitingReboot, true, keep)
+        }
+        .SignOutRequired => record(.AwaitingSignOut, false, true),
+        .Unsupported => record(.Unsupported { reason: .Other }, false, false),
+        .Unknown => {
+            let message: str = "host feature state could not be determined"
+            for i in report.issues {
+                if i.code == IssueCode.HyperVFeatureStateUnknown { message = i.explanation.clone() }
+            }
+            record(.Error { code: .ProbeFailed, message: message }, false, false)
+        }
+    }
+}
