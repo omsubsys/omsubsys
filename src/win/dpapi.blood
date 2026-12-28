@@ -1,0 +1,71 @@
+/// Per-user DPAPI, with no prompts and no machine scope.
+namespace win
+
+/// DATA_BLOB.
+@repr(C) @derive(Copy)
+struct Blob { size: u32, data: u64 }
+
+/// Plaintext bytes. It has no `Show`, so it cannot be interpolated into a log.
+pub struct Secret { priv data: Vec<u8> }
+
+pub fn Secret.new(move data: Vec<u8>) -> Secret { Secret { data: data } }
+
+pub fn Secret.expose(secret: Secret) -> [u8] { secret.data.view_of() }
+
+/// Zeroes the plaintext; call it when done.
+pub fn Secret.wipe(mut secret: Secret) needs { Secure } {
+    wipe(mut secret.data)
+}
+
+/// Zeroes a buffer through an external call, so it is not optimised away.
+pub fn wipe(mut bytes: Vec<u8>) needs { Secure } {
+    let n = bytes.len()
+    CryptApi.fill(mut bytes, n, 0)
+}
+
+pub fn generate_secret(length: u64) -> Secret needs { Secure } fails { WinError } {
+    Secret.new(random_bytes(length)?)
+}
+
+priv fn crypt(seal: bool, data: [u8]) -> Vec<u8> needs { Secure } fails { WinError } {
+    if data.len() > 0x1000_0000u64 { fail .Invalid { why: "secret is too large for DPAPI" } }
+    let block = alloc(data.len() + 1u64)
+    CryptApi.copy_in(block, data, data.len())
+    let input = Blob { size: data.len().to_u32(), data: block }
+    let output = Blob { size: 0u32, data: 0u64 }
+    // CRYPTPROTECT_UI_FORBIDDEN
+    let ok = if seal {
+        CryptApi.protect_data(input, 0u64, 0u64, 0u64, 0u64, 1u32, mut output)
+    } else {
+        CryptApi.unprotect_data(input, 0u64, 0u64, 0u64, 0u64, 1u32, mut output)
+    }
+    let code = Kernel.get_last_error()
+    CryptApi.zero_at(block, data.len())
+    free(block)
+    if ok == 0 || output.data == 0u64 {
+        let op: str = if seal { "CryptProtectData" } else { "CryptUnprotectData" }
+        fail .Os { op: op, code: code }
+    }
+    let result = Vec.filled<u8>(output.size.to_u64(), 0u8)
+    AclApi.copy_out(mut result, output.data, output.size.to_u64())
+    CryptApi.zero_at(output.data, output.size.to_u64())
+    let _ = AclApi.local_free(output.data)
+    result
+}
+
+pub fn protect_secret(plaintext: [u8]) -> Vec<u8> needs { Secure } fails { WinError } {
+    crypt(true, plaintext)?
+}
+
+pub fn unprotect_secret(ciphertext: [u8]) -> Secret needs { Secure } fails { WinError } {
+    Secret.new(crypt(false, ciphertext)?)
+}
+
+/// DPAPI plus an atomic owner-only file.
+pub fn write_protected_secret(path: str, secret: Secret) needs { Secure } fails { WinError } {
+    write_private_file(path, protect_secret(secret.data.view_of())?.view_of())?
+}
+
+pub fn read_protected_secret(path: str) -> Secret needs { Secure } fails { WinError } {
+    unprotect_secret(read_file_bytes(path)?.view_of())?
+}
