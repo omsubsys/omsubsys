@@ -21,6 +21,11 @@ priv fn press(mut v: ui.View<Event>, key: str, text: str, primary: bool, msg: Ms
     ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind: kind }, .Dark, Event.Plain(msg))
 }
 
+priv fn boxed_field(mut v: ui.View<Event>) -> ui.StyleId {
+    let t = ui.Theme.dark()
+    v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(t.text) })
+}
+
 priv fn tabs(s: State, mut v: ui.View<Event>) {
     let t = ui.Theme.dark()
     v.row("machines", ui.Box { gap: 6.0, align: .Center }) { mut v =>
@@ -100,9 +105,9 @@ priv fn form(s: State, mut v: ui.View<Event>) {
         heading(mut v, "title", if s.editing is .Some(_) { "Edit machine" } else { "Add an SSH machine" })
         v.spacer("a", .Fixed(1.0), .Fixed(4.0))
         label(mut v, "tl", "SSH address", 12.0, t.muted)
-        v.field("target", "user@host or SSH alias", s.target, ui.FieldSpec {}) { move text => Event.Target(text) }
+        v.field("target", "user@host or SSH alias", s.target, ui.FieldSpec { style: boxed_field(mut v) }) { move text => Event.Target(text) }
         label(mut v, "nl", "Name (optional)", 12.0, t.muted)
-        v.field("name", "Name", s.name, ui.FieldSpec {}) { move text => Event.Name(text) }
+        v.field("name", "Name", s.name, ui.FieldSpec { style: boxed_field(mut v) }) { move text => Event.Name(text) }
         label(mut v, "error", s.form_error, 12.0, ui.Color.over_srgb(t.text, t.accent, 0.3))
         v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
             if s.confirm_remove {
@@ -134,7 +139,7 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
             centred(mut v, "No machine yet", "Add a Linux machine you can reach over SSH.", "", "Add SSH machine", .Add)
         } else {
             tabs(s, mut v)
-            let boxed = v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(t.text) })
+            let boxed = boxed_field(mut v)
             v.field("search", "Search apps", s.query, ui.FieldSpec { style: boxed }) { move text => Event.Query(text) }
             match s.load {
                 .Loading => centred(mut v, "Connecting…", target_of(s), "", "", .Tick)

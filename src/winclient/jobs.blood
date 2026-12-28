@@ -107,7 +107,7 @@ priv fn scan(tools: str, home: str, scratch: str, target: str) -> Answer needs {
     let out = ""
     for line in text(prints.out.view_of()).lines() {
         let fields = line.split(" ")
-        if fields.len() >= 3u64 { out.push("${fields.get_cloned(fields.len() - 1u64) ?? ""}  ${fields.get_cloned(1u64) ?? ""}\n") }
+        if fields.len() >= 3u64 { out.push("${(fields.get_cloned(fields.len() - 1u64) ?? "").replace("(", "").replace(")", "")}\n${fields.get_cloned(1u64) ?? ""}\n") }
     }
     let files = omcore.ssh_setting(shown, "userknownhostsfile")
     let first = files.split(" ").get_cloned(0u64) ?? "~/.ssh/known_hosts"
