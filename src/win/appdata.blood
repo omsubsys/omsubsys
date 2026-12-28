@@ -1,0 +1,184 @@
+/// The per-user data directory and atomic writes of owner-only files.
+namespace win
+
+pub struct AppData { pub root: str }
+
+/// FOLDERID_LocalAppData.
+pub fn local_app_data_dir() -> str needs { Secure } fails { WinError } {
+    let id: Vec<u32> = [0xF1B32785u32, 0x4FCF6FBAu32, 0x8E7B559Du32, 0x9170157Fu32]
+    let out = Vec.filled<u64>(1u64, 0u64)
+    let result = FileApi.known_folder(id.view_of(), 0u32, 0u64, mut out)
+    defer FileApi.task_free(out[0u64])
+    if result < 0 || out[0u64] == 0u64 { fail .Os { op: "SHGetKnownFolderPath", code: result.to_u32() } }
+    string_at(out[0u64])
+}
+
+/// One safe path component.
+pub fn validate_product(product: str) fails { WinError } {
+    let good = !product.is_empty() && product.len() <= 96u64 && product != "." && product != ".."
+    for c in product.chars() {
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !(alnum || c == '-' || c == '_' || c == '.') { good = false }
+    }
+    if !good { fail .Invalid { why: "product directory must be a single safe path component" } }
+}
+
+priv fn upper(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        out.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn reserved(name: str) -> bool {
+    let parts = name.split(".")
+    let stem = upper(parts[0u64].trim())
+    for bad in ["CON", "PRN", "AUX", "NUL", "CONIN$$", "CONOUT$$"] {
+        if stem == bad { return true }
+    }
+    for device in ["COM", "LPT"] {
+        for n in ["1", "2", "3", "4", "5", "6", "7", "8", "9", "\u{b9}", "\u{b2}", "\u{b3}"] {
+            if stem == "$device$n" { return true }
+        }
+    }
+    false
+}
+
+/// The components of a path that stays below its root, joined with `\`.
+pub fn validate_relative(relative: str) -> str fails { WinError } {
+    for c in relative.chars() {
+        if c == ':' || c == 0u32 { fail .Invalid { why: "path contains a forbidden character" } }
+    }
+    let parts = relative.replace("/", "\\").split("\\")
+    for part in parts {
+        if part.is_empty() || part.ends_with(" ") || part.ends_with(".") || reserved(part) {
+            fail .Invalid { why: "path must contain only normal relative components" }
+        }
+    }
+    std.text.join(parts.clone(), "\\")
+}
+
+/// `%LOCALAPPDATA%\<product>`, created or tightened to owner-only.
+pub fn AppData.open(product: str) -> AppData needs { Secure } fails { WinError } {
+    validate_product(product)?
+    let root = "${local_app_data_dir()?}\\$product"
+    create_private_directory(root)?
+    AppData { root: root }
+}
+
+pub fn AppData.ensure_dir(app: AppData, relative: str) -> str needs { Secure } fails { WinError } {
+    let clean = validate_relative(relative)?
+    let path = app.root.clone()
+    for part in clean.split("\\") {
+        path.push("\\")
+        path.push(part)
+        create_private_directory(path)?
+    }
+    path
+}
+
+pub fn AppData.write_file(app: AppData, relative: str, contents: [u8]) -> str needs { Secure } fails { WinError } {
+    let clean = validate_relative(relative)?
+    let parts = clean.split("\\")
+    if parts.len() > 1u64 {
+        let parents = Vec.new<str>()
+        for i in 0u64..parts.len() - 1u64 { parents.push(parts[i].clone()) }
+        let _ = AppData.ensure_dir(app, std.text.join(parents, "\\"))?
+    }
+    let path = "${app.root}\\$clean"
+    write_private_file(path, contents)?
+    path
+}
+
+pub fn AppData.read_file(app: AppData, relative: str) -> Vec<u8> needs { Secure } fails { WinError } {
+    read_file_bytes("${app.root}\\${validate_relative(relative)?}")?
+}
+
+/// A whole file of up to 64 MiB.
+pub fn read_file_bytes(path: str) -> Vec<u8> needs { Secure } fails { WinError } {
+    let name = wide_checked(path)?
+    // GENERIC_READ, all sharing so a writer can replace it, OPEN_EXISTING
+    let handle = FileApi.create_file(name.view_of(), 0x8000_0000u32, 7u32, .None, 3u32, 0x80u32, 0u64)
+    if handle == 0xFFFF_FFFF_FFFF_FFFFu64 { fail os_error("CreateFileW") }
+    defer Kernel.close_handle(handle)
+    let out = Vec.new<u8>()
+    let chunk = Vec.filled<u8>(65536u64, 0u8)
+    loop {
+        let n = read_handle(handle, mut chunk)?
+        if n == 0u64 { break }
+        if out.len() + n > 67_108_864u64 { fail .Invalid { why: "file is too large" } }
+        for i in 0u64..n { out.push(chunk[i]) }
+    }
+    out
+}
+
+priv fn parent_of(path: str) -> str fails { WinError } {
+    let parts = path.replace("/", "\\").split("\\")
+    if parts.len() < 2u64 || parts[parts.len() - 1u64].is_empty() {
+        fail .Invalid { why: "destination must be a full path to a file" }
+    }
+    let parents = Vec.new<str>()
+    for i in 0u64..parts.len() - 1u64 { parents.push(parts[i].clone()) }
+    let parent = std.text.join(parents, "\\")
+    if parent.ends_with(":") { parent.push("\\") }
+    parent
+}
+
+priv fn fill(handle: u64, contents: [u8]) needs { Secure } fails { WinError } {
+    write_handle(handle, contents)?
+    if FileApi.flush(handle) == 0 { fail os_error("FlushFileBuffers") }
+}
+
+priv fn discard(scratch: [u16]) needs { FileApi } {
+    let _ = FileApi.delete_file(scratch)
+}
+
+/// Renames `from` over a target that others hold open with delete sharing,
+/// which `MoveFileExW` refuses to do.
+priv fn replace_open(from: [u16], to: str) -> bool needs { Secure } {
+    // DELETE | SYNCHRONIZE, all sharing, OPEN_EXISTING, OPEN_REPARSE_POINT
+    let handle = FileApi.create_file(from, 0x0011_0000u32, 7u32, .None, 3u32, 0x0020_0000u32, 0u64)
+    if handle == 0xFFFF_FFFF_FFFF_FFFFu64 { return false }
+    // FILE_RENAME_INFO: flags, root directory at 8, name length at 16, name at 20.
+    let name = wide(to)
+    let info = Vec.filled<u8>(20u64 + name.len() * 2u64, 0u8)
+    // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+    info[0u64] = 3u8
+    let length = (name.len() - 1u64) * 2u64
+    for i in 0u64..4u64 { info[16u64 + i] = ((length >> (i * 8u64)) & 255u64).to_u8() }
+    for i in 0u64..name.len() {
+        info[20u64 + i * 2u64] = (name[i] & 255u16).to_u8()
+        info[21u64 + i * 2u64] = (name[i] >> 8u16).to_u8()
+    }
+    // FileRenameInfoEx
+    let renamed = FileApi.set_file_information(handle, 22u32, info.view_of(), info.len().to_u32())
+    let _ = Kernel.close_handle(handle)
+    renamed != 0
+}
+
+/// Writes through an owner-only sibling and renames it over `path`. The parent
+/// must exist and should itself be owner-only; it is not tightened here.
+pub fn write_private_file(path: str, contents: [u8]) needs { Secure } fails { WinError } {
+    let parent = parent_of(path)?
+    let held = open_parent(parent)?
+    defer Kernel.close_handle(held)
+    check_target(path)?
+    let target = wide_checked(path)?
+    let scratch = "$parent\\.omsubsys-${random_name()?}.tmp"
+    let scratch_wide = wide_checked(scratch)?
+    let handle = create_private_file(scratch)?
+    let written = try fill(handle, contents)
+    let _ = Kernel.close_handle(handle)
+    if written is .Err(_) { discard(scratch_wide.view_of()) }
+    written?
+    // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
+    if FileApi.move_file(scratch_wide.view_of(), target.view_of(), 9u32) == 0 {
+        let error = os_error("MoveFileExW")
+        // Access denied: the target is open, by a reader for instance.
+        if error is .Os { code: 5u32, .. } && replace_open(scratch_wide.view_of(), path) { return }
+        discard(scratch_wide.view_of())
+        fail error
+    }
+}

@@ -57,11 +57,14 @@ priv fn char_at(s: str, index: u64) -> u32 {
     0
 }
 
-/// `.None` for anything but printable ASCII: the guest resolves keysyms at
-/// shift level zero only and cannot take another character.
+/// Printable ASCII and Latin-1 as the Mac client sends them: the unshifted
+/// keysym, with Shift for a capital or a US shifted character. `.None` for the
+/// rest: the agent only finds keysyms already in the guest's keymap.
 pub fn stroke(c: u32) -> Option<Stroke> {
     if c == 32 || (c >= 97 && c <= 122) { return .Some(Stroke { keysym: c, shift: false }) }
-    if c >= 65 && c <= 90 { return .Some(Stroke { keysym: c + 32, shift: true }) }
+    // A to Z, and À to Þ but for ×.
+    if (c >= 65 && c <= 90) || (c >= 0xC0 && c <= 0xDE && c != 0xD7) { return .Some(Stroke { keysym: c + 32, shift: true }) }
+    if c >= 0xA0 && c <= 0xFF { return .Some(Stroke { keysym: c, shift: false }) }
     let base = r#"`1234567890-=[]\;',./"#
     let shifted = r#"~!@#$%^&*()_+{}|:"<>?"#
     if index_of(base, c) is .Some(_) { return .Some(Stroke { keysym: c, shift: false }) }
@@ -108,11 +111,6 @@ pub fn compose_dead(dead: u32, base: u32) -> Option<u32> {
 pub fn is_modifier_vkey(vkey: u16) -> bool {
     (vkey >= 0x10 && vkey <= 0x12) || vkey == 0x14 || vkey == 0x5B || vkey == 0x5C ||
         vkey == 0x90 || vkey == 0x91 || (vkey >= 0xA0 && vkey <= 0xA5)
-}
-
-/// Shift and Caps Lock leave a dead key pending; other modifiers cancel it.
-pub fn preserves_pending_dead_key(vkey: u16) -> bool {
-    vkey == 0x10 || vkey == 0xA0 || vkey == 0xA1 || vkey == 0x14
 }
 
 /// Keys that are not characters. As from the Mac client, keypad digits, decimal

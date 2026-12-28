@@ -77,6 +77,11 @@ pub struct Engine {
     priv modifiers: Modifiers = Modifiers {}
     priv guest: Guest = Guest {}
     priv dead: Option<u32> = .None
+    /// Control is down on the host but not yet sent: AltGr begins with a fake
+    /// left Control, which only the next event tells apart.
+    priv control_waiting: bool = false
+    /// AltGr's Control has gone up before its right Alt.
+    priv altgr_ending: bool = false
     priv keys: Vec<Held>
     priv buttons: Vec<u8>
     priv frame: (u32, u32)
@@ -137,6 +142,8 @@ priv fn Engine.release_all(mut e: Engine) {
     e.wheel_rest = 0
     e.last = .None
     e.dead = .None
+    e.control_waiting = false
+    e.altgr_ending = false
     for i in 0..e.buttons.len() {
         e.queue.push_priority(.Button { button: button_value(e.buttons[e.buttons.len() - 1 - i]), pressed: false })
     }
@@ -194,30 +201,49 @@ priv fn Engine.restore_shift(mut e: Engine, mut events: Vec<protocol.Input>) {
     e.shift_to(mut events, target)
 }
 
+/// Sends the Control held back, ahead of what it modifies.
+priv fn Engine.send_control(mut e: Engine) -> Option<Refused> {
+    if !e.control_waiting { return .None }
+    let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
+    events.push(.Key { keysym: CONTROL_L, pressed: true })
+    if e.commit(events) is .Some(why) { return .Some(why) }
+    e.control_waiting = false
+    e.guest.control = true
+    .None
+}
+
 /// The modifier snapshot, before each key event and on changes. Lock keys are
-/// not forwarded, nor AltGr's Ctrl and Alt.
+/// not forwarded, nor AltGr's Ctrl and Alt. Control alone waits for the next
+/// key, pointer event or modifier; released first, it is sent as a tap.
 pub fn Engine.set_modifiers(mut e: Engine, m: Modifiers) -> Option<Refused> {
     if e.refusal() is .Some(why) { return .Some(why) }
-    let old = e.modifiers
-    if old.control != m.control || old.alt != m.alt || old.alt_gr != m.alt_gr ||
-        old.meta != m.meta || old.num_lock != m.num_lock {
-        e.dead = .None
-    }
+    let ending = m.alt && !m.control && !m.alt_gr && (e.modifiers.alt_gr || e.altgr_ending)
     let next = Guest {
         shift: e.wanted_shift(m.shift)
         control: m.control && !m.alt_gr
-        alt: m.alt && !m.alt_gr
+        alt: m.alt && !m.alt_gr && !ending
         meta: m.meta
     }
-    let events = Vec.new<protocol.Input>()
     let now = e.guest
+    let others = now.shift != next.shift || now.alt != next.alt || now.meta != next.meta
+    let waiting = next.control && !now.control && !others
+    let tapped = e.control_waiting && !next.control && !m.alt_gr
+    let events = Vec.new<protocol.Input>()
     if now.shift != next.shift { events.push(.Key { keysym: SHIFT_L, pressed: next.shift }) }
-    if now.control != next.control { events.push(.Key { keysym: CONTROL_L, pressed: next.control }) }
+    if tapped {
+        events.push(.Key { keysym: CONTROL_L, pressed: true })
+        events.push(.Key { keysym: CONTROL_L, pressed: false })
+    } else if !waiting && now.control != next.control {
+        events.push(.Key { keysym: CONTROL_L, pressed: next.control })
+    }
     if now.alt != next.alt { events.push(.Key { keysym: ALT_L, pressed: next.alt }) }
     if now.meta != next.meta { events.push(.Key { keysym: SUPER_L, pressed: next.meta }) }
     if e.commit(events) is .Some(why) { return .Some(why) }
     e.modifiers = m
+    e.altgr_ending = ending
+    e.control_waiting = waiting
     e.guest = next
+    if waiting { e.guest.control = false }
     .None
 }
 
@@ -251,6 +277,7 @@ pub fn Engine.key_down(mut e: Engine, key: KeyEvent, translation: Translation) -
     if e.composing || key.vkey == 0xE5 { return .Some(.Composing) }
     if key.vkey == 0xE7 { return .None }
     if e.find(key) is .Some(at) {
+        if e.send_control() is .Some(why) { return .Some(why) }
         let held = e.keys[at]
         if !held.emitted { return .None }
         let events = Vec.new<protocol.Input>()
@@ -259,10 +286,10 @@ pub fn Engine.key_down(mut e: Engine, key: KeyEvent, translation: Translation) -
         events.push(.Key { keysym: held.keysym, pressed: true })
         return e.commit(events)
     }
-    if is_modifier_vkey(key.vkey) {
-        if !preserves_pending_dead_key(key.vkey) { e.dead = .None }
-        return .None
-    }
+    // Modifiers leave a dead key pending, as Windows does: AltGr may type the
+    // accent or the letter. A shortcut cancels it below.
+    if is_modifier_vkey(key.vkey) { return .None }
+    if e.send_control() is .Some(why) { return .Some(why) }
     // The keypad's decimal key is a comma on some layouts.
     let decimal = key.vkey == 0x6E && translation is .Text(_)
     if !decimal && named_keysym(key.vkey) is .Some(keysym) {
@@ -288,10 +315,7 @@ pub fn Engine.key_down(mut e: Engine, key: KeyEvent, translation: Translation) -
 pub fn Engine.key_up(mut e: Engine, key: KeyEvent) -> Option<Refused> {
     if e.refusal() is .Some(why) { return .Some(why) }
     if key.vkey == 0xE5 || key.vkey == 0xE7 { return .None }
-    if is_modifier_vkey(key.vkey) {
-        if !preserves_pending_dead_key(key.vkey) { e.dead = .None }
-        return .None
-    }
+    if is_modifier_vkey(key.vkey) { return .None }
     let .Some(at) = e.find(key) else { return .None }
     let held = e.keys[at]
     let _ = e.keys.remove(at) catch { std.NotFound { .. } => return .None }
@@ -385,6 +409,7 @@ pub fn Engine.text(mut e: Engine, text: str) -> Option<Refused> {
         strokes.push(s)
     }
     if strokes.len() == 0 { return .None }
+    if e.send_control() is .Some(why) { return .Some(why) }
     e.tap(strokes)
 }
 
@@ -397,18 +422,20 @@ pub fn Engine.set_composing(mut e: Engine, composing: bool) {
 /// On `WM_INPUTLANGCHANGE`.
 pub fn Engine.layout_changed(mut e: Engine) { e.dead = .None }
 
-priv fn Engine.queue_motion(mut e: Engine, at: (u32, u32)) {
-    if e.last is .Some(old) && old.0 == at.0 && old.1 == at.1 { return }
+priv fn Engine.queue_motion(mut e: Engine, at: (u32, u32)) -> Option<Refused> {
+    if e.last is .Some(old) && old.0 == at.0 && old.1 == at.1 { return .None }
+    if e.send_control() is .Some(why) { return .Some(why) }
     e.last = .Some(at)
     e.queue.push_motion(at.0, at.1)
+    .None
 }
 
 /// Motion over the margins is dropped, unless a drag clamps it to the edge.
 pub fn Engine.motion(mut e: Engine, x: i32, y: i32) -> Option<Refused> {
     if e.refusal() is .Some(why) { return .Some(why) }
     if fit(e.frame.0, e.frame.1, e.client.0, e.client.1).is_none() { return .Some(.NoFrame) }
-    if map_point(e.frame, e.client, x, y, e.dragging()) is .Some(at) { e.queue_motion(at) }
-    .None
+    let .Some(at) = map_point(e.frame, e.client, x, y, e.dragging()) else { return .None }
+    e.queue_motion(at)
 }
 
 /// A press must be on the picture; a release is clamped to it.
@@ -423,7 +450,8 @@ pub fn Engine.button(mut e: Engine, button: PointerButton, pressed: bool, x: i32
     if pressed {
         if found is .Some(_) { return .None }
         let .Some(at) = map_point(e.frame, e.client, x, y, false) else { return .Some(.OutsideFrame) }
-        e.queue_motion(at)
+        if e.send_control() is .Some(why) { return .Some(why) }
+        if e.queue_motion(at) is .Some(why) { return .Some(why) }
         let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
         events.push(.Button { button: button_value(number), pressed: true })
         if e.commit(events) is .Some(why) { return .Some(why) }
@@ -433,7 +461,10 @@ pub fn Engine.button(mut e: Engine, button: PointerButton, pressed: bool, x: i32
     let .Some(i) = found else { return .None }
     // Forgotten first, so an overflow does not release it twice.
     let _ = e.buttons.remove(i) catch { std.NotFound { .. } => return .None }
-    if map_point(e.frame, e.client, x, y, true) is .Some(at) { e.queue_motion(at) }
+    if e.send_control() is .Some(why) { return .Some(why) }
+    if map_point(e.frame, e.client, x, y, true) is .Some(at) {
+        if e.queue_motion(at) is .Some(why) { return .Some(why) }
+    }
     let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
     events.push(.Button { button: button_value(number), pressed: false })
     e.commit(events)
@@ -457,7 +488,8 @@ pub fn Engine.wheel(mut e: Engine, delta: i32, x: i32, y: i32) -> Option<Refused
         events.push(.Button { button: button, pressed: true })
         events.push(.Button { button: button, pressed: false })
     }
-    e.queue_motion(at)
+    if e.send_control() is .Some(why) { return .Some(why) }
+    if e.queue_motion(at) is .Some(why) { return .Some(why) }
     e.commit(events)
 }
 

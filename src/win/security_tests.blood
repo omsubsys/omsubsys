@@ -1,0 +1,157 @@
+/// The portable half of the security primitives: these run on every host.
+namespace win
+
+priv fn sid_bytes(subs: [u32]) -> Vec<u8> {
+    let out: Vec<u8> = [1u8, subs.len().to_u8(), 0u8, 0u8, 0u8, 0u8, 0u8, 5u8]
+    for sub in subs {
+        for shift in [0u32, 8u32, 16u32, 24u32] { out.push(((sub >> shift) & 255u32).to_u8()) }
+    }
+    out
+}
+
+priv fn allow_ace(flags: u8, sid: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [0u8, flags, (8u64 + sid.len()).to_u8(), 0u8, 0u8, 0u8, 0u8, 0u8]
+    for b in sid { out.push(b) }
+    out
+}
+
+priv fn acl(aces: [u8], count: u8) -> Vec<u8> {
+    let out: Vec<u8> = [2u8, 0u8, (8u64 + aces.len()).to_u8(), 0u8, count, 0u8, 0u8, 0u8]
+    for b in aces { out.push(b) }
+    out
+}
+
+priv fn refused(bytes: Vec<u8>) -> bool {
+    (try parse_acl(bytes.view_of())).is_err()
+}
+
+test "an ACL parses within its bounds and refuses malformed layouts" {
+    let system: Vec<u32> = [18u32]
+    let sid = sid_bytes(system.view_of())
+    let ace = allow_ace(0u8, sid.view_of())
+    let good = acl(ace.view_of(), 1u8)
+    let parsed = parse_acl(good.view_of())?
+    assert parsed.len() == 1u64 && parsed[0u64].sid == "S-1-5-18" && parsed[0u64].kind == 0u8
+
+    assert refused(good.view_of()[0u64..7u64].to_vec())
+    assert refused(acl(ace.view_of(), 2u8)) // count past the bytes
+    assert refused(good.view_of()[0u64..good.len() - 1u64].to_vec()) // entry past the ACL
+    let tiny: Vec<u8> = [0u8, 0u8, 3u8, 0u8]
+    assert refused(acl(tiny.view_of(), 1u8)) // entry smaller than its header
+    let short: Vec<u8> = [0u8, 0u8, 8u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert refused(acl(short.view_of(), 1u8)) // allow entry without a SID
+    let bad_revision = sid.clone()
+    bad_revision[0u64] = 2u8
+    assert refused(acl(allow_ace(0u8, bad_revision.view_of()).view_of(), 1u8))
+    let too_many = sid.clone()
+    too_many[1u64] = 16u8
+    assert refused(acl(allow_ace(0u8, too_many.view_of()).view_of(), 1u8))
+    let overrun = sid.clone()
+    overrun[1u64] = 2u8
+    assert refused(acl(allow_ace(0u8, overrun.view_of()).view_of(), 1u8))
+}
+
+priv fn dacl(owner: str, protected: bool, extra: str, kind: u8, flags: u8) -> Dacl {
+    let entries = Vec.new<Ace>()
+    entries.push(Ace { sid: "S-1-5-21-1", kind: 0u8, flags: 0u8 })
+    entries.push(Ace { sid: "S-1-5-18", kind: kind, flags: flags })
+    if !extra.is_empty() { entries.push(Ace { sid: extra.clone(), kind: 0u8, flags: 0u8 }) }
+    Dacl { owner: owner.clone(), protected: protected, entries: entries }
+}
+
+test "only the user and SYSTEM, direct and protected, count as owner-only" {
+    let me = "S-1-5-21-1"
+    assert dacl_is_owner_only(dacl(me, true, "", 0u8, 0u8), me)
+    assert !dacl_is_owner_only(dacl(me, true, "S-1-1-0", 0u8, 0u8), me) // Everyone
+    assert !dacl_is_owner_only(dacl(me, true, "S-1-5-21-2", 0u8, 0u8), me) // another user
+    assert !dacl_is_owner_only(dacl(me, true, "S-1-5-32-544", 0u8, 0u8), me) // Administrators
+    assert !dacl_is_owner_only(dacl(me, true, me, 0u8, 0u8), me) // duplicate entry
+    assert !dacl_is_owner_only(dacl("S-1-5-21-2", true, "", 0u8, 0u8), me) // another owner
+    assert !dacl_is_owner_only(dacl(me, false, "", 0u8, 0u8), me) // unprotected
+    assert !dacl_is_owner_only(dacl(me, true, "", 1u8, 0u8), me) // deny entry
+    assert !dacl_is_owner_only(dacl(me, true, "", 0u8, 0x10u8), me) // inherited
+    assert !dacl_is_owner_only(dacl(me, true, "", 0u8, 0x08u8), me) // inherit-only
+}
+
+test "SDDL is protected and names only the expected principals" {
+    assert owner_only_sddl("S-1-5-21-1", true) == "O:S-1-5-21-1D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;S-1-5-21-1)"
+    assert owner_only_sddl("S-1-5-21-1", false) == "O:S-1-5-21-1D:P(A;;FA;;;SY)(A;;FA;;;S-1-5-21-1)"
+    assert pipe_sddl("S-1-5-21-1") == "O:S-1-5-21-1D:P(A;;GA;;;S-1-5-21-1)"
+}
+
+test "product names and relative paths cannot escape" {
+    for good in ["omsubsys", "omarchy-launchpad", "Test_Product.v2"] { validate_product(good)? }
+    for bad in ["", ".", "..", "a/b", "a\\b", "a:b", "a b", "a*b"] {
+        assert (try validate_product(bad)).is_err()
+    }
+    assert validate_relative("keys/id_ed25519")? == "keys\\id_ed25519"
+    for bad in ["", "/absolute", "\\absolute", "../escape", "keys/../../escape", "C:/absolute", "./keys",
+        "keys//x", "keys/NUL", "keys/con.txt", "keys/LPT\u{b2}", "keys/name. ", "keys/.. /other"] {
+        assert (try validate_relative(bad)).is_err()
+    }
+}
+
+test "pipe and mutex names are validated" {
+    validate_pipe_prefix("omsubsys-test_1.v2")?
+    for bad in ["", "a b", "a/b", "a\\b", "a:b"] { assert (try validate_pipe_prefix(bad)).is_err() }
+    validate_pipe_name("\\\\.\\pipe\\omsubsys-abc")?
+    for bad in ["", "omsubsys-abc", "\\\\.\\pipe\\", "\\\\.\\pipe\\a\\b", "\\\\.\\pipe\\has space", "\\\\host\\pipe\\x"] {
+        assert (try validate_pipe_name(bad)).is_err()
+    }
+    validate_mutex_name("Local\\omsubsys-ctl-lock-abc")?
+    for bad in ["", "omsubsys", "Global\\omsubsys", "Local\\", "Local\\has space", "Local\\a\\b"] {
+        assert (try validate_mutex_name(bad)).is_err()
+    }
+}
+
+test "a wrong token is refused" {
+    let token = "0123456789abcdef"
+    assert constant_time_eq(token, "0123456789abcdef")
+    assert !constant_time_eq(token, "0123456789abcdee")
+    assert !constant_time_eq(token, "0123456789abcde")
+    assert !constant_time_eq("", "a")
+    let bytes: Vec<u8> = [0u8, 0x0fu8, 0xa0u8, 0xffu8]
+    assert encode_hex(bytes.view_of()) == "000fa0ff"
+}
+
+test "the sanitized environment drops credentials" {
+    let env = sanitized_from() { (name: str) -> Option<str> =>
+        if name == "PATH" || name == "SystemRoot" { .Some("x") } else { .None }
+    }
+    assert std.text.join(env, ",") == "SystemRoot=x,PATH=x"
+    // A lookup that has everything still yields only the allowlist.
+    let all = sanitized_from() { (name: str) -> Option<str> => .Some("v") }
+    for entry in all {
+        for bad in ["TOKEN", "SECRET", "PASSWORD", "AWS", "SSH_AUTH_SOCK", "USERNAME="] { assert !entry.contains(bad) }
+    }
+}
+
+test "the environment block is sorted, deduplicated and terminated" {
+    let env: Vec<str> = ["b=two", "A=old", "a=one"]
+    let block = environment_block(env.view_of())?
+    assert narrow(block.view_of()) == "a=one"
+    let wanted = wide("a=one")
+    for unit in wide("b=two") { wanted.push(unit) }
+    wanted.push(0u16)
+    assert block.len() == wanted.len()
+    for i in 0u64..block.len() { assert block[i] == wanted[i] }
+    let none = Vec.new<str>()
+    assert environment_block(none.view_of())?.len() == 2u64
+    for bad in ["", "=value", "novalue", "K=has\u{0}nul"] {
+        let one = Vec.new<str>()
+        one.push(bad.clone())
+        assert (try environment_block(one.view_of())).is_err()
+    }
+}
+
+test "the command line is quoted as Windows reads it" {
+    let cases: Vec<(str, str)> = [("simple", "p simple"), ("a b", "p \"a b\""), ("a\"b", "p \"a\\\"b\""),
+        ("a b\\", "p \"a b\\\\\""), ("", "p \"\""), ("a\\\\\"b", "p \"a\\\\\\\\\\\"b\""), ("c:\\x", "p c:\\x")]
+    for case in cases {
+        let args = Vec.new<str>()
+        args.push(case.0.clone())
+        assert command_line("p", args.view_of())? == case.1
+    }
+    let nul: Vec<str> = ["has\u{0}nul"]
+    assert (try command_line("p", nul.view_of())).is_err()
+}
