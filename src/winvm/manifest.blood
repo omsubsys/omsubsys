@@ -140,6 +140,13 @@ priv fn read_manifest_body(reply: win.HttpReply, cancel: std.sync.Shared<std.syn
         }
         for i in 0..read { json.push(buffer[i]) }
     }
+    // A connection cut short ends like a complete one.
+    if reply.content_length is .Some(text)
+        && (try std.num.parse_u64(text.trim().clone())).ok() is .Some(declared)
+        && json.len() < declared
+    {
+        return Fetched { json: [], retry: "manifest cut short: ${json.len()} of $declared bytes" }
+    }
     Fetched { json: json, retry: "" }
 }
 

@@ -384,3 +384,14 @@ test "the disk fixture pins an immutable base and a per-VM child" {
         }
     }
 }
+
+test "unpaired surrogate escapes are not JSON" {
+    for bad in ["\\ud800", "\\udc00", "\\ud800x", "\\ud800\\u0041", "\\uD800\\ud800"] {
+        let text = "{\"a\":\"$bad\"}"
+        assert (try parse_json(std.bytes.of_str(text).view_of())).err() is .Some(.MalformedJson(_))
+    }
+    for good in ["\\ud83d\\ude00", "\\\\ud800", "\\u0041"] {
+        let text = "{\"a\":\"$good\"}"
+        assert (try parse_json(std.bytes.of_str(text).view_of())).is_ok()
+    }
+}

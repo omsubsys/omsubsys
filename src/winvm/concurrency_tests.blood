@@ -199,6 +199,15 @@ test "redirects are followed with the Range kept, up to ten, and only to https" 
             let requests = server.join()?
             assert requests[1].starts_with("GET /b ") && requests[1].contains("Range: bytes=7-")
         }
+        // https to http, on the same host.
+        let down: Vec<str> = [response("302 Found", "Location: http://127.0.0.1:$port/b\r\n", "", 0)]
+        scope {
+            let server = fork { serve(listener, down)? }
+            let got = try win.http_get(url, .None, true)
+            assert got is .Err(_)
+            if got is .Err(e) { assert !e.transient && e.message.contains("only https") }
+            let _ = server.join()?
+        }
         let endless = Vec.new<str>()
         for _ in 0..=win.MAX_REDIRECTS { endless.push(hop.clone()) }
         scope {
@@ -208,5 +217,52 @@ test "redirects are followed with the Range kept, up to ten, and only to https" 
             if got is .Err(e) { assert !e.transient && e.message.contains("more than 10") }
             let _ = server.join()?
         }
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "a download cancelled part way resumes where it stopped, with progress" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let body = image()
+        let base = base_for(body, std.sys.Net.local_port(listener)?.to_u64())
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        let seen = std.sync.Atomic.new(0u64)
+        let script: Vec<str> = [ok(body)]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let result = try cache.install(base, options(), cancel, { p =>
+                assert p.total == body.len() && p.downloaded >= std.sync.Atomic.load(seen, .SeqCst)
+                std.sync.Atomic.store(seen, p.downloaded, .SeqCst)
+                if p.downloaded > 0 { set(cancel) }
+            }, { _ => Option<u64>.None })
+            assert result.err() is .Some(.Cancelled)
+            let _ = server.join()?
+        }
+        let stopped = std.sys.Fs.stat(cache.staging_path(base.sha256)?)?.len
+        assert stopped > 0 && stopped < body.len() && stopped == std.sync.Atomic.load(seen, .SeqCst)
+        assert !std.sys.Fs.exists(cache.base_path(base.sha256)?)?
+
+        let again = flag()
+        defer std.sync.Shared.release_atomic(move again)
+        let resumed: Vec<str> = [partial(body, stopped)]
+        scope {
+            let server = fork { serve(listener, resumed)? }
+            let done = try cache.install(base, options(), again, { p =>
+                assert p.resumed_from == stopped && p.downloaded >= std.sync.Atomic.load(seen, .SeqCst)
+                std.sync.Atomic.store(seen, p.downloaded, .SeqCst)
+            }, { _ => Option<u64>.None })
+            assert done is .Ok(_)
+            assert server.join()?[0].contains("Range: bytes=$stopped-")
+        }
+        assert std.sync.Atomic.load(seen, .SeqCst) == body.len()
+        assert std.sys.Fs.read_text(cache.base_path(base.sha256)?)? == body
     } }
 }

@@ -148,8 +148,11 @@ pub fn redirect_url(from: str, location: str, loopback_http: bool) -> str fails 
             while end > 0u64 && path.byte(end - 1u64) != 47u8 { end -= 1u64 }
             "$scheme://$authority${path[0u64..end]}$location"
         }
-    let next = parse_http_url(target, loopback_http)?
-    if source.secure && !next.secure { fail bad_url_error("redirect refused: only https is followed") }
+    let _ = parse_http_url(target, loopback_http)?
+    // By the URL as written, so the loopback switch cannot downgrade either.
+    if from.starts_with("https://") && !target.starts_with("https://") {
+        fail bad_url_error("redirect refused: only https is followed")
+    }
     target
 }
 

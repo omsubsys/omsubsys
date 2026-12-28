@@ -440,8 +440,9 @@ priv fn check_space(c: BaseImageCache, needed: u64, headroom: u64, space: str ->
         .Some(n) => n
         .None => free_bytes(dir)?
     }
-    if available < needed + headroom {
-        fail ImageError.InsufficientDiskSpace { required: needed + headroom, available: available }
+    let required = needed.saturating_add(headroom)
+    if available < required {
+        fail ImageError.InsufficientDiskSpace { required: required, available: available }
     }
 }
 

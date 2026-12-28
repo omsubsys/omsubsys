@@ -3,9 +3,48 @@
 namespace vmcontract
 
 pub fn parse_json(json: [u8]) -> std.json.Doc fails { ContractError } {
+    if has_lone_surrogate(json) { fail malformed("unpaired surrogate escape") }
     try { std.json.Doc.parse_bytes(json)? } catch {
         std.json.Bad { .. } => fail ContractError.MalformedJson("not a JSON document")
     }
+}
+
+/// The code unit of a `\uXXXX` escape starting at `at`.
+priv fn escape_at(json: [u8], at: u64) -> Option<u64> {
+    if at + 6 > json.len() || json[at] != '\\' || json[at + 1] != 'u' { return .None }
+    let value: u64 = 0
+    for i in at + 2..at + 6 {
+        let b = json[i]
+        let digit = if b >= '0' && b <= '9' { b - '0' }
+            else if b >= 'a' && b <= 'f' { b - 'a' + 10 }
+            else if b >= 'A' && b <= 'F' { b - 'A' + 10 }
+            else { return .None }
+        value = value * 16 + digit.to_u64()
+    }
+    .Some(value)
+}
+
+/// `\ud800` alone names no character; serde_json refuses it. A backslash only
+/// appears inside strings, and anything else wrong is left to the parser.
+priv fn has_lone_surrogate(json: [u8]) -> bool {
+    let at: u64 = 0
+    while at < json.len() {
+        if json[at] != '\\' {
+            at += 1
+            continue
+        }
+        let unit = escape_at(json, at) ?? 0
+        if unit >= 0xdc00 && unit <= 0xdfff { return true }
+        if unit >= 0xd800 && unit <= 0xdbff {
+            let low = escape_at(json, at + 6) ?? 0
+            if low < 0xdc00 || low > 0xdfff { return true }
+            at += 12
+            continue
+        }
+        // Skips the escaped byte, so `\\` does not start another escape.
+        at += 2
+    }
+    false
 }
 
 priv fn malformed(reason: str) -> ContractError { .MalformedJson(reason.clone()) }

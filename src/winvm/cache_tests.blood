@@ -114,6 +114,9 @@ test "bad responses activate nothing" {
                 [response("206 Partial Content", "Content-Range: bytes oops\r\n", tail, tail.len())], "malformed Content-Range", 100),
             ("wrong-start", body[0..100].clone(),
                 [response("206 Partial Content", "Content-Range: bytes 0-99/${body.len()}\r\n", tail, tail.len())], "starts at 0", 100),
+            ("wrong-total", body[0..100].clone(),
+                [response("206 Partial Content", "Content-Range: bytes 100-${body.len() - 1}/${body.len() + 1}\r\n", tail, tail.len())],
+                "size mismatch", 100),
             ("unasked-206", "", [partial(body, 0)], "without a range request", 0),
             ("downgrade", "", [response("302 Found", "Location: http://example.invalid/x\r\n", "", 0)], "only https", 0),
             ("scheme", "", [response("301 Moved", "Location: ftp://127.0.0.1/x\r\n", "", 0)], "only https", 0),
@@ -169,6 +172,11 @@ test "disk space is checked before and during a download" {
         defer std.sync.Shared.release_atomic(move cancel)
         let before = try cache.install(base, options(), cancel, { _ => }, { _ => Option<u64>.Some(10) })
         assert before.err() is .Some(.InsufficientDiskSpace { .. })
+        // A huge headroom saturates rather than overflowing.
+        let huge = options()
+        huge.disk_headroom_bytes = 0xffff_ffff_ffff_ffffu64
+        let refused = try cache.install(base, huge, cancel, { _ => }, { _ => Option<u64>.Some(10) })
+        assert refused.err() is .Some(.InsufficientDiskSpace { .. })
         // Enough at the start, gone after the first chunk is written.
         let full = std.sync.Atomic.new(false)
         let opts = options()
@@ -256,12 +264,14 @@ test "the manifest is fetched with retries, a size limit and https only" {
         let cancel = flag()
         defer std.sync.Shared.release_atomic(move cancel)
         let retry = options().retry
-        let script: Vec<str> = [status("503 Busy"), ok(signed), ok("x".repeat(300000))]
+        let script: Vec<str> = [status("503 Busy"), ok(signed), truncated(signed, 100), ok(signed), ok("x".repeat(300000))]
         scope {
             let server = fork { serve(listener, script)? }
             let got = try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, true)
             assert got is .Ok(_)
             if got is .Ok(found) { assert found.manifest.image_version == "2026.12.0" }
+            // A cut body is fetched again, not judged as a manifest.
+            assert (try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, true)).is_ok()
             let big = try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, true)
             assert big.err() is .Some(.InvalidManifest(_))
             let _ = server.join()?
@@ -276,24 +286,23 @@ test "the manifest is fetched with retries, a size limit and https only" {
 
 @target(os: "windows")
 @timeout(ms: 90000)
-test "https to a server that does not speak TLS fails without showing the URL" {
+test "https speaks TLS, and a failed handshake is permanent" {
     provide { std.sys.Host } { provide { std.tasks.PoolTasks, win.Kernel, win.HttpApi } {
-        let keys = vmcontract.parse_trusted_keys(fixture_json("trusted-keys.json")?.view_of())?
         let listener = listen()?
         defer std.sys.Fs.close_quiet(move listener)
         let port = std.sys.Net.local_port(listener)?
-        let cancel = flag()
-        defer std.sync.Shared.release_atomic(move cancel)
-        let retry = RetryPolicy { max_attempts: 1 }
-        // WinHTTP retries the handshake on a connection nobody accepts, so
-        // this ends as a timeout or a connection error.
-        let hello: Vec<str> = [ok("not tls")]
+        let hellos = std.sync.Atomic.new(0u64)
+        let others = std.sync.Atomic.new(0u64)
         scope {
-            let server = fork { serve(listener, hello)? }
-            let tls = try fetch_verified_manifest("https://127.0.0.1:$port/m?token=top-secret", keys, ManifestPolicy {}, retry, cancel, false)
-            assert tls is .Err(_)
-            if tls is .Err(e) { assert !e.message().contains("top-secret") }
-            assert server.join()?[0].byte(0) == 0x16
+            let server = fork { refuse_tls(listener, hellos, others)? }
+            let got = try win.http_get("https://127.0.0.1:$port/m?token=top-secret", .None, false)
+            assert got is .Err(_)
+            if got is .Err(e) {
+                let message = dbg(e.message.clone())
+                assert !e.transient && message.contains("TLS") && !message.contains("top-secret")
+            }
+            std.tasks.Task.cancel(move server)
         }
+        assert std.sync.Atomic.load(hellos, .SeqCst) > 0 && std.sync.Atomic.load(others, .SeqCst) == 0
     } }
 }
