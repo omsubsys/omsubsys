@@ -10,6 +10,8 @@ pub struct Manage {
     pub at: u64 = 0u64
     /// The first row the list shows.
     pub top: u64 = 0u64
+    /// The identity of the machine last clicked; a double click must hit it twice.
+    pub clicked: str = ""
     /// Its own page is up.
     pub details: bool = false
     pub adding: bool = false
@@ -119,13 +121,16 @@ pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
         .MachineUp | .MachineDown => if shown == .List && !busy {
             s.manage.at = omcore.move_cursor(s.manage.at, s.machines.len(), msg == .MachineDown)
         }
-        .Machine { at } => if at < s.machines.len() && !busy { s.manage.at = at }
+        .Machine { at } => if at < s.machines.len() && !busy {
+            s.manage.at = at
+            s.manage.clicked = s.machines[at].identity_id()
+        }
         .MachineWheelUp | .MachineWheelDown => if shown == .List && !busy {
             s.manage.top = omcore.wheel_top(s.manage.top, s.machines.len(), SAVED_ROWS, if msg == .MachineWheelDown { 120.0 } else { -120.0 })
             // The highlight stays on screen.
             s.manage.at = std.num.clamp(s.manage.at, s.manage.top, std.num.min(s.manage.top + SAVED_ROWS, s.machines.len()) - 1u64)
         }
-        .ConnectTo { at } => if at < s.machines.len() && !busy {
+        .ConnectTo { at } => if at < s.machines.len() && !busy && s.machines[at].identity_id() == s.manage.clicked {
             s.manage.at = at
             s.begin_connect(false)
         }
@@ -158,7 +163,7 @@ pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
             s.target = machine.address()
             s.focus = "input"
         }
-        .Save => if s.manage.adding { s.add_machine() } else if s.manage.editing { s.save_edit() }
+        .Save => if busy {} else if s.manage.adding { s.add_machine() } else if s.manage.editing { s.save_edit() }
         .Remove => if shown == .Details && !busy && s.manage.load_error.is_empty() && !is_vm(s, s.manage.at) {
             if s.manage.confirming {
                 s.remove_machine()
@@ -175,7 +180,11 @@ pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
         .InstallAgent => if s.caps.agent_install && shown == .Details { s.begin_connect(true) }
         _ => {}
     }
-    if msg != .MachineWheelUp && msg != .MachineWheelDown { s.reveal() }
+    // The pointer never scrolls: a second click must find the row where it was.
+    match msg {
+        .Machine { .. } | .ConnectTo { .. } | .MachineWheelUp | .MachineWheelDown => {}
+        _ => s.reveal()
+    }
     // Only a form has a field to give the keyboard.
     if (!s.manage.open || (screen(s) != .Add && screen(s) != .Edit)) && s.focus != "search" { s.focus = "" }
 }

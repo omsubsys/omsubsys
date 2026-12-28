@@ -336,6 +336,8 @@ priv fn State.restore(mut s: State, previous: u64) {
 
 /// Refresh: the saved target may have changed, as on the Mac.
 priv fn State.reload(mut s: State) needs { std.sys.Fs } {
+    // A connect under way is for the machine it was started for.
+    if s.manage.connecting is .Some(_) { return }
     match try omcore.load_host(s.paths.target) {
         .Ok(host) => {
             let at = s.machines.len()

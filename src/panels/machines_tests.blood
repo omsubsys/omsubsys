@@ -81,3 +81,50 @@ test "the highlighted machine is always on screen" {
         assert s.manage.top == 0u64 && s.manage.at < SAVED_ROWS
     }
 }
+
+priv fn five(name: str) -> State needs { std.sys.Env, std.sys.Fs } {
+    let s = in_folder(name)
+    let _ = try std.sys.Fs.make_dir_all(s.paths.directory)
+    for one in ["a", "b", "c", "d", "e"] { s.machines.push(omcore.Machine { name: one.clone(), connection: .Remote { destination: one.clone() } }) }
+    s
+}
+
+test "a double click acts only when both clicks hit the same machine" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = five("double")
+        s.open_machines()
+        s.update(.Plain(.Machine { at: 3u64 }))
+        assert s.manage.top == 0u64
+        s.update(.Plain(.ConnectTo { at: 4u64 }))
+        assert s.wanted.is_empty() && s.manage.connecting is .None
+        s.update(.Plain(.ConnectTo { at: 3u64 }))
+        assert s.manage.connecting is .Some(_) && s.selected == 3u64
+    }
+}
+
+test "a connect result applies only to the machine it was started for" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = five("connect")
+        // The saved target stays "a" while "b" is being connected.
+        let _ = try std.sys.Fs.write_atomic(s.paths.target, std.bytes.of_str("a\n").view_of())
+        s.selected = 0u64
+        s.open_machines()
+        s.update(.Plain(.Machine { at: 1u64 }))
+        s.update(.Plain(.Connect))
+        let gen = s.gen
+        s.update(.Plain(.Refresh))
+        assert s.gen == gen && s.selected == 1u64
+        // Neither removing nor editing moves it either.
+        s.update(.Plain(.Remove))
+        s.update(.Plain(.Remove))
+        s.manage.editing = true
+        s.target = "z"
+        s.update(.Plain(.Save))
+        s.manage.editing = false
+        assert s.machines.len() == 5u64 && s.machines[1u64].name == "b"
+        let out = Vec.new<u8>()
+        for b in std.bytes.of_str("files\tFiles\n").view_of() { out.push(b) }
+        s.listed(Reply { code: 0, out: out })
+        assert s.selected == 1u64 && s.manage.message == "Connected to b. Found 1 desktop apps."
+    }
+}
