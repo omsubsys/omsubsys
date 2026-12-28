@@ -52,8 +52,6 @@ shareable extern service TraySymbols {
     fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
 }
 
-const CLASS: str = "omsubsys.tray"
-
 priv fn menu_choice(window: u64) -> u64 needs { Tray, Shell, Kernel, std.Unsafe } {
     let menu = Tray.create_popup()
     let open = wide_alloc("Open Omarchy Subsystem")
@@ -106,16 +104,18 @@ priv fn data(window: u64, icon: u64, tip: str) -> TrayData {
 @derive(Copy)
 pub struct TrayIcon { pub window: u64, pub slot: u64 }
 
-pub fn tray_open(tip: str) -> TrayIcon needs { Tray, TraySymbols, Kernel, std.Unsafe } {
+pub fn tray_open(tip: str, class: str) -> TrayIcon needs { Tray, TraySymbols, Kernel, std.Unsafe } {
     let instance = Kernel.module_handle(0u64)
-    let name = wide_alloc(CLASS)
+    let name = wide_alloc(class)
     let slot = alloc(8u64)
     let procedure = TraySymbols.procedure().raw()
     let _ = Tray.register_class(TrayClass { size: 80u32, style: 0u32, procedure: procedure, class_extra: 0, window_extra: 0, instance: instance, icon: 0u64, cursor: 0u64, background: 0u64, menu: 0u64, name: name, small_icon: 0u64 })
     let window = Tray.create_window(0u32, name, 0u64, 0u32, 0, 0, 0, 0, 0u64, 0u64, instance, 0u64)
     let _ = Tray.set_data(window, -21, slot)
-    // IDI_APPLICATION
-    let _ = Tray.notify(0u32, data(window, Tray.load_icon(0u64, 32512u64), tip))
+    // Resource 1, else IDI_APPLICATION
+    let icon = Tray.load_icon(instance, 1u64)
+    let shown = if icon != 0u64 { icon } else { Tray.load_icon(0u64, 32512u64) }
+    let _ = Tray.notify(0u32, data(window, shown, tip))
     TrayIcon { window: window, slot: slot }
 }
 
@@ -133,8 +133,8 @@ pub fn tray_close(tray: TrayIcon) needs { Tray } {
 }
 
 /// Asks the running instance to show its window.
-pub fn show_running() needs { Tray, Shell, Kernel, std.Unsafe } {
-    let name = wide_alloc(CLASS)
+pub fn show_running(class: str) needs { Tray, Shell, Kernel, std.Unsafe } {
+    let name = wide_alloc(class)
     let window = Tray.find_window(name, 0u64)
     free(name)
     // ASFW_ANY
@@ -142,12 +142,10 @@ pub fn show_running() needs { Tray, Shell, Kernel, std.Unsafe } {
     if window != 0u64 { let _ = Tray.post(window, SHOW_MESSAGE, 0u64, 0) }
 }
 
-/// Hides or shows the window with this title. It stays open either way, so the
+/// Hides or shows this program's window. It stays open either way, so the
 /// message loop and its images live on.
 pub fn set_window_visible(title: str, visible: bool) needs { Tray, Shell, Kernel, std.Unsafe } {
-    let name = wide_alloc(title)
-    let window = Tray.find_window(0u64, name)
-    free(name)
+    let window = own_window(title)
     if window == 0u64 { return }
     // SW_SHOW or SW_HIDE
     let _ = Tray.show(window, if visible { 5 } else { 0 })

@@ -23,3 +23,42 @@ test "search filters, arrows stay inside, Escape clears then hides" {
         assert !s.visible
     }
 }
+
+priv fn trusting(file: str) -> State {
+    let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
+    let s = State { paths: paths }
+    s.load = .Failed { problem: .UnknownHost }
+    s.prints = "ED25519"
+    s.key_lines = "box ssh-ed25519 BBBB\n"
+    s.key_file = file.clone()
+    s
+}
+
+@target(os: "windows")
+test "trust saves the shown key and nothing else, and refuses a changed one" {
+    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+        let file = "${std.sys.Env.var("TEMP") ?? "."}\\omsubsys-trust-test\\known_hosts"
+        let _ = try std.sys.Fs.remove(file)
+        let s = trusting(file)
+        s.update(.Plain(.Trust))
+        assert std.sys.Fs.read_text(file)? == "box ssh-ed25519 BBBB\n"
+        let changed = trusting(file)
+        changed.key_lines = "box ssh-ed25519 CCCC\n"
+        changed.update(.Plain(.Trust))
+        assert changed.load == .Failed { problem: .ChangedHostKey }
+        assert std.sys.Fs.read_text(file)? == "box ssh-ed25519 BBBB\n"
+        let _ = try std.sys.Fs.remove(file)
+    }
+}
+
+@target(os: "windows")
+test "a changed key is never scanned or offered" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let s = trusting("")
+        s.machines.push(omcore.Machine { name: "b", connection: .Remote { destination: "box" } })
+        s.connect()
+        s.wanted.clear()
+        s.listed(Reply { code: 255, err: "REMOTE HOST IDENTIFICATION HAS CHANGED!" }, "")
+        assert s.load == .Failed { problem: .ChangedHostKey } && s.wanted.is_empty() && s.key_lines.is_empty()
+    }
+}

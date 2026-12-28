@@ -93,3 +93,63 @@ pub fn wrap(text: str, width: u64) -> Vec<str> {
     }
     out
 }
+
+/// The key entries of a known_hosts file ssh wrote: what is fingerprinted and,
+/// unchanged, what is saved. Comments and marker lines are dropped.
+pub fn host_key_lines(scan: str) -> str {
+    let out = ""
+    for line in scan.lines() {
+        let line = line.trim()
+        if line.is_empty() || line.starts_with("#") || line.starts_with("@") || line.split(" ").len() < 3u64 { continue }
+        out.push("$line\n")
+    }
+    out
+}
+
+/// Whether `existing` already holds another key of the same type for a host in
+/// `lines`, or revokes one of them. Such a key is never offered for trust.
+/// Hashed names are not matched here; ssh itself refuses those on connecting.
+pub fn host_key_conflicts(existing: str, lines: str) -> bool {
+    for line in lines.lines() {
+        let new = line.split(" ")
+        if new.len() < 3u64 { continue }
+        let name = new.get_cloned(0u64) ?? ""
+        let kind = new.get_cloned(1u64) ?? ""
+        let key = new.get_cloned(2u64) ?? ""
+        for known in existing.lines() {
+            let fields = known.trim().split(" ")
+            if fields.len() < 3u64 { continue }
+            let first = fields.get_cloned(0u64) ?? ""
+            if first == "@revoked" {
+                if known.contains(key) { return true }
+                continue
+            }
+            let named = false
+            for each in first.split(",") {
+                if each == name { named = true }
+            }
+            if named && (fields.get_cloned(1u64) ?? "") == kind && (fields.get_cloned(2u64) ?? "") != key { return true }
+        }
+    }
+    false
+}
+
+/// The first row shown after the wheel moves `dy` points (down is positive).
+pub fn wheel_top(top: u64, count: u64, rows: u64, dy: f32) -> u64 {
+    let most = if count > rows { count - rows } else { 0u64 }
+    let size = if dy < 0.0 { -dy } else { dy }
+    if size == 0.0 { return std.num.min(top, most) }
+    let step = std.num.clamp(size / 40.0, 1.0, 10.0).to_u64()
+    if dy > 0.0 { std.num.min(top + step, most) } else if top > step { std.num.min(top - step, most) } else { 0u64 }
+}
+
+/// The letter shown for an app without an icon.
+pub fn tile_letter(name: str) -> str {
+    let name = name.trim()
+    for c in name.chars() {
+        let out = ""
+        out.push_char(c)
+        return std.text.upper(out)
+    }
+    "?"
+}

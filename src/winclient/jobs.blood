@@ -12,7 +12,8 @@ pub struct Reply {
 pub enum Work {
     List { argv: Vec<str> }
     Icons { argv: Vec<str>, input: Vec<u8> }
-    Scan { tools: str, home: str, scratch: str, target: str }
+    Scan { ssh: Vec<str>, tools: str, home: str, scratch: str, target: str }
+    Install { argv: Vec<str>, archive: str }
 }
 
 pub struct Request { pub gen: u64, pub work: Work }
@@ -20,6 +21,7 @@ pub struct Request { pub gen: u64, pub work: Work }
 pub enum Answer {
     Listed(Reply)
     Icons(Reply)
+    Installed(Reply)
     /// `lines` go into `file` if the user accepts the fingerprints.
     Scanned { prints: str, lines: str, file: str, error: str }
 }
@@ -32,7 +34,7 @@ priv fn exchange(mut child: std.sys.IoChild, input: [u8], mut out: std.bytes.Byt
     // The requests here are a few KiB, well inside the pipe's buffer.
     let sent = 0u64
     while sent < input.len() && std.sys.Clock.now() < deadline {
-        match try child.write_some(input[sent..std.num.min(input.len(), sent + 512u64)]) {
+        match try child.write_some(input[sent..std.num.min(input.len(), sent + 65536u64)]) {
             .Ok(n) => sent += n
             .Err(e) => { if !(e.kind is .WouldBlock) { break } }
         }
@@ -55,8 +57,8 @@ priv fn text(bytes: [u8]) -> str {
     std.sys.decode_utf8_lossy(copy).trim().clone()
 }
 
-priv fn run_child(argv: [str], input: [u8]) -> Reply needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
-    let deadline = std.sys.Clock.now() + 30_000_000_000u64
+priv fn run_child(argv: [str], input: [u8], seconds: u64) -> Reply needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000u64
     let command = std.sys.command(argv[0u64])
     for i in 1u64..argv.len() { command.args.push(argv[i].clone()) }
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
@@ -78,31 +80,48 @@ priv fn run_child(argv: [str], input: [u8]) -> Reply needs { std.sys.Process, st
 }
 
 priv fn run(argv: [str], input: [u8]) -> Reply needs { std.sys.Process, std.sys.Clock } {
-    try { run_child(argv, input)? } catch {
+    try { run_child(argv, input, 30u64)? } catch {
         std.sys.IoError { kind, .. } => Reply { err: "Cannot start ${argv[0u64]}: $kind" }
+    }
+}
+
+priv fn install(argv: [str], archive: str) -> Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let found = try std.sys.Fs.read(archive)
+    let .Ok(bytes) = move found else { return Reply { err: "Cannot read the Linux agents beside the program." } }
+    try { run_child(argv, bytes.view_of(), 600u64)? } catch {
+        std.sys.IoError { kind, .. } => Reply { err: "Cannot start SSH: $kind" }
     }
 }
 
 priv fn refused(error: str) -> Answer { .Scanned { prints: "", lines: "", file: "", error: error.clone() } }
 
+/// The program and its `-F`, if any, followed by `rest`.
+priv fn with(ssh: [str], rest: [str]) -> Vec<str> {
+    let argv = Vec.new<str>()
+    for a in ssh { argv.push(a.clone()) }
+    for a in rest { argv.push(a.clone()) }
+    argv
+}
+
 /// Learns the machine's host key into a scratch file, which ssh does before it
 /// authenticates; nothing is trusted until the user accepts. `ssh-keyscan` in
 /// Windows OpenSSH cannot negotiate with current servers.
-priv fn scan(tools: str, home: str, scratch: str, target: str) -> Answer needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+priv fn scan(ssh: Vec<str>, tools: str, home: str, scratch: str, target: str) -> Answer needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let none = Vec.new<u8>()
-    let config = run(["$tools\\ssh.exe", "-G", "--", target.clone()], none.view_of())
+    let config = run(with(ssh.view_of(), ["-G", "--", target.clone()]).view_of(), none.view_of())
     let shown = text(config.out.view_of())
     let _ = try std.sys.Fs.remove(scratch)
     let known: str = "-oUserKnownHostsFile=\"${scratch.replace("\\", "/")}\""
-    let asked = run(["$tools\\ssh.exe", "-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=accept-new", known,
+    let asked = run(with(ssh.view_of(), ["-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=accept-new", known,
         "-oGlobalKnownHostsFile=NUL", "-oHashKnownHosts=no", "-oUpdateHostKeys=no", "-oPreferredAuthentications=none",
-        "-oClearAllForwardings=yes", "-oConnectTimeout=8", "--", target.clone(), "exit"], none.view_of())
-    let lines: str = std.sys.Fs.read_text(scratch) ?? ""
+        "-oClearAllForwardings=yes", "-oConnectTimeout=8", "--", target.clone(), "exit"]).view_of(), none.view_of())
+    let lines = omcore.host_key_lines(std.sys.Fs.read_text(scratch) ?? "")
     let _ = try std.sys.Fs.remove(scratch)
     if lines.is_empty() { return refused("The machine did not give its host key. ${asked.err}") }
     let input = std.bytes.of_str(lines)
     let prints = run(["$tools\\ssh-keygen.exe", "-l", "-f", "-"], input.view_of())
     if prints.code != 0 { return refused("Could not read the fingerprint. ${prints.err}") }
+    if text(prints.out.view_of()).lines().len() != lines.lines().len() { return refused("Could not fingerprint every key.") }
     // Each line is "bits SHA256:... name (TYPE)".
     let out = ""
     for line in text(prints.out.view_of()).lines() {
@@ -123,7 +142,8 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
             .Listed(run(argv.view_of(), none.view_of()))
         }
         .Icons { argv, input } => .Icons(run(argv.view_of(), input.view_of()))
-        .Scan { tools, home, scratch, target } => scan(tools, home, scratch, target)
+        .Scan { ssh, tools, home, scratch, target } => scan(ssh, tools, home, scratch, target)
+        .Install { argv, archive } => .Installed(install(argv.view_of(), archive))
     }
     Done { gen: gen, answer: answer }
 }

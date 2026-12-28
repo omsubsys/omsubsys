@@ -35,6 +35,24 @@ priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure 
     s
 }
 
+priv struct Pending { process: win.Launched, name: str }
+
+priv fn app_name(s: State, id: str) -> str {
+    for app in s.shown {
+        if app.id == id { return app.name.clone() }
+    }
+    id.clone()
+}
+
+/// One launcher per user and trial target, so a trial never meets the real one.
+@overflow(wrap)
+priv fn instance_suffix(config: str) -> str {
+    if config.is_empty() { return "" }
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..config.len() { hash = (hash ^ config.byte(i).to_u64()) * 0x100000001b3 }
+    "-$hash"
+}
+
 priv fn show_icons(mut s: State, reply: Reply, window: u64) needs { ui.WindowHost } {
     if reply.code != 0 { return }
     let icons = omcore.parse_icons(reply.out.view_of()) catch { _ => return }
@@ -49,17 +67,21 @@ priv fn show_icons(mut s: State, reply: Reply, window: u64) needs { ui.WindowHos
     }
 }
 
-priv fn serve() -> u8
+priv fn serve(class: str) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, win.Shell, win.Kernel, win.Tray, win.TraySymbols, win.Secure, std.Unsafe }
 {
     let s = start()
     let script = std.sys.Fs.read_text("${s.here}\\icons.py") ?? ""
+    let installer = std.sys.Fs.read_text("${s.here}\\install-linux.sh") ?? ""
+    s.can_install = !installer.is_empty() && (try std.sys.Fs.lstat("${s.here}\\linux-agents.tar")).is_ok()
+    let launched = Vec.new<Pending>()
     let jobs = Vec.new_linear<std.sys.Thread<Done>>()
-    let tray = win.tray_open("Omarchy Subsystem")
+    let tray = win.tray_open("Omarchy Subsystem", class)
     let r = ui.app.Runner.open<ui.app.Main, Event>()
     let opened = false
     let quit = false
     let showing = true
+    let install_started = false
     while !quit && !r.should_exit() {
         r.sh.clear()
         let height = if opened { (r.window(ui.app.MAIN)).map({ move i => i.h }) ?? 640.0 } else { 640.0 }
@@ -72,6 +94,7 @@ priv fn serve() -> u8
         if !opened {
             if !r.is_open(ui.app.MAIN) { break }
             opened = true
+            win.set_window_icon(win.own_window("Omarchy Subsystem"))
         }
         let pump = r.begin_pre_shell()
         loop {
@@ -119,11 +142,51 @@ priv fn serve() -> u8
         }
         if !s.launch.is_empty() {
             let program = "${s.here}\\omsubsys-viewer.exe"
-            let ok = win.launch([program, "--host", target_of(s), "--app", s.launch.clone()])
-            s.notice = if ok { "Opening…" } else { "Could not start omsubsys-viewer.exe." }
+            let name = app_name(s, s.launch)
+            match win.launch([program, "--host", target_of(s), "--app", s.launch.clone()]) {
+                .Some(process) => {
+                    s.opening.push(name.clone())
+                    launched.push(Pending { process: process, name: name })
+                }
+                .None => s.failure = "Could not start omsubsys-viewer.exe."
+            }
             s.launch = ""
             changed = true
         }
+        let i = 0u64
+        while i < launched.len() {
+            let pending = launched[i].process
+            let done = match win.launch_state(pending) {
+                .Starting => false
+                .Up => true
+                .Failed(why) => {
+                    s.failure = "${launched[i].name}: ${if why.is_empty() { "the viewer could not open it." } else { why.clone() }}"
+                    true
+                }
+            }
+            if !done {
+                i += 1u64
+                continue
+            }
+            win.forget(pending)
+            let rest = Vec.new<Pending>()
+            let names = Vec.new<str>()
+            for k in 0u64..launched.len() {
+                if k != i {
+                    rest.push(Pending { process: launched[k].process, name: launched[k].name.clone() })
+                    names.push(launched[k].name.clone())
+                }
+            }
+            launched = move rest
+            s.opening = move names
+            changed = true
+        }
+        if s.installing && !install_started {
+            install_started = true
+            s.install(installer)
+            changed = true
+        }
+        if !s.installing { install_started = false }
         while !s.wanted.is_empty() {
             if (try s.wanted.pop()) is .Ok(request) {
                 match std.sys.Thread.spawn(move request, std.sys.Thread.Options {}, perform) {
@@ -145,6 +208,14 @@ priv fn serve() -> u8
             match move answer {
                 .Listed(reply) => s.listed(reply, script)
                 .Icons(reply) => show_icons(mut s, reply, r.window_handle(ui.app.MAIN))
+                .Installed(reply) => {
+                    s.installing = false
+                    if reply.code == 0 {
+                        s.connect()
+                    } else {
+                        s.notice = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
+                    }
+                }
                 .Scanned { prints, lines, file, error } => {
                     s.prints = prints.clone()
                     s.key_lines = lines.clone()
@@ -164,10 +235,12 @@ priv fn serve() -> u8
 
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
     provide { ui.WindowHost, win.Shell, win.Tray, win.TraySymbols, win.Secure, std.Unsafe } {
-        if !win.first_instance("Local\\omsubsys-launcher") {
-            win.show_running()
+        let suffix = instance_suffix(std.sys.Env.var("OMSUBSYS_CONFIG") ?? "")
+        let class = "omsubsys.tray$suffix"
+        if !win.first_instance("Local\\omsubsys-launcher$suffix") {
+            win.show_running(class)
             return 0u8
         }
-        serve()
+        serve(class)
     }
 }

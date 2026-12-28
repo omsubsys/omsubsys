@@ -13,6 +13,9 @@ pub enum Msg {
     Save
     Refresh
     Trust
+    Setup
+    WheelUp
+    WheelDown
     Up
     Down
     Submit
@@ -70,6 +73,12 @@ pub struct State {
     /// Started by the main loop, which owns the threads.
     pub wanted: Vec<Request> = Vec.new()
     pub launch: str = ""
+    /// Apps whose viewer has no window yet.
+    pub opening: Vec<str> = Vec.new()
+    pub failure: str = ""
+    /// The agents and their installer are beside the program.
+    pub can_install: bool = false
+    pub installing: bool = false
     pub visible: bool = true
     /// Which field takes the keyboard after this turn.
     pub focus: str = "search"
@@ -91,6 +100,16 @@ pub fn target_of(s: State) -> str {
     }
 }
 
+priv fn scan_ssh(s: State) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push(if s.paths.ssh.is_empty() { "${s.tools}\\ssh.exe" } else { s.paths.ssh.clone() })
+    if s.paths.fixture_ssh_config is .Some(config) {
+        argv.push("-F")
+        argv.push(config.clone())
+    }
+    argv
+}
+
 pub fn State.filter(mut s: State) {
     let found = omcore.matching_apps(s.apps.view_of(), s.query)
     s.shown = found.apps.clone()
@@ -106,6 +125,9 @@ pub fn State.connect(mut s: State) {
     s.query = ""
     s.notice = ""
     s.prints = ""
+    s.key_lines = ""
+    s.failure = ""
+    s.installing = false
     s.focus = "search"
     let target = target_of(s)
     if target.is_empty() {
@@ -151,7 +173,7 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
     s.load = .Failed { problem: problem }
     s.detail = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     if problem == .UnknownHost {
-        s.wanted.push(Request { gen: s.gen, work: .Scan { tools: s.tools.clone(), home: s.home.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
+        s.wanted.push(Request { gen: s.gen, work: .Scan { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
     }
 }
 
@@ -225,7 +247,8 @@ priv fn target_is(m: omcore.Machine, target: str) -> bool {
 }
 
 priv fn State.trust(mut s: State) needs { std.sys.Fs } {
-    if s.key_lines.is_empty() || s.prints.is_empty() { return }
+    // Only ever for an unknown host whose fingerprint is on screen.
+    if !(s.load is .Failed { problem: .UnknownHost }) || s.key_lines.is_empty() || s.prints.is_empty() { return }
     let existing = ""
     if (try std.sys.Fs.lstat(s.key_file)).is_ok() {
         // An existing file that cannot be read is never replaced.
@@ -235,6 +258,13 @@ priv fn State.trust(mut s: State) needs { std.sys.Fs } {
             return
         }
         existing = text.clone()
+    }
+    if omcore.host_key_conflicts(existing, s.key_lines) {
+        s.prints = ""
+        s.key_lines = ""
+        s.load = .Failed { problem: .ChangedHostKey }
+        s.detail = "known_hosts has another key for this host."
+        return
     }
     let cut = 0u64
     for i in 0u64..s.key_file.len() {
@@ -254,6 +284,7 @@ priv fn State.trust(mut s: State) needs { std.sys.Fs } {
 priv fn State.open_app(mut s: State, at: u64) {
     if at >= s.shown.len() { return }
     s.cursor = at
+    s.failure = ""
     s.launch = s.shown[at].id.clone()
 }
 
@@ -308,6 +339,15 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             .Save => s.submit_form()
             .Refresh => s.connect()
             .Trust => s.trust()
+            .Setup => if s.can_install && !s.installing && (s.load is .Failed { problem: .AgentMissing }) {
+                s.installing = true
+            }
+            .WheelUp | .WheelDown => {
+                s.top = omcore.wheel_top(s.top, s.shown.len(), s.rows, if msg == .WheelDown { 120.0 } else { -120.0 })
+                // Enter opens something on screen.
+                s.cursor = std.num.clamp(s.cursor, s.top, s.top + std.num.max(s.rows, 1u64) - 1u64)
+                if s.cursor >= s.shown.len() { s.cursor = if s.shown.is_empty() { 0u64 } else { s.shown.len() - 1u64 } }
+            }
             .Up | .Down => if !s.form {
                 s.cursor = omcore.move_cursor(s.cursor, s.shown.len(), msg == .Down)
                 s.top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), s.rows)
@@ -327,4 +367,11 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             .Tick | .Typed => {}
         }
     }
+}
+
+/// Starts the agent install the user asked for.
+pub fn State.install(mut s: State, script: str) {
+    let remote = omcore.install_command(script.replace("\r", ""), "")
+    s.gen += 1u64
+    s.wanted.push(Request { gen: s.gen, work: .Install { argv: ssh_command(s, remote), archive: "${s.here}\\linux-agents.tar" } })
 }

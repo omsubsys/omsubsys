@@ -16,6 +16,17 @@ pub shareable extern service Shell {
     fn create_mutex(security: u64, owned: i32, name: u64) -> u64 = "CreateMutexW";
     fn allow_set_foreground(process: u32) -> i32 = "AllowSetForegroundWindow";
     fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn find_next(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    fn window_process(window: u64, @ptr mut id: [u32]) -> u32 = "GetWindowThreadProcessId";
+    fn is_visible(window: u64) -> i32 = "IsWindowVisible";
+    fn class_name(window: u64, @ptr mut buffer: [u16], size: i32) -> i32 = "GetClassNameW";
+    fn window_text(window: u64, @ptr mut buffer: [u16], size: i32) -> i32 = "GetWindowTextW";
+    fn dialog_text(window: u64, item: i32, @ptr mut buffer: [u16], size: i32) -> u32 = "GetDlgItemTextW";
+    fn current_process_id() -> u32 = "GetCurrentProcessId";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn exit_code(process: u64, @ptr mut code: [u32]) -> i32 = "GetExitCodeProcess";
+    fn send(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "SendMessageW";
+    fn load_icon(instance: u64, name: u64) -> u64 = "LoadIconW";
 }
 
 /// The folder holding this program.
@@ -30,25 +41,94 @@ pub fn exe_dir() -> str needs { Shell } {
     path[0u64..cut].clone()
 }
 
+/// A started program, watched until it shows a window or ends.
+@derive(Copy)
+pub struct Launched { pub process: u64, pub id: u32 }
+
 /// Starts `argv` with no shell, console or inherited handles, and lets it run on.
-pub fn launch(argv: [str]) -> bool needs { Shell, Kernel, std.Unsafe } {
+pub fn launch(argv: [str]) -> Option<Launched> needs { Shell, Kernel, std.Unsafe } {
     let args = Vec.new<str>()
     for i in 1u64..argv.len() { args.push(argv[i].clone()) }
     let line = command_line(argv[0u64], args.view_of()) catch {
-        WinError.Os { .. } | WinError.Denied { .. } | WinError.Invalid { .. } | WinError.TimedOut => return false
+        WinError.Os { .. } | WinError.Denied { .. } | WinError.Invalid { .. } | WinError.TimedOut => return .None
     }
     let application = wide_alloc(argv[0u64])
     let command = wide_alloc(line)
     let info = LaunchInfo { process: 0u64, thread: 0u64, ids: 0u64 }
     // CREATE_NO_WINDOW
     let ok = Shell.create_process(application, command, 0u64, 0u64, 0, 0x08000000u32, 0u64, 0u64, LaunchStartup {}, mut info) != 0
-    if ok {
-        let _ = Kernel.close_handle(info.process)
-        let _ = Kernel.close_handle(info.thread)
-    }
     free(application)
     free(command)
-    ok
+    if !ok { return .None }
+    let _ = Kernel.close_handle(info.thread)
+    .Some(Launched { process: info.process, id: (info.ids & 0xFFFF_FFFFu64).to_u32() })
+}
+
+/// The first visible top-level window of process `id`, or 0.
+priv fn window_of(id: u32) -> u64 needs { Shell } {
+    let window = 0u64
+    let owner = [0u32]
+    loop {
+        window = Shell.find_next(0u64, window, 0u64, 0u64)
+        if window == 0u64 { break 0u64 }
+        owner[0] = 0u32
+        let _ = Shell.window_process(window, mut owner)
+        if owner[0] == id && Shell.is_visible(window) != 0 { break window }
+    }
+}
+
+pub enum LaunchState {
+    Starting
+    Up
+    /// The viewer's own message, or "" when it ended without one.
+    Failed(str)
+}
+
+/// How a launched viewer is doing. Its error box reads as a failure.
+pub fn launch_state(l: Launched) -> LaunchState needs { Shell } {
+    let window = window_of(l.id)
+    if window != 0u64 {
+        let buffer = Vec.filled<u16>(1024u64, 0u16)
+        let _ = Shell.class_name(window, mut buffer, 1024)
+        if narrow(buffer.view_of()) != "#32770" { return .Up }
+        let text = Vec.filled<u16>(1024u64, 0u16)
+        // The text control of a message box.
+        let _ = Shell.dialog_text(window, 0xFFFF, mut text, 1024)
+        return .Failed(narrow(text.view_of()))
+    }
+    // WAIT_OBJECT_0
+    if Shell.wait(l.process, 0u32) != 0u32 { return .Starting }
+    let code = [0u32]
+    let _ = Shell.exit_code(l.process, mut code)
+    if code[0] == 0u32 { .Up } else { .Failed("") }
+}
+
+pub fn forget(l: Launched) needs { Kernel } { let _ = Kernel.close_handle(l.process) }
+
+/// This process's window with this title: another instance may have the same one.
+pub fn own_window(title: str) -> u64 needs { Shell, Kernel, std.Unsafe } {
+    let name = wide_alloc(title)
+    let window = 0u64
+    let mine = Shell.current_process_id()
+    let owner = [0u32]
+    let found = loop {
+        window = Shell.find_next(0u64, window, 0u64, name)
+        if window == 0u64 { break 0u64 }
+        owner[0] = 0u32
+        let _ = Shell.window_process(window, mut owner)
+        if owner[0] == mine { break window }
+    }
+    free(name)
+    found
+}
+
+/// The program's icon, resource 1, on the window's title bar and taskbar entry.
+pub fn set_window_icon(window: u64) needs { Shell, Kernel } {
+    let icon = Shell.load_icon(Kernel.module_handle(0u64), 1u64)
+    if icon == 0u64 || window == 0u64 { return }
+    // WM_SETICON, small and big
+    let _ = Shell.send(window, 0x0080u32, 0u64, icon.to_i64())
+    let _ = Shell.send(window, 0x0080u32, 1u64, icon.to_i64())
 }
 
 /// True for the first caller in this session; the lock lasts as long as the process.

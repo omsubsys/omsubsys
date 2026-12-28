@@ -1042,13 +1042,19 @@ pub fn wait_for_vm_desktop(paths: Paths, host: Host, timeout_ns: u64, cancel: st
     fail Invalid { message: describe("Timed out waiting for the Omarchy desktop.", said) }
 }
 
+/// The remote command that reads the agent archive on stdin and installs it.
+pub fn install_command(script: str, server: str) -> str {
+    let remote: str = "set --"
+    push_shell_arg(mut remote, server)
+    remote.push(script)
+    remote
+}
+
 /// Uploads the Linux agents to `host` and installs the one for its CPU.
 /// `script` is the text of `remote/install-linux.sh`; `server` is the guest
 /// server revision to install with it, or "".
 pub fn install_agent_argv(paths: Paths, host: Host, archive: str, script: str, server: str) -> Vec<str> {
-    let remote: str = "set --"
-    push_shell_arg(mut remote, server)
-    remote.push(script)
+    let remote = install_command(script, server)
     let argv: Vec<str> = ["/bin/sh", "-c", "archive=$$1; shift; exec \"$$@\" < \"$$archive\"", "install-agent", archive.clone()]
     for word in ssh_argv(paths, host, .Interactive, remote) { argv.push(word.clone()) }
     argv

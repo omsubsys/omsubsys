@@ -23,3 +23,24 @@ test "known_hosts entries" {
     assert append_known("a b c", "d e f\n") == "a b c\nd e f\n"
 }
 
+
+test "only the scanned key lines are kept, unchanged" {
+    assert host_key_lines("# box SSH-2.0\n[box]:22 ssh-ed25519 AAAA\r\n\n@cert-authority x y z\n") == "[box]:22 ssh-ed25519 AAAA\n"
+}
+
+test "a changed or revoked key is never offered" {
+    let new = "box ssh-ed25519 BBBB\n"
+    assert host_key_conflicts("box ssh-ed25519 AAAA\n", new)
+    assert host_key_conflicts("other,box ssh-ed25519 AAAA\n", new)
+    assert host_key_conflicts("@revoked * ssh-ed25519 BBBB\n", new)
+    assert !host_key_conflicts("box ssh-ed25519 BBBB\nbox ssh-rsa AAAA\nbox2 ssh-ed25519 AAAA\n", new)
+}
+
+test "the wheel scrolls within the list and tiles have a letter" {
+    assert wheel_top(0, 20, 8, 120.0) == 3u64
+    assert wheel_top(11, 20, 8, 120.0) == 12u64
+    assert wheel_top(2, 20, 8, -120.0) == 0u64
+    assert wheel_top(0, 3, 8, 120.0) == 0u64
+    assert tile_letter(" mousepad") == "M"
+    assert tile_letter("") == "?"
+}

@@ -88,8 +88,10 @@ priv fn list(s: State, mut v: ui.View<Event>) {
                     if known.id == s.shown[i].id { icon = known.image }
                 }
                 if icon.is_none() {
-                    let tile = v.style(ui.Style { bg: .Some(t.surface), radius: 7.0 })
-                    v.rect("tile", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: tile })
+                    let tile = v.style(ui.Style { bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.12)), radius: 7.0 })
+                    v.col("tile", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: tile }) { mut v =>
+                        v.row("l", ui.Box { w: .Hug }) { mut v => label(mut v, "c", omcore.tile_letter(s.shown[i].name), 14.0, t.muted) }
+                    }
                 } else {
                     v.image("icon", ui.Size { w: 30.0, h: 30.0 }, icon)
                 }
@@ -147,6 +149,12 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
                     centred(mut v, problem.title(), problem.advice(), s.prints, "Trust and connect", .Trust)
                 } else if problem == .UnknownHost && s.notice.is_empty() {
                     centred(mut v, "Reading the host key…", target_of(s), "", "", .Tick)
+                } else if problem == .AgentMissing && s.installing {
+                    centred(mut v, "Setting up access…", "Installing the agent on ${target_of(s)}.", "", "", .Tick)
+                } else if problem == .AgentMissing && s.can_install {
+                    centred(mut v, problem.title(), "Set up access installs it in ~/.local/bin on the machine.", s.notice, "Set up access", .Setup)
+                } else if problem == .AgentMissing {
+                    centred(mut v, problem.title(), "This build has no Linux agents. Put x11-bridge-agent and wayland-bridge-agent from an omsubsys release in ~/.local/bin on the machine, then try again.", s.notice, "Try again", .Refresh)
                 } else if problem == .UnknownHost {
                     centred(mut v, "Couldn’t read the host key", "Connect to it once with ssh in a terminal to check its key.", s.notice, "Try again", .Refresh)
                 } else {
@@ -156,9 +164,24 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
                     let why: str = if s.apps.is_empty() { "No desktop apps found on this machine." } else { "No matching apps. Try another search." }
                     centred(mut v, "Nothing to show", why, "", "Refresh", .Refresh)
                 } else {
-                    list(s, mut v)
-                    let count: str = if s.notice.is_empty() { "${s.shown.len()} apps  ·  Enter opens  ·  F5 refreshes" } else { s.notice.clone() }
-                    label(mut v, "status", count, 12.0, t.subtle)
+                    v.col("wheel", ui.Box { h: .Fill }) { mut v => list(s, mut v) }
+                    v.on_input({ move e => match e.kind {
+                        .Wheel { dy, .. } => .Send(Event.Plain(if dy > 0.0 { Msg.WheelDown } else { Msg.WheelUp }))
+                        _ => .Pass
+                    } })
+                    if !s.failure.is_empty() {
+                        let st = omcore.wrap(s.failure, 60u64)
+                        lines(mut v, "failure", st, 12.0, ui.Color.over_srgb(t.text, t.accent, 0.35))
+                    } else {
+                        let count: str = if !s.opening.is_empty() {
+                            "Opening ${std.text.join(s.opening.clone(), ", ")}…"
+                        } else if s.notice.is_empty() {
+                            "${s.shown.len()} apps  ·  Enter opens  ·  F5 refreshes"
+                        } else {
+                            s.notice.clone()
+                        }
+                        label(mut v, "status", count, 12.0, t.subtle)
+                    }
                 }
             }
         }
