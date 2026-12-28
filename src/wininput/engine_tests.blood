@@ -242,7 +242,10 @@ test "IME composition suppresses keys and committed text is all or nothing" {
         release(0x69), press(SHIFT_L), press(0x31), release(0x31), release(SHIFT_L)]
     assert r.engine.text("éÉ").is_none()
     assert r.drain() == [press(0xe9), release(0xe9), press(SHIFT_L), press(0xe9), release(0xe9), release(SHIFT_L)]
-    assert r.engine.text("a€") == .Some(.Character(0x20ac))
+    assert r.engine.text("€日😀").is_none()
+    assert r.drain() == [press(0x010020AC), release(0x010020AC), press(0x010065E5), release(0x010065E5),
+        press(0x0101F600), release(0x0101F600)]
+    assert r.engine.text("a\u{1}") == .Some(.Character(1))
     assert r.drain().len() == 0
 }
 

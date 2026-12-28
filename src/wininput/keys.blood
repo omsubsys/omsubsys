@@ -58,8 +58,8 @@ priv fn char_at(s: str, index: u64) -> u32 {
 }
 
 /// Printable ASCII and Latin-1 as the Mac client sends them: the unshifted
-/// keysym, with Shift for a capital or a US shifted character. `.None` for the
-/// rest: the agent only finds keysyms already in the guest's keymap.
+/// keysym, with Shift for a capital or a US shifted character. Anything else is
+/// its Unicode keysym, which the agent maps. `.None` for control characters.
 pub fn stroke(c: u32) -> Option<Stroke> {
     if c == 32 || (c >= 97 && c <= 122) { return .Some(Stroke { keysym: c, shift: false }) }
     // A to Z, and À to Þ but for ×.
@@ -69,6 +69,7 @@ pub fn stroke(c: u32) -> Option<Stroke> {
     let shifted = r#"~!@#$%^&*()_+{}|:"<>?"#
     if index_of(base, c) is .Some(_) { return .Some(Stroke { keysym: c, shift: false }) }
     if index_of(shifted, c) is .Some(at) { return .Some(Stroke { keysym: char_at(base, at), shift: true }) }
+    if c >= 0x100 { return .Some(Stroke { keysym: 0x01000000 + c, shift: false }) }
     .None
 }
 
