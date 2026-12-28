@@ -88,7 +88,7 @@ priv fn units_of(data: [u8]) -> Vec<u16> {
     out
 }
 
-priv fn reg_string(subkey: str, value: str) -> Option<str> needs { HostApi } fails { ProbeError } {
+fn reg_string(subkey: str, value: str) -> Option<str> needs { HostApi } fails { ProbeError } {
     let .Some(found) = reg_value(subkey, value)? else { return .None }
     // REG_SZ, REG_EXPAND_SZ
     if (found.kind != 1u32 && found.kind != 2u32) || found.data.len() % 2u64 != 0u64 {

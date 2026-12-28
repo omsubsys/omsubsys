@@ -1,0 +1,2 @@
+# Tests compare files byte for byte, also on Windows.
+* text=auto eol=lf

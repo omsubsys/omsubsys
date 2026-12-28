@@ -22,12 +22,15 @@ test "the probe reads the host and evaluates it" {
 @target(os: "windows")
 test "dismapi loads and, when elevated, reads a feature without changing it" {
     provide { std.Unsafe } {
-        provide { win.Secure, SetupApi, DismApi } {
+        provide { win.Secure, HostApi, SetupApi, DismApi } {
             let path = dismapi_path()?
             assert std.text.lower(path).ends_with("\\system32\\dismapi.dll")
             let dism = load_dism()?
-            if process_is_elevated() {
-                let _ = dbg(read_feature_states(dism)?)
+            // Windows Server, which hosted runners use, is unsupported and names
+            // the features differently.
+            let edition = classify_edition(reg_string(CURRENT_VERSION_KEY, "EditionID")? ?? "", "")
+            if process_is_elevated() && !(edition is .Server) {
+                assert read_feature_states(dism)?.len() == required_features().len()
             }
         }
     }
