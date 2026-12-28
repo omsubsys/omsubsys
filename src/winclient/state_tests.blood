@@ -6,6 +6,8 @@ namespace winclient
 test "search filters, arrows stay inside, Escape clears then hides" {
     let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
     let s = State { paths: paths }
+    // Opening needs a machine to open on.
+    s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
     s.apps.push(omcore.App { id: "files", name: "Files" })
     s.apps.push(omcore.App { id: "mpv", name: "mpv" })
     s.filter()
