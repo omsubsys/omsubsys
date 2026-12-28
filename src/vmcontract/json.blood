@@ -1,0 +1,84 @@
+/// Strict reading of contract JSON, and the canonical string form used for the
+/// manifest signing payload.
+namespace vmcontract
+
+pub fn parse_json(json: [u8]) -> std.json.Doc fails { ContractError } {
+    try { std.json.Doc.parse_bytes(json)? } catch {
+        std.json.Bad { .. } => fail ContractError.MalformedJson("not a JSON document")
+    }
+}
+
+priv fn malformed(reason: str) -> ContractError { .MalformedJson(reason.clone()) }
+
+/// Requires an object with exactly the fields in `names`, each once.
+priv fn exact_object(node: std.json.DocNode, names: [str]) fails { ContractError } {
+    if !node.is_object() { fail malformed("expected an object") }
+    let seen = Vec.new<str>()
+    let fields = node.fields()
+    while fields.next(node) is .Some(f) {
+        let key = f.key_str()
+        let known = false
+        for name in names {
+            if f.key_eq(name) { known = true }
+        }
+        if !known { fail malformed("unknown field `$key`") }
+        if seen.contains(key) { fail malformed("duplicate field `$key`") }
+        seen.push(move key)
+    }
+    for name in names {
+        if node.get(name).is_none() { fail malformed("missing field `$name`") }
+    }
+}
+
+priv fn text_field(node: std.json.DocNode, name: str) -> str fails { ContractError } {
+    let .Some(value) = node.get(name) else { fail malformed("missing field `$name`") }
+    let .Some(text) = value.as_str() else { fail malformed("`$name` must be a string") }
+    text
+}
+
+priv fn u64_field(node: std.json.DocNode, name: str) -> u64 fails { ContractError } {
+    let .Some(value) = node.get(name) else { fail malformed("missing field `$name`") }
+    let .Some(number) = value.as_u64() else { fail malformed("`$name` must be an unsigned integer") }
+    number
+}
+
+priv fn u32_field(node: std.json.DocNode, name: str) -> u64 fails { ContractError } {
+    let number = u64_field(node, name)?
+    if number > 0xffffffff { fail malformed("`$name` is out of range") }
+    number
+}
+
+priv fn bool_field(node: std.json.DocNode, name: str) -> bool fails { ContractError } {
+    let .Some(value) = node.get(name) else { fail malformed("missing field `$name`") }
+    let .Some(flag) = value.as_bool() else { fail malformed("`$name` must be a boolean") }
+    flag
+}
+
+/// A string field that only admits `only`.
+priv fn fixed_field(node: std.json.DocNode, name: str, only: str) fails { ContractError } {
+    let found = text_field(node, name)?
+    if found != only { fail malformed("unknown variant `$found`, expected `$only`") }
+}
+
+/// `text` as a JSON string: the escapes `serde_json` writes, everything else raw.
+pub fn json_string(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_byte('"')
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == '"' { out.push_str("\\\"") }
+        else if b == '\\' { out.push_str("\\\\") }
+        else if b == '\n' { out.push_str("\\n") }
+        else if b == '\r' { out.push_str("\\r") }
+        else if b == '\t' { out.push_str("\\t") }
+        else if b == 8 { out.push_str("\\b") }
+        else if b == 12 { out.push_str("\\f") }
+        else if b < 0x20 {
+            out.push_str("\\u00")
+            out.push_byte(hex_digit(b >> 4))
+            out.push_byte(hex_digit(b & 15))
+        } else { out.push_byte(b) }
+    }
+    out.push_byte('"')
+    out.to_str() ?? ""
+}

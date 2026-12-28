@@ -1,0 +1,43 @@
+namespace vmcontract
+
+/// Why a contract document was refused.
+pub enum ContractError {
+    /// Not JSON, or not this schema: unknown, missing, repeated or mistyped fields.
+    MalformedJson { reason: str }
+    UnsupportedSchemaVersion { found: u64, expected: u64 }
+    InvalidField { field: str, reason: str }
+    MissingArchitecture { arch: str }
+    InvalidDownloadUrl { reason: str }
+    InvalidImageSize { reason: str }
+    InvalidSha256 { reason: str }
+    InvalidCompatibility { reason: str }
+    UnknownSigningKey { key_id: str }
+    SignatureVerificationFailed
+    InvalidTrustedKey { reason: str }
+    InvalidSshKey { field: str, reason: str }
+    InvalidProvisioningId { reason: str }
+    InvalidHostPattern { reason: str }
+    InvalidDiskSpec { reason: str }
+    InvalidSignal { reason: str }
+}
+
+pub fn ContractError.message(e: ContractError) -> str {
+    match e {
+        .MalformedJson(reason) => "malformed contract JSON: $reason"
+        .UnsupportedSchemaVersion { found, expected } => "unsupported schema_version $found, expected $expected"
+        .InvalidField { field, reason } => "invalid `$field`: $reason"
+        .MissingArchitecture(arch) => "manifest is missing architecture `$arch`"
+        .InvalidDownloadUrl(reason) => "invalid download_url: $reason"
+        .InvalidImageSize(reason) => "invalid size_bytes: $reason"
+        .InvalidSha256(reason) => "invalid sha256: $reason"
+        .InvalidCompatibility(reason) => "unsatisfied compatibility requirement: $reason"
+        .UnknownSigningKey(key_id) => "manifest signing key `$key_id` is not trusted"
+        .SignatureVerificationFailed => "manifest Ed25519 signature verification failed"
+        .InvalidTrustedKey(reason) => "invalid trusted key: $reason"
+        .InvalidSshKey { field, reason } => "invalid SSH public key in `$field`: $reason"
+        .InvalidProvisioningId(reason) => "invalid provisioning_id: $reason"
+        .InvalidHostPattern(reason) => "invalid known_hosts host: $reason"
+        .InvalidDiskSpec(reason) => "invalid disk specification: $reason"
+        .InvalidSignal(reason) => "invalid seed signal: $reason"
+    }
+}

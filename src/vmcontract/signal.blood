@@ -1,0 +1,124 @@
+/// The guest writes one of these after first boot; both carry the seed's
+/// `provisioning_id`, so an old run's result is not mistaken for this one.
+namespace vmcontract
+
+pub const SIGNAL_SCHEMA_VERSION: u64 = 1
+pub const COMPLETION_SIGNAL_PATH: str = "/var/lib/omsubsys/first-boot/complete.json"
+pub const ERROR_SIGNAL_PATH: str = "/var/lib/omsubsys/first-boot/error.json"
+
+pub struct CompletionSignal {
+    pub schema_version: u64
+    pub provisioning_id: str
+    pub ssh_host_key_fingerprint_sha256: str
+    pub completed_at: str
+}
+
+pub struct ErrorSignal {
+    pub schema_version: u64
+    pub provisioning_id: str
+    pub stage: str
+    pub code: str
+    pub message: str
+    pub failed_at: str
+}
+
+pub enum SeedSignal {
+    Complete { signal: CompletionSignal }
+    Error { signal: ErrorSignal }
+}
+
+pub fn SeedSignal.provisioning_id(s: SeedSignal) -> str {
+    match s {
+        .Complete(signal) => signal.provisioning_id.clone()
+        .Error(signal) => signal.provisioning_id.clone()
+    }
+}
+
+priv fn bad_signal(reason: str) -> ContractError { .InvalidSignal(reason.clone()) }
+
+priv fn check_header(version: u64, id: str, at_field: str, at: str) fails { ContractError } {
+    if version != SIGNAL_SCHEMA_VERSION {
+        fail ContractError.UnsupportedSchemaVersion { found: version, expected: SIGNAL_SCHEMA_VERSION }
+    }
+    validate_provisioning_id(id)?
+    if !is_rfc3339_utc(at) { fail bad_signal("$at_field must be a UTC RFC 3339 timestamp `YYYY-MM-DDTHH:MM:SSZ`") }
+}
+
+pub fn CompletionSignal.validate(s: CompletionSignal) fails { ContractError } {
+    check_header(s.schema_version, s.provisioning_id, "completed_at", s.completed_at)?
+    if !is_valid_sha256_fingerprint(s.ssh_host_key_fingerprint_sha256) {
+        fail bad_signal("ssh_host_key_fingerprint_sha256 must be `SHA256:<43 unpadded base64 characters>`")
+    }
+}
+
+/// Requires the signal to answer this seed, with its host key.
+pub fn CompletionSignal.validate_against_seed(s: CompletionSignal, seed: FirstBootSeed) fails { ContractError } {
+    s.validate()?
+    seed.validate()?
+    if s.provisioning_id != seed.provisioning_id {
+        fail bad_signal("completion provisioning_id `${s.provisioning_id}` does not match seed `${seed.provisioning_id}`")
+    }
+    let key = parse_ssh_ed25519_public_key("guest_host_key.public_key", seed.host_public_key)?
+    if s.ssh_host_key_fingerprint_sha256 != key.fingerprint_sha256 {
+        fail bad_signal("completion host key fingerprint does not match the seed host key (${key.fingerprint_sha256})")
+    }
+}
+
+pub fn ErrorSignal.validate(s: ErrorSignal) fails { ContractError } {
+    check_header(s.schema_version, s.provisioning_id, "failed_at", s.failed_at)?
+    if !is_signal_token(s.stage) { fail bad_signal("stage must be 1-64 lowercase kebab-case characters") }
+    if !is_signal_token(s.code) { fail bad_signal("code must be 1-64 lowercase kebab-case characters") }
+    if is_blank(s.message) || s.message.len() > 1024 || has_control(s.message) {
+        fail bad_signal("message must be 1-1024 bytes without control characters")
+    }
+}
+
+/// Parses and validates either signal file.
+pub fn parse_seed_signal(json: [u8]) -> SeedSignal fails { ContractError } {
+    try { read_signal(json)? } catch {
+        // Every shape problem is an invalid signal.
+        ContractError.MalformedJson(reason) => fail bad_signal(reason)
+        e => fail e
+    }
+}
+
+priv fn read_signal(json: [u8]) -> SeedSignal fails { ContractError } {
+    let doc = parse_json(json)?
+    let root = doc.root()
+    if !root.is_object() { fail malformed("expected an object") }
+    let status = text_field(root, "status")?
+    if status == "complete" {
+        exact_object(root, ["schema_version", "provisioning_id", "status", "ssh_host_key_fingerprint_sha256", "completed_at"])?
+        let signal = CompletionSignal {
+            schema_version: u32_field(root, "schema_version")?
+            provisioning_id: text_field(root, "provisioning_id")?
+            ssh_host_key_fingerprint_sha256: text_field(root, "ssh_host_key_fingerprint_sha256")?
+            completed_at: text_field(root, "completed_at")?
+        }
+        signal.validate()?
+        return .Complete(move signal)
+    }
+    if status != "error" { fail bad_signal("unknown signal status `$status`") }
+    exact_object(root, ["schema_version", "provisioning_id", "status", "stage", "code", "message", "failed_at"])?
+    let signal = ErrorSignal {
+        schema_version: u32_field(root, "schema_version")?
+        provisioning_id: text_field(root, "provisioning_id")?
+        stage: text_field(root, "stage")?
+        code: text_field(root, "code")?
+        message: text_field(root, "message")?
+        failed_at: text_field(root, "failed_at")?
+    }
+    signal.validate()?
+    .Error(move signal)
+}
+
+/// Parses a signal and requires it to be for `expected_id`.
+pub fn parse_seed_signal_for(json: [u8], expected_id: str) -> SeedSignal fails { ContractError } {
+    validate_provisioning_id(expected_id)?
+    let signal = parse_seed_signal(json)?
+    let found = signal.provisioning_id()
+    if found != expected_id {
+        fail bad_signal("signal provisioning_id `$found` does not match expected `$expected_id`")
+    }
+    signal
+}

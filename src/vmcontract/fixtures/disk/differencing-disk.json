@@ -1,0 +1,7 @@
+{
+  "vm_id": "workspace-001",
+  "child_path": "C:\\Users\\scott\\AppData\\Local\\omsubsys\\vms\\workspace-001\\disk.vhdx",
+  "parent_path": "C:\\Users\\scott\\AppData\\Local\\omsubsys\\base\\afeb1c1c4ddae889d9c0636a165f82ad333a991ca9872aa7963c8d14add22597.vhdx",
+  "parent_sha256": "afeb1c1c4ddae889d9c0636a165f82ad333a991ca9872aa7963c8d14add22597",
+  "parent_size_bytes": 4294967296
+}

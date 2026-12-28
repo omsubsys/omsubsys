@@ -1,0 +1,89 @@
+/// OpenSSH Ed25519 public key lines, checked before they reach `known_hosts`
+/// or `authorized_keys`.
+namespace vmcontract
+
+priv const SSH_ED25519: str = "ssh-ed25519"
+
+pub struct SshPublicKey {
+    /// Canonical standard base64 of the wire blob.
+    pub base64: str
+    /// `SHA256:<unpadded base64>`, as `ssh-keygen -lf` prints it.
+    pub fingerprint_sha256: str
+    pub comment: Option<str>
+}
+
+pub fn SshPublicKey.canonical_line(k: SshPublicKey) -> str { "$SSH_ED25519 ${k.base64}" }
+
+/// The wire blob of `key`: `string "ssh-ed25519"`, `string key`.
+priv fn wire_blob(key: [u8]) -> Vec<u8> {
+    let wire = std.bytes.Bytes.new()
+    wire.push_u32_be(11)
+    wire.push_str(SSH_ED25519)
+    wire.push_u32_be(32)
+    wire.push_bytes(key)
+    std.bytes.Bytes.into_vec(move wire)
+}
+
+priv fn is_blank_byte(b: u8) -> bool { b == ' ' || b == '\t' }
+
+/// One `ssh-ed25519 <base64> [comment]` line; no options, control characters or
+/// outer whitespace.
+pub fn parse_ssh_ed25519_public_key(field: str, input: str) -> SshPublicKey fails { ContractError } {
+    if input.is_empty() { fail bad_ssh(field, "must not be empty") }
+    if input.len() > 1024 { fail bad_ssh(field, "must be at most 1024 bytes") }
+    if has_outer_space(input) { fail bad_ssh(field, "must not have leading or trailing whitespace") }
+    if has_control(input) { fail bad_ssh(field, "must be a single line without control characters") }
+    if !input.starts_with("ssh-ed25519 ") { fail bad_ssh(field, "expected `ssh-ed25519 <base64> [comment]`") }
+    let from: u64 = SSH_ED25519.len()
+    while from < input.len() && is_blank_byte(input.byte(from)) { from += 1 }
+    let to = from
+    while to < input.len() && !is_blank_byte(input.byte(to)) { to += 1 }
+    if to == from { fail bad_ssh(field, "missing base64 key payload") }
+    let base64 = input[from..to].clone()
+    let comment: Option<str> = .None
+    if to < input.len() {
+        let rest = input[to..input.len()].trim().clone()
+        if rest.is_empty() { fail bad_ssh(field, "comment must not be whitespace only") }
+        if rest.len() > 256 { fail bad_ssh(field, "comment must be at most 256 bytes") }
+        comment = .Some(move rest)
+    }
+    let decoded = try std.enc.base64_decode_vec(std.bytes.of_str(base64).view_of(), .Standard)
+    let .Ok(wire) = decoded else { fail bad_ssh(field, "base64 payload is not valid standard base64") }
+    if wire.len() != 51 { fail bad_ssh(field, "wire payload is not a 32-byte ssh-ed25519 public key") }
+    let key = wire.view_of()[19..51]
+    if encode_lower_hex(wire.view_of()[0..19]) != encode_lower_hex(wire_blob(key).view_of()[0..19]) {
+        fail bad_ssh(field, "wire payload is not an ssh-ed25519 key")
+    }
+    if std.enc.base64_str(wire.view_of(), .Standard) != base64 { fail bad_ssh(field, "base64 payload is not canonical") }
+    if is_weak_or_noncanonical(key) { fail bad_ssh(field, "Ed25519 public key is weak") }
+    let digest = std.crypto.sha256(wire.view_of())
+    SshPublicKey {
+        base64: move base64
+        fingerprint_sha256: "SHA256:${std.enc.base64_str(digest, .StandardNoPad)}"
+        comment: move comment
+    }
+}
+
+priv fn bad_ssh(field: str, reason: str) -> ContractError {
+    .InvalidSshKey { field: field.clone(), reason: reason.clone() }
+}
+
+/// The `ssh-ed25519` line of a 32-byte public key.
+pub fn encode_ssh_ed25519_public_key(key: [u8], comment: Option<str>) -> str fails { ContractError } {
+    if key.len != 32 { fail bad_ssh("key", "an Ed25519 public key is 32 bytes") }
+    let line = "$SSH_ED25519 ${std.enc.base64_str(wire_blob(key).view_of(), .Standard)}"
+    let .Some(text) = comment else { return line }
+    if text.is_empty() || text.len() > 256 || has_outer_space(text) || has_control(text) {
+        fail bad_ssh("comment", "comment must be printable, trimmed and at most 256 bytes")
+    }
+    "$line $text"
+}
+
+pub fn is_valid_sha256_fingerprint(value: str) -> bool {
+    if !value.starts_with("SHA256:") || value.len() != 50 || value.contains("=") { return false }
+    let encoded = value[7..value.len()].clone()
+    match try std.enc.base64_decode_vec(std.bytes.of_str(encoded).view_of(), .StandardNoPad) {
+        .Ok(bytes) => bytes.len() == 32
+        .Err(_) => false
+    }
+}

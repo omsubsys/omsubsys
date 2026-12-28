@@ -1,0 +1,327 @@
+/// The signed, versioned VM image manifest. An envelope holds `manifest` and an
+/// Ed25519 `signature` over its canonical JSON.
+namespace vmcontract
+
+pub const MANIFEST_SCHEMA_VERSION: u64 = 1
+/// 512 GiB, guarding size arithmetic.
+pub const MAX_IMAGE_SIZE_BYTES: u64 = 549755813888
+pub const MIN_WINDOWS_BUILD: u64 = 19041
+priv const MAX_RELEASE_NOTES: u64 = 16384
+
+@derive(Copy, Eq)
+pub enum Architecture { X86_64, Aarch64 }
+
+pub fn Architecture.name(a: Architecture) -> str {
+    match a {
+        .X86_64 => "x86_64"
+        .Aarch64 => "aarch64"
+    }
+}
+
+@derive(Copy, Eq)
+pub enum WindowsEdition { Professional, Enterprise, Education }
+
+pub fn WindowsEdition.name(e: WindowsEdition) -> str {
+    match e {
+        .Professional => "professional"
+        .Enterprise => "enterprise"
+        .Education => "education"
+    }
+}
+
+/// Firmware (`uefi`), session mode (`headless`) and compositor (`hyprland`)
+/// admit one value each, which parsing requires.
+pub struct CompatibilityRequirements {
+    pub hyperv_generation: u64
+    pub min_windows_build: u64
+    pub windows_editions: Vec<WindowsEdition>
+    pub integration_services: bool
+    pub xwayland: bool
+    pub software_rendering: bool
+}
+
+pub struct ArchitectureImage {
+    pub download_url: str
+    pub size_bytes: u64
+    pub sha256: str
+    pub compatibility: CompatibilityRequirements
+}
+
+pub struct Manifest {
+    pub schema_version: u64
+    pub image_version: str
+    pub release_notes: str
+    pub x86_64: Option<ArchitectureImage>
+    pub aarch64: Option<ArchitectureImage>
+}
+
+pub struct SignedManifest {
+    pub manifest: Manifest
+    pub key_id: str
+    /// 64 bytes as lowercase hex.
+    pub signature_hex: str
+}
+
+pub fn Manifest.image_for(m: Manifest, arch: Architecture) -> ArchitectureImage fails { ContractError } {
+    let image = match arch {
+        .X86_64 => m.x86_64.clone()
+        .Aarch64 => m.aarch64.clone()
+    }
+    let .Some(found) = image else { fail ContractError.MissingArchitecture(arch.name()) }
+    found.clone()
+}
+
+pub fn Manifest.validate(m: Manifest) fails { ContractError } {
+    if m.schema_version != MANIFEST_SCHEMA_VERSION {
+        fail ContractError.UnsupportedSchemaVersion { found: m.schema_version, expected: MANIFEST_SCHEMA_VERSION }
+    }
+    if !is_image_version(m.image_version) {
+        fail ContractError.InvalidField {
+            field: "image_version"
+            reason: "expected 1-64 ASCII characters from [A-Za-z0-9.+_-], starting alphanumeric"
+        }
+    }
+    validate_release_notes(m.release_notes)?
+    for arch in [Architecture.X86_64, Architecture.Aarch64] {
+        m.image_for(arch)?.validate(arch)?
+    }
+}
+
+priv fn validate_release_notes(value: str) fails { ContractError } {
+    let reason: str = ""
+    if is_blank(value) { reason = "must not be empty" }
+    else if value.len() > MAX_RELEASE_NOTES { reason = "must be at most $MAX_RELEASE_NOTES bytes" }
+    else {
+        for c in value.chars() {
+            if is_control_char(c) && c != '\n' && c != '\t' {
+                reason = "must not contain control characters other than newline and tab"
+            }
+        }
+    }
+    if !reason.is_empty() { fail ContractError.InvalidField { field: "release_notes", reason: move reason } }
+}
+
+pub fn ArchitectureImage.validate(image: ArchitectureImage, arch: Architecture) fails { ContractError } {
+    validate_download_url(image.download_url)?
+    validate_image_size(image.size_bytes)?
+    validate_sha256(image.sha256)?
+    let reason = incompatibility(image.compatibility)
+    if !reason.is_empty() { fail ContractError.InvalidCompatibility("${arch.name()}: $reason") }
+}
+
+/// "" when the requirements are ones this client can meet.
+priv fn incompatibility(c: CompatibilityRequirements) -> str {
+    if c.hyperv_generation != 2 { return "hyperv_generation must be 2, got ${c.hyperv_generation}" }
+    if c.min_windows_build < MIN_WINDOWS_BUILD {
+        return "min_windows_build must be at least $MIN_WINDOWS_BUILD, got ${c.min_windows_build}"
+    }
+    if c.windows_editions.is_empty() { return "windows_editions must not be empty" }
+    for i in 0..c.windows_editions.len() {
+        for j in 0..i {
+            if c.windows_editions[j] == c.windows_editions[i] {
+                return "windows_editions contains duplicate `${c.windows_editions[i].name()}`"
+            }
+        }
+    }
+    if !c.integration_services { return "integration_services must be true" }
+    if !c.xwayland { return "session.xwayland must be true" }
+    if !c.software_rendering { return "session.software_rendering must be true" }
+    ""
+}
+
+pub fn validate_image_size(size: u64) fails { ContractError } {
+    if size == 0 { fail ContractError.InvalidImageSize("must be greater than zero") }
+    if size > MAX_IMAGE_SIZE_BYTES { fail ContractError.InvalidImageSize("must be at most $MAX_IMAGE_SIZE_BYTES bytes") }
+}
+
+// Parsing: unknown, missing, repeated and mistyped fields are all refused.
+
+pub fn parse_signed_manifest(json: [u8]) -> SignedManifest fails { ContractError } {
+    let doc = parse_json(json)?
+    let root = doc.root()
+    exact_object(root, ["manifest", "signature"])?
+    let .Some(body) = root.get("manifest") else { fail malformed("missing manifest") }
+    let .Some(signature) = root.get("signature") else { fail malformed("missing signature") }
+    exact_object(signature, ["algorithm", "key_id", "signature_hex"])?
+    fixed_field(signature, "algorithm", "ed25519")?
+    SignedManifest {
+        manifest: read_manifest(body)?
+        key_id: text_field(signature, "key_id")?
+        signature_hex: text_field(signature, "signature_hex")?
+    }
+}
+
+priv fn read_manifest(node: std.json.DocNode) -> Manifest fails { ContractError } {
+    exact_object(node, ["schema_version", "image_version", "release_notes", "architectures"])?
+    let .Some(images) = node.get("architectures") else { fail malformed("missing architectures") }
+    if !images.is_object() { fail malformed("architectures must be an object") }
+    let x86: Option<ArchitectureImage> = .None
+    let arm: Option<ArchitectureImage> = .None
+    let fields = images.fields()
+    while fields.next(images) is .Some(f) {
+        let key = f.key_str()
+        let arch = if key == "x86_64" { Architecture.X86_64 }
+            else if key == "aarch64" { Architecture.Aarch64 }
+            else { fail malformed("unknown variant `$key`, expected `x86_64` or `aarch64`") }
+        let seen = match arch {
+            .X86_64 => x86.is_some()
+            .Aarch64 => arm.is_some()
+        }
+        if seen { fail malformed("duplicate architecture key `$key`") }
+        // The value of this field; `get` would return the first of a repeat.
+        let .Some(value) = images.get(key) else { fail malformed("missing architecture") }
+        let image = read_image(value)?
+        match arch {
+            .X86_64 => x86 = .Some(move image)
+            .Aarch64 => arm = .Some(move image)
+        }
+    }
+    Manifest {
+        schema_version: u32_field(node, "schema_version")?
+        image_version: text_field(node, "image_version")?
+        release_notes: text_field(node, "release_notes")?
+        x86_64: move x86
+        aarch64: move arm
+    }
+}
+
+priv fn read_image(node: std.json.DocNode) -> ArchitectureImage fails { ContractError } {
+    exact_object(node, ["download_url", "size_bytes", "sha256", "compatibility"])?
+    let .Some(compat) = node.get("compatibility") else { fail malformed("missing compatibility") }
+    ArchitectureImage {
+        download_url: text_field(node, "download_url")?
+        size_bytes: u64_field(node, "size_bytes")?
+        sha256: text_field(node, "sha256")?
+        compatibility: read_compatibility(compat)?
+    }
+}
+
+priv fn read_compatibility(node: std.json.DocNode) -> CompatibilityRequirements fails { ContractError } {
+    exact_object(node, ["hyperv_generation", "firmware", "min_windows_build", "windows_editions",
+        "integration_services", "session"])?
+    fixed_field(node, "firmware", "uefi")?
+    let .Some(session) = node.get("session") else { fail malformed("missing session") }
+    exact_object(session, ["mode", "compositor", "xwayland", "software_rendering"])?
+    fixed_field(session, "mode", "headless")?
+    fixed_field(session, "compositor", "hyprland")?
+    let .Some(list) = node.get("windows_editions") else { fail malformed("missing windows_editions") }
+    if !list.is_array() { fail malformed("windows_editions must be an array") }
+    let editions = Vec.new<WindowsEdition>()
+    for i in 0..list.len() {
+        let .Some(item) = list.at(i) else { fail malformed("missing edition") }
+        let name = item.as_str() ?? ""
+        editions.push(if name == "professional" { WindowsEdition.Professional }
+            else if name == "enterprise" { WindowsEdition.Enterprise }
+            else if name == "education" { WindowsEdition.Education }
+            else { fail malformed("unknown Windows edition `$name`") })
+    }
+    CompatibilityRequirements {
+        hyperv_generation: u32_field(node, "hyperv_generation")?
+        min_windows_build: u32_field(node, "min_windows_build")?
+        windows_editions: move editions
+        integration_services: bool_field(node, "integration_services")?
+        xwayland: bool_field(session, "xwayland")?
+        software_rendering: bool_field(session, "software_rendering")?
+    }
+}
+
+// Canonical JSON: compact, keys in code point order. These are the signed bytes.
+
+priv fn canonical_image(image: ArchitectureImage) -> str {
+    let c = image.compatibility.clone()
+    let editions = Vec.new<str>()
+    for e in c.windows_editions { editions.push(json_string(e.name())) }
+    let session = "{\"compositor\":\"hyprland\",\"mode\":\"headless\",\"software_rendering\":${c.software_rendering},\"xwayland\":${c.xwayland}}"
+    let compat = "{\"firmware\":\"uefi\",\"hyperv_generation\":${c.hyperv_generation},\"integration_services\":${c.integration_services},\"min_windows_build\":${c.min_windows_build},\"session\":$session,\"windows_editions\":[${std.text.join(editions, ",")}]}"
+    "{\"compatibility\":$compat,\"download_url\":${json_string(image.download_url)},\"sha256\":${json_string(image.sha256)},\"size_bytes\":${image.size_bytes}}"
+}
+
+pub fn canonical_manifest(m: Manifest) -> str {
+    let images = Vec.new<str>()
+    if m.aarch64 is .Some(image) { images.push("\"aarch64\":${canonical_image(image)}") }
+    if m.x86_64 is .Some(image) { images.push("\"x86_64\":${canonical_image(image)}") }
+    "{\"architectures\":{${std.text.join(images, ",")}},\"image_version\":${json_string(m.image_version)},\"release_notes\":${json_string(m.release_notes)},\"schema_version\":${m.schema_version}}"
+}
+
+/// Validates the manifest and verifies its signature against `trusted`.
+pub fn SignedManifest.verify(signed: SignedManifest, trusted: TrustedKeys) fails { ContractError } {
+    signed.manifest.validate()?
+    if !is_key_id(signed.key_id) {
+        fail ContractError.InvalidField {
+            field: "signature.key_id"
+            reason: "expected 1-64 ASCII characters from [A-Za-z0-9._-], starting alphanumeric"
+        }
+    }
+    let signature = decode_lower_hex(signed.signature_hex, 64, "signature.signature_hex")?
+    let .Some(key) = trusted_key(trusted, signed.key_id) else { fail ContractError.UnknownSigningKey(signed.key_id.clone()) }
+    let payload = canonical_manifest(signed.manifest)
+    if !verify_strict(key, std.bytes.of_str(payload).view_of(), signature.view_of()) {
+        fail ContractError.SignatureVerificationFailed
+    }
+}
+
+pub fn parse_and_verify_manifest(json: [u8], trusted: TrustedKeys) -> Manifest fails { ContractError } {
+    let signed = parse_signed_manifest(json)?
+    signed.verify(trusted)?
+    let SignedManifest { manifest, .. } = move signed
+    manifest
+}
+
+// Download URLs.
+
+priv fn bad_url(reason: str) -> ContractError { .InvalidDownloadUrl(reason.clone()) }
+
+/// `https://` only, no userinfo or fragment, a DNS, IPv4 or `[IPv6]` host, an
+/// optional port, a path other than `/`, an optional query, at most 2048 bytes.
+pub fn validate_download_url(value: str) fails { ContractError } {
+    if value.is_empty() || value.len() > 2048 { fail bad_url("must be 1-2048 bytes") }
+    for i in 0..value.len() {
+        let b = value.byte(i)
+        if b < 0x21 || b > 0x7e || b == '\\' || b == '#' {
+            fail bad_url("must be printable ASCII without whitespace, backslash or fragment")
+        }
+    }
+    if !value.starts_with("https://") { fail bad_url("must use the https:// scheme") }
+    let rest = value[8..value.len()].clone()
+    let end: u64 = 0
+    while end < rest.len() && rest.byte(end) != '/' && rest.byte(end) != '?' { end += 1 }
+    let authority = rest[0..end].clone()
+    if authority.contains("@") { fail bad_url("must not include userinfo") }
+    validate_authority(authority)?
+    let tail = rest[end..rest.len()].clone()
+    let parts = tail.split("?")
+    if !tail.starts_with("/") || parts[0] == "/" { fail bad_url("must include a non-root path") }
+    let segments = parts[0].split("/")
+    if parts[0].contains("//") || segments.contains("..") || segments.contains(".") {
+        fail bad_url("path must not contain empty, `.` or `..` segments")
+    }
+    if parts.len() > 2 || (parts.len() == 2 && parts[1].is_empty()) {
+        fail bad_url("query must be non-empty and not contain `?`")
+    }
+}
+
+priv fn validate_authority(authority: str) fails { ContractError } {
+    if authority.is_empty() { fail bad_url("missing host") }
+    let port: Option<str> = .None
+    if authority.starts_with("[") {
+        let close: u64 = 1
+        while close < authority.len() && authority.byte(close) != ']' { close += 1 }
+        if close == authority.len() { fail bad_url("unterminated bracketed IPv6 host") }
+        if !is_ipv6(authority[1..close].clone()) { fail bad_url("invalid bracketed IPv6 host") }
+        let after = authority[close + 1..authority.len()].clone()
+        if after.starts_with(":") { port = .Some(after[1..after.len()].clone()) }
+        else if !after.is_empty() { fail bad_url("unexpected characters after bracketed IPv6 host") }
+    } else {
+        let parts = authority.split(":")
+        if parts.len() > 2 { fail bad_url("IPv6 hosts must be bracketed") }
+        let host = parts[0].clone()
+        if host.is_empty() { fail bad_url("missing host") }
+        if !is_ipv4(host) && !is_dns_name(host) { fail bad_url("invalid host `$host`") }
+        if parts.len() == 2 { port = .Some(parts[1].clone()) }
+    }
+    if port is .Some(text) {
+        if text.is_empty() || text.len() > 5 || number_at(text, 0, text.len()).is_none() { fail bad_url("invalid port") }
+        let number = number_at(text, 0, text.len()) ?? 0
+        if number == 0 || number > 65535 { fail bad_url("port must be between 1 and 65535") }
+    }
+}

@@ -1,0 +1,99 @@
+/// Ed25519 public keys: trusted manifest keys and verification. Public
+/// material only; nothing here signs.
+namespace vmcontract
+
+/// The canonical encodings of the eight points of small order.
+priv const SMALL_ORDER: [str; 8] = [
+    "0100000000000000000000000000000000000000000000000000000000000000"
+    "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f"
+    "0000000000000000000000000000000000000000000000000000000000000000"
+    "0000000000000000000000000000000000000000000000000000000000000080"
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05"
+    "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc85"
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a"
+    "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac03fa"
+]
+
+/// Whether a 32-byte key is one `verify_strict` could never accept: a small
+/// order point or a `y` not reduced mod 2^255-19. It does not test that the
+/// bytes are on the curve; verification does.
+priv fn is_weak_or_noncanonical(key: [u8]) -> bool {
+    let hex = encode_lower_hex(key)
+    for point in SMALL_ORDER {
+        if hex == point { return true }
+    }
+    // y >= p: ed..ff 7f, the top bit being x's sign.
+    let high = key[0] >= 0xed && (key[31] & 0x7f) == 0x7f
+    for i in 1..31 {
+        if key[i] != 0xff { high = false }
+    }
+    high
+}
+
+/// `ed25519-dalek`'s `verify_strict`. Blood's `std.crypto` already refuses
+/// `S >= L`, a non-canonical `R` and any key outside the prime-order subgroup
+/// (stricter than dalek for mixed-order keys), and checks the cofactorless
+/// equation, which leaves the identity as the only small-order `R` to refuse.
+pub fn verify_strict(key: [u8], message: [u8], signature: [u8]) -> bool {
+    if key.len != 32 || signature.len != 64 { return false }
+    if encode_lower_hex(signature[0..32]) == SMALL_ORDER[0] { return false }
+    let public: [u8; 32] = [0u8; 32]
+    for i in 0..32 { public[i] = key[i] }
+    std.crypto.ed25519_verify_bytes(public, message, signature) == .Valid
+}
+
+priv struct TrustedKey {
+    pub key_id: str
+    pub public: Vec<u8>
+}
+
+/// Trusted keys by id.
+pub struct TrustedKeys {
+    priv keys: Vec<TrustedKey>
+}
+
+pub fn TrustedKeys.new() -> TrustedKeys { TrustedKeys { keys: [] } }
+
+pub fn TrustedKeys.contains(t: TrustedKeys, key_id: str) -> bool { trusted_key(t, key_id).is_some() }
+
+pub fn TrustedKeys.len(t: TrustedKeys) -> u64 { t.keys.len() }
+
+priv fn trusted_key(t: TrustedKeys, key_id: str) -> Option<Vec<u8>> {
+    for entry in t.keys {
+        if entry.key_id == key_id { return .Some(entry.public.clone()) }
+    }
+    .None
+}
+
+priv fn bad_key(reason: str) -> ContractError { .InvalidTrustedKey(reason.clone()) }
+
+/// Adds one key from hex; refuses duplicate ids and malformed or weak keys.
+pub fn TrustedKeys.insert(mut t: TrustedKeys, key_id: str, public_key_hex: str) fails { ContractError } {
+    if !is_key_id(key_id) { fail bad_key("invalid key_id `$key_id`") }
+    if t.contains(key_id) { fail bad_key("duplicate trusted key_id `$key_id`") }
+    if !is_lower_hex(public_key_hex, 64) { fail bad_key("public_key_hex must be 64 lowercase hexadecimal characters") }
+    let public = decode_lower_hex(public_key_hex, 32, "public_key_hex")?
+    if is_weak_or_noncanonical(public.view_of()) { fail bad_key("public key is weak or not canonical") }
+    t.keys.push(TrustedKey { key_id: key_id.clone(), public: move public })
+}
+
+/// A `{"schema_version":1,"keys":[{key_id,algorithm,public_key_hex}]}` document.
+pub fn parse_trusted_keys(json: [u8]) -> TrustedKeys fails { ContractError } {
+    let doc = parse_json(json)?
+    let root = doc.root()
+    exact_object(root, ["schema_version", "keys"])?
+    let version = u32_field(root, "schema_version")?
+    let .Some(list) = root.get("keys") else { fail malformed("missing keys") }
+    if !list.is_array() { fail malformed("keys must be an array") }
+    if version != MANIFEST_SCHEMA_VERSION {
+        fail ContractError.UnsupportedSchemaVersion { found: version, expected: MANIFEST_SCHEMA_VERSION }
+    }
+    let trusted = TrustedKeys.new()
+    for i in 0..list.len() {
+        let .Some(entry) = list.at(i) else { fail malformed("missing key entry") }
+        exact_object(entry, ["key_id", "algorithm", "public_key_hex"])?
+        fixed_field(entry, "algorithm", "ed25519")?
+        trusted.insert(text_field(entry, "key_id")?, text_field(entry, "public_key_hex")?)?
+    }
+    trusted
+}
