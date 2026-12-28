@@ -1,0 +1,25 @@
+/// Windows only: this package links Win32. The rules that run everywhere are
+/// tested in `omcore/launcher_rules_tests.blood`.
+namespace winclient
+
+@target(os: "windows")
+test "search filters, arrows stay inside, Escape clears then hides" {
+    let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
+    let s = State { paths: paths }
+    s.apps.push(omcore.App { id: "files", name: "Files" })
+    s.apps.push(omcore.App { id: "mpv", name: "mpv" })
+    s.filter()
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        s.update(.Plain(.Down))
+        s.update(.Plain(.Down))
+        assert s.cursor == 1u64
+        s.update(.Query("fil"))
+        assert s.shown.len() == 1u64 && s.cursor == 0u64
+        s.update(.Plain(.Submit))
+        assert s.launch == "files"
+        s.update(.Plain(.Escape))
+        assert s.visible && s.query.is_empty()
+        s.update(.Plain(.Escape))
+        assert !s.visible
+    }
+}
