@@ -1,5 +1,5 @@
-# Build a Windows program: scripts\windows\build.ps1 [-Out DIR] [ENTRY=NAME.exe ...]
-param([string]$Out = 'C:\dev\target\omsubsys-blood', [string[]]$Program = @('winclient.main=omsubsys.exe', 'winviewer.main=omsubsys-viewer.exe', 'winhyperv.main=omsubsys-hyperv-helper.exe'))
+# Build a Windows program: scripts\windows\build.ps1 [-Out DIR] [-Target windows-arm64] [ENTRY=NAME.exe ...]
+param([string]$Out = 'C:\dev\target\omsubsys-blood', [string]$Target, [string[]]$Program = @('winclient.main=omsubsys.exe', 'winviewer.main=omsubsys-viewer.exe', 'winhyperv.main=omsubsys-hyperv-helper.exe'))
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 # Runs on x86-64 processors older than v3 too.
@@ -13,7 +13,8 @@ try {
     Copy-Item ..\crates\omsubsys-core\src\remote\icons.py $Out
     foreach ($p in $Program) {
         $entry, $name = $p -split '=', 2
-        cmd /c "`"$env:BLOOD`" build $entry -o `"$Out\$name`" 2>&1"
+        $cross = if ($Target) { "--target $Target" }
+        cmd /c "`"$env:BLOOD`" build $entry -o `"$Out\$name`" $cross 2>&1"
         if ($LASTEXITCODE) { throw "building $entry failed" }
         if ($name -eq 'omsubsys-hyperv-helper.exe') { & "$PSScriptRoot\require-admin.ps1" "$Out\$name" }
     }

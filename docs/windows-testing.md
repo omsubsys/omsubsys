@@ -7,48 +7,66 @@ hypervisor.
 ## Hosted checks (`.github/workflows/windows.yml`)
 
 The `Windows` workflow runs on every pull request, every push to `main`, and
-manual dispatch. Each run has two jobs from one matrix:
+manual dispatch (`gh workflow run windows.yml --ref BRANCH`). Each architecture
+has a Blood job, for the client in `src/`, and a Rust job, for the crates in
+`crates/` that it replaces.
 
-| Job | Runner | Rust target |
+| Matrix | Runner | Rust target |
 | --- | --- | --- |
-| Windows x64 | `windows-2025` | `x86_64-pc-windows-msvc` |
-| Windows arm64 | `windows-11-arm` | `aarch64-pc-windows-msvc` |
+| x64 | `windows-2025` | `x86_64-pc-windows-msvc` |
+| arm64 | `windows-11-arm` | `aarch64-pc-windows-msvc` |
 
 `windows-11-arm` is the GitHub-hosted Windows 11 ARM64 runner label. Those
 standard runners are available for public repositories; private repositories
 need an ARM64 larger runner with the same label instead.
 
-Each job runs on a fresh GitHub-hosted runner with read-only `contents`
-permission and performs:
+All jobs run on fresh GitHub-hosted runners with read-only `contents`
+permission and use no repository secrets.
 
-1. `cargo fmt --all -- --check` across every crate in `crates/`.
-2. `cargo check --workspace --all-targets`,
-   `cargo clippy --workspace --all-targets -- -D warnings`,
-   `cargo build --workspace` and `cargo test --workspace`. That covers the
-   shared core (`omsubsys-core`), Windows security primitives
-   (`omsubsys-windows`), Windows viewer host (`omsubsys-viewer`) and VM
-   contract (`omsubsys-vm-contract`) crates, and any crate later added to the
-   workspace.
+The Blood jobs run `scripts/windows/provision-tools.ps1`, then:
 
-The macOS client is written in Blood and is not part of the Cargo workspace.
+- x64: `scripts/windows/test.ps1`, the tests of the packages the client uses,
+  and `scripts/windows/build.ps1`.
+- arm64: `scripts/windows/build.ps1 -Target windows-arm64` with the x64 Blood
+  emulated and native ARM64 Clang. It runs no tests: `blood test` takes no
+  `--target`. The launcher step may fail: Blood 0.0.23 compiles the `ui`
+  package's C with `-fno-gnu-inline-asm`, and Clang 22's ARM64 `intrin.h` needs
+  inline assembly. That was seen cross-building on x64.
 
-These hosted jobs do not require Docker Desktop, Hyper-V, a logged-in
-interactive desktop or elevated privileges. They run as a standard
-non-interactive runner user against an ephemeral VM. The portable direct
+Every run that builds uploads `omsubsys.exe`, `omsubsys-viewer.exe`,
+`omsubsys-hyperv-helper.exe` and the `icons.py` beside them as
+`omsubsys-blood-windows-<arch>` (7 days). They are unsigned build outputs, not
+releases.
+
+The Rust jobs run `cargo fmt --all -- --check`, then `cargo check`,
+`clippy -D warnings`, `build` and `test` across the workspace. The portable
 x11-bridge backend tests in `crates/omsubsys-viewer/tests/direct_backend.rs`
-use an in-process fake `Platform` and synthetic bridge agent, so they run here
-on both Windows targets; `tests/windows_direct.rs` compiles but skips cleanly
-unless the Linux SSH/X11 fixture environment variables are present.
+use an in-process fake, so they run here; `tests/windows_direct.rs` skips unless
+the Linux SSH/X11 fixture variables are present.
+
+No hosted job needs Docker Desktop, Hyper-V, an interactive desktop or elevation.
 
 ### Caching
 
-The hosted workflow uses `Swatinem/rust-cache`, which caches only Cargo's
-registry/git/bin caches and Rust target output (keyed by target triple). The
-self-hosted hardware workflow intentionally does not use a Rust cache so build
-artifacts cannot bleed between maintainer-selected refs. Never cache generated
-credentials or tokens, VM images or seed material, or signed artifacts.
-Workflows use `permissions: { contents: read }` and do not upload artifacts or
-use repository secrets on pull requests.
+The Blood jobs cache `C:\dev\tools`, keyed by the provisioning script, which
+holds the versions and checksums. The Rust jobs use `Swatinem/rust-cache` for
+Cargo's registry and target output. The self-hosted hardware workflow uses no
+cache, so build output cannot bleed between maintainer-selected refs. Never
+cache credentials, tokens, VM images, seed material or signed artifacts.
+
+## A machine for the Blood client
+
+Install the Visual Studio 2022 Build Tools (C++ tools and Windows SDK), then:
+
+    scripts\windows\provision-tools.ps1
+    scripts\windows\test.ps1
+    scripts\windows\build.ps1
+
+The first puts Blood 0.0.23, Clang 22.1.8 and MinGit in `C:\dev\tools`
+(`OMSUBSYS_TOOLS` names another folder), each checked against a pinned SHA-256.
+`env.ps1` finds them there. Blood's cache remembers Clang's header paths, so
+moving or deleting a tools folder that was used breaks later builds until the
+cache (`%LOCALAPPDATA%\blood\cache`) is cleared.
 
 ## Self-hosted hardware checks (`.github/workflows/windows-hardware.yml`)
 

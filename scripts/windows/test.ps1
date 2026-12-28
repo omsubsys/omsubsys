@@ -9,6 +9,8 @@ try {
     $failed = @()
     foreach ($p in $Package) {
         Write-Output "== $p"
+        # `blood test` refuses a package without tests, which is not a failure here.
+        if (-not (Select-String -Path "$p\*.blood" -Pattern '^test ' -Quiet)) { Write-Output 'no tests'; continue }
         cmd /c "`"$env:BLOOD`" test $p 2>&1"
         if ($LASTEXITCODE) { $failed += $p }
     }

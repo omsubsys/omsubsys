@@ -1,5 +1,6 @@
 name: Windows
 
+# Two jobs per architecture: the Blood client, and the Rust crates it replaces.
 # See docs/windows-testing.md for tests that require hardware or a desktop session.
 # Keep credentials, VM images, seed files and signed artifacts out of the cache.
 
@@ -38,8 +39,68 @@ jobs:
             echo "include=[$x64]" >> "$GITHUB_OUTPUT"
           fi
 
-  windows:
-    name: Windows ${{ matrix.name }}
+  blood:
+    name: Blood ${{ matrix.name }}
+    needs: plan
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Cache the pinned tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: C:\dev\tools
+          key: windows-tools-${{ runner.arch }}-${{ hashFiles('scripts/windows/provision-tools.ps1') }}
+
+      - name: Fetch Blood, Clang and Git (checksums pinned)
+        shell: pwsh
+        run: |
+          .\scripts\windows\provision-tools.ps1
+          # Blood refuses a cache inside the checkout.
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" >> $env:GITHUB_ENV
+
+      # `blood test` takes no --target, and the ARM64 runner only has the x64
+      # Blood, so tests run on x64 and ARM64 is build-only.
+      - name: Test the Blood packages
+        if: matrix.name == 'x64'
+        shell: pwsh
+        run: .\scripts\windows\test.ps1
+
+      - name: Build the viewer and Hyper-V helper
+        shell: pwsh
+        run: >
+          .\scripts\windows\build.ps1 -Out "$env:RUNNER_TEMP\out"
+          -Program winviewer.main=omsubsys-viewer.exe,winhyperv.main=omsubsys-hyperv-helper.exe
+          ${{ matrix.name == 'arm64' && '-Target windows-arm64' || '' }}
+
+      # Blood 0.0.23 compiles `ui`'s C with -fno-gnu-inline-asm, which the ARM64
+      # Windows headers in Clang 22 refuse. Allowed to fail on ARM64 only.
+      - name: Build the launcher
+        continue-on-error: ${{ matrix.name == 'arm64' }}
+        shell: pwsh
+        run: >
+          .\scripts\windows\build.ps1 -Out "$env:RUNNER_TEMP\out"
+          -Program winclient.main=omsubsys.exe
+          ${{ matrix.name == 'arm64' && '-Target windows-arm64' || '' }}
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: omsubsys-blood-windows-${{ matrix.name }}
+          path: |
+            ${{ runner.temp }}\out\*.exe
+            ${{ runner.temp }}\out\icons.py
+          if-no-files-found: error
+          retention-days: 7
+
+  rust:
+    name: Rust ${{ matrix.name }}
     needs: plan
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
