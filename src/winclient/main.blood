@@ -17,11 +17,11 @@ priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure 
         .Ok(_) => {}
         .Err(_) => s.locked = "Could not make the settings folder private."
     }
-    s.notice = s.locked.clone()
+    let problem = s.locked.clone()
     match try omcore.load_machines(machines_path(s)) {
         // VM profiles have no place here yet, but are kept when saving.
         .Ok(machines) => s.machines = machines.clone()
-        .Err(e) => s.notice = e.message.clone()
+        .Err(e) => problem = e.message.clone()
     }
     if (try omcore.load_host(s.paths.target)) is .Ok(host) {
         for i in 0u64..s.machines.len() {
@@ -29,6 +29,8 @@ priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure 
         }
     }
     s.connect()
+    // After connecting, which starts with a clean footer.
+    s.notice = problem.clone()
     s
 }
 

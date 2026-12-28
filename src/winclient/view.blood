@@ -76,7 +76,7 @@ priv fn tabs(s: State, mut v: ui.View<Event>) {
                 }
                 if r == 0u64 {
                     v.spacer("fill", .Fill, .Fixed(1.0))
-                    if !s.machines.is_empty() { press(mut v, "edit", "Edit", false, .Edit) }
+                    if !s.machines.is_empty() && !is_vm(s, s.selected) { press(mut v, "edit", "Edit", false, .Edit) }
                     press(mut v, "add", "Add", false, .Add)
                 }
             }
@@ -179,7 +179,11 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
             form(s, mut v)
         } else if s.load == .NoMachine {
             tabs(s, mut v)
-            centred(mut v, "No machine yet", "Add a Linux machine you can reach over SSH.", "", "Add SSH machine", .Add)
+            if is_vm(s, s.selected) {
+                centred(mut v, "A local VM", "VM profiles are kept, but cannot be opened or edited here yet.", s.notice, "Add SSH machine", .Add)
+            } else {
+                centred(mut v, "No machine yet", "Add a Linux machine you can reach over SSH.", s.notice, "Add SSH machine", .Add)
+            }
         } else {
             tabs(s, mut v)
             let boxed = boxed_field(mut v)

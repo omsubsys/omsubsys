@@ -179,7 +179,10 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
     } else {
         omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     }
-    if problem == .UnknownHost {
+    if problem == .UnknownHost && !s.locked.is_empty() {
+        // The scan would write there.
+        s.notice = UNSAFE_FOLDER
+    } else if problem == .UnknownHost {
         s.wanted.push(Request { gen: s.gen, work: .Scan { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(), program_data: s.program_data.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
     }
 }
@@ -207,7 +210,18 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
     true
 }
 
+/// VM profiles are kept as saved: this client cannot edit or open them.
+pub fn is_vm(s: State, at: u64) -> bool {
+    at < s.machines.len() && (s.machines[at].connection is .Vm { .. })
+}
+
+priv const VM_KEPT: str = "VM profiles cannot be changed here."
+
 priv fn State.submit_form(mut s: State) needs { std.sys.Fs } {
+    if s.editing is .Some(at) && is_vm(s, at) {
+        s.form_error = VM_KEPT
+        return
+    }
     let target: str = s.target.trim().clone()
     match try omcore.parse_host(target) {
         .Ok(host) => {
@@ -253,7 +267,13 @@ priv fn target_is(m: omcore.Machine, target: str) -> bool {
     }
 }
 
+priv const UNSAFE_FOLDER: str = "The settings folder is not private, so a new host key cannot be trusted here."
+
 priv fn State.trust(mut s: State) {
+    if !s.locked.is_empty() {
+        s.notice = UNSAFE_FOLDER
+        return
+    }
     // Only ever for an unknown host whose fingerprint is on screen.
     if !(s.load is .Failed { problem: .UnknownHost }) || s.key_lines.is_empty() || s.prints.is_empty() { return }
     s.wanted.push(Request { gen: s.gen, work: .Trust { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(),
@@ -299,6 +319,7 @@ priv fn State.open_app(mut s: State, at: u64) {
 }
 
 priv fn State.open_form(mut s: State, editing: Option<u64>) {
+    if (editing.map({ move at => is_vm(s, at) })) ?? false { return }
     s.editing = editing
     s.form = true
     s.form_error = ""
@@ -329,7 +350,7 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
         .Plain(msg) => match msg {
             .Select { at } => if at < s.machines.len() && !s.form {
                 s.selected = at
-                if !target_of(s).is_empty() {
+                if !target_of(s).is_empty() && s.locked.is_empty() {
                     let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
                 }
                 s.connect()
@@ -337,7 +358,9 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             .Add => s.open_form(.None)
             .Edit => if s.selected < s.machines.len() { s.open_form(.Some(s.selected)) }
             .Remove => {
-                if !s.confirm_remove {
+                if s.editing is .Some(at) && is_vm(s, at) {
+                    s.form_error = VM_KEPT
+                } else if !s.confirm_remove {
                     s.confirm_remove = true
                 } else if s.editing is .Some(at) {
                     let next = Vec.new<omcore.Machine>()

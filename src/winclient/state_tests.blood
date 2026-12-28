@@ -72,3 +72,34 @@ test "a character typed on a button goes to the search" {
         assert s.query == "xy" && s.focus == "search"
     }
 }
+
+@target(os: "windows")
+test "a VM profile cannot be edited or removed" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let s = trusting()
+        s.machines.push(omcore.Machine { name: "vm", connection: .Vm { workspace: "", user: "u", port: 2222u16, unattended: false, specs: omcore.VmSpecs {} } })
+        s.update(.Plain(.Edit))
+        assert !s.form
+        s.editing = .Some(0u64)
+        s.form = true
+        s.target = "user@host"
+        s.update(.Plain(.Save))
+        s.update(.Plain(.Remove))
+        s.update(.Plain(.Remove))
+        assert s.machines.len() == 1u64 && is_vm(s, 0u64) && !s.form_error.is_empty()
+    }
+}
+
+@target(os: "windows")
+test "an unsafe settings folder is never scanned into or trusted from" {
+    provide { std.sys.FsSys, std.sys.SystemFs } {
+        let s = trusting()
+        s.locked = "open"
+        s.machines.push(omcore.Machine { name: "b", connection: .Remote { destination: "box" } })
+        s.listed(Reply { code: 255, err: "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed." }, "")
+        assert s.load == .Failed { problem: .UnknownHost } && s.wanted.is_empty() && !s.notice.is_empty()
+        s.scanned("ED25519", "box ssh-ed25519 BBBB\n", "C:/kh", "", false)
+        s.update(.Plain(.Trust))
+        assert s.wanted.is_empty()
+    }
+}
