@@ -46,24 +46,3 @@ pub fn app_model_id(host: str, app: str) -> str {
 
 @overflow(wrap)
 priv fn fnv_step(hash: u64, b: u8) -> u64 { (hash ^ b.to_u64()) * 0x100000001b3 }
-
-/// `omcore.ssh_argv` for Windows: its OpenSSH has no control master, and lives
-/// under the system directory. Goes away when `omcore` does this itself.
-pub fn windows_ssh(argv: Vec<str>, system_root: str) -> Vec<str> {
-    if argv.len() == 0 || argv[0] != "/usr/bin/ssh" { return argv.clone() }
-    let out: Vec<str> = Vec.new<str>()
-    out.push("$system_root\\System32\\OpenSSH\\ssh.exe")
-    let i: u64 = 1
-    let options = true
-    while i < argv.len() {
-        let a = argv[i]
-        if a == "--" { options = false }
-        if options && a == "-S" {
-            i += 2
-            continue
-        }
-        if !(options && a.starts_with("-oControl")) { out.push(a.clone()) }
-        i += 1
-    }
-    out
-}

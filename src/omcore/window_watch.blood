@@ -9,6 +9,8 @@ pub enum Watched {
 
 pub struct WindowWatch {
     pub argv: Vec<str>
+    /// The host's name, for saying what failed.
+    pub host: str
     pub found: std.sync.Sink<Watched>
     /// Closed by the owner to end the watch.
     pub stop: std.sync.Channel<u8>
@@ -17,8 +19,8 @@ pub struct WindowWatch {
 priv const WATCH_LINE_LIMIT: u64 = 70
 
 pub fn run_window_watch(move args: WindowWatch) -> u8 needs { std.sys.Process } {
-    let WindowWatch { argv, found, stop } = args
-    let message = try { watch_windows(move argv, found, stop)? } catch {
+    let WindowWatch { argv, host, found, stop } = args
+    let message = try { watch_windows(move argv, host, found, stop)? } catch {
         std.sys.IoError { kind, path } => "Cannot reach the host: ${std.sys.IoError { kind: kind, path: path }}"
         Invalid { message } => message
     }
@@ -29,7 +31,7 @@ pub fn run_window_watch(move args: WindowWatch) -> u8 needs { std.sys.Process } 
     0
 }
 
-priv fn watch_windows(move argv: Vec<str>, found: std.sync.Sink<Watched>, stop: std.sync.Channel<u8>) -> str
+priv fn watch_windows(move argv: Vec<str>, host: str, found: std.sync.Sink<Watched>, stop: std.sync.Channel<u8>) -> str
     needs { std.sys.Process }
     fails { std.sys.IoError, Invalid }
 {
@@ -49,9 +51,11 @@ priv fn watch_windows(move argv: Vec<str>, found: std.sync.Sink<Watched>, stop: 
         return ""
     }
     let output = child.close()?
-    if output.status == (.Code { code: 0 }) { return "" }
-    let detail = last_line(printable(output.stderr))
-    if detail.is_empty() { "Cannot open the app on the host. Check SSH access." } else { detail }
+    let code: i32 = match output.status {
+        .Code { code } => code.to_i32()
+        _ => -1
+    }
+    if code == 0 { "" } else { ssh_failure_message(host, code, output.stderr) }
 }
 
 /// True when told to stop, false at the child's end of output.
