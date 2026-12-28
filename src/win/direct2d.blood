@@ -11,7 +11,11 @@ pub const SURFACE_BITMAP: u64 = 2
 pub const SURFACE_SIZE: u64 = 3
 /// Set when the device was lost: the owner uploads its frame again.
 pub const SURFACE_LOST: u64 = 4
-pub const SURFACE_SLOTS: u64 = 5
+/// The owner's own word, for its window procedure.
+pub const SURFACE_OWNER: u64 = 5
+/// 1 while the user is moving or resizing the window.
+pub const SURFACE_SIZING: u64 = 6
+pub const SURFACE_SLOTS: u64 = 7
 
 priv const RECREATE_TARGET: i32 = -2003238900
 

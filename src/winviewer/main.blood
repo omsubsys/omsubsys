@@ -9,7 +9,7 @@ priv const TITLE: str = "omsubsys"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } {
     provide { std.sys.Host } { provide { std.Unsafe } {
-        provide { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, win.WindowSymbols } {
+        provide { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols } {
             let failure = run()
             if failure.is_empty() { return 0u8 }
             std.sys.Stdio.eprintln(failure)
@@ -43,7 +43,7 @@ priv fn Agent.argv(a: Agent, args: [str]) -> Vec<str> {
 
 /// Why the viewer failed, or "".
 priv fn run() -> str
-    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, win.WindowSymbols, std.Unsafe,
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols, std.Unsafe,
         std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
 {
     win.dpi_aware()
@@ -63,12 +63,12 @@ priv fn run() -> str
     if agent.token.len() != 32 { return "Cannot read random bytes." }
     win.app_user_model_id(app_model_id(request.host, request.app))
     let factory = win.d2d_factory()
-    if factory == 0u64 || !win.register_window_class() { return "Cannot start Direct2D." }
+    if factory == 0u64 || !win.register_window_class(Symbols.viewer_proc().raw()) { return "Cannot start Direct2D." }
     view(agent, request.app, factory)
 }
 
 priv fn view(agent: Agent, app: str, factory: u64) -> str
-    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.WindowSymbols, std.Unsafe,
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, std.Unsafe,
         std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
 {
     let found = std.sync.Channel.new<omcore.Watched>(0)
@@ -103,9 +103,11 @@ priv fn watch_thread(move args: omcore.WindowWatch) -> u8 needs { std.sys.Proces
 
 /// The message loop. Ends when the app has no window left and none can appear.
 priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omcore.Watched>) -> str
-    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.WindowSymbols, std.Unsafe,
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, std.Unsafe,
         std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
 {
+    let owner = new_parking()
+    if owner == 0u64 { return "Cannot start." }
     let windows = Vec.new_linear<Remote>()
     let errors = Vec.new<str>()
     let opened = false
@@ -123,7 +125,14 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                     break
                 }
             }
-            if !taken { let _ = win.User.dispatch(message) }
+            if !taken {
+                // A drag or resize starts inside this call.
+                park(owner, Open { windows: windows, errors: errors })
+                let _ = win.User.dispatch(message)
+                let Open { windows: back, errors: said } = unpark(owner)
+                windows = back
+                errors = said
+            }
         }
         while watching {
             let .Ok(seen) = found.try_recv() else { break }
@@ -134,7 +143,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                             errors.push("Window limit reached for this launch.")
                         } else {
                             let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
-                            if open_remote(agent.argv(attach.view_of()), factory) is .Some(remote) {
+                            if open_remote(agent.argv(attach.view_of()), factory, owner) is .Some(remote) {
                                 windows.push_linear(remote)
                                 opened = true
                             } else {

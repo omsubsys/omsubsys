@@ -4,7 +4,7 @@ namespace winviewer
 
 priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
 
-bundle Desktop = { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.WindowSymbols }
+bundle Desktop = { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard }
 
 pub linear struct Remote {
     pub window: u64
@@ -25,7 +25,7 @@ priv fn stream_thread(move args: omcore.StreamArgs) -> u8 needs { std.sys.Proces
     omcore.run_stream(move args)
 }
 
-pub fn open_remote(move argv: Vec<str>, factory: u64) -> Option<Remote>
+pub fn open_remote(move argv: Vec<str>, factory: u64, owner: u64) -> Option<Remote>
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, win.Kernel, std.Unsafe }
 {
     let updates = std.sync.Channel.new<omcore.StreamUpdate>(1)
@@ -36,6 +36,7 @@ pub fn open_remote(move argv: Vec<str>, factory: u64) -> Option<Remote>
         .Ok(thread) => {
             let block = win.alloc(win.SURFACE_SLOTS * 8u64)
             std.ffi.MutPtr.from_raw<u64>(block).write_at(win.SURFACE_FACTORY, factory)
+            std.ffi.MutPtr.from_raw<u64>(block).write_at(win.SURFACE_OWNER, owner)
             .Some(Remote {
                 window: 0
                 block: block
@@ -77,7 +78,7 @@ priv fn Remote.upload(mut r: Remote) needs { Desktop, std.Unsafe } {
 
 /// Applies what the stream reported. False once the window is finished; then
 /// call `close`. `errors` receives what the user should see.
-pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop, std.sys.Clock, std.Unsafe } {
+pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop, std.Unsafe } {
     if r.closed { return false }
     let alive = true
     let fresh = false
@@ -131,7 +132,7 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
     if r.window != 0 && r.frame is .Some(picture) {
         let client = win.client_size(r.window)
         r.engine.set_view((picture.width, picture.height), client)
-        r.delivery.sync_viewport((client.0.to_f64(), client.1.to_f64()), false, std.sys.Clock.now())
+        r.delivery.sync_viewport((client.0.to_f64(), client.1.to_f64()), state.read_at(win.SURFACE_SIZING) != 0u64, win.Kernel.tick_count() * 1000000u64)
     }
     r.send_input()
     r.delivery.flush_motion()
@@ -278,4 +279,9 @@ pub fn Remote.close(move r: Remote) needs { Desktop, std.Unsafe } {
     }
     win.surface_discard(block)
     win.free(block)
+}
+
+/// A turn that could not end the window, so that the next one does.
+pub fn Remote.turn(mut r: Remote, mut errors: Vec<str>) needs { Desktop, std.Unsafe } {
+    if !r.tick(mut errors) { r.closed = true }
 }

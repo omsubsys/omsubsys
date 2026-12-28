@@ -59,17 +59,14 @@ pub shareable extern service User {
     fn work_area(action: u32, param: u32, mut rect: Rect, flags: u32) -> i32 = "SystemParametersInfoW";
     fn screen_to_client(window: u64, mut point: Point) -> i32 = "ScreenToClient";
     fn is_visible(window: u64) -> i32 = "IsWindowVisible";
+    fn set_timer(window: u64, id: u64, ms: u32, procedure: u64) -> u64 = "SetTimer";
+    fn kill_timer(window: u64, id: u64) -> i32 = "KillTimer";
     fn set_capture(window: u64) -> u64 = "SetCapture";
     fn release_capture() -> i32 = "ReleaseCapture";
     fn load_cursor(instance: u64, name: u64) -> u64 = "LoadCursorW";
     fn load_icon(instance: u64, name: u64) -> u64 = "LoadIconW";
     fn key_state(key: i32) -> i16 = "GetKeyState";
     fn message_box(window: u64, text: u64, title: u64, kind: u32) -> i32 = "MessageBoxW";
-}
-
-pub shareable extern service WindowSymbols {
-    @c_symbol("omsubsys_window_proc")
-    fn window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
 }
 
 /// Per-monitor v2, so frames are drawn pixel for pixel.
@@ -82,11 +79,12 @@ pub fn empty_message() -> Message {
 }
 
 /// Once per process.
-pub fn register_window_class() -> bool needs { User, Kernel, WindowSymbols, std.Unsafe } {
+/// `procedure` may wrap `window_proc_imp`.
+pub fn register_window_class(procedure: u64) -> bool needs { User, Kernel, std.Unsafe } {
     let info = WindowClass {
         size: std.mem.size_of<WindowClass>().to_u32()
         style: 3u32
-        procedure: WindowSymbols.window_proc().raw()
+        procedure: procedure
         class_extra: 0
         window_extra: 0
         instance: Kernel.module_handle(0u64)
@@ -146,9 +144,8 @@ pub fn error_box(title: str, text: str) needs { User, Kernel, std.Unsafe } {
     free(heading)
 }
 
-@c_fn("omsubsys_window_proc")
-pub fn window_proc_imp(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
-    provide { std.Unsafe } { provide { User, Direct2D } {
+/// What every viewer window does with a sent message.
+pub fn window_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 needs { User, Direct2D, std.Unsafe } {
         // WM_NCCREATE: CREATESTRUCTW starts with the pointer given to CreateWindowExW.
         if message == 0x0081u32 {
             let param = std.ffi.Ptr.from_raw<u64>(lparam.to_u64()).read()
@@ -187,5 +184,4 @@ pub fn window_proc_imp(window: u64, message: u32, wparam: u64, lparam: i64) -> i
             }
             _ => User.default_proc(window, message, wparam, lparam)
         }
-    } }
 }
