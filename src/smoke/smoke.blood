@@ -25,6 +25,8 @@ shareable extern service Probe {
     @objc("displayNameAtPath:")
     fn display_name(manager: appkit.Obj, path: appkit.Obj) -> appkit.Obj;
     fn image_provider(image: appkit.Obj) -> appkit.Obj = "CGImageGetDataProvider";
+    @objc("windows")
+    fn windows(app: appkit.Obj) -> appkit.Obj;
     @objc("orderedWindows")
     fn ordered_windows(app: appkit.Obj) -> appkit.Obj;
     @objc("keyWindow")
