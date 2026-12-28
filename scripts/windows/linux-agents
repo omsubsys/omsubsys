@@ -1,0 +1,66 @@
+#!/bin/sh
+# The Linux agents a Windows build packs, built once per pinned revisions by
+# .github/workflows/windows.yml.
+#   scripts/windows/linux-agents
+#       from the Mac: put them in the VM's C:\dev\tools\linux-agents, where
+#       build.ps1 finds them. Downloads nothing when they are already there.
+#   scripts/windows/linux-agents name x86_64|aarch64
+#       the name of the artifact that holds them
+set -eu
+cd "$(dirname "$0")/../.."
+HOST=${WINDEV_HOST:-scott@192.168.1.70}
+VM=${WINDEV_VM:-$HOME/Documents/github/mstack/.agents/skills/omsubsys-windows/vm.sh}
+REPOSITORY=omsubsys/omsubsys
+
+name() {
+    x11=$(awk '/x11-bridge\.git/ { found = 1 } found && /rev:/ { split($0, part, "\""); print part[2]; exit }' src/omcore/package.blood)
+    . scripts/try-pins
+    server=$(cat .github/guest-server-rev)
+    for rev in "$x11" "$wayland_bridge_rev" "$server"; do
+        printf '%s\n' "$rev" | grep -Eqx '[0-9a-f]{40}' || { echo "Not a full commit: $rev" >&2; exit 1; }
+    done
+    printf 'linux-agents-%s-%.12s-%.12s-%.12s\n' "$1" "$x11" "$wayland_bridge_rev" "$server"
+}
+
+fetch() {
+    wanted="$(name x86_64) $(name aarch64)"
+    have=$("$VM" ps 'Get-Content C:\dev\tools\linux-agents\revisions -EA SilentlyContinue' | tr -d '\r')
+    if [ "$have" = "$wanted" ]; then echo 'The VM already has these agents.'; return; fi
+
+    work=$(mktemp -d)
+    trap 'rm -rf "$work"' EXIT
+    trap 'exit 1' INT TERM
+    mkdir "$work/agents"
+    for arch in x86_64 aarch64; do
+        artifact=$(name "$arch")
+        # Only runs of this repository's own branches: a fork can use any name.
+        id=$(gh api "repos/$REPOSITORY/actions/artifacts?name=$artifact&per_page=50" --jq \
+            '[.artifacts[] | select((.expired | not) and .workflow_run.head_repository_id == .workflow_run.repository_id)][0].id // empty')
+        [ -n "$id" ] || { echo "No $artifact yet. Run: gh workflow run windows.yml --ref <branch>" >&2; exit 1; }
+        gh api "repos/$REPOSITORY/actions/artifacts/$id/zip" > "$work/$arch.zip"
+        files=
+        for program in x11-bridge-agent wayland-bridge-agent omsubsys-server; do
+            files="$files $program-$arch $program-$arch.sha256"
+        done
+        unzip -q "$work/$arch.zip" $files -d "$work/agents"
+        for program in x11-bridge-agent wayland-bridge-agent omsubsys-server; do
+            (cd "$work/agents" && shasum -a 256 -c "$program-$arch.sha256")
+        done
+    done
+    printf '%s\n' "$wanted" > "$work/agents/revisions"
+
+    "$VM" ps 'Remove-Item -Recurse -Force C:\dev\tools\linux-agents.part -EA SilentlyContinue
+New-Item -ItemType Directory -Force C:\dev\tools\linux-agents.part | Out-Null'
+    scp -q -o BatchMode=yes -o "ProxyJump=$HOST" -o HostKeyAlias=windows-dev -o StrictHostKeyChecking=yes \
+        -i "${WINDEV_KEY:-$HOME/.ssh/id_ed25519}" -P "${WINDEV_PORT:-12222}" \
+        "$work"/agents/* "${WINDEV_USER:-scott}@127.0.0.1:C:/dev/tools/linux-agents.part/"
+    "$VM" ps 'Remove-Item -Recurse -Force C:\dev\tools\linux-agents -EA SilentlyContinue
+Rename-Item C:\dev\tools\linux-agents.part linux-agents'
+    echo 'The agents are in C:\dev\tools\linux-agents.'
+}
+
+case "$#:${1:-}:${2:-}" in
+    0::) fetch ;;
+    2:name:x86_64 | 2:name:aarch64) name "$2" ;;
+    *) echo 'Usage: scripts/windows/linux-agents [name x86_64|aarch64]' >&2; exit 2 ;;
+esac

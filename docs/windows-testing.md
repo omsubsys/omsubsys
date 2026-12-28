@@ -7,14 +7,12 @@ hypervisor.
 ## Hosted checks (`.github/workflows/windows.yml`)
 
 The `Windows` workflow runs on every pull request, every push to `main`, and
-manual dispatch (`gh workflow run windows.yml --ref BRANCH`). Each architecture
-has a Blood job, for the client in `src/`, and a Rust job, for the crates in
-`crates/` that it replaces.
+manual dispatch (`gh workflow run windows.yml --ref BRANCH`).
 
-| Matrix | Runner | Rust target |
-| --- | --- | --- |
-| x64 | `windows-2025` | `x86_64-pc-windows-msvc` |
-| arm64 | `windows-11-arm` | `aarch64-pc-windows-msvc` |
+| Matrix | Runner |
+| --- | --- |
+| x64 | `windows-2025` |
+| arm64 | `windows-11-arm` |
 
 `windows-11-arm` is the GitHub-hosted Windows 11 ARM64 runner label. Those
 standard runners are available for public repositories; private repositories
@@ -23,7 +21,9 @@ need an ARM64 larger runner with the same label instead.
 All jobs run on fresh GitHub-hosted runners with read-only `contents`
 permission and use no repository secrets.
 
-The Blood jobs run `scripts/windows/provision-tools.ps1`, then:
+The Linux agent jobs run `scripts/build-guest-binaries` for x86_64 and aarch64
+and upload the three programs with their `.sha256` files. The Blood jobs
+download both, run `scripts/windows/provision-tools.ps1`, then:
 
 - x64: `scripts/windows/test.ps1`, the tests of the packages the client uses,
   and `scripts/windows/build.ps1`.
@@ -33,25 +33,22 @@ The Blood jobs run `scripts/windows/provision-tools.ps1`, then:
   package's C with `-fno-gnu-inline-asm`, and Clang 22's ARM64 `intrin.h` needs
   inline assembly. That was seen cross-building on x64.
 
-Every run that builds uploads `omsubsys.exe`, `omsubsys-viewer.exe`,
-`omsubsys-hyperv-helper.exe` and the `icons.py` beside them as
-`omsubsys-blood-windows-<arch>` (7 days). They are unsigned build outputs, not
+Each uploads its build folder as `omsubsys-blood-windows-<arch>` (7 days): the
+programs, `icons.py`, `install-linux.sh` and `linux-agents.tar`, which the
+launcher reads from beside itself. They are unsigned build outputs, not
 releases.
 
-The Rust jobs run `cargo fmt --all -- --check`, then `cargo check`,
-`clippy -D warnings`, `build` and `test` across the workspace. The portable
-x11-bridge backend tests in `crates/omsubsys-viewer/tests/direct_backend.rs`
-use an in-process fake, so they run here; `tests/windows_direct.rs` skips unless
-the Linux SSH/X11 fixture variables are present.
+A second set of jobs still checks the Rust crates in `crates/` with Cargo. They
+go when the crates do.
 
 No hosted job needs Docker Desktop, Hyper-V, an interactive desktop or elevation.
 
 ### Caching
 
 The Blood jobs cache `C:\dev\tools`, keyed by the provisioning script, which
-holds the versions and checksums. The Rust jobs use `Swatinem/rust-cache` for
-Cargo's registry and target output. The self-hosted hardware workflow uses no
-cache, so build output cannot bleed between maintainer-selected refs. Never
+holds the versions and checksums. The Linux agents are cached by their pinned
+revisions. The self-hosted hardware workflow gives each job its own Blood cache,
+so build output cannot bleed between maintainer-selected refs. Never
 cache credentials, tokens, VM images, seed material or signed artifacts.
 
 ## A machine for the Blood client
@@ -68,32 +65,27 @@ The first puts Blood 0.0.23, Clang 22.1.8 and MinGit in `C:\dev\tools`
 moving or deleting a tools folder that was used breaks later builds until the
 cache (`%LOCALAPPDATA%\blood\cache`) is cleared.
 
+`build.ps1` packs the Linux agents from `OMSUBSYS_LINUX_AGENTS`, or else from
+`C:\dev\tools\linux-agents`, after checking their checksums. Without them the
+launcher cannot set up a machine. For the development VM, run
+`scripts/windows/linux-agents` on the Mac: it fetches the ones the workflow
+built for the pinned revisions, so the workflow must have run once since a pin
+changed.
+
 ## Self-hosted hardware checks (`.github/workflows/windows-hardware.yml`)
 
 These checks need an interactive desktop session or a hypervisor and therefore
 never run on hosted runners. They are manual (`workflow_dispatch`) and target a
 self-hosted runner labelled `[self-hosted, windows, x64]`: a Windows 11 Pro
-machine with Hyper-V enabled, Rust and the Windows SDK/linker installed.
+machine with Hyper-V enabled and the Visual Studio C++ build tools installed.
 Start the runner elevated in a logged-in desktop session. Maintainers should
 dispatch this workflow only for reviewed code. The optional checkout override
 accepts full repository branch and tag refs (`refs/heads/…` or `refs/tags/…`).
 
-Checks that belong here:
-
-- Hyper-V VM lifecycle tests: image preparation, VM creation, start/stop,
-  unlock/first-boot seeds and guest installation.
-- Interactive desktop tests: Win32 viewer host/Reactor windows, DPI changes,
-  keyboard and pointer input, focus, clipboard and tray/desktop integration.
-- ACL, named-pipe or DPAPI tests that need a real interactive user profile,
-  elevation or machine-level setup that hosted runners cannot provide. Tests
-  that work as a standard non-interactive user can stay in the hosted jobs.
-
-Convention: hardware-only and interactive tests must be marked `#[ignore]` (or
-gated behind a feature/environment check) so hosted `cargo test` skips them.
-The hardware workflow runs the remaining workspace crate tests normally, then
-runs `omsubsys-hyperv-setup` and `omsubsys-viewer` with `--include-ignored
---test-threads=1` on the self-hosted machine. If a test can run hosted, keep it
-in the normal test suite instead.
+The workflow runs `scripts/windows/provision-tools.ps1` and
+`scripts/windows/test.ps1`. These are the hosted x64 tests again, on a real
+desktop with Hyper-V: a test that needs elevation checks for it as it runs. No
+test creates a VM or drives a window yet, so those are still checked by hand.
 
 ## Linux fixture (`scripts/windows/fixture`)
 

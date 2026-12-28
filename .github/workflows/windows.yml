@@ -39,9 +39,60 @@ jobs:
             echo "include=[$x64]" >> "$GITHUB_OUTPUT"
           fi
 
+  # The launcher installs these on a Linux machine. scripts/build-guest-binaries
+  # builds all three from pinned commits, so this does not share release.yml's job.
+  linux-agents:
+    name: Linux agents ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, docker: amd64, runner: ubuntu-24.04 }
+          - { arch: aarch64, docker: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Name them by their pinned revisions
+        id: pins
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          name=$(scripts/windows/linux-agents name "$ARCH")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Cache by revision
+        id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: dist/linux-agents
+          key: ${{ steps.pins.outputs.name }}-${{ hashFiles('scripts/build-guest-binaries', 'scripts/Dockerfile.guest-build') }}
+
+      - name: Build and checksum
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          DOCKER_ARCH: ${{ matrix.docker }}
+        run: |
+          scripts/build-guest-binaries "$RUNNER_TEMP/built" "$DOCKER_ARCH"
+          mkdir -p dist/linux-agents
+          for program in x11-bridge-agent wayland-bridge-agent omsubsys-server; do
+            cp "$RUNNER_TEMP/built/$program" "dist/linux-agents/$program-$ARCH"
+            (cd dist/linux-agents && sha256sum "$program-$ARCH" > "$program-$ARCH.sha256")
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.pins.outputs.name }}
+          path: dist/linux-agents
+          if-no-files-found: error
+          retention-days: 30
+
   blood:
     name: Blood ${{ matrix.name }}
-    needs: plan
+    needs: [plan, linux-agents]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 45
     strategy:
@@ -65,6 +116,17 @@ jobs:
           .\scripts\windows\provision-tools.ps1
           # Blood refuses a cache inside the checkout.
           "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" >> $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: linux-agents-*
+          path: ${{ runner.temp }}\agents
+          merge-multiple: true
+
+      # build.ps1 checks every .sha256 before packing them.
+      - name: Have the builds pack the Linux agents
+        shell: pwsh
+        run: '"OMSUBSYS_LINUX_AGENTS=$env:RUNNER_TEMP\agents" >> $env:GITHUB_ENV'
 
       # `blood test` takes no --target, and the ARM64 runner only has the x64
       # Blood, so tests run on x64 and ARM64 is build-only.
@@ -93,9 +155,8 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: omsubsys-blood-windows-${{ matrix.name }}
-          path: |
-            ${{ runner.temp }}\out\*.exe
-            ${{ runner.temp }}\out\icons.py
+          # The whole folder: it runs as it is.
+          path: ${{ runner.temp }}\out
           if-no-files-found: error
           retention-days: 7
 

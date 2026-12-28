@@ -4,6 +4,8 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 # Runs on x86-64 processors older than v3 too.
 $env:BLOOD_CPU = 'generic'
+# Resolved here, while a relative path still means the caller's folder.
+$agents = if ($env:OMSUBSYS_LINUX_AGENTS) { (Resolve-Path $env:OMSUBSYS_LINUX_AGENTS).Path }
 New-Item -ItemType Directory -Force $Out | Out-Null
 Push-Location "$PSScriptRoot\..\..\src"
 try {
@@ -11,9 +13,22 @@ try {
     if ($LASTEXITCODE) { throw 'blood pkg fetch failed' }
     # The launcher sends this to the machine to read app icons.
     Copy-Item remote\icons.py $Out
-    # Set up access needs the installer and, from a release, the Linux agents.
+    # Set up access needs the installer and the Linux agents beside the launcher.
     Copy-Item remote\install-linux.sh $Out
-    if ($env:OMSUBSYS_LINUX_AGENTS) { tar.exe -cf "$Out\linux-agents.tar" -C $env:OMSUBSYS_LINUX_AGENTS . ; if ($LASTEXITCODE) { throw 'cannot pack the Linux agents' } }
+    Remove-Item "$Out\linux-agents.tar" -ErrorAction SilentlyContinue
+    if ($agents) {
+        $names = foreach ($arch in 'aarch64', 'x86_64') {
+            foreach ($agent in 'x11-bridge-agent', 'wayland-bridge-agent', 'omsubsys-server') {
+                $file = "$agent-$arch"
+                $want = (-split (Get-Content "$agents\$file.sha256" -Raw))[0]
+                if ((Get-FileHash "$agents\$file" -Algorithm SHA256).Hash -ne $want) { throw "checksum mismatch for $file" }
+                $file; "$file.sha256"
+            }
+        }
+        # Named one by one: the installer extracts bare names, so no "./" prefix.
+        & "$env:SystemRoot\System32\tar.exe" -cf "$Out\linux-agents.tar" -C $agents $names
+        if ($LASTEXITCODE) { throw 'cannot pack the Linux agents' }
+    }
     foreach ($p in $Program) {
         $entry, $name = $p -split '=', 2
         $cross = if ($Target) { "--target $Target" }
