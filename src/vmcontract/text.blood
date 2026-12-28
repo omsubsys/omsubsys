@@ -67,7 +67,7 @@ priv fn is_image_version(value: str) -> bool { is_name(value, 64, ".+_-") }
 
 priv fn is_control_char(c: u32) -> bool { c < 0x20 || (c >= 0x7f && c <= 0x9f) }
 
-/// Unicode White_Space, as Rust's `trim` sees it.
+/// Unicode White_Space.
 priv fn is_space(c: u32) -> bool {
     (c >= 9 && c <= 13) || c == 0x20 || c == 0x85 || c == 0xa0 || c == 0x1680
         || (c >= 0x2000 && c <= 0x200a) || c == 0x2028 || c == 0x2029 || c == 0x202f || c == 0x205f || c == 0x3000

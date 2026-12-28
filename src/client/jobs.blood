@@ -1,5 +1,4 @@
-/// Background SSH commands. Port of `Task` in
-/// `crates/omsubsys-core/src/transport.rs`. A job cannot be interrupted: give
+/// Background SSH commands, each run on its own thread and polled. A job cannot be interrupted: give
 /// every command a timeout, and drop a stale job into `Retired`.
 namespace client
 

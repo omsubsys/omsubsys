@@ -1,5 +1,5 @@
-/// The four tests of `window_stream.rs`, and what the single Blood stream
-/// thread has to get right that two Rust threads got for free.
+/// Delivery to and from a window's stream, and what its single thread has to get
+/// right when reading and writing at once.
 namespace client
 
 priv fn picture(width: u32, height: u32) -> Picture {

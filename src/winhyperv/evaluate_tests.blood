@@ -1,4 +1,4 @@
-/// Capability evaluation, ported from tests/hyperv_setup.rs.
+/// Capability evaluation from host snapshots.
 namespace winhyperv
 
 pub fn ready_snapshot() -> HostSnapshot {
@@ -167,7 +167,7 @@ test "rights are granted by setup, then picked up by signing out" {
     assert out.issues[0u64].next_action.contains("Sign out")
 }
 
-test "helper JSON keeps the Rust names" {
+test "helper JSON keeps its field names" {
     let s = ready_snapshot()
     let json = result_json(.Status { status: HelperStatus { snapshot: ready_snapshot(), report: evaluate_host(s) } })
     let _ = std.json.decode_value_bytes(std.bytes.of_str(json).view_of(), 16u64)?

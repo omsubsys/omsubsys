@@ -50,7 +50,7 @@ fn ssh_argv_on(windows: bool, paths: Paths, host: Host, mode: SshMode, remote: s
         .None => remote.clone()
     }
     if lab_transport(paths) is .Some(script) {
-        // As the Rust lab runs it: the script sees the host as `$$0` and the
+        // The script sees the host as `$$0` and the
         // remote command as `$$1`.
         let lab: Vec<str> = ["/bin/sh", "-c", "script=$$1; shift; . \"$$script\""]
         lab.push(host.name())

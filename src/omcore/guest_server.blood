@@ -1,6 +1,5 @@
-/// The guest server's control protocol: newline-delimited JSON over SSH. Port
-/// of `crates/omsubsys-core/src/guest_server.rs`, without the I/O. Window
-/// streams still use the bridge protocol.
+/// The guest server's control protocol: newline-delimited JSON over SSH,
+/// without the I/O. Window streams still use the bridge protocol.
 namespace omcore
 
 pub const GUEST_VERSION: u64 = 1
@@ -40,7 +39,7 @@ pub fn guest_fault(message: str) -> GuestFault {
     GuestFault { code: "", message: message.clone() }
 }
 
-/// The message the Rust client shows for a refusal.
+/// The message shown for a refusal.
 pub fn GuestFault.text(f: GuestFault) -> str {
     if f.code.is_empty() { f.message.clone() } else { "Guest server: ${f.code}: ${f.message}" }
 }

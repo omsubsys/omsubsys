@@ -1,4 +1,4 @@
-# omsubsys-vm-contract fixtures
+# vmcontract fixtures
 
 > **Fixture keys are test-only and are not production trust anchors.**
 > Every key and credential value in this directory is public test data from

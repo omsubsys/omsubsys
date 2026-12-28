@@ -45,18 +45,18 @@ In **Manage Machines**, **Remove** stops the selected VM and deletes its disk fi
 
 ## Build from source
 
-The macOS app is written in [Blood](https://github.com/anomalyco/blood) and needs macOS 14.4 or later. To build it you need an Apple silicon Mac, the Xcode command line tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23). The checks also need Rust 1.89 or later (via [rustup](https://rustup.rs)) for the crates Windows uses.
+The macOS app is written in [Blood](https://github.com/anomalyco/blood) and needs macOS 14.4 or later. To build it you need an Apple silicon Mac, the Xcode command line tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23).
 
 ```sh
 git clone https://github.com/omsubsys/omsubsys.git
 cd omsubsys
 make run     # build dist/omsubsys.app and open it
-make check   # rustfmt, clippy, blood check and lint
+make check   # blood check and lint
 make test
 make dmg     # build dist/omsubsys.dmg; needs Python 3.11 or later
 ```
 
-A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `make dev` needs that checkout on current x11-bridge `main`, and [wayland-bridge](https://github.com/omsubsys/wayland-bridge) at its current `main` as `../wayland-bridge` to show native Wayland windows. `scripts/test-blood e2e` (also run by `scripts/test-native`) builds the pinned agent and server in Docker itself. The client's protocol revision is pinned in `src/omcore/package.blood`. `Cargo.toml` separately pins `x11-bridge-protocol` for the Rust crates Windows uses; Cargo fetches it from GitHub.
+A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `make dev` needs that checkout on current x11-bridge `main`, and [wayland-bridge](https://github.com/omsubsys/wayland-bridge) at its current `main` as `../wayland-bridge` to show native Wayland windows. `scripts/test-blood e2e` (also run by `scripts/test-native`) builds the pinned agent and server in Docker itself. The client's protocol revision is pinned in `src/omcore/package.blood`. The app's version is in `VERSION`; a release tag is `v` followed by it.
 
 ## On the Horizon
 
@@ -67,22 +67,23 @@ A source build does not bundle the Linux bridge agent. To build the agent, or to
 
 ## Development
 
-`src/` holds the macOS client: `appkit` (AppKit bindings), `omcore`
-(platform-neutral logic), `client` (the app), `smoke` (end-to-end scenarios,
-never packaged) and `proof` (AppKit feasibility checks). `crates/` holds the
-Windows app; see [workspace boundaries](docs/architecture.md) and
+`src/` holds the Blood packages: `omcore` (platform-neutral logic), `appkit`
+and `client` (the macOS app), `win`, `wininput`, `winclient`, `winviewer` and
+`winhyperv` (the Windows app), `vmcontract` (local VM contracts), `smoke`
+(end-to-end scenarios, never packaged) and `proof` (AppKit feasibility checks).
+See [package boundaries](docs/architecture.md) and
 [Windows testing](docs/windows-testing.md).
 
-With Rust stable, Blood 0.0.23, the Xcode command line tools and Python 3, run
+With Blood 0.0.23, the Xcode command line tools and Python 3, run
 `./scripts/agent-setup` once per checkout or after dependency changes. It
-fetches the locked Cargo dependencies and clones `../x11-bridge` if it is
+fetches the locked Blood packages and clones `../x11-bridge` if it is
 absent. An existing checkout is left alone. `scripts/blood-env` says where the
 Blood toolchain is expected.
 
 | Command | What it checks |
 | --- | --- |
-| `make check` | rustfmt, clippy, `blood check` and lint |
-| `make test-fast` | Rust, Python and Blood unit tests |
+| `make check` | `blood check` and lint |
+| `make test-fast` | Python and Blood unit tests |
 | `make test-ui` | End-to-end scenarios in a disposable Docker guest (`scripts/test-blood e2e`). Needs a logged-in, unlocked Mac, and takes focus |
 | `scripts/test-blood-proof` | AppKit checks in a signed bundle |
 

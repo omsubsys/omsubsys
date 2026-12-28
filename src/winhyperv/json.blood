@@ -1,4 +1,4 @@
-/// The helper's JSON output, in the shape the Rust helper printed.
+/// The helper's JSON output.
 namespace winhyperv
 
 priv fn quoted(text: str) -> str {

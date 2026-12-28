@@ -1,5 +1,5 @@
-/// The Rust crate's `tests/contract.rs` and unit tests. Signing is not ported,
-/// so the reproducible-signature check stays with the fixtures' author.
+/// The contract fixtures and the validation rules around them. Nothing here
+/// signs, so the fixtures' signature is only verified, not reproduced.
 namespace vmcontract
 
 priv const FIXTURE_KEY_ID: str = "fixture-test-only-manifest-key"
@@ -66,7 +66,7 @@ test "canonical bytes are sorted, compact and independent of the input's layout"
     }
 }
 
-test "canonical strings escape as serde_json does" {
+test "canonical strings use the documented escapes" {
     let raw = std.bytes.Bytes.new()
     raw.push_str("a\"b\\c/\né")
     raw.push_byte(1)

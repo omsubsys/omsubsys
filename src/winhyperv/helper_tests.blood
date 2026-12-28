@@ -1,5 +1,4 @@
-/// The fixed argument surface and dispatch, with the Rust tests' fake operations,
-/// and the UAC launch's validation.
+/// The fixed argument surface and dispatch, with fake operations, and the UAC launch's validation.
 namespace winhyperv
 
 /// The operations reached, one digit each: 1 status, 2 probe, 3 enable, 4 grant.

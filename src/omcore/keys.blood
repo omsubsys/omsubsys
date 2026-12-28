@@ -1,4 +1,4 @@
-/// Character to X11 keysym. Port of the Rust client's `keys.rs`.
+/// Character to X11 keysym.
 namespace omcore
 
 pub fn keysym(s: str) -> Option<u32> {

@@ -1,7 +1,7 @@
 namespace omcore
 
 @target(os: "windows")
-test "windows state is where the rust client kept it and ssh is the system's" {
+test "windows state is where earlier releases kept it and ssh is the system's" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
         let found = paths()
         let local = std.sys.Env.var("LOCALAPPDATA") ?? ""

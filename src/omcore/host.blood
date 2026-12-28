@@ -151,7 +151,7 @@ pub fn lab_transport(paths: Paths) -> Option<str> {
 
 /// Reads `HOME`, `OMSUBSYS_CONFIG` (or the older `OMARCHY_LAUNCHPAD_CONFIG`)
 /// and `OMSUBSYS_FIXTURE_SSH_CONFIG`. On Windows the home is `USERPROFILE` and
-/// the state is in `%LOCALAPPDATA%\omsubsys`, where the Rust client put it.
+/// the state is in `%LOCALAPPDATA%\omsubsys`, where earlier releases put it.
 pub fn paths() -> Paths needs { std.sys.Env, std.sys.Fs } {
     let windows = on_windows()
     // The fallbacks name nothing, so that no file is written relative to the

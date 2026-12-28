@@ -1,5 +1,4 @@
-/// Aspect-fit geometry for drawing a frame and mapping the pointer back. Port
-/// of `crates/omsubsys-core/src/geometry.rs`.
+/// Aspect-fit geometry for drawing a frame and mapping the pointer back.
 namespace omcore
 
 @derive(Copy, Eq)

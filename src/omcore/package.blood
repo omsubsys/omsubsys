@@ -1,5 +1,4 @@
-/// The platform-neutral core of the Blood client: what `omsubsys-core` is to
-/// the Rust client. No AppKit; its tests run headless.
+/// The platform-neutral core of the macOS and Windows clients. No AppKit; its tests run headless.
 Package {
     name: "omcore"
     version: "0.1.0"

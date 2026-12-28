@@ -30,9 +30,9 @@ priv fn is_weak_or_noncanonical(key: [u8]) -> bool {
     high
 }
 
-/// `ed25519-dalek`'s `verify_strict`. Blood's `std.crypto` already refuses
+/// Strict Ed25519 verification. Blood's `std.crypto` already refuses
 /// `S >= L`, a non-canonical `R` and any key outside the prime-order subgroup
-/// (stricter than dalek for mixed-order keys), and checks the cofactorless
+/// (mixed-order keys included), and checks the cofactorless
 /// equation, which leaves the identity as the only small-order `R` to refuse.
 pub fn verify_strict(key: [u8], message: [u8], signature: [u8]) -> bool {
     if key.len != 32 || signature.len != 64 { return false }

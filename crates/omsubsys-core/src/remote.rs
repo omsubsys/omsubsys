@@ -89,7 +89,7 @@ fn ssh_endpoint_with_display(
             .is_some_and(|arg| matches!(*arg, "open" | "attach-app"))
     {
         remote.push_str("exec /usr/bin/python3 -c");
-        push_shell_arg(&mut remote, include_str!("remote/vm_apps.py"));
+        push_shell_arg(&mut remote, include_str!("../../../src/remote/vm_apps.py"));
         remote.push_str(r#" "$agent""#);
     } else {
         remote.push_str(r#"exec "$agent" --desktop"#);
@@ -270,7 +270,7 @@ pub fn install_linux_bundle(
         .map_err(|error| error.to_string())?;
     let mut script = String::from("set --");
     push_shell_arg(&mut script, server.unwrap_or_default());
-    script.push_str(include_str!("remote/install-linux.sh"));
+    script.push_str(include_str!("../../../src/remote/install-linux.sh"));
     command.arg(script);
     Task::spawn_on(platform, command, move |mut stdout, mut stdin| {
         let sent = io::copy(&mut archive, &mut stdin);
@@ -296,7 +296,7 @@ pub fn icons(platform: &dyn Platform, host: &Host, apps: &[App]) -> Result<Task<
         .try_ssh_endpoint_command(&endpoint, SshMode::Interactive)
         .map_err(|error| error.to_string())?;
     let mut script = String::from("command -v python3 >/dev/null || exit 0; exec python3 -c");
-    push_shell_arg(&mut script, include_str!("remote/icons.py"));
+    push_shell_arg(&mut script, include_str!("../../../src/remote/icons.py"));
     command.arg(script);
     Task::spawn_on(platform, command, move |stdout, mut stdin| {
         // The helper can exit without reading when Python is unavailable.

@@ -331,7 +331,7 @@ pub fn new_machines(paths: omcore.Paths, delegate: appkit.Obj) -> Machines needs
     m
 }
 
-/// `path` with its extension replaced, as Rust's `Path::with_extension`.
+/// `path` with its extension replaced, or added if it has none.
 pub fn with_extension(path: str, extension: str) -> str {
     let end = path.len()
     for i in 0..path.len() {

@@ -8,8 +8,8 @@ namespace client
 
 /// Waits until no runtime holds the VM, then becomes the runtime. The lock is
 /// inherited by the runtime's whole process tree, so it is held for as long as
-/// any of it lives, with or without the app. A runtime the Rust client started
-/// takes no lock, so a process with the disk open counts as well. The wait ends
+/// any of it lives, with or without the app. A runtime an earlier release
+/// started takes no lock, so a process with the disk open counts as well. The wait ends
 /// when stdin closes.
 priv const GUARD: str = "use Fcntl qw(:flock);\n$$^F = 1023;\nmy ($$lock, $$disk) = (shift, shift);\nopen(my $$held, '>>', $$lock) or die \"run-qemu-gpu: Cannot lock the VM. $$!\\n\";\nmy $$waited;\nuntil (flock($$held, LOCK_EX | LOCK_NB) && !(-e $$disk && system('/usr/sbin/lsof', '-w', '-t', '--', $$disk) == 0)) {\n    print STDERR \"omsubsys-wait\\n\" unless $$waited++;\n    my $$in = '';\n    vec($$in, 0, 1) = 1;\n    if (select($$in, undef, undef, 0.5) > 0) { exit 0 unless sysread(STDIN, my $$byte, 1) }\n}\nprint STDERR \"omsubsys-start\\n\" if $$waited;\nexec(@ARGV) or die \"run-qemu-gpu: Cannot start the runtime. $$!\\n\";\n"
 

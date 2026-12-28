@@ -2,15 +2,16 @@
 
 This contract defines the one-use seed media consumed by the Omarchy guest
 and the host-side pinning of the guest SSH host key before the first SSH
-connection. It is implemented in `crates/omsubsys-vm-contract`
-(`seed`, `ssh`, `known_hosts`, `signal` modules) and is consumed by the
-Windows provisioning/seeding path (OMS-24) and the Hyper-V backend (OMS-23).
+connection. Parsing, validation and the pin are implemented in
+`src/vmcontract` (`seed.blood`, `ssh.blood`, `known_hosts.blood`,
+`signal.blood`); they are for the Windows provisioning/seeding path (OMS-24)
+and the Hyper-V backend (OMS-23).
 
 Related documents:
 
 * [VM image manifest and disk contract](vm-image-manifest.md)
 * [Credential handling and security review](../security-review-vm-contract.md)
-* [Crate README](../../crates/omsubsys-vm-contract/README.md)
+* [Test fixtures](../../src/vmcontract/fixtures/README.md)
 
 ## Seed media layout
 
@@ -23,7 +24,7 @@ The seed media root contains exactly two contract files:
                                # private key generated on Windows, mode 0600
 ```
 
-Constants in the crate:
+Constants in the package:
 
 | Constant | Value |
 | --- | --- |
@@ -40,8 +41,7 @@ id. See the [security review](../security-review-vm-contract.md#seed-media-one-u
 
 ## `seed.json` contents
 
-All fields are required and unknown fields are rejected
-(`#[serde(deny_unknown_fields)]`).
+All fields are required; unknown and repeated fields are rejected.
 
 | Field | Type | Validation rules |
 | --- | --- | --- |
@@ -59,8 +59,8 @@ All fields are required and unknown fields are rejected
 | `guest_host_key.public_key` | string | Public half of the Windows-generated guest host key, same strict OpenSSH Ed25519 line rules as the client key. Host pins this before connecting. |
 | `guest_host_key.private_key_file` | string | Must be exactly `ssh_host_ed25519_key` (fixed seed media file name; path traversal/other names are rejected). |
 
-`FirstBootSeed::parse(bytes)` parses JSON and applies all rules;
-`FirstBootSeed::validate()` validates a constructed value.
+`parse_seed(bytes)` parses JSON and applies all rules;
+`FirstBootSeed.validate()` validates a constructed value.
 
 ### Guest account and sshd enablement
 
@@ -96,7 +96,7 @@ The Windows host generates the guest's Ed25519 host keypair before the seed is
 written:
 
 1. Windows generates an Ed25519 host keypair (e.g. OpenSSH `ssh-keygen -t
-   ed25519 -N ''` or an equivalent Rust/CNG implementation) with a unique
+   ed25519 -N ''` or an equivalent CNG implementation) with a unique
    per-VM/seed key. The public line is produced with
    `encode_ssh_ed25519_public_key(&verifying_key, Some("omsubsys-guest-host"))`.
 2. Windows writes the public key into `guest_host_key.public_key` in
@@ -108,7 +108,7 @@ written:
    `/etc/ssh/ssh_host_ed25519_key` (owner `root`, mode `0600`), removes the
    seed copy, and starts/enables sshd.
 4. Before any SSH connection, Windows derives the `known_hosts` pin from the
-   generated host public key/seed using `HostKeyPin::from_seed(&seed,
+   generated host public key/seed using `pin_from_seed(seed,
    "127.0.0.1", port)` and writes `known_hosts_file()` to a dedicated
    per-VM `known_hosts` file. The pin exists before the first connection, so
    OpenSSH never shows a first-connection trust prompt.
@@ -120,7 +120,7 @@ the private key after writing the seed.
 
 ## Host-side `known_hosts` pinning
 
-`HostKeyPin::from_seed(&seed, host, port)` parses the seed's
+`pin_from_seed(seed, host, port)` parses the seed's
 `guest_host_key.public_key` strictly, builds the OpenSSH host pattern, and
 exposes:
 
@@ -138,14 +138,13 @@ exposes:
 ```
 
 `known_hosts_file()` returns that line followed by `\n`. For port 22 the
-pattern is `127.0.0.1` (or bare `::1` for IPv6). `known_hosts_line_for_seed`
-is a convenience wrapper around `HostKeyPin::from_seed`.
+pattern is `127.0.0.1` (or bare `::1` for IPv6).
 
 The example above comes from the fixture seed. Its fingerprint
 `SHA256:58W2hV7EVrRFr45qq6uJ3RtwLFI092Rek+4H+ojHPN8` matches the completion
-signal fixture. `openssh_accepts_pinned_known_hosts_entry_with_matching_fingerprint`
-in `crates/omsubsys-vm-contract/tests/contract.rs` writes the pin to a
-temporary `known_hosts` file and runs:
+signal fixture. The test "ssh-keygen reads the pinned known_hosts entry" in
+`src/vmcontract/contract_tests.blood` (macOS) writes the pin to a temporary
+`known_hosts` file and runs:
 
 * `ssh-keygen -lf known_hosts` — proves OpenSSH accepts the file syntax and
   reports the same Ed25519 fingerprint;
@@ -188,7 +187,7 @@ read (see the security review for the seed-authenticity residual risk).
 
 ## Sample seed fixture
 
-`crates/omsubsys-vm-contract/fixtures/seed/seed.json`:
+`src/vmcontract/fixtures/seed/seed.json`:
 
 ```json
 {
@@ -217,7 +216,7 @@ read (see the security review for the seed-authenticity residual risk).
 ```
 
 Fixture keys and the placeholder hash are test-only, public values; see
-[fixtures/README.md](../../crates/omsubsys-vm-contract/fixtures/README.md).
+[fixtures/README.md](../../src/vmcontract/fixtures/README.md).
 Invalid fixtures cover password-authentication enabled, sshd disabled,
 private-key path traversal, an invalid provisioning id (version 1) and a
 plaintext sudo credential (`seed/invalid-*.json`).
@@ -245,7 +244,7 @@ seed's signal cannot satisfy a new provisioning run.
 * `status` must be `complete`.
 * `ssh_host_key_fingerprint_sha256` must be `SHA256:<43 chars>` and equal
   the fingerprint of the seed's pinned guest host key; use
-  `CompletionSignal::validate_against_seed(&seed)`.
+  `CompletionSignal.validate_against_seed(seed)`.
 * `completed_at` is UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ` (valid UTC ranges).
 * Unknown fields are rejected.
 
@@ -273,7 +272,7 @@ seed's signal cannot satisfy a new provisioning run.
 * `failed_at` is UTC RFC 3339 `YYYY-MM-DDTHH:MM:SSZ`.
 * Unknown fields are rejected.
 
-The crate validates the seed's provisioning id is well formed and that the
+The package validates the seed's provisioning id is well formed and that the
 signal's id equals the expected id; a wrong-id fixture
 (`fixtures/signal/error-wrong-provisioning-id.json`) is rejected by
 `parse_seed_signal_for`. Completion signals additionally fail if their

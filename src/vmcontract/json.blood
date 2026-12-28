@@ -60,7 +60,8 @@ priv fn fixed_field(node: std.json.DocNode, name: str, only: str) fails { Contra
     if found != only { fail malformed("unknown variant `$found`, expected `$only`") }
 }
 
-/// `text` as a JSON string: the escapes `serde_json` writes, everything else raw.
+/// `text` as a JSON string: short escapes where JSON has them, `\u00XX` for other
+/// controls, everything else raw.
 pub fn json_string(text: str) -> str {
     let out = std.bytes.Bytes.new()
     out.push_byte('"')

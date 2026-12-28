@@ -272,7 +272,7 @@ pub fn runtime_lock(workspace: str) -> str { "$workspace/.runtime.lock" }
 pub fn disk_image(workspace: str) -> str { "$workspace/shell/disk.img" }
 
 /// Whether a process has the disk open, which covers a runtime that takes no
-/// lock, such as the Rust client's. Not being able to tell counts as open.
+/// lock, such as one an earlier release started. Not being able to tell counts as open.
 priv fn disk_is_open(disk: str) -> bool needs { std.sys.Fs, std.sys.Process } {
     if exists_link(disk).is_none() { return false }
     let command = std.sys.command("/usr/sbin/lsof")

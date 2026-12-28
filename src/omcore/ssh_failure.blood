@@ -1,5 +1,4 @@
-/// Why SSH ended, from its exit status and what it printed. Port of
-/// `classify_failure` in `crates/omsubsys-windows-ssh/src/error.rs`.
+/// Why SSH ended, from its exit status and what it printed.
 namespace omcore
 
 @derive(Copy, Eq)

@@ -1,8 +1,7 @@
 namespace wininput
 
-// Port of omsubsys-input's mapping_matrix.rs. Differences: keypad digits,
-// decimal and Enter arrive as from the Mac client, F13 and up are not sent, and
-// a repeat presses the key again.
+// The mapping matrix. Keypad digits, decimal and Enter arrive as from the Mac
+// client, F13 and up are not sent, and a repeat presses the key again.
 
 const SHIFT: Modifiers = Modifiers { shift: true }
 const CTRL: Modifiers = Modifiers { control: true }

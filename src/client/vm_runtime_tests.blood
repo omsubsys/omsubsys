@@ -2,7 +2,7 @@
 /// and every stub ends by itself.
 namespace client
 
-/// Run from `src/`; the launcher is the Rust client's, unchanged.
+/// Run from `src/`; the launcher is the packaged one.
 priv const HEADLESS: str = "../packaging/run-headless.sh"
 
 priv const STUB_LAUNCHER: str = "#!/bin/bash\nset -eu\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\n[[ $$script_dir == */Resources/scripts ]]\n[[ $$OMARCHY_PRODUCT_NAME == Development ]]\n[[ $$OMARCHY_QEMU_GPU_PORT_FORWARDS == tcp:32222:22 ]]\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu,max_outputs=1\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\n[[ \"$${args[*]}\" == \"-device virtio-gpu-pci,id=omarchy-gpu,max_outputs=1 -display none\" ]]\ncd \"$$OMARCHY_QEMU_GPU_STATE_ROOT\"\nBODY\n"

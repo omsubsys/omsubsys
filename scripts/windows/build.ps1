@@ -10,7 +10,7 @@ try {
     cmd /c "`"$env:BLOOD`" pkg fetch 2>&1"
     if ($LASTEXITCODE) { throw 'blood pkg fetch failed' }
     # The launcher sends this to the machine to read app icons.
-    Copy-Item ..\crates\omsubsys-core\src\remote\icons.py $Out
+    Copy-Item remote\icons.py $Out
     foreach ($p in $Program) {
         $entry, $name = $p -split '=', 2
         $cross = if ($Target) { "--target $Target" }

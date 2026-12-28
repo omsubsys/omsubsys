@@ -1,9 +1,9 @@
 #!/bin/sh
-# Fetch locked dependencies and clone the sibling bridge checkout `make dev`
+# Fetch locked Blood packages and clone the sibling bridge checkout `make dev`
 # builds the agent from, without touching an existing one.
 set -eu
 cd "$(dirname "$0")/.."
-for tool in git cargo rustc python3; do
+for tool in git python3; do
     command -v "$tool" >/dev/null || { echo "Missing $tool" >&2; exit 1; }
 done
 if [ "$(uname -s)" = Darwin ]; then
@@ -15,5 +15,6 @@ if [ ! -e "$bridge" ]; then
 fi
 test -f "$bridge/src/agent/main.blood" ||
     echo "Warning: no Blood agent in $bridge, left as it is. make dev needs current x11-bridge main." >&2
-cargo fetch --locked
+. scripts/blood-env
+(cd src && "$BLOOD" pkg fetch)
 echo "Ready for make test-fast. make test-ui also needs a logged-in Mac and Docker."

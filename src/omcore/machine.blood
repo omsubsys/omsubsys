@@ -1,8 +1,7 @@
-/// Saved machine profiles, stored as JSON beside the selected target. Port of
-/// `crates/omsubsys-core/src/machine.rs`. The Rust client reads and writes the
-/// same file, so users can go back: the output here is byte for byte what
-/// `serde_json::to_vec_pretty` writes, plus any fields this client does not
-/// know, which the Rust client ignores.
+/// Saved machine profiles, stored as JSON beside the selected target. Earlier
+/// releases read and write the same file, so users can go back: the output keeps
+/// their layout byte for byte (`machine_fixtures`), plus any fields this client
+/// does not know, which are kept.
 ///
 /// This file holds the user's real machines. A file that cannot be read in full
 /// is never written over, and every write is staged and renamed.
@@ -267,7 +266,7 @@ priv fn unreadable_profile(why: str) -> Invalid {
     Invalid { message: "Could not read saved machines. $why" }
 }
 
-/// Parses the whole file, rejecting whatever the Rust client rejects.
+/// Parses the whole file, rejecting anything malformed or mistyped.
 pub fn parse_machines(text: str) -> Vec<Machine> fails { Invalid } {
     let doc = try {
         std.json.Doc.parse_with(text, std.json.ParseOptions { surrogates: .Reject })?
@@ -341,7 +340,7 @@ priv fn text_value(json: str, key: str) -> str fails { Invalid } {
     }
 }
 
-/// A whole number written as digits only, as serde accepts for `u16` and `u32`.
+/// A whole number written as digits only, as `u16` and `u32` fields require.
 priv fn number_value(json: str, key: str, max: u64) -> u64 fails { Invalid } {
     for i in 0..json.len() {
         let b = json.byte(i)
@@ -414,7 +413,8 @@ priv fn parse_machine(node: std.json.DocNode) -> Machine fails { Invalid } {
 
 // Writing.
 
-/// Appends a JSON string escaped exactly as `serde_json` escapes it.
+/// Appends a JSON string with the file format's escapes: short forms, `\u00XX` for other controls,
+/// everything else raw.
 priv fn push_json_string(mut out: std.bytes.Bytes, text: str) {
     let digits = "0123456789abcdef"
     out.push_byte('"')

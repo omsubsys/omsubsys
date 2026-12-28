@@ -134,7 +134,7 @@ priv fn rejected(text: str) -> bool {
     (try parse_record(std.bytes.of_str(text).view_of())).is_err()
 }
 
-test "the record reads the Rust JSON and refuses anything else" {
+test "the record reads the saved JSON form and refuses anything else" {
     let r = parse_record(std.bytes.of_str("{\n  \"schema_version\": 1,\n  \"state\": { \"kind\": \"error\", \"code\": \"helper_cancelled\", \"message\": \"a \\\"b\\\"\" },\n  \"reboot_required\": false,\n  \"sign_out_required\": true\n}").view_of())?
     assert r.state == SetupState.Error { code: .HelperCancelled, message: "a \"b\"" } && r.sign_out_required
     let text = encode_record(r)

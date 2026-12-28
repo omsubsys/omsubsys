@@ -61,11 +61,11 @@ pub enum StreamControl {
 pub const CONTROL_QUEUE: u64 = 64
 
 priv const RESIZE_SETTLE_NS: u64 = 100_000_000
-/// The Rust viewer flushes motion on its 60 Hz timer.
+/// Pointer motion is sent at most about 60 times a second.
 priv const MOTION_INTERVAL_NS: u64 = 16_000_000
 
 /// The main thread's side of control delivery: what to retry, what to drop and
-/// when a resize has settled. Port of `Delivery`.
+/// when a resize has settled.
 pub linear struct Delivery {
     sender: std.sync.Sink<StreamControl>
     priv pending_motion: Option<(u32, u32)>
@@ -394,7 +394,7 @@ priv fn collect(controls: std.sync.Channel<StreamControl>, mut waiting: Vec<Stre
 }
 
 /// Moves waiting controls to the outbox. Nothing is encoded before the guest's
-/// greeting, so what was queued while connecting is sent after it, as Rust does.
+/// greeting, so what was queued while connecting is sent after it.
 priv fn drain_controls(mut child: std.sys.IoChild, wire: Wire, mut pacer: Pacer, mut outbox: Outbox, mut waiting: Vec<StreamControl>, controls: std.sync.Channel<StreamControl>, now: u64)
     fails { std.sys.IoError, protocol.Error }
 {

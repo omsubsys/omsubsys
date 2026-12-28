@@ -1,6 +1,6 @@
 # Security review: VM image manifest and first-boot seed contract
 
-Scope: `crates/omsubsys-vm-contract` (signed image manifest, trusted key set,
+Scope: `src/vmcontract` (signed image manifest, trusted key set,
 base/differencing disk identity, first-boot seed, host key pinning and
 completion/error signals) and the Windows host / Hyper-V / guest first-boot
 handling it constrains. Contract references:
@@ -43,7 +43,7 @@ malicious/tampered downloads and stale media are not trusted.
   as plaintext to the seed, a config file, a temporary file or the registry.
 * The seed carries only the SHA-512 crypt hash (`sudo.password_hash`,
   scheme `sha512-crypt`) with a validated `$6$...` format. The contract
-  rejects unknown/plaintext fields (`#[serde(deny_unknown_fields)]`) and
+  rejects unknown/plaintext fields and
   never accepts a plaintext password field.
 * Prefer a host-generated high-entropy random credential for unattended VMs;
   a user-supplied weak password remains a user-visible risk to the guest
@@ -97,7 +97,7 @@ Flow: Windows generates the guest Ed25519 host keypair; writes the public key
 to `seed.json` (`guest_host_key.public_key`) and private key to
 `ssh_host_ed25519_key`; the guest imports the private key to
 `/etc/ssh/ssh_host_ed25519_key` (0600) and starts sshd. Before connecting,
-the host computes `HostKeyPin::from_seed` and writes the OpenSSH
+the host computes `pin_from_seed` and writes the OpenSSH
 `known_hosts` line (`[127.0.0.1]:PORT ssh-ed25519 <base64>` or `127.0.0.1` for
 port 22) to a per-VM known_hosts file, then connects with
 `StrictHostKeyChecking=yes`, `UserKnownHostsFile=<per-vm file>`,
@@ -122,9 +122,9 @@ trust prompt; a wrong or missing host key fails closed.
 
 ## Manifest signature trust, rotation and revocation
 
-* Schema version 1 uses only Ed25519 (`SignatureAlgorithm::Ed25519`).
-  Verification uses `verify_strict` against the 32-byte public key, checks
-  the signature is exactly 128 lowercase hex characters, and signs the exact
+* Schema version 1 uses only Ed25519. Verification is strict
+  (`verify_strict`) against the 32-byte public key, checks the signature is
+  exactly 128 lowercase hex characters, and covers the exact
   canonical manifest bytes (compact sorted-key JSON; whitespace/key-order
   changes in the file do not change the payload). Any byte change in the
   signed manifest fails `SignatureVerificationFailed`.
@@ -135,7 +135,7 @@ trust prompt; a wrong or missing host key fails closed.
 * **Fixture keys are not production trust anchors.** The fixture signing key
   is a fixed public seed (`0x11` × 32) with key id
   `fixture-test-only-manifest-key`, documented in
-  `crates/omsubsys-vm-contract/fixtures/README.md`. Production trust stores
+  `src/vmcontract/fixtures/README.md`. Production trust stores
   must be shipped/configured with release keys only; CI/tests should assert
   the fixture key id is never present in a production trust store.
 * Key rotation: release tooling signs with a new `key_id` and the app trust
@@ -150,7 +150,7 @@ trust prompt; a wrong or missing host key fails closed.
   of revoked image hashes/versions. A breaking contract change bumps
   `schema_version` (or envelope schema) and old clients fail closed on an
   unknown version.
-* Signing private key handling is out of scope for this crate but must be
+* Signing private key handling is out of scope for this package but must be
   protected: prefer offline/HSM signing or a hardened CI secret with least
   privilege, never embed it in the app, never reuse the fixture seed, and
   document an incident procedure (rotate key id, revoke old, publish new
@@ -169,7 +169,7 @@ trust prompt; a wrong or missing host key fails closed.
   valid TLS. Re-verify the cached base size/hash before every VM creation and
   use read-only/ACL-protected storage; never overwrite an existing base file
   in place.
-* `DifferencingDiskSpec::validate_against` binds the child to the verified
+* `DifferencingDiskSpec.validate_against` binds the child to the verified
   base SHA-256/size/file name, rejects child == parent and rejects the child
   taking the immutable base file name. Per-VM differencing disks prevent one
   guest from modifying another guest's or the factory base's state.

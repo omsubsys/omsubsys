@@ -292,7 +292,7 @@ pub fn viewer_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
 }
 
 /// An alert holds the loop until it is dismissed, so what is held in the guest
-/// is released before one is shown, as losing the focus to it does in Rust.
+/// is released before one is shown, as losing the focus to it does.
 pub fn ViewerApp.release_input(mut v: ViewerApp) needs { appkit.Ui } {
     for i in 0..v.session.len() { v.session[i].release_input() }
 }

@@ -1,13 +1,15 @@
-/// The files under `machine_fixtures` come from the Rust client's own code;
-/// `machine_fixtures/check` regenerates and compares them. Tests run from
-/// `src/` and only write under temporary directories.
+/// The files under `machine_fixtures` are golden copies of the saved-machine
+/// format, as released clients wrote it: `machines.json` and `empty.json`,
+/// `written_by_blood.json` for unknown fields, and in `cases.tsv` hand-written
+/// inputs with what is accepted and read. Change them only if the format does.
+/// Tests run from `src/` and only write under temporary directories.
 namespace omcore
 
 priv const FIXTURES: str = "omcore/machine_fixtures"
 priv const W1: str = "0123456789abcdef0123456789abcdef"
 priv const W2: str = "fedcba9876543210fedcba9876543210"
 
-/// The same list `machine_fixtures/main.rs` builds with the Rust types.
+/// What `machines.json` holds.
 priv fn fixture_machines() -> Vec<Machine> fails { Invalid } {
     [
         Machine.from_host(parse_host("studio")?)
@@ -77,7 +79,7 @@ priv fn names(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.list(dir)?.len()
 }
 
-test "reads the rust file and writes it back byte for byte" {
+test "reads the golden file and writes it back byte for byte" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
         let written = read("$FIXTURES/machines.json")?
         let loaded = load_machines("$FIXTURES/machines.json")?
@@ -89,7 +91,7 @@ test "reads the rust file and writes it back byte for byte" {
     }
 }
 
-test "accepts and rejects the same inputs as the rust client" {
+test "accepts and rejects the golden inputs" {
     provide { std.sys.SystemFs } {
         let cases = read("$FIXTURES/cases.tsv")?
         let count: u64 = 0
@@ -102,19 +104,19 @@ test "accepts and rejects the same inputs as the rust client" {
             let input = std.json.decode<str>(fields.get_cloned(2) ?? "")?
             count += 1
             let ours = try parse_machines(input)
-            // Rust keeps an empty workspace id and a port of 0, which no client
-            // writes; refusing the file leaves it as it is.
+            // The table keeps an empty workspace id and a port of 0, which no
+            // client writes; refusing the file leaves it as it is.
             let expected_reject = verdict == "reject" || name == "empty_workspace" || name == "port_zero"
             match move ours {
                 .Ok(machines) => {
                     if expected_reject {
                         wrong.push("$name accepted")
                     } else {
-                        // What Rust read, without the fields it dropped.
-                        let theirs = parse_machines(verdict[7..verdict.len()])?
+                        // The table's result, without unknown fields.
+                        let expected = parse_machines(verdict[7..verdict.len()])?
                         let mine = Vec.new<Machine>()
                         for m in machines { mine.push(Machine { name: m.name.clone(), connection: m.connection.clone() }) }
-                        if mine != theirs { wrong.push("$name differs") }
+                        if mine != expected { wrong.push("$name differs") }
                     }
                 }
                 .Err(_) => if !expected_reject { wrong.push("$name rejected") }
@@ -125,7 +127,7 @@ test "accepts and rejects the same inputs as the rust client" {
     }
 }
 
-test "keeps unknown fields, in a form the rust client reads" {
+test "keeps unknown fields" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
         let dir = scratch()?
         let path = "$dir/machines.json"
@@ -133,7 +135,6 @@ test "keeps unknown fields, in a form the rust client reads" {
         let loaded = load_machines(path)?
         save_machines(path, loaded.view_of())?
         let first = read(path)?
-        // `machine_fixtures/check` has the Rust client read this same file.
         assert first == read("$FIXTURES/written_by_blood.json")?
         assert first.contains("\"colour\": \"red\"")
         assert first.contains("\"nested\": {\"x\":[1,2.50,null]}")

@@ -1,5 +1,5 @@
 /// Installs the bridge agent (and guest server) on a machine over SSH with
-/// `crates/omsubsys-core/src/remote/install-linux.sh`.
+/// `src/remote/install-linux.sh`.
 namespace client
 
 priv const INSTALL_TIMEOUT_NS: u64 = 600_000_000_000
@@ -64,7 +64,7 @@ priv fn agent_plan(paths: omcore.Paths, host: omcore.Host) -> AgentPlan
         revision = ((try std.sys.Fs.read_text(path)).ok() ?? "").trim().clone()
         if revision.is_empty() { return no_install("Could not find the guest server revision.") }
     }
-    let script_path = bundled("install-linux.sh", "crates/omsubsys-core/src/remote/install-linux.sh") ?? ""
+    let script_path = bundled("install-linux.sh", "src/remote/install-linux.sh") ?? ""
     let script: str = (try std.sys.Fs.read_text(script_path)).ok() ?? ""
     if script.is_empty() { return no_install("Could not find the install-linux.sh script.") }
     AgentPlan { argv: omcore.install_agent_argv(paths, host, archive ?? "", script, revision), refused: "" }

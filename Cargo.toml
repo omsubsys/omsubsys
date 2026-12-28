@@ -17,7 +17,7 @@ windows = "=0.62.0"
 windows-sys = "=0.61.2"
 zeroize = { version = "=1.9.1", default-features = false, features = ["alloc"] }
 
-# Also the version of the macOS app, which scripts/build-blood reads from here.
+# The Rust crates' version. The app's is in VERSION.
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
