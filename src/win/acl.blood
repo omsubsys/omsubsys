@@ -1,0 +1,387 @@
+/// Owner-only files: SIDs, SDDL, protected DACLs and their verification.
+namespace win
+
+@derive(Show)
+pub enum WinError {
+    Os { op: str, code: u32 }
+    Denied { why: str }
+    Invalid { why: str }
+    TimedOut
+}
+
+/// What the security primitives need. A root cannot `provide` a bundle of extern
+/// services, so it lists the seven by name.
+pub bundle Secure = { Kernel, AclApi, FileApi, CryptApi, LockApi, PipeApi, ProcApi }
+
+const INVALID_HANDLE: u64 = 0xFFFF_FFFF_FFFF_FFFF
+
+@repr(C) @derive(Copy)
+struct SecurityAttributes { length: u32, descriptor: u64, inherit: i32 }
+
+pub shareable extern service AclApi {
+    fn sddl_descriptor(@ptr text: [u16], revision: u32, @ptr mut out: [u64], size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    fn local_free(block: u64) -> u64 = "LocalFree";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn process_token(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    fn token_information(token: u64, kind: u32, @ptr mut buffer: [u64], size: u32, @ptr mut needed: [u32]) -> i32 = "GetTokenInformation";
+    fn sid_text(sid: u64, @ptr mut out: [u64]) -> i32 = "ConvertSidToStringSidW";
+    fn wide_length(text: u64) -> i32 = "lstrlenW";
+    fn copy_out(@ptr mut to: [u8], from: u64, size: u64) = "RtlMoveMemory";
+    fn descriptor_dacl(descriptor: u64, @ptr mut present: [i32], @ptr mut dacl: [u64], @ptr mut defaulted: [i32]) -> i32 = "GetSecurityDescriptorDacl";
+    fn descriptor_owner(descriptor: u64, @ptr mut owner: [u64], @ptr mut defaulted: [i32]) -> i32 = "GetSecurityDescriptorOwner";
+    fn descriptor_control(descriptor: u64, @ptr mut control: [u16], @ptr mut revision: [u32]) -> i32 = "GetSecurityDescriptorControl";
+    fn set_named_security(@ptr name: [u16], kind: u32, information: u32, owner: u64, group: u64, dacl: u64, sacl: u64) -> u32 = "SetNamedSecurityInfoW";
+    fn get_security(handle: u64, kind: u32, information: u32, @ptr mut owner: [u64], group: u64, @ptr mut dacl: [u64], sacl: u64, @ptr mut descriptor: [u64]) -> u32 = "GetSecurityInfo";
+}
+
+pub shareable extern service FileApi {
+    fn create_file(@ptr name: [u16], access: u32, share: u32, @ptr security: Option<[SecurityAttributes]>, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn create_directory(@ptr name: [u16], @ptr security: Option<[SecurityAttributes]>) -> i32 = "CreateDirectoryW";
+    fn file_information(file: u64, @ptr mut info: [u32]) -> i32 = "GetFileInformationByHandle";
+    fn read_file(file: u64, @ptr mut buffer: [u8], size: u32, @ptr mut read: [u32], overlapped: u64) -> i32 = "ReadFile";
+    fn write_file(file: u64, @ptr buffer: [u8], size: u32, @ptr mut written: [u32], overlapped: u64) -> i32 = "WriteFile";
+    fn flush(file: u64) -> i32 = "FlushFileBuffers";
+    fn move_file(@ptr from: [u16], @ptr to: [u16], flags: u32) -> i32 = "MoveFileExW";
+    fn delete_file(@ptr name: [u16]) -> i32 = "DeleteFileW";
+    fn known_folder(@ptr id: [u32], flags: u32, token: u64, @ptr mut path: [u64]) -> i32 = "SHGetKnownFolderPath";
+    fn task_free(block: u64) = "CoTaskMemFree";
+}
+
+pub fn os_error(op: str) -> WinError needs { Kernel } {
+    .Os { op: op.clone(), code: Kernel.get_last_error() }
+}
+
+priv fn keep<T>(_v: T) {}
+
+priv fn close_quiet(handle: u64) needs { Kernel } {
+    if handle != 0u64 && handle != INVALID_HANDLE { let _ = Kernel.close_handle(handle) }
+}
+
+/// NUL-terminated UTF-16, refusing text Windows would silently cut short.
+fn wide_checked(text: str) -> Vec<u16> fails { WinError } {
+    for c in text.chars() {
+        if c == 0u32 { fail .Invalid { why: "text contains a NUL character" } }
+    }
+    wide(text)
+}
+
+/// Reads every byte up to end of file or a closed pipe into `buffer`; 0 is the end.
+pub fn read_handle(handle: u64, mut buffer: [u8]) -> u64 needs { Secure } fails { WinError } {
+    let count = Vec.filled<u32>(1u64, 0u32)
+    let size = std.num.min(buffer.len(), 0x4000_0000u64).to_u32()
+    if FileApi.read_file(handle, mut buffer, size, mut count, 0u64) == 0 {
+        // ERROR_BROKEN_PIPE, ERROR_HANDLE_EOF, ERROR_PIPE_NOT_CONNECTED
+        let code = Kernel.get_last_error()
+        if code == 109u32 || code == 38u32 || code == 233u32 { return 0u64 }
+        fail .Os { op: "ReadFile", code: code }
+    }
+    count[0u64].to_u64()
+}
+
+pub fn write_handle(handle: u64, data: [u8]) needs { Secure } fails { WinError } {
+    let count = Vec.filled<u32>(1u64, 0u32)
+    let done = 0u64
+    while done < data.len() {
+        let size = std.num.min(data.len() - done, 0x4000_0000u64).to_u32()
+        if FileApi.write_file(handle, data[done..data.len()], size, mut count, 0u64) == 0 {
+            fail os_error("WriteFile")
+        }
+        if count[0u64] == 0u32 { fail .Os { op: "WriteFile wrote nothing", code: 0u32 } }
+        done += count[0u64].to_u64()
+    }
+}
+
+/// Current user and LOCAL SYSTEM only, owned by the current user, inheritance off.
+pub fn owner_only_sddl(user: str, directory: bool) -> str {
+    let inherit: str = if directory { "OICI" } else { "" }
+    "O:${user}D:P(A;$inherit;FA;;;SY)(A;$inherit;FA;;;$user)"
+}
+
+/// Pipes and mutexes: the current user only.
+pub fn pipe_sddl(user: str) -> str {
+    "O:${user}D:P(A;;GA;;;$user)"
+}
+
+/// The descriptor for `sddl`; release it with `AclApi.local_free`.
+fn descriptor(sddl: str) -> u64 needs { Secure } fails { WinError } {
+    let text = wide_checked(sddl)?
+    let out = Vec.filled<u64>(1u64, 0u64)
+    if AclApi.sddl_descriptor(text.view_of(), 1u32, mut out, 0u64) == 0 || out[0u64] == 0u64 {
+        fail os_error("ConvertStringSecurityDescriptorToSecurityDescriptorW")
+    }
+    out[0u64]
+}
+
+priv fn release(block: u64) needs { AclApi } {
+    if block != 0u64 { let _ = AclApi.local_free(block) }
+}
+
+fn attributes(descriptor: u64) -> Vec<SecurityAttributes> {
+    let out = Vec.new<SecurityAttributes>()
+    out.push(SecurityAttributes { length: 24u32, descriptor: descriptor, inherit: 0 })
+    out
+}
+
+/// The NUL-terminated UTF-16 string Windows allocated at `address`.
+fn string_at(address: u64) -> str needs { Secure } {
+    let units = AclApi.wide_length(address).to_u64()
+    let bytes = Vec.filled<u8>(units * 2u64, 0u8)
+    AclApi.copy_out(mut bytes, address, units * 2u64)
+    let text = Vec.new<u16>()
+    for i in 0u64..units {
+        text.push(bytes[i * 2u64].to_u16() | (bytes[i * 2u64 + 1u64].to_u16() << 8u16))
+    }
+    narrow(text.view_of())
+}
+
+priv fn sid_string(sid: u64) -> str needs { Secure } fails { WinError } {
+    let out = Vec.filled<u64>(1u64, 0u64)
+    if AclApi.sid_text(sid, mut out) == 0 || out[0u64] == 0u64 { fail os_error("ConvertSidToStringSidW") }
+    let text = string_at(out[0u64])
+    release(out[0u64])
+    text
+}
+
+/// The user SID of a process or thread token.
+fn token_user_sid(token: u64) -> str needs { Secure } fails { WinError } {
+    // TOKEN_USER: the SID pointer first, the SID itself later in the same buffer.
+    let buffer = Vec.filled<u64>(32u64, 0u64)
+    defer keep(buffer)
+    let needed = Vec.filled<u32>(1u64, 0u32)
+    if AclApi.token_information(token, 1u32, mut buffer, 256u32, mut needed) == 0 {
+        fail os_error("GetTokenInformation")
+    }
+    sid_string(buffer[0u64])?
+}
+
+pub fn current_user_sid() -> str needs { Secure } fails { WinError } {
+    let token = Vec.filled<u64>(1u64, 0u64)
+    // TOKEN_QUERY
+    if AclApi.process_token(AclApi.current_process(), 8u32, mut token) == 0 { fail os_error("OpenProcessToken") }
+    defer close_quiet(token[0u64])
+    token_user_sid(token[0u64])?
+}
+
+/// An open object that is not a reparse point, and its file attributes.
+priv struct Opened { handle: u64, attributes: u32 }
+
+priv fn open_existing(path: str, access: u32, share: u32) -> Opened needs { Secure } fails { WinError } {
+    let name = wide_checked(path)?
+    // FILE_READ_ATTRIBUTES, OPEN_EXISTING, BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+    let handle = FileApi.create_file(name.view_of(), access | 0x80u32, share, .None, 3u32, 0x0220_0000u32, 0u64)
+    if handle == INVALID_HANDLE { fail os_error("CreateFileW") }
+    errdefer close_quiet(handle)
+    let info = Vec.filled<u32>(13u64, 0u32)
+    if FileApi.file_information(handle, mut info) == 0 { fail os_error("GetFileInformationByHandle") }
+    // FILE_ATTRIBUTE_REPARSE_POINT
+    if info[0u64] & 0x400u32 != 0u32 { fail .Invalid { why: "refusing to use a reparse point" } }
+    Opened { handle: handle, attributes: info[0u64] }
+}
+
+priv fn is_directory(attributes: u32) -> bool { attributes & 0x10u32 != 0u32 }
+
+/// Sets the descriptor's owner and protected DACL on `path`.
+priv fn apply(path: str, sd: u64) needs { Secure } fails { WinError } {
+    let present = Vec.filled<i32>(1u64, 0)
+    let defaulted = Vec.filled<i32>(1u64, 0)
+    let dacl = Vec.filled<u64>(1u64, 0u64)
+    let owner = Vec.filled<u64>(1u64, 0u64)
+    if AclApi.descriptor_dacl(sd, mut present, mut dacl, mut defaulted) == 0 { fail os_error("GetSecurityDescriptorDacl") }
+    if AclApi.descriptor_owner(sd, mut owner, mut defaulted) == 0 { fail os_error("GetSecurityDescriptorOwner") }
+    if present[0u64] == 0 || dacl[0u64] == 0u64 || owner[0u64] == 0u64 {
+        fail .Invalid { why: "security descriptor needs an owner and a DACL" }
+    }
+    let name = wide_checked(path)?
+    // SE_FILE_OBJECT; OWNER | DACL | PROTECTED_DACL
+    let status = AclApi.set_named_security(name.view_of(), 1u32, 0x8000_0005u32, owner[0u64], 0u64, dacl[0u64], 0u64)
+    if status != 0u32 { fail .Os { op: "SetNamedSecurityInfoW", code: status } }
+}
+
+/// Applies `sddl` to an existing object, held open without delete sharing.
+priv fn apply_sddl(path: str, sddl: str) needs { Secure } fails { WinError } {
+    let checked = open_existing(path, 0u32, 3u32)?
+    defer close_quiet(checked.handle)
+    let sd = descriptor(sddl)?
+    defer release(sd)
+    apply(path, sd)?
+}
+
+priv fn protect(path: str, file_only: bool) needs { Secure } fails { WinError } {
+    let checked = open_existing(path, 0u32, 3u32)?
+    defer close_quiet(checked.handle)
+    let directory = is_directory(checked.attributes)
+    if file_only && directory { fail .Invalid { why: "SSH private key must be a regular file" } }
+    let sd = descriptor(owner_only_sddl(current_user_sid()?, directory))?
+    defer release(sd)
+    apply(path, sd)?
+}
+
+/// Makes an existing file or directory owner-only, or fails.
+pub fn protect_owner_only(path: str) needs { Secure } fails { WinError } {
+    protect(path, false)?
+}
+
+pub fn protect_ssh_private_key(path: str) needs { Secure } fails { WinError } {
+    protect(path, true)?
+}
+
+/// Creates a directory owner-only, or tightens the one already there.
+pub fn create_private_directory(path: str) needs { Secure } fails { WinError } {
+    let sd = descriptor(owner_only_sddl(current_user_sid()?, true))?
+    defer release(sd)
+    let name = wide_checked(path)?
+    let security = attributes(sd)
+    if FileApi.create_directory(name.view_of(), .Some(security.view_of())) != 0 { return }
+    // ERROR_ALREADY_EXISTS
+    let code = Kernel.get_last_error()
+    if code != 183u32 { fail .Os { op: "CreateDirectoryW", code: code } }
+    let existing = open_existing(path, 0u32, 3u32)?
+    defer close_quiet(existing.handle)
+    if !is_directory(existing.attributes) { fail .Invalid { why: "path exists and is not a directory" } }
+    apply(path, sd)?
+}
+
+/// A new owner-only file open for writing.
+fn create_private_file(path: str) -> u64 needs { Secure } fails { WinError } {
+    let sd = descriptor(owner_only_sddl(current_user_sid()?, false))?
+    defer release(sd)
+    let name = wide_checked(path)?
+    let security = attributes(sd)
+    // FILE_GENERIC_WRITE, CREATE_NEW, FILE_ATTRIBUTE_NORMAL
+    let handle = FileApi.create_file(name.view_of(), 0x0012_0116u32, 0u32, .Some(security.view_of()), 1u32, 0x80u32, 0u64)
+    if handle == INVALID_HANDLE { fail os_error("CreateFileW") }
+    handle
+}
+
+/// Holds a private file's parent open, so it cannot be swapped during a write.
+fn open_parent(path: str) -> u64 needs { Secure } fails { WinError } {
+    let parent = open_existing(path, 0u32, 3u32)?
+    if !is_directory(parent.attributes) {
+        close_quiet(parent.handle)
+        fail .Invalid { why: "private file parent is not a directory" }
+    }
+    parent.handle
+}
+
+/// Refuses to replace a directory or reparse point. A missing target is fine.
+fn check_target(path: str) needs { Secure } fails { WinError } {
+    try {
+        let target = open_existing(path, 0u32, 7u32)?
+        close_quiet(target.handle)
+        if is_directory(target.attributes) { fail .Invalid { why: "private file target is a directory" } }
+    } catch {
+        // ERROR_FILE_NOT_FOUND
+        WinError.Os { op, code } => if code != 2u32 { fail .Os { op: op.clone(), code: code } }
+        WinError.Denied { why } => fail .Denied { why: why.clone() }
+        WinError.Invalid { why } => fail .Invalid { why: why.clone() }
+        WinError.TimedOut => fail .TimedOut
+    }
+}
+
+@derive(Eq)
+pub struct Ace { pub sid: str, pub kind: u8, pub flags: u8 }
+
+pub struct Dacl { pub owner: str, pub protected: bool, pub entries: Vec<Ace> }
+
+priv fn le16(b: [u8], at: u64) -> u64 { b[at].to_u64() | (b[at + 1u64].to_u64() << 8u64) }
+
+/// The text form of a binary SID, refusing one that does not fit in `b`.
+priv fn sid_of(b: [u8]) -> str fails { WinError } {
+    if b.len() < 8u64 || b[0u64] != 1u8 || b[1u64] > 15u8 { fail .Invalid { why: "malformed SID in ACL" } }
+    let count = b[1u64].to_u64()
+    if 8u64 + count * 4u64 > b.len() { fail .Invalid { why: "SID exceeds ACE bounds" } }
+    let authority = 0u64
+    for i in 2u64..8u64 { authority = (authority << 8u64) | b[i].to_u64() }
+    let text = "S-1-$authority"
+    for i in 0u64..count {
+        let at = 8u64 + i * 4u64
+        let sub = le16(b, at) | (le16(b, at + 2u64) << 16u64)
+        text.push("-$sub")
+    }
+    text
+}
+
+/// Every ACE of a binary ACL, bounds-checked. Only allow ACEs carry a SID here.
+pub fn parse_acl(b: [u8]) -> Vec<Ace> fails { WinError } {
+    if b.len() < 8u64 { fail .Invalid { why: "truncated ACL header" } }
+    let out = Vec.new<Ace>()
+    let at = 8u64
+    for _ in 0u64..le16(b, 4u64) {
+        if at + 4u64 > b.len() { fail .Invalid { why: "truncated ACL entry" } }
+        let size = le16(b, at + 2u64)
+        if size < 4u64 || at + size > b.len() { fail .Invalid { why: "ACL entry exceeds ACL bounds" } }
+        let kind = b[at]
+        let sid: str = ""
+        if kind == 0u8 {
+            if size < 12u64 { fail .Invalid { why: "ACL entry too small for an allow ACE" } }
+            sid = sid_of(b[at + 8u64..at + size])?
+        }
+        out.push(Ace { sid: sid, kind: kind, flags: b[at + 1u64] })
+        at += size
+    }
+    out
+}
+
+/// Owned by `user`, protected, and exactly one direct allow ACE each for `user`
+/// and LOCAL SYSTEM.
+pub fn dacl_is_owner_only(dacl: Dacl, user: str) -> bool {
+    if dacl.owner != user || !dacl.protected { return false }
+    let mine = 0u64
+    let system = 0u64
+    for ace in dacl.entries {
+        // Inherited (0x10) and inherit-only (0x08) entries are refused.
+        if ace.kind != 0u8 || ace.flags & 0x18u8 != 0u8 { return false }
+        if ace.sid == user { mine += 1u64 }
+        else if ace.sid == "S-1-5-18" { system += 1u64 }
+        else { return false }
+    }
+    mine == 1u64 && system == 1u64
+}
+
+pub fn inspect_dacl(path: str) -> Dacl needs { Secure } fails { WinError } {
+    // READ_CONTROL, all sharing
+    let object = open_existing(path, 0x0002_0000u32, 7u32)?
+    defer close_quiet(object.handle)
+    let owner = Vec.filled<u64>(1u64, 0u64)
+    let dacl = Vec.filled<u64>(1u64, 0u64)
+    let sd = Vec.filled<u64>(1u64, 0u64)
+    let status = AclApi.get_security(object.handle, 1u32, 5u32, mut owner, 0u64, mut dacl, 0u64, mut sd)
+    if status != 0u32 { fail .Os { op: "GetSecurityInfo", code: status } }
+    defer release(sd[0u64])
+    if owner[0u64] == 0u64 || dacl[0u64] == 0u64 { fail .Invalid { why: "object has no owner or no DACL" } }
+    let control = Vec.filled<u16>(1u64, 0u16)
+    let revision = Vec.filled<u32>(1u64, 0u32)
+    if AclApi.descriptor_control(sd[0u64], mut control, mut revision) == 0 { fail os_error("GetSecurityDescriptorControl") }
+    let header = Vec.filled<u8>(8u64, 0u8)
+    AclApi.copy_out(mut header, dacl[0u64], 8u64)
+    let size = le16(header.view_of(), 2u64)
+    if size < 8u64 { fail .Invalid { why: "truncated ACL header" } }
+    let bytes = Vec.filled<u8>(size, 0u8)
+    AclApi.copy_out(mut bytes, dacl[0u64], size)
+    Dacl {
+        owner: sid_string(owner[0u64])?,
+        // SE_DACL_PROTECTED
+        protected: control[0u64] & 0x1000u16 != 0u16,
+        entries: parse_acl(bytes.view_of())?,
+    }
+}
+
+/// True only for a plain file (no directory, no reparse point) that is owner-only.
+pub fn path_has_owner_only_acl(path: str) -> bool needs { Secure } fails { WinError } {
+    let object = try {
+        open_existing(path, 0u32, 7u32)?
+    } catch {
+        WinError.Invalid { .. } => return false
+        WinError.Os { op, code } => fail .Os { op: op.clone(), code: code }
+        WinError.Denied { why } => fail .Denied { why: why.clone() }
+        WinError.TimedOut => fail .TimedOut
+    }
+    close_quiet(object.handle)
+    if is_directory(object.attributes) { return false }
+    let user = current_user_sid()?
+    dacl_is_owner_only(inspect_dacl(path)?, user)
+}
+
+pub fn verify_owner_only(path: str) needs { Secure } fails { WinError } {
+    if !path_has_owner_only_acl(path)? { fail .Denied { why: "file does not have an owner-only protected DACL" } }
+}
