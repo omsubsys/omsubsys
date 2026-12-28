@@ -10,15 +10,16 @@ pub shareable extern service PipeApi {
     fn impersonate(pipe: u64) -> i32 = "ImpersonateNamedPipeClient";
     fn revert() -> i32 = "RevertToSelf";
     fn current_thread() -> u64 = "GetCurrentThread";
+    fn terminate_process(process: u64, code: u32) -> i32 = "TerminateProcess";
     fn thread_token(thread: u64, access: u32, open_as_self: i32, @ptr mut token: [u64]) -> i32 = "OpenThreadToken";
 }
 
 pub struct PipeEndpoint { pub name: str, priv expected: str }
 
-/// One listening instance.
-pub struct PipeServer { pub name: str, priv handle: u64, priv expected: str }
+/// One listening instance; `accept` or `close` it.
+pub linear struct PipeServer { pub name: str, priv handle: u64, priv expected: str }
 
-pub struct PipeConnection { priv handle: u64 }
+pub linear struct PipeConnection { priv handle: u64 }
 
 /// 200 characters less `\\.\pipe\`, `-` and the 64-character token.
 pub fn validate_pipe_prefix(prefix: str) fails { WinError } {
@@ -34,17 +35,17 @@ pub fn validate_pipe_name(name: str) fails { WinError } {
 /// A fresh random name that only this user may connect to.
 pub fn PipeEndpoint.new(prefix: str) -> PipeEndpoint needs { Secure } fails { WinError } {
     validate_pipe_prefix(prefix)?
-    PipeEndpoint { name: "\\\\.\\pipe\\$prefix-${random_token()?}", expected: current_user_sid()? }
+    PipeEndpoint { name: "\\\\.\\pipe\\$prefix-${random_name()?}", expected: current_user_sid()? }
 }
 
-priv fn listen(endpoint: PipeEndpoint, first: bool) -> PipeServer needs { Secure } fails { WinError } {
+priv fn listen(endpoint: PipeEndpoint, first: bool, instances: u32) -> PipeServer needs { Secure } fails { WinError } {
     validate_pipe_name(endpoint.name)?
     let sd = descriptor(pipe_sddl(current_user_sid()?))?
     let name = wide(endpoint.name)
     // PIPE_ACCESS_DUPLEX, FILE_FLAG_FIRST_PIPE_INSTANCE
     let open: u32 = if first { 0x0008_0003u32 } else { 3u32 }
     // PIPE_REJECT_REMOTE_CLIENTS, byte mode, blocking
-    let handle = PipeApi.create_pipe(name.view_of(), open, 8u32, 255u32, 4096u32, 4096u32, 0u32, SecurityAttributes { length: 24u32, descriptor: sd, inherit: 0 })
+    let handle = PipeApi.create_pipe(name.view_of(), open, 8u32, instances, 4096u32, 4096u32, 0u32, SecurityAttributes { length: 24u32, descriptor: sd, inherit: 0 })
     let code = Kernel.get_last_error()
     let _ = AclApi.local_free(sd)
     if handle == 0xFFFF_FFFF_FFFF_FFFFu64 { fail .Os { op: "CreateNamedPipeW", code: code } }
@@ -53,23 +54,25 @@ priv fn listen(endpoint: PipeEndpoint, first: bool) -> PipeServer needs { Secure
 
 /// The first instance; it fails if the name is already taken.
 pub fn PipeEndpoint.bind_first(endpoint: PipeEndpoint) -> PipeServer needs { Secure } fails { WinError } {
-    listen(endpoint, true)?
+    listen(endpoint, true, 255u32)?
 }
 
 /// The next instance, bound after the previous one was accepted.
 pub fn PipeEndpoint.bind_next(endpoint: PipeEndpoint) -> PipeServer needs { Secure } fails { WinError } {
-    listen(endpoint, false)?
+    listen(endpoint, false, 255u32)?
 }
 
+/// A pipe with exactly one instance, so nobody can add another to its name.
 pub fn PipeServer.new(prefix: str) -> PipeServer needs { Secure } fails { WinError } {
-    listen(PipeEndpoint.new(prefix)?, true)?
+    listen(PipeEndpoint.new(prefix)?, true, 1u32)?
 }
 
 pub fn PipeServer.close(move server: PipeServer) needs { Secure } {
-    let _ = Kernel.close_handle(server.handle)
+    let PipeServer { handle, .. } = server
+    let _ = Kernel.close_handle(handle)
 }
 
-/// The connected client's user SID. Always reverts before returning.
+/// The connected client's user SID. Reverts before returning, or ends the process.
 priv fn peer_sid(pipe: u64) -> str needs { Secure } fails { WinError } {
     if PipeApi.impersonate(pipe) == 0 { fail os_error("ImpersonateNamedPipeClient") }
     let token = Vec.filled<u64>(1u64, 0u64)
@@ -78,7 +81,8 @@ priv fn peer_sid(pipe: u64) -> str needs { Secure } fails { WinError } {
     let code = Kernel.get_last_error()
     let sid = try token_user_sid(token[0u64])
     if token[0u64] != 0u64 { let _ = Kernel.close_handle(token[0u64]) }
-    if PipeApi.revert() == 0 { fail os_error("RevertToSelf") }
+    // Never carry on as the client.
+    if PipeApi.revert() == 0 { let _ = PipeApi.terminate_process(AclApi.current_process(), 70u32) }
     if opened == 0 { fail .Os { op: "OpenThreadToken", code: code } }
     sid?
 }
@@ -93,13 +97,14 @@ priv fn admit(pipe: u64, expected: str) needs { Secure } fails { WinError } {
 
 /// Waits for one client and checks who it is. Anything else is disconnected.
 pub fn PipeServer.accept(move server: PipeServer) -> PipeConnection needs { Secure } fails { WinError } {
-    let admitted = try admit(server.handle, server.expected)
+    let PipeServer { handle, expected, .. } = server
+    let admitted = try admit(handle, expected)
     if admitted is .Err(_) {
-        let _ = PipeApi.disconnect_pipe(server.handle)
-        let _ = Kernel.close_handle(server.handle)
+        let _ = PipeApi.disconnect_pipe(handle)
+        let _ = Kernel.close_handle(handle)
     }
     admitted?
-    PipeConnection { handle: server.handle }
+    PipeConnection { handle: handle }
 }
 
 /// Connects, letting the server identify but not act as this user.
@@ -130,5 +135,6 @@ pub fn PipeConnection.write_all(connection: PipeConnection, data: [u8]) needs { 
 }
 
 pub fn PipeConnection.close(move connection: PipeConnection) needs { Secure } {
-    let _ = Kernel.close_handle(connection.handle)
+    let PipeConnection { handle } = connection
+    let _ = Kernel.close_handle(handle)
 }

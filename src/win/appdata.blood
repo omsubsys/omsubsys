@@ -99,8 +99,8 @@ pub fn AppData.read_file(app: AppData, relative: str) -> Vec<u8> needs { Secure 
 /// A whole file of up to 64 MiB.
 pub fn read_file_bytes(path: str) -> Vec<u8> needs { Secure } fails { WinError } {
     let name = wide_checked(path)?
-    // GENERIC_READ, FILE_SHARE_READ, OPEN_EXISTING
-    let handle = FileApi.create_file(name.view_of(), 0x8000_0000u32, 1u32, .None, 3u32, 0x80u32, 0u64)
+    // GENERIC_READ, all sharing so a writer can replace it, OPEN_EXISTING
+    let handle = FileApi.create_file(name.view_of(), 0x8000_0000u32, 7u32, .None, 3u32, 0x80u32, 0u64)
     if handle == 0xFFFF_FFFF_FFFF_FFFFu64 { fail os_error("CreateFileW") }
     defer Kernel.close_handle(handle)
     let out = Vec.new<u8>()
@@ -135,6 +135,29 @@ priv fn discard(scratch: [u16]) needs { FileApi } {
     let _ = FileApi.delete_file(scratch)
 }
 
+/// Renames `from` over a target that others hold open with delete sharing,
+/// which `MoveFileExW` refuses to do.
+priv fn replace_open(from: [u16], to: str) -> bool needs { Secure } {
+    // DELETE | SYNCHRONIZE, all sharing, OPEN_EXISTING, OPEN_REPARSE_POINT
+    let handle = FileApi.create_file(from, 0x0011_0000u32, 7u32, .None, 3u32, 0x0020_0000u32, 0u64)
+    if handle == 0xFFFF_FFFF_FFFF_FFFFu64 { return false }
+    // FILE_RENAME_INFO: flags, root directory at 8, name length at 16, name at 20.
+    let name = wide(to)
+    let info = Vec.filled<u8>(20u64 + name.len() * 2u64, 0u8)
+    // REPLACE_IF_EXISTS | POSIX_SEMANTICS
+    info[0u64] = 3u8
+    let length = (name.len() - 1u64) * 2u64
+    for i in 0u64..4u64 { info[16u64 + i] = ((length >> (i * 8u64)) & 255u64).to_u8() }
+    for i in 0u64..name.len() {
+        info[20u64 + i * 2u64] = (name[i] & 255u16).to_u8()
+        info[21u64 + i * 2u64] = (name[i] >> 8u16).to_u8()
+    }
+    // FileRenameInfoEx
+    let renamed = FileApi.set_file_information(handle, 22u32, info.view_of(), info.len().to_u32())
+    let _ = Kernel.close_handle(handle)
+    renamed != 0
+}
+
 /// Writes through an owner-only sibling and renames it over `path`. The parent
 /// must exist and should itself be owner-only; it is not tightened here.
 pub fn write_private_file(path: str, contents: [u8]) needs { Secure } fails { WinError } {
@@ -143,7 +166,7 @@ pub fn write_private_file(path: str, contents: [u8]) needs { Secure } fails { Wi
     defer Kernel.close_handle(held)
     check_target(path)?
     let target = wide_checked(path)?
-    let scratch = "$parent\\.omsubsys-${random_token()?}.tmp"
+    let scratch = "$parent\\.omsubsys-${random_name()?}.tmp"
     let scratch_wide = wide_checked(scratch)?
     let handle = create_private_file(scratch)?
     let written = try fill(handle, contents)
@@ -153,6 +176,8 @@ pub fn write_private_file(path: str, contents: [u8]) needs { Secure } fails { Wi
     // MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH
     if FileApi.move_file(scratch_wide.view_of(), target.view_of(), 9u32) == 0 {
         let error = os_error("MoveFileExW")
+        // Access denied: the target is open, by a reader for instance.
+        if error is .Os { code: 5u32, .. } && replace_open(scratch_wide.view_of(), path) { return }
         discard(scratch_wide.view_of())
         fail error
     }
