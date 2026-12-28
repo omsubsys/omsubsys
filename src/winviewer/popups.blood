@@ -10,7 +10,8 @@ pub struct Slot {
     pub parent: str
     /// It has a window on screen.
     pub shown: bool
-    /// A popup the user opened: it takes keys, and a click outside closes it.
+    /// A popup the user opened: it takes keys. A click outside it is the
+    /// guest's to handle, as on Linux.
     pub menu: bool
 }
 
@@ -68,17 +69,6 @@ pub const OPENED_MS: u64 = 1500
 /// opens on hover).
 pub fn opens_as_menu(now: u64, pressed_at: u64, menu_open: bool) -> bool {
     menu_open || (pressed_at != 0 && now >= pressed_at && now - pressed_at <= OPENED_MS)
-}
-
-/// The popups a button press in window `at` closes: its own, if it is an
-/// ordinary window. A press in a popup is the guest's to handle.
-pub fn dismissed_by_click(slots: [Slot], at: u64) -> Vec<u64> {
-    let found = Vec.new<u64>()
-    if !slots[at].parent.is_empty() { return found }
-    for i in 0u64..slots.len() {
-        if slots[i].shown && slots[i].menu && belongs_to(slots, i, at) { found.push(i) }
-    }
-    found
 }
 
 /// A popup's place on screen: `left`, `top`, `width`, `height`. `origin` is the

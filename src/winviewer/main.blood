@@ -175,13 +175,6 @@ pub fn deliver(mut windows: Vec<Remote>, message: win.Message) -> bool
                 if belongs_to(slots.view_of(), j, i) { windows[j].escape() }
             }
         }
-        // A click outside an ordinary window's popups closes them, and is not
-        // passed on, as with a Windows menu.
-        if is_press(message.message) {
-            let dismissed = dismissed_by_click(slots.view_of(), i)
-            for j in dismissed.view_of() { windows[j].escape() }
-            if dismissed.len() > 0 { return true }
-        }
         return windows[i].handle(message)
     }
     false
