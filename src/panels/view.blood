@@ -1,0 +1,217 @@
+/// The launcher panel.
+namespace panels
+
+/// The id of the field `State.focus` names, as `draw` declares it.
+pub fn field_id(name: str) -> ui.Id {
+    if name == "search" { ui.key("root").child("search") } else { ui.key("root").child("body").child("form").child(name) }
+}
+
+priv fn header(s: State, mut v: ui.View<Event>) {
+    gap(mut v, "top", 22.0)
+    v.row("title", ui.Box { h: .Fixed(35.0), align: .Center }) { mut v =>
+        label(mut v, "apps", "Apps", 26.0, ui.FACE_BOLD, HEADING)
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        button(mut v, "close", "×", 17.0, 28.0, MUTED, 0u32, .Close)
+    }
+    v.row("host", ui.Box { h: .Fixed(26.0), align: .Center }) { mut v =>
+        label(mut v, "name", omcore.short_name(machine_name(s), 30u64), 12.0, ui.FACE_MONO, MUTED)
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        button(mut v, "machines", "Machines…", 12.0, 96.0, MUTED, 0u32, .Machines)
+    }
+    gap(mut v, "below", 15.0)
+}
+
+priv fn footer(s: State, mut v: ui.View<Event>) {
+    let vm = is_vm(s, s.selected)
+    v.row("actions", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
+        button(mut v, "refresh", "Refresh", 12.0, 60.0, MUTED, 0u32, .Refresh)
+        if s.caps.lock { button(mut v, "lock", "Lock", 12.0, 48.0, MUTED, 0u32, .Lock) }
+        if s.caps.local_vms && vm { button(mut v, "install", "Install apps…", 12.0, 96.0, MUTED, 0u32, .Tick) }
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        let ready = !s.shown.is_empty()
+        button(mut v, "open", "Open App", 13.0, 100.0, if ready { TEXT } else { MUTED }, if ready { BORDER } else { SELECTION }, .Submit)
+    }
+}
+
+priv fn lines(mut v: ui.View<Event>, key: str, text: str, width: u64, size: f32, face: u8, color: u32) {
+    let wrapped = omcore.wrap(text, width)
+    v.col(key, ui.Box { gap: 3.0, align: .Center }) { mut v =>
+        for i in 0u64..wrapped.len() {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", wrapped[i], size, face, color) }
+        }
+    }
+}
+
+/// A message in place of the list, with a button if `action` names one.
+priv fn centred(mut v: ui.View<Event>, title: str, text: str, detail: str, action: str, msg: Msg) {
+    v.col("state", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        label(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, HEADING)
+        lines(mut v, "advice", text, 48u64, 12.0, ui.FACE_REGULAR, TEXT)
+        lines(mut v, "detail", detail, 52u64, 11.0, ui.FACE_MONO, MUTED)
+        if !action.is_empty() {
+            gap(mut v, "gap", 4.0)
+            button(mut v, "action", action, 13.0, 160.0, TEXT, BORDER, msg)
+        }
+    }
+}
+
+priv fn row_box(mut v: ui.View<Event>, on: bool) -> ui.StyleId {
+    let back = rgb(if on { SELECTION } else { PANEL })
+    v.style(ui.Style {
+        bg: .Some(back)
+        border_w: 1.5
+        border: .Some(back)
+        pressed_border: .Some(rgb(GREEN))
+    })
+}
+
+priv fn app_row(s: State, mut v: ui.View<Event>, i: u64) {
+    let on = i == s.cursor
+    let st = row_box(mut v, on)
+    v.row_ix(i, ui.Box { h: .Fixed(ROW_HEIGHT), align: .Center, style: st }) { mut v =>
+        v.on_click(.Plain(.Pick { at: i }))
+        v.on_key(.Enter, ui.Mods {}, .Plain(.OpenApp { at: i }))
+        v.spacer("left", .Fixed(12.0), .Fixed(1.0))
+        let icon = ui.ImageId.none()
+        for known in s.icons {
+            if known.id == s.shown[i].id { icon = known.image }
+        }
+        if icon.is_none() {
+            let tile = v.style(ui.Style { border: .Some(rgb(if on { GREEN } else { MUTED })), border_w: 1.5, radius: 3.0 })
+            v.col("tile", ui.Box { w: .Fixed(16.0), h: .Fixed(16.0), style: tile }) { mut v => gap(mut v, "g", 1.0) }
+        } else {
+            v.image("icon", ui.Size { w: 16.0, h: 16.0 }, icon)
+        }
+        v.spacer("between", .Fixed(10.0), .Fixed(1.0))
+        label(mut v, "name", omcore.short_name(s.shown[i].name, 38u64), 14.0, ui.FACE_REGULAR, if on { GREEN } else { TEXT })
+    }
+    v.on_input({ move e => match e.kind {
+        .Down { clicks, .. } => if clicks >= 2u32 { .Send(Event.Plain(.OpenApp { at: i })) } else { .Pass }
+        _ => passed_on(e)
+    } })
+}
+
+priv fn list(s: State, mut v: ui.View<Event>) {
+    let st = v.style(ui.Style { clip_children: true })
+    v.col("list", ui.Box { h: .Fill, gap: 2.0, style: st }) { mut v =>
+        for i in s.top..std.num.min(s.shown.len(), s.top + ROWS + 1u64) { app_row(s, mut v, i) }
+    }
+}
+
+priv fn machine_rows(s: State, mut v: ui.View<Event>) {
+    v.col("machines", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        for i in 0u64..s.machines.len() {
+            let st = row_box(mut v, i == s.selected)
+            v.row_ix(i, ui.Box { h: .Fixed(ROW_HEIGHT), align: .Center, style: st }) { mut v =>
+                v.on_click(.Plain(.Select { at: i }))
+                v.spacer("left", .Fixed(12.0), .Fixed(1.0))
+                label(mut v, "name", omcore.short_name(s.machines[i].name, 36u64), 14.0, ui.FACE_REGULAR, if i == s.selected { GREEN } else { TEXT })
+            }
+            typing(mut v)
+        }
+        v.spacer("fill", .Fixed(1.0), .Fill)
+        v.row("edit", ui.Box { gap: 8.0 }) { mut v =>
+            button(mut v, "add", "+ Add remote", 13.0, 130.0, TEXT, BORDER, .Add)
+            if s.selected < s.machines.len() && !is_vm(s, s.selected) { button(mut v, "change", "Edit", 13.0, 70.0, TEXT, BORDER, .Edit) }
+        }
+    }
+}
+
+priv fn boxed_field(mut v: ui.View<Event>) -> ui.StyleId {
+    v.style(ui.Style { bg: .Some(rgb(SELECTION)), border: .Some(rgb(BORDER)), border_w: 1.0, radius: 3.0, pad: ui.Insets.xy(8.0, 4.0), color: .Some(rgb(TEXT)), caret_ink: .Some(rgb(TEXT)) })
+}
+
+priv fn form(s: State, mut v: ui.View<Event>) {
+    v.col("form", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        label(mut v, "title", if s.editing is .Some(_) { "Edit machine" } else { "Add a remote machine" }, 16.0, ui.FACE_SEMIBOLD, HEADING)
+        gap(mut v, "a", 4.0)
+        label(mut v, "tl", "SSH destination", 12.0, ui.FACE_REGULAR, MUTED)
+        let target = boxed_field(mut v)
+        v.field("target", "user@host or SSH alias", s.target, ui.FieldSpec { style: target }) { move text => Event.Target(text) }
+        v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
+        label(mut v, "nl", "Name (optional)", 12.0, ui.FACE_REGULAR, MUTED)
+        let name = boxed_field(mut v)
+        v.field("name", "Name", s.name, ui.FieldSpec { style: name }) { move text => Event.Name(text) }
+        v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
+        lines(mut v, "error", s.form_error, 50u64, 12.0, ui.FACE_REGULAR, TEXT)
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if s.confirm_remove {
+                button(mut v, "remove", "Confirm remove", 13.0, 130.0, TEXT, BORDER, .Remove)
+                button(mut v, "keep", "Keep", 13.0, 70.0, TEXT, BORDER, .KeepMachine)
+            } else {
+                if s.editing is .Some(_) { button(mut v, "remove", "Remove…", 13.0, 90.0, MUTED, 0u32, .Remove) }
+                v.spacer("fill", .Fill, .Fixed(1.0))
+                button(mut v, "cancel", "Cancel", 13.0, 70.0, MUTED, 0u32, .Cancel)
+                button(mut v, "save", "Save Machine", 13.0, 120.0, TEXT, BORDER, .Save)
+            }
+        }
+    }
+}
+
+/// What fills the list's place.
+priv fn body(s: State, mut v: ui.View<Event>) {
+    if s.form {
+        form(s, mut v)
+    } else if s.managing {
+        machine_rows(s, mut v)
+    } else {
+        match s.load {
+            .NoMachine => if is_vm(s, s.selected) {
+                centred(mut v, "A local VM", "VM profiles are kept, but cannot be opened or edited here yet.", "", "", .Tick)
+            } else {
+                centred(mut v, "Set up omsubsys", "Choose where your Linux apps will run.", "", "Use SSH…", .Add)
+            }
+            .Loading => gap(mut v, "loading", 1.0)
+            .Failed { problem } => failure(s, mut v, problem)
+            .Ready => list(s, mut v)
+        }
+    }
+}
+
+priv fn failure(s: State, mut v: ui.View<Event>, problem: omcore.Problem) {
+    let detail: str = if s.notice.is_empty() { s.detail.clone() } else { s.notice.clone() }
+    let asks = problem == .UnknownHost && s.caps.trust
+    if asks && !s.prints.is_empty() {
+        centred(mut v, problem.title(), problem.advice(), s.prints, "Trust and connect", .Trust)
+    } else if asks && s.notice.is_empty() {
+        centred(mut v, "Reading the host key…", target_of(s), "", "", .Tick)
+    } else if problem == .AgentMissing && s.installing {
+        centred(mut v, "Setting up access…", "Installing the agent on ${target_of(s)}.", "", "", .Tick)
+    } else if problem == .AgentMissing && s.caps.agent_install {
+        centred(mut v, problem.title(), "Install agent puts it in ~/.local/bin on the machine.", s.notice, "Install agent", .Setup)
+    } else if problem == .AgentMissing {
+        centred(mut v, problem.title(), "This build has no Linux agents. Put x11-bridge-agent and wayland-bridge-agent from an omsubsys release in ~/.local/bin on the machine, then try again.", s.notice, "Try again", .Refresh)
+    } else if problem == .UnknownHost {
+        centred(mut v, "Couldn’t read the host key", "Connect to it once with ssh in a terminal to check its key.", s.notice, "Try again", .Refresh)
+    } else {
+        centred(mut v, problem.title(), problem.advice(), detail, "Try again", .Refresh)
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Event>) {
+    let root = v.style(ui.Style { bg: .Some(rgb(PANEL)), border: .Some(rgb(BORDER)), border_w: 2.0, corners: .Sharp, pad: ui.Insets.xy(INSET, 0.0) })
+    v.col("root", ui.Box { h: .Fill, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Plain(.Escape))
+        v.key(.Up, ui.Mods {}, .Plain(.Up))
+        v.key(.Down, ui.Mods {}, .Plain(.Down))
+        v.key(.F { n: 5u8 }, ui.Mods {}, .Plain(.Refresh))
+        header(s, mut v)
+        let boxed = boxed_field(mut v)
+        v.field("search", "Search apps", s.query, ui.FieldSpec { h: .Fixed(30.0), style: boxed }) { move text => Event.Query(text) }
+        // On the field, not the window: Enter on a focused button presses it.
+        v.on_key(.Enter, ui.Mods {}, .Plain(.Submit))
+        v.on_key(.Up, ui.Mods {}, .Plain(.Up))
+        v.on_key(.Down, ui.Mods {}, .Plain(.Down))
+        gap(mut v, "above", 10.0)
+        v.col("body", ui.Box { h: .Fixed(LIST_HEIGHT) }) { mut v => body(s, mut v) }
+        gap(mut v, "between", 10.0)
+        let line = omcore.wrap(status(s), 52u64)
+        v.col("status", ui.Box { h: .Fixed(34.0) }) { mut v =>
+            for i in 0u64..std.num.min(line.len(), 2u64) {
+                v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", line[i], 12.0, ui.FACE_REGULAR, MUTED) }
+            }
+        }
+        gap(mut v, "foot", 6.0)
+        footer(s, mut v)
+    }
+}

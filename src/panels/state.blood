@@ -1,10 +1,13 @@
-/// What the window shows, and what each message does to it.
-namespace winclient
+/// What the launcher shows, and what each event does to it.
+namespace panels
 
 @derive(Copy, Eq)
 pub enum Msg {
     Tick
     Select { at: u64 }
+    /// A row of the list was clicked.
+    Pick { at: u64 }
+    OpenApp { at: u64 }
     Add
     Edit
     Remove
@@ -14,13 +17,14 @@ pub enum Msg {
     Refresh
     Trust
     Setup
+    Lock
+    Machines
     WheelUp
     WheelDown
     Up
     Down
     Submit
     Escape
-    OpenApp { at: u64 }
     Close
 }
 
@@ -31,6 +35,50 @@ pub enum Event {
     Typed(str)
     Name(str)
     Target(str)
+}
+
+/// Work for the platform. `gen` comes back with the reply, so a late one for
+/// another machine is dropped.
+pub enum Command {
+    List { gen: u64, target: str }
+    Icons { gen: u64, target: str, ids: Vec<str> }
+    /// Read the unknown host's key, without trusting it.
+    Scan { gen: u64, target: str }
+    /// Save the key `lines`, whose fingerprint the user accepted, into `file`.
+    Trust { gen: u64, target: str, file: str, lines: str }
+    Install { gen: u64, target: str }
+    Lock { gen: u64, target: str }
+    Launch { target: str, id: str, name: str }
+}
+
+/// What a command on the machine came to.
+pub struct Reply {
+    /// -1 when stopped or never started.
+    pub code: i32 = -1
+    pub out: Vec<u8> = Vec.new()
+    pub err: str = ""
+}
+
+/// How saving a host key ended.
+pub enum Saved {
+    Written
+    OnRecord
+    Failed(str)
+}
+
+/// What this platform can do; a control for anything else is not shown.
+@derive(Copy)
+pub struct Caps {
+    pub lock: bool = false
+    /// Ask before trusting an unknown host's key.
+    pub trust: bool = false
+    /// The agents and their installer are at hand.
+    pub agent_install: bool = false
+    /// Local VMs can be opened and edited. Without it their entries are kept
+    /// as they are.
+    pub local_vms: bool = false
+    /// No ssh program was found.
+    pub ssh_missing: bool = false
 }
 
 @derive(Copy, Eq)
@@ -45,9 +93,7 @@ pub struct IconImage { pub id: str, pub image: ui.ImageId }
 
 pub struct State {
     pub paths: omcore.Paths
-    pub tools: str = ""
-    pub home: str = ""
-    pub here: str = ""
+    pub caps: Caps = Caps {}
     pub machines: Vec<omcore.Machine> = Vec.new()
     pub selected: u64 = 0u64
     pub load: Load = Load.NoMachine
@@ -56,9 +102,12 @@ pub struct State {
     pub shown: Vec<omcore.App> = Vec.new()
     pub icons: Vec<IconImage> = Vec.new()
     pub query: str = ""
+    /// The machine `query` was typed for.
+    pub searched: str = ""
     pub cursor: u64 = 0u64
     pub top: u64 = 0u64
-    pub rows: u64 = 8u64
+    /// The machine list is up.
+    pub managing: bool = false
     pub form: bool = false
     pub editing: Option<u64> = Option.None
     pub name: str = ""
@@ -69,16 +118,12 @@ pub struct State {
     pub prints: str = ""
     pub key_lines: str = ""
     pub key_file: str = ""
-    pub program_data: str = ""
     pub gen: u64 = 0u64
-    /// Started by the main loop, which owns the threads.
-    pub wanted: Vec<Request> = Vec.new()
-    pub launch: str = ""
+    /// Taken by the platform after each turn.
+    pub wanted: Vec<Command> = Vec.new()
     /// Apps whose viewer has no window yet.
     pub opening: Vec<str> = Vec.new()
     pub failure: str = ""
-    /// The agents and their installer are beside the program.
-    pub can_install: bool = false
     pub installing: bool = false
     pub visible: bool = true
     /// Which field takes the keyboard after this turn.
@@ -87,8 +132,22 @@ pub struct State {
     pub locked: str = ""
 }
 
-priv fn ssh_command(s: State, remote: str) -> Vec<str> {
-    omcore.ssh_argv(s.paths, .Ssh(target_of(s)), .Interactive, remote)
+/// Reads the saved machines and lists the selected one's apps.
+pub fn State.start(mut s: State) needs { std.sys.Fs } {
+    let problem = s.locked.clone()
+    match try omcore.load_machines(machines_path(s)) {
+        // VM profiles may have no place here, but are kept when saving.
+        .Ok(machines) => s.machines = machines.clone()
+        .Err(e) => problem = e.message.clone()
+    }
+    if (try omcore.load_host(s.paths.target)) is .Ok(host) {
+        for i in 0u64..s.machines.len() {
+            if s.machines[i].matches(host) { s.selected = i }
+        }
+    }
+    s.connect()
+    // After connecting, which starts with a clean footer.
+    s.notice = problem.clone()
 }
 
 pub fn machines_path(s: State) -> str { omcore.beside_target(s.paths.target, "machines.json") }
@@ -101,14 +160,10 @@ pub fn target_of(s: State) -> str {
     }
 }
 
-priv fn scan_ssh(s: State) -> Vec<str> {
-    let argv = Vec.new<str>()
-    argv.push(if s.paths.ssh.is_empty() { "${s.tools}\\ssh.exe" } else { s.paths.ssh.clone() })
-    if s.paths.fixture_ssh_config is .Some(config) {
-        argv.push("-F")
-        argv.push(config.clone())
-    }
-    argv
+/// The selected machine's name, or "" with none.
+pub fn machine_name(s: State) -> str {
+    if s.selected >= s.machines.len() { return "" }
+    s.machines[s.selected].name.clone()
 }
 
 pub fn State.filter(mut s: State) {
@@ -118,12 +173,12 @@ pub fn State.filter(mut s: State) {
     s.top = 0u64
 }
 
-/// Lists the selected machine's apps afresh.
+/// Lists the selected machine's apps afresh. The search stays unless the
+/// machine changed.
 pub fn State.connect(mut s: State) {
     s.gen += 1u64
     s.apps.clear()
     s.shown.clear()
-    s.query = ""
     s.notice = ""
     s.prints = ""
     s.key_lines = ""
@@ -131,6 +186,10 @@ pub fn State.connect(mut s: State) {
     s.installing = false
     s.focus = "search"
     let target = target_of(s)
+    if target != s.searched {
+        s.query = ""
+        s.searched = target.clone()
+    }
     if s.selected >= s.machines.len() || is_vm(s, s.selected) {
         s.load = .NoMachine
         return
@@ -140,17 +199,16 @@ pub fn State.connect(mut s: State) {
         s.detail = UNUSABLE
         return
     }
-    s.load = .Loading
-    if s.paths.ssh.is_empty() {
+    if s.caps.ssh_missing {
         s.load = .Failed { problem: .Other }
         s.detail = omcore.SSH_NOT_FOUND
         return
     }
-    let argv = ssh_command(s, omcore.agent_command(false, "", ["list"]))
-    s.wanted.push(Request { gen: s.gen, work: .List { argv: argv } })
+    s.load = .Loading
+    s.wanted.push(.List { gen: s.gen, target: target })
 }
 
-pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
+pub fn State.listed(mut s: State, reply: Reply) {
     if reply.code == 0 {
         match try omcore.parse_catalogue(std.sys.decode_utf8_lossy(reply.out.clone())) {
             .Ok(apps) => {
@@ -158,15 +216,10 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
                 s.load = .Ready
                 s.filter()
                 if !s.form { s.focus = "search" }
-                if !icon_script.is_empty() && !s.apps.is_empty() {
-                    let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
-                    omcore.push_shell_arg(mut remote, icon_script)
+                if !s.apps.is_empty() {
                     let ids = Vec.new<str>()
                     for app in s.apps { ids.push(app.id.clone()) }
-                    let input = Vec.new<u8>()
-                    for b in std.bytes.of_str(std.text.join(ids, "\n")).view_of() { input.push(b) }
-                    let argv = ssh_command(s, remote)
-                    s.wanted.push(Request { gen: s.gen, work: .Icons { argv: argv, input: input } })
+                    s.wanted.push(.Icons { gen: s.gen, target: target_of(s), ids: ids })
                 }
             }
             .Err(e) => {
@@ -184,11 +237,12 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
     } else {
         omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     }
+    if problem == .UnknownHost && !s.caps.trust { return }
     if problem == .UnknownHost && !s.locked.is_empty() {
         // The scan would write there.
         s.notice = UNSAFE_FOLDER
     } else if problem == .UnknownHost {
-        s.wanted.push(Request { gen: s.gen, work: .Scan { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(), program_data: s.program_data.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
+        s.wanted.push(.Scan { gen: s.gen, target: target_of(s) })
     }
 }
 
@@ -215,7 +269,7 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
     true
 }
 
-/// VM profiles are kept as saved: this client cannot edit or open them.
+/// VM profiles are kept as saved unless the platform runs them.
 pub fn is_vm(s: State, at: u64) -> bool {
     at < s.machines.len() && (s.machines[at].connection is .Vm { .. })
 }
@@ -269,6 +323,7 @@ priv fn State.submit_form(mut s: State) needs { std.sys.Fs } {
     if at >= next.len() { ordered.push(machine.clone()) }
     if s.save(move ordered, at) {
         s.form = false
+        s.managing = false
         s.connect()
     }
 }
@@ -290,8 +345,7 @@ priv fn State.trust(mut s: State) {
     }
     // Only ever for an unknown host whose fingerprint is on screen.
     if !(s.load is .Failed { problem: .UnknownHost }) || s.key_lines.is_empty() || s.prints.is_empty() { return }
-    s.wanted.push(Request { gen: s.gen, work: .Trust { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(),
-        program_data: s.program_data.clone(), target: target_of(s), file: s.key_file.clone(), lines: s.key_lines.clone() } })
+    s.wanted.push(.Trust { gen: s.gen, target: target_of(s), file: s.key_file.clone(), lines: s.key_lines.clone() })
     s.prints = ""
     s.key_lines = ""
     s.notice = ""
@@ -325,11 +379,67 @@ pub fn State.saved(mut s: State, outcome: Saved) {
     }
 }
 
+pub fn State.installed(mut s: State, reply: Reply) {
+    s.installing = false
+    if reply.code == 0 {
+        s.connect()
+    } else {
+        s.notice = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
+    }
+}
+
+pub fn State.lock_done(mut s: State, reply: Reply) {
+    if reply.code != 0 {
+        s.notice = if reply.err.is_empty() { "Could not confirm the lock. Try again." } else { reply.err.clone() }
+    }
+}
+
+/// The platform started a viewer, which has no window yet.
+pub fn State.started(mut s: State, name: str) {
+    s.opening.push(name.clone())
+}
+
+/// No viewer could be started.
+pub fn State.not_started(mut s: State, why: str) {
+    s.failure = why.clone()
+}
+
+/// A started viewer has its window, or `why` it will not.
+pub fn State.finished(mut s: State, name: str, why: Option<str>) {
+    let rest = Vec.new<str>()
+    let dropped = false
+    for each in s.opening {
+        if !dropped && each == name {
+            dropped = true
+        } else {
+            rest.push(each.clone())
+        }
+    }
+    s.opening = move rest
+    match why {
+        .None => s.notice = "Opened $name viewer."
+        .Some(reason) => s.failure = "$name: ${if reason.is_empty() { "the viewer could not open it." } else { reason.clone() }}"
+    }
+}
+
+/// What the line under the list says.
+pub fn status(s: State) -> str {
+    if !s.failure.is_empty() { return s.failure.clone() }
+    if !s.opening.is_empty() { return "Opening ${std.text.join(s.opening.clone(), ", ")}…" }
+    match s.load {
+        .Loading => "Reading installed apps…"
+        .Ready => if s.notice.is_empty() { omcore.matching_apps(s.apps.view_of(), s.query).message } else { s.notice.clone() }
+        .NoMachine => s.notice.clone()
+        // The screen above says it.
+        .Failed { .. } => ""
+    }
+}
+
 priv fn State.open_app(mut s: State, at: u64) {
     if at >= s.shown.len() || !usable(target_of(s)) { return }
     s.cursor = at
     s.failure = ""
-    s.launch = s.shown[at].id.clone()
+    s.wanted.push(.Launch { target: target_of(s), id: s.shown[at].id.clone(), name: s.shown[at].name.clone() })
 }
 
 priv fn State.open_form(mut s: State, editing: Option<u64>) {
@@ -347,16 +457,21 @@ priv fn State.open_form(mut s: State, editing: Option<u64>) {
     s.focus = "target"
 }
 
+priv fn State.search(mut s: State, move query: str) {
+    s.query = move query
+    s.notice = ""
+    s.failure = ""
+    s.filter()
+}
+
 pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
     match move event {
-        .Query(text) => {
-            s.query = text.clone()
-            s.filter()
-        }
+        .Query(text) => s.search(text.clone())
         // A character typed while a button had the keyboard.
         .Typed(text) => {
-            s.query.push(text)
-            s.filter()
+            let query: str = s.query.clone()
+            query.push(text)
+            s.search(move query)
             s.focus = "search"
         }
         .Name(text) => s.name = text.clone()
@@ -364,11 +479,14 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
         .Plain(msg) => match msg {
             .Select { at } => if at < s.machines.len() && !s.form {
                 s.selected = at
+                s.managing = false
                 if usable(target_of(s)) && s.locked.is_empty() {
                     let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
                 }
                 s.connect()
             }
+            .Pick { at } => if at < s.shown.len() { s.cursor = at }
+            .OpenApp { at } => s.open_app(at)
             .Add => s.open_form(.None)
             .Edit => if s.selected < s.machines.len() { s.open_form(.Some(s.selected)) }
             .Remove => {
@@ -392,39 +510,60 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             .Save => s.submit_form()
             .Refresh => s.connect()
             .Trust => s.trust()
-            .Setup => if s.can_install && !s.installing && (s.load is .Failed { problem: .AgentMissing }) {
+            .Setup => if s.caps.agent_install && !s.installing && (s.load is .Failed { problem: .AgentMissing }) {
                 s.installing = true
+                s.gen += 1u64
+                s.wanted.push(.Install { gen: s.gen, target: target_of(s) })
+            }
+            .Lock => if s.caps.lock {
+                if s.load == .Ready {
+                    s.wanted.push(.Lock { gen: s.gen, target: target_of(s) })
+                } else {
+                    s.notice = "Omarchy is unavailable."
+                }
+            }
+            .Machines => {
+                s.managing = !s.managing
+                s.form = false
             }
             .WheelUp | .WheelDown => {
-                s.top = omcore.wheel_top(s.top, s.shown.len(), s.rows, if msg == .WheelDown { 120.0 } else { -120.0 })
+                s.top = omcore.wheel_top(s.top, s.shown.len(), ROWS, if msg == .WheelDown { 120.0 } else { -120.0 })
                 // Enter opens something on screen.
-                s.cursor = std.num.clamp(s.cursor, s.top, s.top + std.num.max(s.rows, 1u64) - 1u64)
+                s.cursor = std.num.clamp(s.cursor, s.top, s.top + ROWS - 1u64)
                 if s.cursor >= s.shown.len() { s.cursor = if s.shown.is_empty() { 0u64 } else { s.shown.len() - 1u64 } }
             }
-            .Up | .Down => if !s.form {
+            .Up | .Down => if !s.form && !s.managing {
                 s.cursor = omcore.move_cursor(s.cursor, s.shown.len(), msg == .Down)
-                s.top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), s.rows)
+                s.top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), ROWS)
             }
-            .Submit => if s.form { s.submit_form() } else { s.open_app(s.cursor) }
+            .Submit => if s.form { s.submit_form() } else if !s.managing { s.open_app(s.cursor) }
             .Escape => if s.form {
                 s.form = false
                 s.focus = "search"
-            } else if !s.query.is_empty() {
-                s.query = ""
-                s.filter()
+            } else if s.managing {
+                s.managing = false
+                s.focus = "search"
             } else {
                 s.visible = false
             }
-            .OpenApp { at } => s.open_app(at)
             .Close => s.visible = false
             .Tick => {}
         }
     }
 }
 
-/// Starts the agent install the user asked for.
-pub fn State.install(mut s: State, script: str) {
-    let remote = omcore.install_command(script.replace("\r", ""), "")
-    s.gen += 1u64
-    s.wanted.push(Request { gen: s.gen, work: .Install { argv: ssh_command(s, remote), archive: "${s.here}\\linux-agents.tar" } })
+/// Uploads the icons the machine sent. Icons are decoration: a malformed reply
+/// leaves the placeholders.
+pub fn State.show_icons(mut s: State, reply: Reply, window: u64) needs { ui.WindowHost } {
+    if reply.code != 0 { return }
+    let parsed = try omcore.parse_icons(reply.out.view_of())
+    let .Ok(icons) = move parsed else { return }
+    for old in s.icons { let _ = ui.WindowHost.release_image(window, old.image.raw.to_u64()) }
+    s.icons.clear()
+    for icon in icons {
+        if omcore.decode_png(icon.png.view_of()) is .Some(p) {
+            let raw = ui.WindowHost.image(window, 0u64, p.rgba.view_of(), p.w, p.h)
+            s.icons.push(IconImage { id: icon.id.clone(), image: ui.ImageId { raw: raw.to_u32() } })
+        }
+    }
 }

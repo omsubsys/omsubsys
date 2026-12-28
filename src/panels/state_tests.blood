@@ -1,42 +1,41 @@
-/// Windows only: this package links Win32. The rules that run everywhere are
-/// tested in `omcore/launcher_rules_tests.blood`.
-namespace winclient
+/// These run on every platform; the views are driven with no window.
+namespace panels
 
-@target(os: "windows")
-test "search filters, arrows stay inside, Escape clears then hides" {
-    let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
-    let s = State { paths: paths }
-    // Opening needs a machine to open on.
-    s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
-    s.apps.push(omcore.App { id: "files", name: "Files" })
-    s.apps.push(omcore.App { id: "mpv", name: "mpv" })
-    s.filter()
-    provide { std.sys.FsSys, std.sys.SystemFs } {
+test "search filters, arrows stay inside, Escape hides and keeps the search" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
+        let s = State { paths: paths }
+        // Opening needs a machine to open on.
+        s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
+        s.apps.push(omcore.App { id: "files", name: "Files" })
+        s.apps.push(omcore.App { id: "mpv", name: "mpv" })
+        s.filter()
         s.update(.Plain(.Down))
         s.update(.Plain(.Down))
         assert s.cursor == 1u64
         s.update(.Query("fil"))
         assert s.shown.len() == 1u64 && s.cursor == 0u64
         s.update(.Plain(.Submit))
-        assert s.launch == "files"
-        s.update(.Plain(.Escape))
-        assert s.visible && s.query.is_empty()
+        assert s.wanted.len() == 1u64 && launched(s.wanted[0]) == "files"
         s.update(.Plain(.Escape))
         assert !s.visible
     }
 }
 
+priv fn launched(command: Command) -> str {
+    if command is .Launch { id, .. } { id.clone() } else { "" }
+}
+
 priv fn trusting() -> State {
     let paths = omcore.Paths { host_dir: .None, target: "", directory: "", vm_ssh: "", fixture_ssh_config: .None }
-    let s = State { paths: paths }
+    let s = State { paths: paths, caps: Caps { trust: true } }
     s.load = .Failed { problem: .UnknownHost }
     s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
     s
 }
 
-@target(os: "windows")
 test "trust sends the shown key once, and a host on record is never offered" {
-    provide { std.sys.FsSys, std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = trusting()
         s.scanned("ED25519", "box ssh-ed25519 BBBB\n", "C:/kh", "", false)
         s.update(.Plain(.Trust))
@@ -54,20 +53,18 @@ test "trust sends the shown key once, and a host on record is never offered" {
     }
 }
 
-@target(os: "windows")
 test "a changed key is never scanned or offered" {
-    provide { std.sys.FsSys, std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = trusting()
         s.connect()
         s.wanted.clear()
-        s.listed(Reply { code: 255, err: "REMOTE HOST IDENTIFICATION HAS CHANGED!" }, "")
+        s.listed(Reply { code: 255, err: "REMOTE HOST IDENTIFICATION HAS CHANGED!" })
         assert s.load == .Failed { problem: .ChangedHostKey } && s.wanted.is_empty() && s.key_lines.is_empty()
     }
 }
 
-@target(os: "windows")
 test "a character typed on a button goes to the search" {
-    provide { std.sys.FsSys, std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = trusting()
         s.update(.Typed("x"))
         s.update(.Typed("y"))
@@ -75,9 +72,8 @@ test "a character typed on a button goes to the search" {
     }
 }
 
-@target(os: "windows")
 test "a VM profile cannot be edited or removed" {
-    provide { std.sys.FsSys, std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = trusting()
         s.machines.clear()
         s.machines.push(omcore.Machine { name: "vm", connection: .Vm { workspace: "", user: "u", port: 2222u16, unattended: false, specs: omcore.VmSpecs {} } })
@@ -93,12 +89,11 @@ test "a VM profile cannot be edited or removed" {
     }
 }
 
-@target(os: "windows")
 test "an unsafe settings folder is never scanned into or trusted from" {
-    provide { std.sys.FsSys, std.sys.SystemFs } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = trusting()
         s.locked = "open"
-        s.listed(Reply { code: 255, err: "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed." }, "")
+        s.listed(Reply { code: 255, err: "No ED25519 host key is known for box and you have requested strict checking.\nHost key verification failed." })
         assert s.load == .Failed { problem: .UnknownHost } && s.wanted.is_empty() && !s.notice.is_empty()
         s.scanned("ED25519", "box ssh-ed25519 BBBB\n", "C:/kh", "", false)
         s.update(.Plain(.Trust))
@@ -106,13 +101,12 @@ test "an unsafe settings folder is never scanned into or trusted from" {
     }
 }
 
-@target(os: "windows")
 test "an unusable address runs nothing, and can still be edited and removed" {
-    provide { std.sys.FsSys, std.sys.SystemFs, std.sys.SystemEnv } {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let dir = "${std.sys.Env.var("TEMP") ?? "."}\\omsubsys-address-test"
         for bad in ["vm://u:2222", "-oProxyCommand=x", " box", "a\nb", ""] {
             let paths = omcore.Paths { host_dir: .None, target: "$dir\\target", directory: dir.clone(), vm_ssh: "", fixture_ssh_config: .None }
-            let s = State { paths: paths }
+            let s = State { paths: paths, caps: Caps { trust: true } }
             s.machines.push(omcore.Machine { name: "bad", connection: .Remote { destination: bad.clone() } })
             s.connect()
             assert s.wanted.is_empty() && s.load == .Failed { problem: .Other } && !s.detail.is_empty()
@@ -121,7 +115,7 @@ test "an unusable address runs nothing, and can still be edited and removed" {
             s.load = .Failed { problem: .UnknownHost }
             s.update(.Plain(.Trust))
             s.update(.Plain(.Submit))
-            assert s.wanted.is_empty() && s.launch.is_empty()
+            assert s.wanted.is_empty()
             s.update(.Plain(.Edit))
             assert s.form
             s.update(.Plain(.Remove))

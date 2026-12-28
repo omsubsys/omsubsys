@@ -1,0 +1,12 @@
+/// The launcher and Manage Machines that every client shows: state, events in,
+/// commands out, words, look and views. No platform code; what a platform can
+/// do is passed in as `Caps`.
+Package {
+    name: "panels"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "omcore" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+    ]
+}

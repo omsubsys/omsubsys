@@ -1,0 +1,103 @@
+/// A borderless, square-cornered panel with a shadow, moved by dragging
+/// anywhere outside its controls. It restyles a window another library opened.
+namespace win
+
+pub shareable extern service Panel {
+    fn call_window_proc(procedure: u64, window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "CallWindowProcW";
+    fn dpi_for_window(window: u64) -> u32 = "GetDpiForWindow";
+    fn set_attribute(window: u64, attribute: u32, @ptr value: [i32], size: u32) -> i32 = "DwmSetWindowAttribute";
+    fn set_named(window: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW";
+    fn get_named(window: u64, @ptr name: [u16]) -> u64 = "GetPropW";
+    fn extend_frame(window: u64, @ptr margins: [i32]) -> i32 = "DwmExtendFrameIntoClientArea";
+    @c_symbol("omsubsys_panel_proc")
+    fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+/// A rectangle in logical points where a press is the window's own, not a drag.
+@derive(Copy)
+pub struct Hole { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+// Window properties "omH" and "omP". On the stack: the window procedure may
+// run where nothing may be allocated.
+priv fn holes_key() -> [u16; 4] { [111u16, 109u16, 72u16, 0u16] }
+priv fn proc_key() -> [u16; 4] { [111u16, 109u16, 80u16, 0u16] }
+
+/// Makes `window` a `width` by `height` point panel, centred. `colour` is the
+/// edge, as 0x00BBGGRR.
+pub fn make_panel(window: u64, width: i32, height: i32, holes: [Hole], colour: i32)
+    needs { Panel, User, Kernel, std.Unsafe }
+{
+    if window == 0u64 { return }
+    // A count, then four numbers a hole; kept for the life of the window.
+    let block = alloc((1u64 + holes.len() * 4u64) * 4u64)
+    let p = std.ffi.MutPtr.from_raw<i32>(block)
+    p.write_at(0u64, holes.len().to_i32())
+    for i in 0u64..holes.len() {
+        p.write_at(1u64 + i * 4u64, holes[i].x)
+        p.write_at(2u64 + i * 4u64, holes[i].y)
+        p.write_at(3u64 + i * 4u64, holes[i].w)
+        p.write_at(4u64 + i * 4u64, holes[i].h)
+    }
+    let _ = Panel.set_named(window, holes_key(), block)
+    // GWLP_WNDPROC
+    let _ = Panel.set_named(window, proc_key(), User.get_data(window, -4))
+    let _ = User.set_data(window, -4, Panel.procedure().raw())
+    // WS_VISIBLE | WS_CLIPSIBLINGS | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+    // (GWL_STYLE). The caption is kept for the shadow and given no room.
+    let visible = User.get_data(window, -16) & 0x10000000u64
+    let _ = User.set_data(window, -16, visible | 0x04CA0000u64)
+    // DWMWA_WINDOW_CORNER_PREFERENCE = DONOTROUND, DWMWA_BORDER_COLOR
+    let square = [1i32]
+    let _ = Panel.set_attribute(window, 33u32, square, 4u32)
+    let edge = [colour]
+    let _ = Panel.set_attribute(window, 34u32, edge, 4u32)
+    let margins = [0i32, 0i32, 0i32, 1i32]
+    let _ = Panel.extend_frame(window, margins)
+    let dpi = std.num.max(Panel.dpi_for_window(window).to_i32(), 96)
+    let w = (width * dpi + 48) / 96
+    let h = (height * dpi + 48) / 96
+    let zero = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    let info = MonitorInfo { size: 40u32, monitor: zero, work: zero, flags: 0u32 }
+    let x = 0
+    let y = 0
+    // MONITOR_DEFAULTTONEAREST
+    if User.monitor_info(User.monitor_of(window, 2u32), mut info) != 0 {
+        x = std.num.max(info.work.left, info.work.left + (info.work.right - info.work.left - w) / 2)
+        y = std.num.max(info.work.top, info.work.top + (info.work.bottom - info.work.top - h) / 2)
+    }
+    // SWP_NOZORDER | SWP_FRAMECHANGED
+    let _ = User.set_window_pos(window, 0u64, x, y, w, h, 0x24u32)
+}
+
+priv fn signed(word: i64) -> i32 {
+    let low = word & 0xFFFFi64
+    (if low >= 0x8000i64 { low - 0x10000i64 } else { low }).to_i32()
+}
+
+@c_fn("omsubsys_panel_proc")
+pub fn panel_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { Panel, User, std.Unsafe } {
+        // WM_NCCALCSIZE: the whole window is client area.
+        if message == 0x0083u32 && wparam != 0u64 { return 0i64 }
+        // WM_NCHITTEST
+        if message == 0x0084u32 {
+            let at = Point { x: signed(lparam), y: signed(lparam >> 16) }
+            let _ = User.screen_to_client(window, mut at)
+            let dpi = std.num.max(Panel.dpi_for_window(window).to_i32(), 96)
+            let x = at.x * 96 / dpi
+            let y = at.y * 96 / dpi
+            let block = Panel.get_named(window, holes_key())
+            if block == 0u64 { return 1i64 }
+            let p = std.ffi.Ptr.from_raw<i32>(block)
+            for i in 0u64..p.read_at(0u64).to_u64() {
+                let left = p.read_at(1u64 + i * 4u64)
+                let top = p.read_at(2u64 + i * 4u64)
+                // HTCLIENT
+                if x >= left && y >= top && x < left + p.read_at(3u64 + i * 4u64) && y < top + p.read_at(4u64 + i * 4u64) { return 1i64 }
+            }
+            // HTCAPTION
+            return 2i64
+        }
+        Panel.call_window_proc(Panel.get_named(window, proc_key()), window, message, wparam, lparam)
+    }
+}
