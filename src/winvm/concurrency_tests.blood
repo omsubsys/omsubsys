@@ -1,0 +1,212 @@
+/// Installers running at once, and cancellation while an image is being hashed.
+namespace winvm
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "concurrent callers share one immutable base image" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.Env.Snapshot,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_u64()
+        let body = image()
+        let base = base_for(body, port)
+        // One response only: a second download would find no server.
+        let script: Vec<str> = [ok(body)]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let first = fork { install(cache, base, options()) }
+            let second = fork { install(cache, base, options()) }
+            let third = install(cache, base, options())
+            let downloaded: u64 = 0
+            for result in [first.join_ok(), second.join_ok(), third] {
+                assert result is .Ok(_)
+                if result is .Ok(done) && !done.reused { downloaded += 1 }
+            }
+            assert downloaded == 1
+            let _ = server.join()?
+        }
+        assert std.sys.Fs.read_text(cache.base_path(base.sha256)?)? == body
+        assert std.sys.Fs.list("${cache.root}\\base")?.len() == 1 && std.sys.Fs.list("${cache.root}\\staging")?.len() == 0
+        assert cache.registry()?.images.len() == 1
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "concurrent installs of different digests both persist registry entries" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, std.sys.Env.Snapshot,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_u64()
+        let image_a = image()
+        let image_b = "fedcba9876543210".repeat(4096)
+        let a = base_for(image_a, port)
+        a.download_url = "https://127.0.0.1:$port/a.vhdx"
+        let b = base_for(image_b, port)
+        b.download_url = "https://127.0.0.1:$port/b.vhdx"
+        b.architecture = .Aarch64
+        scope {
+            let server = fork { serve_by_path(listener, 2, image_a, image_b)? }
+            let first = fork { install(cache, a, options()) }
+            assert install(cache, b, options()) is .Ok(_)
+            assert first.join_ok() is .Ok(_)
+            server.join()?
+        }
+        let registry = cache.registry()?
+        assert registry.images.len() == 2
+        assert registry.current_for(.X86_64).is_some() && registry.current_for(.Aarch64).is_some()
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        let _ = cache.verify_base(a, cancel)?
+        let _ = cache.verify_base(b, cancel)?
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 120000)
+test "cancel during hashing activates and records nothing" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let body = "0123456789abcdef".repeat(1048576)
+        // No server: none of these may reach the network.
+        let base = base_for(body, 1)
+
+        // A full partial found by install, the same file given to
+        // activate_verified, then a base that is already there.
+        for case in 0..3 {
+            let cache = BaseImageCache.open("${temp.path()}/$case")?
+            let path = if case == 2 { cache.base_path(base.sha256)? } else { cache.staging_path(base.sha256)? }
+            put(path, body)?
+            let cancel = flag()
+            defer std.sync.Shared.release_atomic(move cancel)
+            scope {
+                let canceller = fork { cancel_once_locked(cache.lock_path(base.sha256), cancel)? }
+                let result = try {
+                    if case == 1 { cache.activate_verified(base, .ReuseExisting, cancel)? }
+                    else { cache.install(base, options(), cancel, { _ => }, { _ => Option<u64>.None })? }
+                }
+                assert result.err() is .Some(.Cancelled)
+                canceller.join()?
+            }
+            assert std.sys.Fs.stat(path)?.len == body.len()
+            if case != 2 { assert !std.sys.Fs.exists(cache.base_path(base.sha256)?)? }
+            assert !std.sys.Fs.exists(cache.registry_path())?
+        }
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "a lost network leaves a partial that a later install resumes, with progress" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        let body = image()
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        // The server goes away after part of the body.
+        {
+            let listener = listen()?
+            defer std.sys.Fs.close_quiet(move listener)
+            let base = base_for(body, std.sys.Net.local_port(listener)?.to_u64())
+            let opts = options()
+            opts.retry = RetryPolicy { max_attempts: 1, initial_backoff_ms: 1, max_backoff_ms: 2 }
+            let script: Vec<str> = [truncated(body, 40000), status("503 Gone")]
+            scope {
+                let server = fork { serve(listener, script)? }
+                assert install(cache, base, opts).err() is .Some(.RetryExhausted { .. })
+                let _ = server.join()?
+            }
+        }
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let base = base_for(body, std.sys.Net.local_port(listener)?.to_u64())
+        assert std.sys.Fs.stat(cache.staging_path(base.sha256)?)?.len == 40000
+        let last = std.sync.Atomic.new(40000u64)
+        let script: Vec<str> = [partial(body, 40000)]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let done = try cache.install(base, options(), cancel, { p =>
+                // Progress only grows, from the resume point to the total.
+                assert p.resumed_from == 40000 && p.total == body.len() && p.downloaded >= std.sync.Atomic.load(last, .SeqCst)
+                std.sync.Atomic.store(last, p.downloaded, .SeqCst)
+            }, { _ => Option<u64>.None })
+            assert done is .Ok(_)
+            let _ = server.join()?
+        }
+        assert std.sync.Atomic.load(last, .SeqCst) == body.len()
+        assert std.sys.Fs.read_text(cache.base_path(base.sha256)?)? == body
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "a new version installs beside the old base, and the registry follows" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        let old = base_for("old image", 1)
+        let new = base_for("new image", 1)
+        new.image_version = "2026.12.1"
+        put(cache.staging_path(old.sha256)?, "old image")?
+        put(cache.staging_path(new.sha256)?, "new image")?
+        assert install(cache, old, options()) is .Ok(_)
+        assert install(cache, new, options()) is .Ok(_)
+        let current = cache.registry()?.current_for(.X86_64)
+        assert current is .Some(_)
+        if current is .Some(found) { assert found.image_version == "2026.12.1" }
+        assert cache.registry()?.images.len() == 2
+        assert std.sys.Fs.exists(cache.base_path(old.sha256)?)? && std.sys.Fs.exists(cache.base_path(new.sha256)?)?
+        // Cleanup touches only abandoned partials.
+        put("${cache.root}\\staging\\notes.txt", "keep")?
+        assert cache.cleanup_stale_partials(0)?.kept == 1
+        assert std.sys.Fs.exists("${cache.root}\\staging\\notes.txt")?
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "redirects are followed with the Range kept, up to ten, and only to https" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, win.Kernel, win.HttpApi } {
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "https://127.0.0.1:$port/a?token=top-secret"
+        let hop = response("307 Temporary Redirect", "Location: /b\r\n", "", 0)
+        let script: Vec<str> = [hop.clone(), ok("there")]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let got = try win.http_get(url, .Some(7), true)
+            assert got is .Ok(_)
+            if got is .Ok(reply) {
+                assert reply.status == 200
+                win.http_close(reply)
+            }
+            let requests = server.join()?
+            assert requests[1].starts_with("GET /b ") && requests[1].contains("Range: bytes=7-")
+        }
+        let endless = Vec.new<str>()
+        for _ in 0..=win.MAX_REDIRECTS { endless.push(hop.clone()) }
+        scope {
+            let server = fork { serve(listener, endless)? }
+            let got = try win.http_get(url, .None, true)
+            assert got is .Err(_)
+            if got is .Err(e) { assert !e.transient && e.message.contains("more than 10") }
+            let _ = server.join()?
+        }
+    } }
+}

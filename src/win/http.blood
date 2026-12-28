@@ -78,8 +78,10 @@ pub fn parse_http_url(url: str, loopback_http: bool) -> HttpUrl fails { HttpErro
     HttpUrl { secure: secure, host: host, port: port.to_u16(), path: path }
 }
 
-priv fn http_failure() -> HttpError needs { Kernel } {
-    let code = Kernel.get_last_error()
+priv fn http_failure() -> HttpError needs { Kernel } { winhttp_error(Kernel.get_last_error()) }
+
+/// What a WinHTTP error code means, and whether to try again.
+pub fn winhttp_error(code: u32) -> HttpError {
     // Secure channel, certificate, redirect and URL errors are not retried.
     let tls = code == 12175u32 || code == 12157u32 || code == 12044u32 || code == 12037u32 || code == 12038u32
         || code == 12045u32 || code == 12057u32 || code == 12169u32 || code == 12170u32 || code == 12179u32
@@ -102,8 +104,9 @@ pub fn http_close(reply: HttpReply) needs { HttpApi } {
 }
 
 priv fn header(request: u64, level: u32) -> Option<str> needs { HttpApi } {
-    let buffer = Vec.filled<u16>(512u64, 0u16)
-    let size: Vec<u32> = [1024u32]
+    // Signed redirect targets are long.
+    let buffer = Vec.filled<u16>(4096u64, 0u16)
+    let size: Vec<u32> = [8192u32]
     if HttpApi.http_header(request, level, 0u64, mut buffer, mut size, 0u64) == 0 { return .None }
     .Some(narrow(buffer.view_of()))
 }
@@ -113,17 +116,64 @@ priv fn set_option(handle: u64, option: u32, value: u32) needs { HttpApi, Kernel
     if HttpApi.http_option(handle, option, data.view_of(), 4u32) == 0 { fail http_failure() }
 }
 
-/// Sends a GET, with `Range: bytes=<from>-` when `range_from` is set, and
-/// reads the response headers. Redirects never leave https.
-pub fn http_get(url: str, range_from: Option<u64>, loopback_http: bool) -> HttpReply needs { HttpApi, Kernel } fails { HttpError } {
-    let target = parse_http_url(url, loopback_http)?
-    let reply = HttpReply { session: 0u64, connection: 0u64, request: 0u64, status: 0u32, content_length: .None, content_range: .None }
-    let sent = try send_get(mut reply, target, range_from)
-    if sent is .Err(e) {
-        http_close(reply)
-        fail e.clone()
+pub const MAX_REDIRECTS: u64 = 10
+
+/// Where a redirect from `from` to `location` leads. As the Rust did, any host
+/// may be followed, but every hop must be https: the target goes through the
+/// same check as the first URL, and https is never left.
+pub fn redirect_url(from: str, location: str, loopback_http: bool) -> str fails { HttpError } {
+    let source = parse_http_url(from, loopback_http)?
+    let scheme: str = if from.starts_with("https://") { "https" } else { "http" }
+    let rest = from[scheme.len() + 3u64..from.len()].clone()
+    let slash = 0u64
+    while slash < rest.len() && rest.byte(slash) != 47u8 && rest.byte(slash) != 63u8 { slash += 1u64 }
+    let authority = rest[0u64..slash].clone()
+    // A scheme is a colon before any slash or query.
+    let has_scheme = false
+    for i in 0u64..location.len() {
+        let b = location.byte(i)
+        if b == 47u8 || b == 63u8 { break }
+        if b == 58u8 {
+            has_scheme = true
+            break
+        }
     }
-    reply
+    let target: str = if has_scheme { location.clone() }
+        else if location.starts_with("//") { "$scheme:$location" }
+        else if location.starts_with("/") { "$scheme://$authority$location" }
+        else {
+            let path = source.path.clone()
+            let end = 0u64
+            while end < path.len() && path.byte(end) != 63u8 { end += 1u64 }
+            while end > 0u64 && path.byte(end - 1u64) != 47u8 { end -= 1u64 }
+            "$scheme://$authority${path[0u64..end]}$location"
+        }
+    let next = parse_http_url(target, loopback_http)?
+    if source.secure && !next.secure { fail bad_url_error("redirect refused: only https is followed") }
+    target
+}
+
+/// Sends a GET, with `Range: bytes=<from>-` when `range_from` is set, and
+/// reads the response headers, following redirects itself.
+pub fn http_get(url: str, range_from: Option<u64>, loopback_http: bool) -> HttpReply needs { HttpApi, Kernel } fails { HttpError } {
+    let current = url.clone()
+    for _ in 0u64..=MAX_REDIRECTS {
+        let target = parse_http_url(current, loopback_http)?
+        let reply = HttpReply { session: 0u64, connection: 0u64, request: 0u64, status: 0u32, content_length: .None, content_range: .None }
+        let sent = try send_get(mut reply, target, range_from)
+        if sent is .Err(e) {
+            http_close(reply)
+            fail e.clone()
+        }
+        let status = reply.status
+        if status != 301u32 && status != 302u32 && status != 303u32 && status != 307u32 && status != 308u32 { return reply }
+        // WINHTTP_QUERY_LOCATION
+        let location = header(reply.request, 33u32)
+        if location.is_none() { return reply }
+        http_close(reply)
+        current = redirect_url(current, location ?? "", loopback_http)?
+    }
+    fail bad_url_error("redirect refused: more than $MAX_REDIRECTS redirects")
 }
 
 priv fn send_get(mut reply: HttpReply, target: HttpUrl, range_from: Option<u64>) needs { HttpApi, Kernel } fails { HttpError } {
@@ -138,10 +188,9 @@ priv fn send_get(mut reply: HttpReply, target: HttpUrl, range_from: Option<u64>)
     let flags: u32 = if target.secure { 0x0080_0000u32 } else { 0u32 }
     reply.request = HttpApi.http_request(reply.connection, wide("GET").view_of(), wide(target.path).view_of(), 0u64, 0u64, 0u64, flags)
     if reply.request == 0u64 { fail http_failure() }
-    // Redirect policy: never https to http. At most 10 redirects. Never send
+    // WinHTTP follows no redirects, `http_get` checks each one. Never send
     // the user's Windows credentials.
-    set_option(reply.request, 88u32, 1u32)?
-    set_option(reply.request, 89u32, 10u32)?
+    set_option(reply.request, 88u32, 0u32)?
     set_option(reply.request, 77u32, 2u32)?
     let headers: Option<Vec<u16>> = .None
     if range_from is .Some(from) { headers = .Some(wide("Range: bytes=$from-")) }

@@ -26,6 +26,7 @@ pub fn free_bytes(path: str) -> u64 needs { DiskApi } fails { ImageError } {
     out[0]
 }
 
+@derive(Copy)
 pub struct Progress {
     /// Bytes now in the staging file.
     pub downloaded: u64
@@ -35,6 +36,7 @@ pub struct Progress {
     pub rate_bytes_per_sec: u64
 }
 
+@derive(Copy)
 pub struct DownloadOptions {
     pub retry: RetryPolicy = RetryPolicy {}
     /// Kept free beyond the bytes still to come.
@@ -47,6 +49,7 @@ pub struct DownloadOptions {
     pub loopback_http: bool = false
 }
 
+@derive(Copy)
 pub enum ActivationPolicy {
     ReuseExisting
     RejectExisting

@@ -2,6 +2,7 @@
 namespace winvm
 
 /// Bounded exponential backoff for transient failures.
+@derive(Copy)
 pub struct RetryPolicy {
     /// Consecutive failures without new progress; 0 counts as 1.
     pub max_attempts: u64 = 4
@@ -21,6 +22,7 @@ pub fn is_transient_status(status: u64) -> bool {
     status == 408 || status == 425 || status == 429 || (status >= 500 && status <= 599)
 }
 
+@derive(Copy)
 pub struct ContentRange {
     pub start: u64
     pub end: u64

@@ -23,6 +23,7 @@ test "a cut download resumes with Range and activates an owner-only base once" {
             assert first is .Ok(_)
             if first is .Ok(done) { assert !done.reused }
             let requests = server.join()?
+            assert requests[0].starts_with("GET /omarchy.vhdx ")
             assert !requests[0].contains("Range:") && requests[1].contains("Range: bytes=40000-")
         }
         let path = cache.base_path(base.sha256)?
@@ -114,7 +115,8 @@ test "bad responses activate nothing" {
             ("wrong-start", body[0..100].clone(),
                 [response("206 Partial Content", "Content-Range: bytes 0-99/${body.len()}\r\n", tail, tail.len())], "starts at 0", 100),
             ("unasked-206", "", [partial(body, 0)], "without a range request", 0),
-            ("downgrade", "", [response("302 Found", "Location: ftp://127.0.0.1/x\r\n", "", 0)], "HTTP", 0),
+            ("downgrade", "", [response("302 Found", "Location: http://example.invalid/x\r\n", "", 0)], "only https", 0),
+            ("scheme", "", [response("301 Moved", "Location: ftp://127.0.0.1/x\r\n", "", 0)], "only https", 0),
         ]
         for case in cases {
             let cache = BaseImageCache.open("${temp.path()}/${case.0}")?
@@ -223,13 +225,9 @@ test "cancellation keeps the partial and never activates" {
         {
             let held = cache.digest_lock(base.sha256, free)?
             defer std.sys.Fs.close_quiet(move held)
-            scope {
-                let canceller = fork {
-                    std.sys.Clock.sleep(std.time.millis(100))
-                    set(waiting)
-                }
+            // The wait's first sleep cancels it: no timing involved.
+            provide { CancelsOnSleep(waiting) } {
                 assert (try cache.install(base, options(), waiting, { _ => }, { _ => Option<u64>.None })).err() is .Some(.Cancelled)
-                let _ = canceller.join()
             }
             assert cache.cleanup_stale_partials(0)?.removed.len() == 0
         }
@@ -257,7 +255,7 @@ test "the manifest is fetched with retries, a size limit and https only" {
         let url = "http://127.0.0.1:$port/manifest.json?token=top-secret"
         let cancel = flag()
         defer std.sync.Shared.release_atomic(move cancel)
-        let retry = options().retry.clone()
+        let retry = options().retry
         let script: Vec<str> = [status("503 Busy"), ok(signed), ok("x".repeat(300000))]
         scope {
             let server = fork { serve(listener, script)? }
@@ -295,7 +293,7 @@ test "https to a server that does not speak TLS fails without showing the URL" {
             let tls = try fetch_verified_manifest("https://127.0.0.1:$port/m?token=top-secret", keys, ManifestPolicy {}, retry, cancel, false)
             assert tls is .Err(_)
             if tls is .Err(e) { assert !e.message().contains("top-secret") }
-            let _ = server.join()?
+            assert server.join()?[0].byte(0) == 0x16
         }
     } }
 }

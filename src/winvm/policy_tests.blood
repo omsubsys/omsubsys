@@ -86,3 +86,26 @@ test "the signed manifest is verified, held to policy and compared with what is 
         assert installed.update_state(verified.manifest, .X86_64)? is .InstalledNewer { .. }
     }
 }
+
+test "a redirect stays on https, whatever the host" {
+    let from = "https://images.example/dir/file.vhdx?sig=1"
+    assert win.redirect_url(from, "https://cdn.other.example/x?k=2", false)? == "https://cdn.other.example/x?k=2"
+    assert win.redirect_url(from, "//cdn.example/x", false)? == "https://cdn.example/x"
+    assert win.redirect_url(from, "/x", false)? == "https://images.example/x"
+    assert win.redirect_url(from, "next.vhdx", false)? == "https://images.example/dir/next.vhdx"
+    for to in ["http://images.example/x", "http://127.0.0.1/x", "ftp://images.example/x", "file:///c:/x",
+        "https://user@images.example/x", "https://", "https://a b/x"] {
+        let refused = try win.redirect_url(from, to, false)
+        assert refused is .Err(_)
+        if refused is .Err(e) { assert !e.transient }
+    }
+    // Not even the test switch lets https fall back to plain http.
+    assert (try win.redirect_url(from, "http://127.0.0.1/x", true)).is_err()
+}
+
+test "certificate and redirect errors are never retried" {
+    for code in [12175u32, 12157u32, 12044u32, 12037u32, 12038u32, 12045u32, 12057u32, 12169u32, 12170u32, 12179u32, 12156u32] {
+        assert !win.winhttp_error(code).transient
+    }
+    for code in [12002u32, 12029u32, 12030u32, 12152u32] { assert win.winhttp_error(code).transient }
+}
