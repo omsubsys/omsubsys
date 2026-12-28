@@ -1,0 +1,624 @@
+namespace wininput
+
+// Port of omsubsys-input's mapping_matrix.rs. Differences: keypad digits,
+// decimal and Enter arrive as from the Mac client, F13 and up are not sent, and
+// a repeat presses the key again.
+
+const SHIFT: Modifiers = Modifiers { shift: true }
+const CTRL: Modifiers = Modifiers { control: true }
+const CAPS: Modifiers = Modifiers { caps_lock: true }
+const NONE: Modifiers = Modifiers {}
+
+test "US shifted characters and explicit Shift" {
+    let r = rig("us")
+    r.tap(0x41, 0x1e)
+    assert r.drain() == tapped(0x61)
+    assert r.set(SHIFT).is_none()
+    assert r.drain() == [press(SHIFT_L)]
+    r.tap(0x41, 0x1e)
+    assert r.drain() == tapped(0x61)
+    r.tap(0x31, 0x02)
+    assert r.drain() == tapped(0x31)
+    assert r.set(SHIFT).is_none()
+    assert r.drain().len() == 0
+    assert r.set(NONE).is_none()
+    assert r.drain() == [release(SHIFT_L)]
+}
+
+test "Caps Lock becomes Shift around the key" {
+    let r = rig("us")
+    assert r.set(CAPS).is_none()
+    assert r.drain().len() == 0
+    r.tap(0x41, 0x1e)
+    assert r.drain() == [press(SHIFT_L), press(0x61), release(0x61), release(SHIFT_L)]
+    assert r.set(Modifiers { shift: true, caps_lock: true }).is_none()
+    assert r.drain() == [press(SHIFT_L)]
+    r.tap(0x41, 0x1e)
+    assert r.drain() == [release(SHIFT_L), press(0x61), release(0x61), press(SHIFT_L)]
+    assert r.set(CAPS).is_none()
+    assert r.drain() == [release(SHIFT_L)]
+}
+
+test "shortcuts send explicit modifiers and the plain key" {
+    let r = rig("us")
+    assert r.set(CTRL).is_none()
+    assert r.drain().len() == 0
+    r.tap(0x43, 0x2e)
+    assert r.drain() == [press(CONTROL_L), press(0x63), release(0x63)]
+    assert r.set(NONE).is_none()
+    assert r.drain() == [release(CONTROL_L)]
+
+    assert r.set(Modifiers { control: true, alt: true }).is_none()
+    assert r.drain() == [press(CONTROL_L), press(ALT_L)]
+    r.tap(0x54, 0x14)
+    assert r.drain() == tapped(0x74)
+    assert r.set(NONE).is_none()
+    assert r.drain() == [release(CONTROL_L), release(ALT_L)]
+
+    assert r.set(Modifiers { shift: true, meta: true }).is_none()
+    assert r.drain() == [press(SHIFT_L), press(SUPER_L)]
+    r.tap(0x5a, 0x2c)
+    assert r.drain() == tapped(0x7a)
+
+    let caps = rig("us")
+    assert caps.set(Modifiers { control: true, caps_lock: true }).is_none()
+    caps.tap(0x41, 0x1e)
+    assert caps.drain() == [press(CONTROL_L), press(0x61), release(0x61)]
+
+    let both = rig("us")
+    assert both.set(Modifiers { shift: true, control: true, caps_lock: true }).is_none()
+    assert both.drain() == [press(SHIFT_L), press(CONTROL_L)]
+    both.tap(0x41, 0x1e)
+    assert both.drain() == tapped(0x61)
+}
+
+test "UK characters, not US scan codes" {
+    let r = rig("uk")
+    assert r.set(SHIFT).is_none()
+    let _ = r.drain()
+    r.tap(0xde, 0x28)
+    assert r.drain() == tapped(0x32)
+    r.tap(0x32, 0x03)
+    assert r.drain() == tapped(0x27)
+    assert r.set(NONE).is_none()
+    let _ = r.drain()
+    r.tap(0xdc, 0x2b)
+    assert r.drain() == [press(SHIFT_L), press(0x33), release(0x33), release(SHIFT_L)]
+    assert r.set(SHIFT).is_none()
+    let _ = r.drain()
+    r.tap(0xc0, 0x29)
+    assert r.drain() == [release(SHIFT_L), press(0xac), release(0xac), press(SHIFT_L)]
+}
+
+test "German QWERTZ and AltGr" {
+    let r = rig("german")
+    r.tap(0x5a, 0x15)
+    assert r.drain() == tapped(0x7a)
+    r.tap(0x59, 0x2c)
+    assert r.drain() == tapped(0x79)
+
+    assert r.set(SHIFT).is_none()
+    let _ = r.drain()
+    r.tap(0x37, 0x08)
+    assert r.drain() == [release(SHIFT_L), press(0x2f), release(0x2f), press(SHIFT_L)]
+    assert r.set(NONE).is_none()
+    let _ = r.drain()
+
+    assert r.set(Modifiers { control: true, alt: true, alt_gr: true }).is_none()
+    assert r.drain().len() == 0
+    r.tap(0x38, 0x09)
+    assert r.drain() == tapped(0x5b)
+    r.tap(0x37, 0x08)
+    assert r.drain() == [press(SHIFT_L), press(0x5b), release(0x5b), release(SHIFT_L)]
+}
+
+test "German dead keys compose to Latin-1" {
+    let r = rig("german")
+    r.tap(0xdd, 0x1b)
+    assert r.drain().len() == 0
+    r.tap(0x45, 0x12)
+    assert r.drain() == tapped(0xe9)
+    r.tap(0x41, 0x1e)
+    assert r.drain() == tapped(0x61)
+
+    r.tap(0xdd, 0x1b)
+    r.tap(0x42, 0x30)
+    assert r.drain() == [press(0xb4), release(0xb4), press(0x62), release(0x62)]
+
+    // Dead circumflex then space is a plain '^'.
+    r.tap(0xc0, 0x29)
+    r.tap(0x20, 0x39)
+    assert r.drain() == [press(SHIFT_L), press(0x36), release(0x36), release(SHIFT_L)]
+}
+
+test "French AZERTY" {
+    let r = rig("french")
+    r.tap(0x41, 0x10)
+    assert r.drain() == tapped(0x61)
+    r.tap(0x31, 0x02)
+    assert r.drain() == [press(SHIFT_L), press(0x37), release(0x37), release(SHIFT_L)]
+    assert r.set(SHIFT).is_none()
+    assert r.drain() == [press(SHIFT_L)]
+    r.tap(0x31, 0x02)
+    assert r.drain() == [release(SHIFT_L), press(0x31), release(0x31), press(SHIFT_L)]
+    assert r.set(NONE).is_none()
+    assert r.drain() == [release(SHIFT_L)]
+    r.tap(0x33, 0x04)
+    assert r.drain() == [press(SHIFT_L), press(0x27), release(0x27), release(SHIFT_L)]
+    r.tap(0x32, 0x03)
+    assert r.drain() == tapped(0xe9)
+    r.tap(0xdd, 0x1b)
+    r.tap(0x45, 0x12)
+    assert r.drain() == tapped(0xea)
+    r.tap(0x45, 0x12)
+    assert r.drain() == tapped(0x65)
+}
+
+test "switching layouts" {
+    let r = rig("french")
+    r.tap(0x41, 0x10)
+    assert r.drain() == tapped(0x61)
+    r.layout = "us"
+    r.engine.layout_changed()
+    r.tap(0x51, 0x10)
+    assert r.drain() == tapped(0x71)
+}
+
+test "navigation, function and keypad keys" {
+    let r = rig("us")
+    let table: [(u16, u16, bool, u32); 27] = [
+        (0x1b, 0x01, false, 0xff1b), (0x09, 0x0f, false, 0xff09), (0x0d, 0x1c, false, 0xff0d),
+        (0x0d, 0x1c, true, 0xff0d), (0x08, 0x0e, false, 0xff08), (0x2d, 0x52, true, 0xff63),
+        (0x2e, 0x53, true, 0xffff), (0x24, 0x47, true, 0xff50), (0x23, 0x4f, true, 0xff57),
+        (0x21, 0x49, true, 0xff55), (0x22, 0x51, true, 0xff56), (0x25, 0x4b, true, 0xff51),
+        (0x26, 0x48, true, 0xff52), (0x27, 0x4d, true, 0xff53), (0x28, 0x50, true, 0xff54),
+        (0x70, 0x3b, false, 0xffbe), (0x7b, 0x58, false, 0xffc9), (0x60, 0x52, false, 0x30),
+        (0x69, 0x49, false, 0x39), (0x6b, 0x4e, false, 0xffab), (0x6d, 0x4a, false, 0xffad),
+        (0x6a, 0x37, false, 0xffaa), (0x6f, 0x35, true, 0xffaf), (0x6e, 0x53, false, 0x2e),
+        (0x5d, 0x5d, true, 0xff67), (0x2c, 0x37, true, 0xff61), (0x13, 0x45, false, 0xff13),
+    ]
+    for i in 0..27u64 {
+        let (vkey, scancode, extended, keysym) = table[i]
+        assert r.down(vkey, scancode, extended).is_none()
+        assert r.up(vkey, scancode, extended).is_none()
+        assert r.drain() == tapped(keysym)
+    }
+    assert r.down(0x87, 0x76, false) == .Some(.UnknownKey)
+    assert r.up(0x87, 0x76, false).is_none()
+
+    // A keypad decimal that types a comma is a comma.
+    assert r.engine.key_down(KeyEvent { vkey: 0x6e, scancode: 0x53, extended: false }, .Text(",")).is_none()
+    assert r.up(0x6e, 0x53, false).is_none()
+    assert r.drain() == tapped(0x2c)
+
+    assert r.set(SHIFT).is_none()
+    assert r.drain() == [press(SHIFT_L)]
+    assert r.down(0x25, 0x4b, true).is_none()
+    assert r.up(0x25, 0x4b, true).is_none()
+    assert r.drain() == tapped(0xff51)
+    assert r.set(NONE).is_none()
+    assert r.drain() == [release(SHIFT_L)]
+
+    // Modifier, lock and VK_PACKET messages queue nothing.
+    for vkey in [0x10u16, 0x14, 0x90, 0x91, 0xa1, 0x5b, 0xe7] {
+        r.tap(vkey, 0x2a)
+    }
+    assert r.drain().len() == 0
+}
+
+test "repeats press again and duplicate releases are ignored" {
+    let r = rig("us")
+    assert r.down(0x41, 0x1e, false).is_none()
+    assert r.down(0x41, 0x1e, false).is_none()
+    assert r.drain() == [press(0x61), press(0x61)]
+    assert r.up(0x41, 0x1e, false).is_none()
+    assert r.drain() == [release(0x61)]
+    assert r.up(0x41, 0x1e, false).is_none()
+    assert r.drain().len() == 0
+
+    // Num Lock changing a held key's virtual key still releases it.
+    assert r.down(0x61, 0x4f, false).is_none()
+    assert r.up(0x23, 0x4f, false).is_none()
+    assert r.drain() == tapped(0x31)
+
+    // A second physical key with the same keysym adds no press or release.
+    assert r.down(0x31, 0x02, false).is_none()
+    assert r.down(0x61, 0x4f, false).is_none()
+    assert r.up(0x61, 0x4f, false).is_none()
+    assert r.drain() == [press(0x31)]
+}
+
+test "IME composition suppresses keys and committed text is all or nothing" {
+    let r = rig("us")
+    r.engine.set_composing(true)
+    assert r.down(0x41, 0x1e, false) == .Some(.Composing)
+    assert r.engine.text("a") == .Some(.Composing)
+    r.engine.set_composing(false)
+    assert r.up(0x41, 0x1e, false).is_none()
+    assert r.down(0xe5, 0x1e, false) == .Some(.Composing)
+    assert r.drain().len() == 0
+
+    assert r.engine.text("Hi!").is_none()
+    assert r.drain() == [press(SHIFT_L), press(0x68), release(0x68), release(SHIFT_L), press(0x69),
+        release(0x69), press(SHIFT_L), press(0x31), release(0x31), release(SHIFT_L)]
+    assert r.engine.text("éÉ").is_none()
+    assert r.drain() == [press(0xe9), release(0xe9), press(SHIFT_L), press(0xe9), release(0xe9), release(SHIFT_L)]
+    assert r.engine.text("a€") == .Some(.Character(0x20ac))
+    assert r.drain().len() == 0
+}
+
+test "side buttons and the horizontal wheel are refused" {
+    let r = rig("us")
+    assert r.engine.button(.X1, true, 10, 10) == .Some(.Button)
+    assert r.engine.button(.X2, true, 10, 10) == .Some(.Button)
+    assert r.engine.horizontal_wheel() == .Some(.HorizontalWheel)
+    assert r.drain().len() == 0
+}
+
+test "letterbox, click, drag and wheel" {
+    let e = Engine.new(128)
+    e.set_view((640, 360), (800, 600))
+    e.focus_gained()
+    assert e.motion(400, 300).is_none()
+    assert e.motion(400, 10).is_none()
+    assert e.drain() == [at(320, 180)]
+
+    assert e.button(.Left, true, 0, 75).is_none()
+    assert e.drain() == [at(0, 0), click(1, true)]
+    assert e.button(.Left, true, 0, 75).is_none()
+    assert e.drain().len() == 0
+    assert e.dragging()
+    assert e.motion(400, 1000).is_none()
+    assert e.drain() == [at(320, 359)]
+    assert e.button(.Left, false, 900, 0 - 50).is_none()
+    assert e.drain() == [at(639, 0), click(1, false)]
+    assert e.button(.Left, false, 900, 0 - 50).is_none()
+    assert e.button(.Right, false, 10, 100).is_none()
+    assert e.drain().len() == 0
+
+    assert e.button(.Middle, true, 10, 100).is_none()
+    assert e.button(.Middle, false, 10, 100).is_none()
+    assert e.button(.Right, true, 10, 100).is_none()
+    assert e.button(.Right, false, 10, 100).is_none()
+    assert e.drain() == [at(8, 20), click(2, true), click(2, false), click(3, true), click(3, false)]
+    assert e.button(.Left, true, 400, 10) == .Some(.OutsideFrame)
+    assert e.wheel(120, 400, 10) == .Some(.OutsideFrame)
+    assert e.drain().len() == 0
+
+    assert e.wheel(120, 400, 300).is_none()
+    assert e.drain() == [at(320, 180), click(4, true), click(4, false)]
+    assert e.wheel(0 - 240, 400, 300).is_none()
+    assert e.drain() == [click(5, true), click(5, false), click(5, true), click(5, false)]
+    assert e.wheel(60, 400, 300).is_none()
+    assert e.drain().len() == 0
+    assert e.wheel(60, 400, 300).is_none()
+    assert e.drain() == [click(4, true), click(4, false)]
+}
+
+test "wheel notches past the cap wait for the next event" {
+    let r = rig("us")
+    assert r.engine.wheel(15 * 120, 10, 10).is_none()
+    assert r.drain().len() == 21
+    assert r.engine.wheel(120, 10, 10).is_none()
+    assert r.drain().len() == 12
+}
+
+test "motion coalesces around keys and buttons" {
+    let r = rig("us")
+    let _ = r.engine.motion(1, 1)
+    let _ = r.engine.motion(2, 2)
+    let _ = r.engine.motion(3, 3)
+    assert r.down(0x41, 0x1e, false).is_none()
+    let _ = r.engine.motion(4, 4)
+    let _ = r.engine.motion(5, 5)
+    assert r.engine.button(.Left, true, 6, 6).is_none()
+    assert r.engine.button(.Left, false, 6, 6).is_none()
+    let _ = r.engine.motion(7, 7)
+    assert r.up(0x41, 0x1e, false).is_none()
+    assert r.drain() == [at(3, 3), press(0x61), at(6, 6), click(1, true), click(1, false), at(7, 7), release(0x61)]
+}
+
+test "overflow queues releases in order until drained" {
+    let r = rig_sized("us", 4, 320, 200)
+    assert r.down(0x41, 0x1e, false).is_none()
+    assert r.engine.button(.Left, true, 10, 20).is_none()
+    assert r.engine.button(.Right, true, 10, 20).is_none()
+    assert r.engine.queued() == 4
+    assert r.down(0x42, 0x30, false) == .Some(.Overflow)
+    assert r.engine.is_overflowed()
+    assert !r.engine.has_held_input()
+    assert r.down(0x42, 0x30, false) == .Some(.Overflow)
+    assert r.drain() == [press(0x61), at(10, 20), click(1, true), click(3, true), click(3, false),
+        click(1, false), release(0x61), .ReleaseAll]
+    assert !r.engine.is_overflowed()
+    r.tap(0x42, 0x30)
+    assert r.drain() == tapped(0x62)
+}
+
+test "an overflowing button release is not sent twice" {
+    let r = rig_sized("us", 3, 320, 200)
+    assert r.engine.button(.Left, true, 10, 10).is_none()
+    assert r.engine.button(.Right, true, 10, 10).is_none()
+    assert r.engine.button(.Left, false, 10, 10) == .Some(.Overflow)
+    assert r.drain() == [at(10, 10), click(1, true), click(3, true), click(3, false), .ReleaseAll]
+}
+
+test "a modifier overflow releases what was held before it" {
+    let r = rig_sized("us", 4, 320, 200)
+    assert r.set(CTRL).is_none()
+    assert r.down(0x25, 0x4b, true).is_none()
+    assert r.engine.button(.Left, true, 10, 10).is_none()
+    assert r.set(Modifiers { shift: true, control: true }) == .Some(.Overflow)
+    assert !r.engine.has_held_input()
+    assert r.drain() == [press(CONTROL_L), press(0xff51), at(10, 10), click(1, true), click(1, false),
+        release(0xff51), release(CONTROL_L), .ReleaseAll]
+    assert r.set(SHIFT).is_none()
+    assert r.drain() == [press(SHIFT_L)]
+}
+
+fn held() -> Rig {
+    let r = rig("us")
+    assert r.set(CTRL).is_none()
+    assert r.down(0x41, 0x1e, false).is_none()
+    assert r.engine.button(.Left, true, 10, 20).is_none()
+    let _ = r.drain()
+    r
+}
+
+fn released(mut r: Rig) {
+    assert r.drain() == [click(1, false), release(0x61), release(CONTROL_L), .ReleaseAll]
+    assert !r.engine.has_held_input()
+}
+
+test "focus loss, hiding, closing and disconnecting release once" {
+    let focus = held()
+    focus.engine.focus_lost()
+    released(mut focus)
+    focus.engine.focus_lost()
+    assert focus.drain().len() == 0
+
+    let hide = held()
+    hide.engine.hidden()
+    released(mut hide)
+    hide.engine.hidden()
+    assert hide.drain().len() == 0
+
+    let close = held()
+    close.engine.detach()
+    released(mut close)
+    close.engine.detach()
+    assert close.drain().len() == 0
+
+    let lost = held()
+    lost.engine.disconnected()
+    released(mut lost)
+    lost.engine.disconnected()
+    assert lost.drain().len() == 0
+}
+
+test "states gate input and reset" {
+    let e = Engine.new(16)
+    e.set_view((320, 200), (320, 200))
+    let key = KeyEvent { vkey: 0x41, scancode: 0x1e, extended: false }
+    assert e.key_down(key, .Text("a")) == .Some(.NotFocused)
+    e.focus_lost()
+    assert e.drain().len() == 0
+
+    e.focus_gained()
+    assert e.key_down(key, .Text("a")).is_none()
+    e.hidden()
+    assert e.key_down(key, .Text("a")) == .Some(.Hidden)
+    e.shown()
+    assert e.key_down(key, .Text("a")).is_none()
+    e.detach()
+    e.focus_gained()
+    assert e.key_down(key, .Text("a")) == .Some(.Detached)
+    e.reset()
+    e.focus_gained()
+    assert e.key_down(key, .Text("a")).is_none()
+    e.disconnected()
+    assert e.key_down(key, .Text("a")) == .Some(.Faulted)
+    e.reset()
+    e.focus_gained()
+    assert e.motion(1, 1) == .Some(.NoFrame)
+    assert e.key_down(key, .Text("a")).is_none()
+    assert e.key_up(key).is_none()
+    assert e.drain() == tapped(0x61)
+}
+
+test "no frame, then a new view resends the pointer" {
+    let e = Engine.new(8)
+    e.focus_gained()
+    assert e.motion(1, 1) == .Some(.NoFrame)
+    assert e.button(.Left, true, 1, 1) == .Some(.NoFrame)
+    assert e.wheel(120, 1, 1) == .Some(.NoFrame)
+    e.set_view((100, 100), (100, 100))
+    assert e.motion(50, 50).is_none()
+    assert e.drain() == [at(50, 50)]
+    e.set_view((200, 200), (200, 200))
+    assert e.button(.Left, true, 50, 50).is_none()
+    assert e.drain() == [at(50, 50), click(1, true)]
+}
+
+test "the newest key's Shift wins and a release restores it" {
+    let r = rig("french")
+    assert r.set(SHIFT).is_none()
+    let _ = r.drain()
+    assert r.down(0x31, 0x02, false).is_none()
+    assert r.drain() == [release(SHIFT_L), press(0x31)]
+    assert r.down(0x41, 0x10, false).is_none()
+    assert r.drain() == [press(SHIFT_L), press(0x61)]
+    assert r.up(0x41, 0x10, false).is_none()
+    assert r.drain() == [release(0x61), release(SHIFT_L)]
+    assert r.up(0x31, 0x02, false).is_none()
+    assert r.drain() == [release(0x31), press(SHIFT_L)]
+
+    let older = rig("french")
+    assert older.down(0x31, 0x02, false).is_none()
+    assert older.drain() == [press(SHIFT_L), press(0x37)]
+    assert older.down(0x41, 0x10, false).is_none()
+    assert older.drain() == [release(SHIFT_L), press(0x61)]
+    assert older.up(0x31, 0x02, false).is_none()
+    assert older.drain() == [release(0x37)]
+
+    let caps = rig("us")
+    assert caps.set(CAPS).is_none()
+    assert caps.down(0x41, 0x1e, false).is_none()
+    assert caps.drain() == [press(SHIFT_L), press(0x61)]
+    assert caps.down(0x31, 0x02, false).is_none()
+    assert caps.drain() == [release(SHIFT_L), press(0x31)]
+    assert caps.up(0x31, 0x02, false).is_none()
+    assert caps.drain() == [release(0x31), press(SHIFT_L)]
+    assert caps.down(0x25, 0x4b, true).is_none()
+    assert caps.drain() == [release(SHIFT_L), press(0xff51)]
+    assert caps.down(0x27, 0x4d, true).is_none()
+    assert caps.drain() == [press(0xff53)]
+    assert caps.up(0x25, 0x4b, true).is_none()
+    assert caps.drain() == [release(0xff51)]
+    assert caps.up(0x27, 0x4d, true).is_none()
+    assert caps.drain() == [release(0xff53), press(SHIFT_L)]
+}
+
+// Nothing is pending: E types a plain e.
+fn dead_is_gone(mut r: Rig) {
+    assert r.set(NONE).is_none()
+    let _ = r.drain()
+    r.tap(0x45, 0x12)
+    assert r.drain() == tapped(0x65)
+}
+
+fn dead() -> Rig {
+    let r = rig("german")
+    r.tap(0xdd, 0x1b)
+    assert r.drain().len() == 0
+    r
+}
+
+test "a pending dead key is cancelled by other keys and by losing the window" {
+    let arrow = dead()
+    assert arrow.down(0x25, 0x4b, true).is_none()
+    assert arrow.up(0x25, 0x4b, true).is_none()
+    dead_is_gone(mut arrow)
+
+    let unknown = dead()
+    assert unknown.down(0xe2, 0x56, false) == .Some(.UnknownKey)
+    assert unknown.up(0xe2, 0x56, false).is_none()
+    dead_is_gone(mut unknown)
+
+    let focus = dead()
+    focus.engine.focus_lost()
+    focus.engine.focus_gained()
+    dead_is_gone(mut focus)
+
+    let hide = dead()
+    hide.engine.hidden()
+    hide.engine.shown()
+    dead_is_gone(mut hide)
+
+    let ime = dead()
+    ime.engine.set_composing(true)
+    ime.engine.set_composing(false)
+    dead_is_gone(mut ime)
+
+    let text = dead()
+    assert text.engine.text("e").is_none()
+    assert text.drain() == tapped(0x65)
+    dead_is_gone(mut text)
+
+    let layout = dead()
+    layout.engine.layout_changed()
+    dead_is_gone(mut layout)
+
+    let shortcut = dead()
+    assert shortcut.set(CTRL).is_none()
+    shortcut.tap(0x43, 0x2e)
+    dead_is_gone(mut shortcut)
+}
+
+test "a pending dead key survives modifiers" {
+    let shift = dead()
+    shift.tap(0x10, 0x2a)
+    shift.tap(0x14, 0x3a)
+    assert shift.set(SHIFT).is_none()
+    shift.tap(0x45, 0x12)
+    assert shift.drain() == [press(SHIFT_L), press(0xe9), release(0xe9)]
+
+    let caps = dead()
+    assert caps.set(CAPS).is_none()
+    caps.tap(0x45, 0x12)
+    assert caps.drain() == [press(SHIFT_L), press(0xe9), release(0xe9), release(SHIFT_L)]
+
+    // AltGr pressed and let go between the accent and the letter.
+    let altgr = dead()
+    altgr_down(mut altgr)
+    altgr_up(mut altgr)
+    altgr.tap(0x45, 0x12)
+    assert altgr.drain() == tapped(0xe9)
+}
+
+const ALTGR: Modifiers = Modifiers { control: true, alt: true, alt_gr: true }
+
+/// The messages Windows sends: a fake left Control, then right Alt.
+fn altgr_down(mut r: Rig) {
+    assert r.set(CTRL).is_none()
+    assert r.down(0x11, 0x1d, false).is_none()
+    assert r.set(ALTGR).is_none()
+    assert r.down(0x12, 0x38, true).is_none()
+}
+
+fn altgr_up(mut r: Rig) {
+    assert r.set(Modifiers { alt: true }).is_none()
+    assert r.up(0x11, 0x1d, false).is_none()
+    assert r.set(NONE).is_none()
+    assert r.up(0x12, 0x38, true).is_none()
+}
+
+test "AltGr sends neither its fake Control nor an Alt" {
+    let r = rig("german")
+    altgr_down(mut r)
+    r.tap(0x38, 0x09)
+    altgr_up(mut r)
+    assert r.drain() == tapped(0x5b)
+
+    altgr_down(mut r)
+    altgr_up(mut r)
+    assert r.drain().len() == 0
+
+    // A real Alt afterwards is still sent.
+    assert r.set(Modifiers { alt: true }).is_none()
+    assert r.drain() == [press(ALT_L)]
+}
+
+test "a real Control is sent with what follows it" {
+    let tap = rig("us")
+    assert tap.set(CTRL).is_none()
+    assert tap.set(CTRL).is_none()
+    assert tap.drain().len() == 0
+    assert tap.set(NONE).is_none()
+    assert tap.drain() == [press(CONTROL_L), release(CONTROL_L)]
+
+    let click_it = rig("us")
+    assert click_it.set(CTRL).is_none()
+    assert click_it.engine.button(.Left, true, 10, 10).is_none()
+    assert click_it.drain() == [press(CONTROL_L), at(10, 10), click(1, true)]
+
+    let move_it = rig("us")
+    assert move_it.set(CTRL).is_none()
+    assert move_it.engine.motion(10, 10).is_none()
+    assert move_it.drain() == [press(CONTROL_L), at(10, 10)]
+
+    let wheel = rig("us")
+    assert wheel.set(CTRL).is_none()
+    assert wheel.engine.wheel(120, 10, 10).is_none()
+    assert wheel.drain() == [press(CONTROL_L), at(10, 10), click(4, true), click(4, false)]
+
+    let shifted = rig("us")
+    assert shifted.set(CTRL).is_none()
+    assert shifted.set(Modifiers { shift: true, control: true }).is_none()
+    assert shifted.drain() == [press(SHIFT_L), press(CONTROL_L)]
+
+    let left = rig("us")
+    assert left.set(CTRL).is_none()
+    left.engine.focus_lost()
+    assert left.drain() == [.ReleaseAll]
+}
