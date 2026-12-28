@@ -115,5 +115,5 @@ jobs:
           .\spike\windows-blood\run.ps1 -Blood $blood -Clang $clang -Target windows-arm64
           $failed = $LASTEXITCODE
           "-- what was built"
-          & (Join-Path (Split-Path $clang) llvm-readobj.exe) --file-headers .\spike\windows-blood\out\window.exe | Select-String 'Machine:'
+          & (Join-Path (Split-Path $clang) llvm-readobj.exe) --file-headers .\spike\windows-blood\out\window.exe | Select-String 'Machine:' | Out-Host
           exit $failed
