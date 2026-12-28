@@ -12,13 +12,14 @@ pub enum Problem {
 }
 
 /// What a failed `ssh ... list` means. `code` is -1 when it was stopped.
-pub fn classify(code: i32, stderr: str) -> Problem {
-    if stderr.contains("REMOTE HOST IDENTIFICATION HAS CHANGED") { return .ChangedHostKey }
-    if stderr.contains("Host key verification failed") { return .UnknownHost }
-    if stderr.contains("x11-bridge-agent") { return .AgentMissing }
-    if account_refused(stderr) { return .KeyRefused }
-    if code == 255 || code == -1 { return .Unreachable }
-    .Other
+pub fn launcher_problem(code: i32, stderr: str) -> Problem {
+    match classify_ssh_failure(code, stderr) {
+        .HostKeyChanged => .ChangedHostKey
+        .HostKeyUnknown => .UnknownHost
+        .Authentication => .KeyRefused
+        .TimedOut | .Connection => .Unreachable
+        .RemoteCommand => if stderr.contains("x11-bridge-agent") { .AgentMissing } else { .Other }
+    }
 }
 
 pub fn Problem.title(p: Problem) -> str {

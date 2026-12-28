@@ -41,7 +41,7 @@ pub enum Load {
 pub struct IconImage { pub id: str, pub image: ui.ImageId }
 
 pub struct State {
-    pub directory: str = ""
+    pub paths: omcore.Paths
     pub tools: str = ""
     pub home: str = ""
     pub here: str = ""
@@ -76,14 +76,10 @@ pub struct State {
 }
 
 priv fn ssh_command(s: State, remote: str) -> Vec<str> {
-    let argv = Vec.new<str>()
-    argv.push("${s.tools}\\ssh.exe")
-    // Stand-in until omcore.ssh_argv knows Windows: the same strictness.
-    for a in ["-T", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "-oConnectTimeout=8", "-oServerAliveInterval=10", "--"] { argv.push(a.clone()) }
-    argv.push(target_of(s))
-    argv.push(remote.clone())
-    argv
+    omcore.ssh_argv(s.paths, .Ssh(target_of(s)), .Interactive, remote)
 }
+
+pub fn machines_path(s: State) -> str { omcore.beside_target(s.paths.target, "machines.json") }
 
 pub fn target_of(s: State) -> str {
     if s.selected >= s.machines.len() { return "" }
@@ -115,6 +111,11 @@ pub fn State.connect(mut s: State) {
         return
     }
     s.load = .Loading
+    if s.paths.ssh.is_empty() {
+        s.load = .Failed { problem: .Other }
+        s.detail = omcore.SSH_NOT_FOUND
+        return
+    }
     let argv = ssh_command(s, omcore.agent_command(false, "", ["list"]))
     s.wanted.push(Request { gen: s.gen, work: .List { argv: argv } })
 }
@@ -144,9 +145,9 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
         }
         return
     }
-    let problem = omcore.classify(reply.code, reply.err)
+    let problem = omcore.launcher_problem(reply.code, reply.err)
     s.load = .Failed { problem: problem }
-    s.detail = omcore.alert_text(reply.err)
+    s.detail = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     if problem == .UnknownHost {
         s.wanted.push(Request { gen: s.gen, work: .Scan { tools: s.tools.clone(), home: s.home.clone(), target: target_of(s) } })
     }
@@ -155,8 +156,13 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
 /// Writes the list and the selection; a file that cannot be read is left alone.
 pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> bool needs { std.sys.Fs } {
     try {
-        std.sys.Fs.make_dir_all(s.directory)?
-        omcore.save_machines("${s.directory}/machines.json", next.view_of())?
+        std.sys.Fs.make_dir_all(s.paths.directory)?
+        omcore.save_machines(machines_path(s), next.view_of())?
+        if select < next.len() {
+            if next[select].connection is .Remote { destination } {
+                omcore.save_host(s.paths.target, .Ssh(destination.clone()))?
+            }
+        }
     } catch {
         omcore.Invalid { message } => { s.form_error = message.clone(); s.notice = message.clone(); return false }
         std.sys.IoError { kind, .. } => { s.form_error = "Could not save. $kind"; return false }
@@ -270,6 +276,9 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
         .Plain(msg) => match msg {
             .Select { at } => if at < s.machines.len() && !s.form {
                 s.selected = at
+                if !target_of(s).is_empty() {
+                    let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
+                }
                 s.connect()
             }
             .Add => s.open_form(.None)

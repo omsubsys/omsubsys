@@ -1,12 +1,12 @@
 namespace omcore
 
 test "failures are told apart" {
-    assert classify(255, "Host key verification failed.") == .UnknownHost
-    assert classify(255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.") == .ChangedHostKey
-    assert classify(255, "a@b: Permission denied (publickey).") == .KeyRefused
-    assert classify(1, "Install the current x11-bridge-agent in ~/.local/bin on Linux.") == .AgentMissing
-    assert classify(255, "ssh: connect to host x port 22: Connection refused") == .Unreachable
-    assert classify(-1, "") == .Unreachable
+    assert launcher_problem(255, "Host key verification failed.") == .UnknownHost
+    assert launcher_problem(255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.") == .ChangedHostKey
+    assert launcher_problem(255, "a@b: Permission denied (publickey).") == .KeyRefused
+    assert launcher_problem(1, "Install the current x11-bridge-agent in ~/.local/bin on Linux.") == .AgentMissing
+    assert launcher_problem(255, "ssh: connect to host x port 22: Connection refused") == .Unreachable
+    assert launcher_problem(-1, "") == .Unreachable
 }
 
 test "the selection stays in the list and on screen" {

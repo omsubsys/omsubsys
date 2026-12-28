@@ -13,13 +13,18 @@ priv fn on(mut s: State, move event: Event, mut cmds: ui.Cmds<Event>) needs { st
 
 priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell } {
     let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
-    // A trial keeps its list elsewhere.
-    let directory = std.sys.Env.var_non_empty("OMSUBSYS_CONFIG_DIR") ?? "${std.sys.Env.var("APPDATA") ?? "."}\\omsubsys"
-    let s = State { directory: directory, tools: "$system\\System32\\OpenSSH", here: win.exe_dir(), home: std.sys.Env.var("USERPROFILE") ?? "" }
-    match try omcore.load_machines("${s.directory}/machines.json") {
+    // `OMSUBSYS_CONFIG` names another target file, for a trial.
+    let paths = omcore.paths()
+    let s = State { paths: paths, tools: "$system\\System32\\OpenSSH", here: win.exe_dir(), home: std.sys.Env.var("USERPROFILE") ?? "" }
+    match try omcore.load_machines(machines_path(s)) {
         // VM profiles have no place here yet, but are kept when saving.
         .Ok(machines) => s.machines = machines.clone()
         .Err(e) => s.notice = e.message.clone()
+    }
+    if (try omcore.load_host(s.paths.target)) is .Ok(host) {
+        for i in 0u64..s.machines.len() {
+            if s.machines[i].matches(host) { s.selected = i }
+        }
     }
     s.connect()
     s
