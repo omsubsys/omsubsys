@@ -1,0 +1,17 @@
+# Build a Windows program: scripts\windows\build.ps1 [-Out DIR] [ENTRY=NAME.exe ...]
+param([string]$Out = 'C:\dev\target\omsubsys-blood', [string[]]$Program = @('winclient.main=omsubsys.exe', 'winviewer.main=omsubsys-viewer.exe'))
+$ErrorActionPreference = 'Stop'
+. "$PSScriptRoot\env.ps1"
+# Runs on x86-64 processors older than v3 too.
+$env:BLOOD_CPU = 'generic'
+New-Item -ItemType Directory -Force $Out | Out-Null
+Push-Location "$PSScriptRoot\..\..\src"
+try {
+    cmd /c "`"$env:BLOOD`" pkg fetch 2>&1"
+    if ($LASTEXITCODE) { throw 'blood pkg fetch failed' }
+    foreach ($p in $Program) {
+        $entry, $name = $p -split '=', 2
+        cmd /c "`"$env:BLOOD`" build $entry -o `"$Out\$name`" 2>&1"
+        if ($LASTEXITCODE) { throw "building $entry failed" }
+    }
+} finally { Pop-Location }

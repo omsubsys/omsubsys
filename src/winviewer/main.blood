@@ -1,0 +1,4 @@
+/// The viewer process: `omsubsys-viewer.exe --host TARGET --app DESKTOP_ID`.
+namespace winviewer
+
+pub fn main() -> u8 { 0u8 }

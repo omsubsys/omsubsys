@@ -1,0 +1,5 @@
+/// Turns Windows key and pointer events into X11 bridge input.
+namespace wininput
+
+/// X11 keysym for Escape.
+pub const ESCAPE: u32 = 0xFF1B

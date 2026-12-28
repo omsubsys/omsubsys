@@ -1,0 +1,17 @@
+/// The Windows launcher.
+namespace winclient
+
+@derive(Copy, Eq) pub enum Msg { Flip }
+@derive(Copy) pub struct Prefs { checked: bool = false }
+
+fn draw(s: Prefs, mut v: ui.View<Msg>) {
+    v.col("s", ui.Box { gap: 8.0 }) { mut v => ui.kit.switch(mut v, "s", "Omarchy Subsystem", s.checked, Msg.Flip, .Dark) }
+}
+
+fn on(mut s: Prefs, move msg: Msg, mut _cmds: ui.Cmds<Msg>) {
+    match move msg { Msg.Flip => s.checked = !s.checked }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost } { ui.app.run("Omarchy Subsystem", 420.0, 560.0, Prefs {}, draw, on) }
+}
