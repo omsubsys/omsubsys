@@ -80,7 +80,3 @@ pub fn is_keyboard(kind: u32) -> bool {
     kind == win.WM_KEYDOWN || kind == win.WM_KEYUP || kind == win.WM_SYSKEYDOWN || kind == win.WM_SYSKEYUP ||
         kind == win.WM_CHAR || kind == win.EVENT_COMPOSING
 }
-
-pub fn is_press(kind: u32) -> bool {
-    kind == win.WM_LBUTTONDOWN || kind == win.WM_RBUTTONDOWN || kind == win.WM_MBUTTONDOWN
-}

@@ -194,17 +194,10 @@ priv fn arrange(mut windows: Vec<Remote>) needs { win.User, win.Kernel, win.Dire
     for i in 0u64..windows.len() {
         windows[i].adopt_owner(anchors.view_of())
     }
-    let pressed: u64 = 0
-    for i in 0u64..windows.len() { pressed = std.num.max(pressed, windows[i].pressed_at()) }
     for i in 0u64..windows.len() {
         if !windows[i].is_popup() { continue }
         let popup = windows[i].slot()
-        let open = false
-        for j in 0u64..windows.len() {
-            let other = windows[j].slot()
-            if j != i && other.menu && other.shown && other.parent == popup.parent { open = true }
-        }
-        if windows[i].judge(popup.shown, opens_as_menu(win.Kernel.tick_count(), pressed, open)) {
+        if windows[i].takes_over(popup.shown) {
             // What the owner holds would otherwise never be released.
             for j in 0u64..windows.len() {
                 if windows[j].slot().id == popup.parent { windows[j].release_keys() }

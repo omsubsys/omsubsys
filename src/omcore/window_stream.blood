@@ -25,11 +25,12 @@ pub struct StreamUpdate {
     pub failed: str = ""
 }
 
-/// What the agent says of where a window is: whether it is a popup, its content
-/// origin from the parent's in frame pixels, and the parent's id or 0.
+/// What the agent says of where a window is: one of the `protocol.PLACE_`
+/// kinds, its content origin from the parent's in frame pixels, and the
+/// parent's id or 0.
 @derive(Copy, Eq)
 pub struct Place {
-    pub popup: bool
+    pub kind: u8
     pub x: i32
     pub y: i32
     pub parent: u32
@@ -616,9 +617,9 @@ priv fn dispatch(mut wire: Wire, mut pacer: Pacer, move message: protocol.Messag
             if wire.capabilities & protocol.CAP_CLIPBOARD == 0 { fail protocol.Error.Invalid }
             pending.clipboard = .Some(text)
         }
-        .Place { popup, x, y, parent } => {
+        .Place { kind, x, y, parent } => {
             if wire.capabilities & protocol.CAP_PLACE == 0 { fail protocol.Error.Invalid }
-            pending.place = .Some(Place { popup: popup, x: x, y: y, parent: parent })
+            pending.place = .Some(Place { kind: kind, x: x, y: y, parent: parent })
         }
         _ => fail protocol.Error.Invalid
     }

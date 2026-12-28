@@ -18,6 +18,17 @@ test "keys go to the newest open popup of the focused window" {
     assert key_target(slots.view_of(), 0) == 0
 }
 
+test "a tooltip is a popup that takes no keys" {
+    let tip: Option<omcore.Place> = .Some(omcore.Place { kind: protocol.PLACE_TOOLTIP, parent: 1, x: 0, y: 0 })
+    let menu: Option<omcore.Place> = .Some(omcore.Place { kind: protocol.PLACE_MENU, parent: 1, x: 0, y: 0 })
+    assert is_popup(tip) && !is_menu(tip)
+    assert is_popup(menu) && is_menu(menu)
+    assert !is_popup(.None) && !is_menu(.None)
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", "1")]
+    slots[1].menu = false
+    assert key_target(slots.view_of(), 0) == 0
+}
+
 test "typed characters and composition are routed as keys are" {
     assert is_keyboard(win.WM_CHAR) && is_keyboard(win.EVENT_COMPOSING) && is_keyboard(win.WM_KEYDOWN)
     assert !is_keyboard(win.WM_LBUTTONDOWN)
@@ -31,15 +42,15 @@ test "closing a window takes its own popups only" {
 
 test "without the agent's word every window is ordinary" {
     assert popup_owner(.None, ["1"]).is_none()
-    assert popup_owner(.Some(omcore.Place { popup: false, parent: 1, x: 0, y: 0 }), ["1"]).is_none()
-    assert popup_owner(.Some(omcore.Place { popup: true, parent: 1, x: 0, y: 0 }), []).is_none()
+    assert popup_owner(.Some(omcore.Place { kind: protocol.PLACE_WINDOW, parent: 1, x: 0, y: 0 }), ["1"]).is_none()
+    assert popup_owner(.Some(omcore.Place { kind: protocol.PLACE_MENU, parent: 1, x: 0, y: 0 }), []).is_none()
 }
 
 test "a popup's parent is one of the viewer's windows, else it goes by the pointer" {
-    let .Some(named) = popup_owner(.Some(omcore.Place { popup: true, parent: 2, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
+    let .Some(named) = popup_owner(.Some(omcore.Place { kind: protocol.PLACE_MENU, parent: 2, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
     assert named.id == "2" && !named.by_pointer
     for parent in [0u32, 9u32] {
-        let .Some(owner) = popup_owner(.Some(omcore.Place { popup: true, parent: parent, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
+        let .Some(owner) = popup_owner(.Some(omcore.Place { kind: protocol.PLACE_MENU, parent: parent, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
         assert owner.id == "1" && owner.by_pointer
     }
 }

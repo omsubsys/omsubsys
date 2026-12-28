@@ -10,8 +10,8 @@ pub struct Slot {
     pub parent: str
     /// It has a window on screen.
     pub shown: bool
-    /// A popup the user opened: it takes keys. A click outside it is the
-    /// guest's to handle, as on Linux.
+    /// A menu or the like: it takes keys. A click outside it is the guest's to
+    /// handle, as on Linux.
     pub menu: bool
 }
 
@@ -22,12 +22,22 @@ pub struct Owner {
     pub by_pointer: bool
 }
 
+/// Anything but an ordinary window is drawn as a popup.
+pub fn is_popup(place: Option<omcore.Place>) -> bool {
+    if place is .Some(p) { p.kind != protocol.PLACE_WINDOW } else { false }
+}
+
+/// A tooltip is a popup that takes no keys and is sent no Escape.
+pub fn is_menu(place: Option<omcore.Place>) -> bool {
+    if place is .Some(p) { p.kind == protocol.PLACE_MENU } else { false }
+}
+
 /// The owner of a window the agent calls a popup, from `ids`, the ordinary
 /// windows the viewer has. `.None` for an ordinary window. The agent is not
 /// trusted: a parent the viewer does not have counts as none.
 pub fn popup_owner(place: Option<omcore.Place>, ids: [str]) -> Option<Owner> {
     let .Some(p) = place else { return .None }
-    if !p.popup || ids.len() == 0 { return .None }
+    if p.kind == protocol.PLACE_WINDOW || ids.len() == 0 { return .None }
     let named = "${p.parent}"
     for id in ids {
         if id == named { return .Some(Owner { id: named.clone(), by_pointer: false }) }
@@ -59,16 +69,6 @@ pub fn key_target(slots: [Slot], focused: u64) -> u64 {
         if slots[i].shown && slots[i].menu && belongs_to(slots, i, focused) { target = i }
     }
     target
-}
-
-/// How long after a press a popup that appears is the user's menu.
-pub const OPENED_MS: u64 = 1500
-
-/// The agent does not say whether a popup is a menu or a tooltip. It is a menu
-/// if the user had just pressed for it, or has one open already (a submenu
-/// opens on hover).
-pub fn opens_as_menu(now: u64, pressed_at: u64, menu_open: bool) -> bool {
-    menu_open || (pressed_at != 0 && now >= pressed_at && now - pressed_at <= OPENED_MS)
 }
 
 /// A popup's place on screen: `left`, `top`, `width`, `height`. `origin` is the
