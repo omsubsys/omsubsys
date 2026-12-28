@@ -1,0 +1,53 @@
+/// The app's own icon, read on the host by the script the launcher uses.
+namespace winviewer
+
+priv const ICON_NS: u64 = 30_000_000_000
+
+pub struct IconJob {
+    pub argv: Vec<str>
+    pub app: str
+    pub found: std.sync.Sink<Vec<u8>>
+    /// Closed by the owner to give up.
+    pub stop: std.sync.Channel<u8>
+}
+
+/// An icon is decoration: every failure leaves the window without one.
+pub fn run_icon(move job: IconJob) -> u8 needs { std.sys.Process, std.sys.Clock } {
+    let IconJob { argv, app, found, stop } = job
+    let _ = try { fetch_icon(move argv, app, found, stop)? }
+    std.sync.Sink.release(move found)
+    std.sync.Channel.close(stop)
+    std.sync.Channel.release(move stop)
+    0
+}
+
+priv fn fetch_icon(move argv: Vec<str>, app: str, found: std.sync.Sink<Vec<u8>>, stop: std.sync.Channel<u8>)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())?
+    let reply = std.bytes.Bytes.new()
+    let _ = try { read_reply(mut child, app, mut reply, stop)? }
+    child.abort()
+    if (try omcore.parse_icons(reply.view_of())) is .Ok(icons) {
+        for icon in icons {
+            if icon.id == app { let _ = found.send(icon.png.clone()) }
+        }
+    }
+}
+
+priv fn read_reply(mut child: std.sys.IoChild, app: str, mut reply: std.bytes.Bytes, stop: std.sync.Channel<u8>)
+    needs { std.sys.Process, std.sys.Clock }
+    fails { std.sys.IoError }
+{
+    let ids = std.bytes.of_str(app)
+    std.sys.IoChild.write_all(mut child, ids.view_of())?
+    std.sys.IoChild.close_stdin(mut child)
+    let deadline = std.sys.Clock.now() + ICON_NS
+    while stop.try_recv() != .Err(.Closed) && std.sys.Clock.now() < deadline && reply.len() <= omcore.ICONS_LIMIT {
+        match try child.read_stdout_within(mut reply, 50_000_000) {
+            .Ok(n) => { if n == 0 { return } }
+            .Err(e) => { if !(e.kind is .TimedOut) { fail e } }
+        }
+    }
+}

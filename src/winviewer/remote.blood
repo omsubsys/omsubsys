@@ -19,6 +19,7 @@ pub linear struct Remote {
     priv focused: bool
     /// The user closed the window.
     priv closed: bool
+    priv has_icon: bool
 }
 
 priv fn stream_thread(move args: omcore.StreamArgs) -> u8 needs { std.sys.Process, std.sys.Clock } {
@@ -49,6 +50,7 @@ pub fn open_remote(move argv: Vec<str>, factory: u64, owner: u64) -> Option<Remo
                 title: ""
                 focused: false
                 closed: false
+                has_icon: false
             })
         }
         .Err(error) => {
@@ -284,4 +286,10 @@ pub fn Remote.close(move r: Remote) needs { Desktop, std.Unsafe } {
 /// A turn that could not end the window, so that the next one does.
 pub fn Remote.turn(mut r: Remote, mut errors: Vec<str>) needs { Desktop, std.Unsafe } {
     if !r.tick(mut errors) { r.closed = true }
+}
+
+pub fn Remote.set_icon(mut r: Remote, small: u64, big: u64) needs { win.Icons } {
+    if r.has_icon || r.window == 0 || (small == 0 && big == 0) { return }
+    win.set_window_icon(r.window, small, big)
+    r.has_icon = true
 }

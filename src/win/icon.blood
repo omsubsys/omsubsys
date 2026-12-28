@@ -1,0 +1,20 @@
+/// A window's icon, from a PNG.
+namespace win
+
+pub shareable extern service Icons {
+    fn from_resource(@ptr bits: [u8], size: u32, icon: i32, version: u32, width: i32, height: i32, flags: u32) -> u64 = "CreateIconFromResourceEx";
+    fn send(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "SendMessageW";
+}
+
+/// An icon of `side` pixels, or 0. The process keeps it until it exits.
+pub fn icon_from_png(png: [u8], side: i32) -> u64 needs { Icons } {
+    if png.len() == 0u64 { return 0u64 }
+    Icons.from_resource(png, png.len().to_u32(), 1, 0x30000u32, side, side, 0u32)
+}
+
+/// The title bar's small icon and the taskbar's big one.
+pub fn set_window_icon(window: u64, small: u64, big: u64) needs { Icons } {
+    // WM_SETICON
+    if small != 0u64 { let _ = Icons.send(window, 0x80u32, 0u64, small.to_i64()) }
+    if big != 0u64 { let _ = Icons.send(window, 0x80u32, 1u64, big.to_i64()) }
+}
