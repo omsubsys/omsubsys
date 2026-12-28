@@ -15,3 +15,23 @@ test "a Shift let go under a menu is released when tracking is over" {
     assert modifier_changes(SHIFT_FLAG, SHIFT_FLAG).len() == 0
     assert modifier_changes(0, CONTROL_FLAG) == [.Key { keysym: 0xffe3, pressed: true }]
 }
+
+test "a later window is beside the others and on the screen" {
+    let screen = appkit.Rect { x: 0.0, y: 50.0, width: 1000.0, height: 700.0 }
+    let first = appkit.Rect { x: 100.0, y: 200.0, width: 400.0, height: 300.0 }
+    let taken: Vec<appkit.Rect> = []
+    assert appkit.place_beside(first, taken, screen) == first
+    taken.push(first)
+    assert appkit.place_beside(first, taken, screen) == appkit.Rect { x: 124.0, y: 176.0, width: 400.0, height: 300.0 }
+    // As many as a launch may have, from a frame that fits and one that fills
+    // the screen: no two titles in one place, none past an edge.
+    for start in [first, appkit.Rect { x: 0.0, y: 50.0, width: 1000.0, height: 700.0 }] {
+        let placed: Vec<appkit.Rect> = [start]
+        while placed.len() < 32 {
+            let next = appkit.place_beside(start, placed, screen)
+            assert next.x >= 0.0 && next.y >= 50.0 && next.x + next.width <= 1000.0 && next.y + next.height <= 750.0
+            for other in placed { assert next.x != other.x || next.y + next.height != other.y + other.height }
+            placed.push(next)
+        }
+    }
+}

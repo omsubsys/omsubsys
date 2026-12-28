@@ -80,6 +80,20 @@ pub shareable extern service Window {
     fn is_key(window: Obj) -> u8;
     @objc("windowNumber")
     fn number(window: Obj) -> i64;
+    @objc("frame")
+    fn frame(window: Obj) -> Rect;
+    @objc("setFrame:display:")
+    fn set_frame(window: Obj, move frame: Rect, display: u8);
+    @objc("windows")
+    fn windows(app: Obj) -> Obj;
+    @objc("delegate")
+    fn delegate(window: Obj) -> Option<Obj>;
+    @objc("screen")
+    fn screen(window: Obj) -> Option<Obj>;
+    @objc("mainScreen")
+    fn main_screen(cls: Obj) -> Option<Obj>;
+    @objc("visibleFrame")
+    fn visible_frame(screen: Obj) -> Rect;
     @objc("setContentSize:")
     fn set_content_size(window: Obj, move size: Size);
     @objc("bounds")
@@ -207,6 +221,56 @@ pub fn remember_frame(window: Obj, name: str) needs { Rt, Window } {
     let _ = Window.set_frame_using(window, saved)
     let _ = Window.set_frame_autosave(window, saved)
     Rt.release(saved)
+}
+
+/// Moves `window` off the others of this application that have a delegate,
+/// shown yet or not; a closed one has none.
+pub fn stagger(window: Obj) needs { Rt, App, Window } {
+    pooled() {
+        let all = Window.windows(application())
+        let taken = Vec.new<Rect>()
+        for i in 0..Rt.count(all) {
+            let other = Rt.object_at(all, i)
+            if other != window && Window.delegate(other).is_some() { taken.push(Window.frame(other)) }
+        }
+        let screen = Window.screen(window) ?? (Window.main_screen(class("NSScreen")) ?? return)
+        let old = Window.frame(window)
+        let new = place_beside(old, taken, Window.visible_frame(screen))
+        if new != old { Window.set_frame(window, new, 0) }
+    }
+}
+
+const STAGGER: f64 = 24.0
+
+/// `frame` moved down and to the right until its top left corner is not that of
+/// any in `taken`, within `visible`: past an edge it starts again from the top
+/// left of the screen, and is made smaller if it is too large for its place.
+pub fn place_beside(frame: Rect, taken: Vec<Rect>, visible: Rect) -> Rect {
+    let x = frame.x
+    let top = frame.y + frame.height
+    let width = frame.width
+    let height = frame.height
+    let column: f64 = 0.0
+    // More places than a launch has windows.
+    for _ in 0..100 {
+        let free = true
+        for other in taken {
+            let across = x - other.x
+            let down = top - other.y - other.height
+            if across < STAGGER / 2.0 && across > -STAGGER / 2.0 && down < STAGGER / 2.0 && down > -STAGGER / 2.0 { free = false }
+        }
+        if free { break }
+        x += STAGGER
+        top -= STAGGER
+        if x + width > visible.x + visible.width || top - height < visible.y {
+            x = visible.x + column * STAGGER
+            top = visible.y + visible.height
+            column += 1.0
+            width = std.num.min(frame.width, visible.x + visible.width - x)
+            height = std.num.min(frame.height, visible.height)
+        }
+    }
+    Rect { x: x, y: top - height, width: width, height: height }
 }
 
 pub fn set_title(window: Obj, title: str) needs { Rt, Window } {

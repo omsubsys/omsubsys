@@ -26,11 +26,12 @@ add_resources() {
     if [ -n "${OMSUBSYS_LINUX_AGENTS:-}" ]; then
         set -- x11-bridge-agent-aarch64 x11-bridge-agent-x86_64
         for arch in aarch64 x86_64; do
-            server="omsubsys-server-$arch"
-            if [ -f "$OMSUBSYS_LINUX_AGENTS/$server" ]; then
-                (cd "$OMSUBSYS_LINUX_AGENTS" && shasum -a 256 -c "$server.sha256")
-                set -- "$@" "$server" "$server.sha256"
-            fi
+            for program in "wayland-bridge-agent-$arch" "omsubsys-server-$arch"; do
+                if [ -f "$OMSUBSYS_LINUX_AGENTS/$program" ]; then
+                    (cd "$OMSUBSYS_LINUX_AGENTS" && shasum -a 256 -c "$program.sha256")
+                    set -- "$@" "$program" "$program.sha256"
+                fi
+            done
         done
         COPYFILE_DISABLE=1 tar -C "$OMSUBSYS_LINUX_AGENTS" --no-xattrs \
             -cf "$resources/linux-agents.tar" "$@"

@@ -5,7 +5,17 @@ priv const VIEWER_IDLE_SECONDS: f64 = 0.05
 priv const VM_TERMINAL_ID: str = "omarchy-terminal.desktop"
 
 pub linear struct ViewerApp {
+    /// One, or more when the app opens a new window each time.
     pub session: Vec<Session>
+    host: omcore.Host
+    app: omcore.App
+    guest_server: bool
+    /// Where the launcher leaves "open again" requests, "" for none.
+    pub requests: str
+    /// Requests taken and not yet acted on.
+    priv extra: u64
+    /// A session ended with something to say while others remain.
+    priv lost: bool
     paths: omcore.Paths
     delegate: appkit.Obj
     /// "Close Remote Window"; nil without the guest server.
@@ -52,11 +62,56 @@ pub fn new_viewer_app(paths: omcore.Paths, delegate: appkit.Obj, move entry: Doc
     let DockEntry { host, app, guest_server } = entry
     let name = app.name.clone()
     let (close_item, quit_item) = build_menu(name, delegate, guest_server)
+    // The first launch waiting is the one this process is about to make.
+    let requests = own_requests()
+    let taken: u64 = if requests.is_empty() { 0 } else { take_requests(requests) }
     let session = Vec.new_linear<Session>()
-    if start_session_in(paths, move host, move app, guest_server) is .Some(started) {
+    if start_session_in(paths, host.clone(), app.clone(), guest_server) is .Some(started) {
         session.push_linear(started)
     }
-    ViewerApp { session: session, paths: paths.clone(), delegate: delegate, close_item: close_item, quit_item: quit_item }
+    ViewerApp {
+        session: session, host: host, app: app, guest_server: guest_server
+        requests: requests, extra: if taken > 1 { taken - 1 } else { 0 }, lost: false
+        paths: paths.clone(), delegate: delegate, close_item: close_item, quit_item: quit_item
+    }
+}
+
+/// Another window for an app that opens one each time, else the one there is
+/// brought forward. Requests wait until the guest has said which it is, and
+/// each until the one before it has a window.
+priv fn ViewerApp.answer_requests(mut v: ViewerApp) needs { Client } {
+    if !v.requests.is_empty() { v.extra += take_requests(v.requests) }
+    let count = v.session.len()
+    if v.extra == 0 || count == 0 { return }
+    if v.session[count - 1].another_may_start() {
+        v.extra -= 1
+        if start_session_in(v.paths, v.host.clone(), v.app.clone(), v.guest_server) is .Some(started) {
+            v.session.push_linear(started)
+        }
+    } else if !v.session[count - 1].opens_again() && v.session[count - 1].has_opened() {
+        v.extra = 0
+        v.session[count - 1].reopen()
+    }
+}
+
+/// Forgets the launches still waiting, when the user has seen this one end:
+/// they would only open again what was just closed.
+priv fn ViewerApp.drop_requests(mut v: ViewerApp) needs { std.sys.Fs, std.sys.Clock } {
+    v.extra = 0
+    if !v.requests.is_empty() { let _ = take_requests(v.requests) }
+}
+
+/// Brings forward the newest session with a window on screen, else the newest.
+priv fn ViewerApp.reopen(mut v: ViewerApp) needs { appkit.Ui, SessionWidgets } {
+    let count = v.session.len()
+    if count == 0 { return }
+    for i in 0..count {
+        if v.session[count - 1 - i].has_visible_window() {
+            v.session[count - 1 - i].reopen()
+            return
+        }
+    }
+    v.session[count - 1].reopen()
 }
 
 /// One turn of the loop, less waiting for events. False when the process should
@@ -67,30 +122,48 @@ pub fn ViewerApp.turn(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Cl
             errors.push("Cannot start SSH.")
             return false
         }
-        let session = v.session.pop_linear() catch { std.NotFound { .. } => return false }
+        v.answer_requests()
         let events = appkit.drain()
         let quit = false
         for event in events {
             match event {
-                .Reopen => session.reopen()
+                .Reopen => v.reopen()
                 .Terminate => quit = true
                 .Action { sender } => {
                     if sender == v.quit_item { quit = true }
-                    if sender == v.close_item {
-                        let failure = session.close_remote()
+                    if sender == v.close_item && v.session.len() > 0 {
+                        let failure = v.session[0].close_remote()
                         if !failure.is_empty() { errors.push(failure) }
                     }
                 }
                 _ => {}
             }
         }
-        let commands = Vec.new<Command>()
-        let keep = !quit && session.tick(v.paths, v.delegate, events.view_of(), mut commands)
-        for command in commands {
-            if command is .Report { message } { errors.push(message.clone()) }
+        // Popping twice keeps the order.
+        let held = Vec.new_linear<Session>()
+        while v.session.len() > 0 {
+            held.push_linear(v.session.pop_linear() catch { std.NotFound { .. } => break })
         }
-        v.session.push_linear(session)
-        keep
+        while held.len() > 0 {
+            let session = held.pop_linear() catch { std.NotFound { .. } => break }
+            let commands = Vec.new<Command>()
+            let keep = !quit && session.tick(v.paths, v.delegate, events.view_of(), mut commands)
+            let reported: bool = false
+            for command in commands {
+                if command is .Report { message } {
+                    errors.push(message.clone())
+                    reported = true
+                }
+            }
+            if keep {
+                v.session.push_linear(session)
+            } else {
+                if reported { v.lost = true }
+                session.close()
+            }
+        }
+        held.drain_with({ move s => s.close() })
+        v.session.len() > 0
     }
 }
 
@@ -221,12 +294,17 @@ pub fn viewer_tick_imp(this: appkit.Obj, cmd: appkit.Sel, timer: appkit.Obj) {
 /// An alert holds the loop until it is dismissed, so what is held in the guest
 /// is released before one is shown, as losing the focus to it does in Rust.
 pub fn ViewerApp.release_input(mut v: ViewerApp) needs { appkit.Ui } {
-    if v.session.len() > 0 { v.session[0].release_input() }
+    for i in 0..v.session.len() { v.session[i].release_input() }
 }
 
 pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
     let ViewerApp { session, .. } = v
     session.drain_with({ move s => s.close() })
+}
+
+/// Asks for an agent if a session is waiting for one. Tests choose no agent.
+priv fn choose_agent_for(mut v: ViewerApp, alerts: Alerts) needs { Client } {
+    if answer_agent_choices(mut v.session, v.paths, if alerts.modal { .Ask } else { .Answer("") }) { v.drop_requests() }
 }
 
 priv const DETAIL_HEAD: u64 = 300
@@ -271,6 +349,15 @@ pub fn run_viewer(move entry: Result<DockEntry, str>) -> u8 needs { Client } {
 pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Result<DockEntry, str>, opener: Vec<str>, mut alerts: Alerts) -> u8
     needs { Client }
 {
+    // A process that will open no session still takes its launch, or the
+    // launcher would keep waking it.
+    let requests = own_requests()
+    if !requests.is_empty() { announce_taker(requests, std.sys.Process.pid()) }
+    let session_follows = match entry {
+        .Ok(wanted) => !wants_terminal(wanted)
+        .Err(_) => false
+    }
+    if !requests.is_empty() && !session_follows { let _ = take_requests(requests) }
     match move entry {
         .Ok(wanted) => {
             if wants_terminal(wanted) {
@@ -278,6 +365,7 @@ pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Re
                 if failure.is_empty() { return 0 }
                 std.sys.Stdio.eprintln(failure)
                 show_error(mut alerts, failure)
+                if !requests.is_empty() { let _ = take_requests(requests) }
                 return 1
             }
             view_until_done(new_viewer_app(paths, delegate, wanted.clone()), mut alerts)
@@ -285,6 +373,7 @@ pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Re
         .Err(error) => {
             std.sys.Stdio.eprintln(error)
             show_error(mut alerts, error)
+            if !requests.is_empty() { let _ = take_requests(requests) }
             1
         }
     }
@@ -300,13 +389,19 @@ priv fn view_until_done(move viewer: ViewerApp, mut alerts: Alerts) -> u8 needs 
         for error in errors { std.sys.Stdio.eprintln(error) }
         if !alive {
             if !errors.is_empty() {
+                app.drop_requests()
                 failed = true
                 show_error(mut alerts, std.text.join(errors, "\n"))
+                // Opening it again brought the alert forward.
+                app.drop_requests()
             }
             break app
         }
-        // With the guest server an error can leave the window usable.
-        if !errors.is_empty() && app.session.len() > 0 && app.session[0].is_guest() {
+        choose_agent_for(mut app, alerts)
+        // An error can leave a window usable: the guest server's, or another
+        // session's beside the one that ended.
+        if !errors.is_empty() && app.session.len() > 0 && (app.session[0].is_guest() || app.lost) {
+            app.lost = false
             app.release_input()
             show_error(mut alerts, std.text.join(errors, "\n"))
         }

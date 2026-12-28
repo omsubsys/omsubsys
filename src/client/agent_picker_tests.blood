@@ -1,0 +1,113 @@
+namespace client
+
+priv fn no_stream(move code: u8) -> u8 { code }
+
+/// A session with one window that has drawn, sending to `controls`.
+priv fn session_with(agents: Vec<str>, controls: std.sync.Channel<Control>) -> Session needs { std.sys.Threads } {
+    let viewers = Vec.new_linear<Viewer>()
+    match std.sys.Thread.spawn(0u8, std.sys.Thread.Options {}, no_stream) {
+        .Ok(thread) => viewers.push_linear(Viewer {
+            window: appkit.nil(), view: appkit.nil(), layer: appkit.nil()
+            updates: std.sync.Channel.new<Update>(1), delivery: new_delivery(controls.sink()), thread: thread
+            frame_width: 1, frame_height: 1, title: "", frames: 1, hidden: false, quiet: false, modifiers: 0
+            keys: Vec.new<u32>(), watch: TrackingWatch {}, activated: true, clipboard: ClipboardSync {}
+            focused: true, asked: 0
+        })
+        .Err(_) => assert false
+    }
+    Session {
+        app: omcore.App { id: "a.desktop", name: "Agent" }, host: .Ssh("studio"), token: "", helper: ""
+        watch: Vec.new_linear<Watch>(), guest: Vec.new_linear<Guest>(), viewers: viewers
+        opened: true, again: true, agents: agents.clone(), healthy_ns: 0, attempt_limit: 0, started: 0, failure: ""
+    }
+}
+
+/// Its viewer goes first: `Session.close` would close a real window.
+priv fn end_session(move session: Session) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
+    while session.viewers.len() > 0 {
+        let Viewer { updates, delivery, thread, .. } = session.viewers.pop_linear() catch { std.NotFound { .. } => break }
+        delivery.close()
+        let _ = std.sys.Thread.join(move thread)
+        std.sync.Channel.release(move updates)
+    }
+    session.close()
+}
+
+priv fn was_released(controls: std.sync.Channel<Control>) -> bool {
+    controls.try_recv() is .Ok(.Input(batch)) && batch == [protocol.Input.ReleaseAll]
+}
+
+test "asking for an agent first releases what every window holds" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, appkit.Ui, appkit.Pasteboard, appkit.Graphics } {
+        let paths = omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None, host_dir: .None }
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let sessions = Vec.new_linear<Session>()
+        sessions.push_linear(session_with(Vec.new<str>(), controls))
+        sessions[0].viewers[0].handle(.Key { view: appkit.nil(), code: 0, chars: "a", mods: 0, pressed: true })
+        assert controls.try_recv() is .Ok(.Input(_))
+
+        // Nobody is asked, so nothing is let go.
+        assert !answer_agent_choices(mut sessions, paths, .Answer(""))
+        assert controls.try_recv() is .Err(_)
+
+        let asking = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        sessions.push_linear(session_with(["claude"], asking))
+        assert answer_agent_choices(mut sessions, paths, .Answer(""))
+        assert sessions[1].agent_choice().is_empty()
+        assert was_released(controls)
+        assert was_released(asking)
+        sessions.drain_with({ move s => end_session(s) })
+        std.sync.Channel.release(move controls)
+        std.sync.Channel.release(move asking)
+    }
+}
+
+test "a second opening waits for the first one's window" {
+    provide { std.sys.Threads.Live, appkit.Ui, appkit.Pasteboard, appkit.Graphics } {
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let session = session_with(Vec.new<str>(), controls)
+        assert session.another_may_start()
+        // Until then the guest may still say that an agent has to be chosen.
+        session.opened = false
+        assert session.opens_again() && !session.another_may_start()
+        session.opened = true
+        session.again = false
+        assert !session.another_may_start()
+        end_session(session)
+        std.sync.Channel.release(move controls)
+    }
+}
+
+test "only OK with an agent picked chooses one" {
+    // 1000 is OK, 1001 Cancel; the first item is the prompt.
+    assert appkit.chosen(1000, 0) is .Nothing
+    assert appkit.chosen(1000, -1) is .Nothing
+    assert appkit.chosen(1000, 1) is .Item(0)
+    assert appkit.chosen(1000, 23) is .Item(22)
+    assert appkit.chosen(1001, 5) is .Cancelled
+    assert appkit.chosen(-1001, 5) is .Cancelled
+}
+
+test "choosing no agent forgets the launches that wait" {
+    provide { Services, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        let root = "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/dist/decline-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let directory = request_directory("$root/viewer.app")
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let session = Vec.new_linear<Session>()
+        session.push_linear(session_with(["claude"], controls))
+        let app = ViewerApp {
+            session: session, host: .Ssh("studio"), app: omcore.App { id: "a.desktop", name: "Agent" }, guest_server: false
+            requests: directory.clone(), extra: 1, lost: false
+            paths: omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None, host_dir: .None }
+            delegate: appkit.nil(), close_item: appkit.nil(), quit_item: appkit.nil()
+        }
+        assert leave_request(directory).is_some()
+        choose_agent_for(mut app, Alerts { modal: false, shown: Vec.new<str>() })
+        assert app.extra == 0 && take_requests(directory) == 0
+        let ViewerApp { session: ended, .. } = app
+        ended.drain_with({ move s => end_session(s) })
+        std.sync.Channel.release(move controls)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}

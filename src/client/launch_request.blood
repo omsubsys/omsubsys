@@ -1,0 +1,106 @@
+/// "Open this app again", from the launcher to the app's Dock process.
+///
+/// `open` only brings a running Dock app forward, so the launcher also leaves
+/// a request beside the bundle. The bundle is per app, machine and profile, and
+/// a request is an empty directory: all it can say is that its own app was
+/// opened again. Each is removed exactly once, by the process that acts on it.
+/// The request is the launch and `open` only wakes someone up, so `open` may be
+/// repeated while a request is waiting, as when the Dock process was quitting.
+///
+/// Nothing waits for long: the launcher removes a request it gives up on, and a
+/// Dock process those waiting when it ends with an error or no agent chosen,
+/// since the user has seen it end. A Dock process from before requests takes none, and must not be opened again
+/// after the user quits it, so each that does take them says so.
+namespace client
+
+priv const REQUEST_SLOTS: u64 = 8
+/// A request nobody took in this long was left by a launch that failed.
+priv const REQUEST_AGE_NS: i64 = 30_000_000_000
+
+/// Where requests for the bundle at `bundle` are left.
+pub fn request_directory(bundle: str) -> str {
+    let stem: str = if bundle.ends_with(".app") { bundle[0..bundle.len() - 4].clone() } else { bundle.clone() }
+    "$stem.requests"
+}
+
+/// Leaves a request, returning its path. `.None` when none could be left.
+pub fn leave_request(directory: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock } {
+    let _ = try std.sys.Fs.make_dir_all(directory)
+    for slot in 0..REQUEST_SLOTS {
+        let path = "$directory/$slot"
+        if (try std.sys.Fs.create_dir(path)).is_ok() { return .Some(path) }
+        if request_age(path) is .Some(age) {
+            // Take over a stale one rather than running out of slots.
+            if age > REQUEST_AGE_NS && (try std.sys.Fs.remove(path)).is_ok() {
+                if (try std.sys.Fs.create_dir(path)).is_ok() { return .Some(path) }
+            }
+        }
+    }
+    .None
+}
+
+/// Removes the waiting requests and returns how many were recent.
+pub fn take_requests(directory: str) -> u64 needs { std.sys.Fs, std.sys.Clock } {
+    let count: u64 = 0
+    for slot in 0..REQUEST_SLOTS {
+        let path = "$directory/$slot"
+        let .Some(age) = request_age(path) else { continue }
+        if (try std.sys.Fs.remove(path)).is_ok() && age <= REQUEST_AGE_NS { count += 1 }
+    }
+    count
+}
+
+/// Says that process `pid` takes the requests left in `directory`.
+pub fn announce_taker(directory: str, pid: u32) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(directory)
+    let _ = try std.sys.write_text("$directory/taker", "$pid")
+}
+
+/// Whether process `pid` said so.
+pub fn takes_requests(directory: str, pid: u32) -> bool needs { std.sys.Fs } {
+    let said: str = (try std.sys.Fs.read_text("$directory/taker")).ok() ?? ""
+    said == "$pid"
+}
+
+priv fn request_age(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
+    match try std.sys.Fs.stat(path) {
+        .Ok(stat) => .Some(std.sys.Clock.wall().ns - stat.modified.ns)
+        .Err(_) => .None
+    }
+}
+
+/// Seconds after the first `open` at which it is repeated.
+priv const WAKE_AFTER: [u64; 3] = [1, 3, 7]
+/// And at which the request is withdrawn.
+priv const GIVE_UP_AFTER: u64 = 10
+
+/// A request the launcher is still waiting to see taken.
+pub struct PendingLaunch {
+    pub request: str
+    /// The `open` command for the bundle.
+    pub argv: Vec<str>
+    /// Monotonic time of the first `open`.
+    pub since: u64
+    pub woken: u64
+    /// Whether `open` may be repeated. Not when a process was running that may
+    /// never take the request: the user could quit it meanwhile.
+    pub wakes: bool
+}
+
+pub enum PendingStep {
+    Wait
+    /// Run `open` again.
+    Wake
+    /// Taken.
+    Drop
+    /// Nobody took it: remove it.
+    GiveUp
+}
+
+pub fn pending_step(pending: PendingLaunch, waiting: bool, now: u64) -> PendingStep {
+    if !waiting { return .Drop }
+    if now >= pending.since + GIVE_UP_AFTER * 1_000_000_000 { return .GiveUp }
+    if !pending.wakes || pending.woken >= 3 { return .Wait }
+    if now < pending.since + WAKE_AFTER[pending.woken] * 1_000_000_000 { return .Wait }
+    .Wake
+}

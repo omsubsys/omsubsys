@@ -16,6 +16,10 @@ pub linear struct Application {
     pub reachability: Reachability
     pub lock_prompt: LockPrompt
     pub sessions: Vec<Session>
+    /// Dock launches not yet taken by their process.
+    priv waiting: Vec<PendingLaunch>
+    /// How a choice of agent is made.
+    pub agent_picker: AgentPicker
     /// Notifications still being delivered.
     priv notices: Vec<Fetch>
     /// What posts them; a test puts a script here.
@@ -50,6 +54,8 @@ pub fn start(regular: bool) -> Application needs { Client } {
         reachability: new_reachability()
         lock_prompt: new_lock_prompt()
         sessions: Vec.new_linear<Session>()
+        waiting: Vec.new<PendingLaunch>()
+        agent_picker: .Ask
         notices: Vec.new_linear<Fetch>()
         notifier: OSASCRIPT
         install_prompt: .None
@@ -238,7 +244,8 @@ priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Cli
     if !a.in_process {
         let icon = a.launcher.icon(app.id)
         match open_in_dock(a.paths, host, app, move icon) {
-            .Opened => {
+            .Opened(pending) => {
+                if pending is .Some(waiting) { a.waiting.push(waiting.clone()) }
                 a.launcher.set_status("Opened ${app.name} viewer.")
                 return
             }
@@ -249,11 +256,15 @@ priv fn Application.launch(mut a: Application, move app: omcore.App) needs { Cli
             .Unavailable => {}
         }
     }
-    // A second launch brings the first one forward instead of attaching twice.
-    for i in 0..a.sessions.len() {
-        if a.sessions[i].is_for(host, app.id) {
-            a.sessions[i].reopen()
-            let note = a.sessions[i].status_note()
+    // A second launch brings the first one forward instead of attaching twice,
+    // unless the app asks for another window each time.
+    let count = a.sessions.len()
+    for i in 0..count {
+        let at = count - 1 - i
+        if a.sessions[at].is_for(host, app.id) {
+            if a.sessions[at].opens_again() { break }
+            a.sessions[at].reopen()
+            let note = a.sessions[at].status_note()
             if !note.is_empty() { a.launcher.set_status(note) }
             return
         }
@@ -368,6 +379,17 @@ priv fn Application.collect_notices(mut a: Application) {
     })
 }
 
+priv fn Application.wake_dock_apps(mut a: Application) needs { Client } {
+    let count = a.waiting.len()
+    if count == 0 { return }
+    let kept = Vec.new<PendingLaunch>()
+    for i in 0..count {
+        let pending = a.waiting[i].clone()
+        if wake_dock_app(mut pending) { kept.push(pending) }
+    }
+    a.waiting = kept
+}
+
 priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mut out: Vec<Command>) needs { Client } {
     // Popping twice keeps the order.
     let held = Vec.new_linear<Session>()
@@ -394,6 +416,13 @@ priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mu
 pub fn Application.step(mut a: Application) needs { Client } {
     appkit.run_once(IDLE_SECONDS)
     a.turn()
+    a.choose_agents()
+}
+
+/// Asks for an agent if a session here is waiting for one. Not part of `turn`,
+/// which the menu timer also runs.
+pub fn Application.choose_agents(mut a: Application) needs { Client } {
+    let _ = answer_agent_choices(mut a.sessions, a.paths, a.agent_picker)
 }
 
 /// Everything `step` does after waiting; the menu timer does just this.
@@ -403,6 +432,7 @@ pub fn Application.turn(mut a: Application) needs { Client } {
     }
     appkit.pooled() {
         a.collect_notices()
+        a.wake_dock_apps()
         let events = appkit.drain()
         let commands = Vec.new<Command>()
         for event in events {

@@ -20,9 +20,13 @@ pub shareable extern service SessionWidgets {
     fn set_windows_menu(app: appkit.Obj, menu: appkit.Obj);
 }
 
-/// Window ids from the watch thread.
+/// What the watch thread read.
 pub enum Watched {
-    Window(std.NonZeroU32)
+    /// A window id, as `attach-app` takes it.
+    Window(str)
+    DockNew
+    Choose
+    Agent(str)
     /// `open` ended; the message is "" for a clean end.
     Done(str)
 }
@@ -35,6 +39,10 @@ pub struct WatchArgs {
 }
 
 priv const WINDOW_LIMIT: u64 = 32
+/// Omarchy has 23. The list shows no more than this many, each once.
+priv const AGENT_LIMIT: u64 = 100
+/// `agent`, a tab and the longest agent ID.
+priv const LINE_LIMIT: u64 = 70
 priv const ATTACH_NS: u64 = 40_000_000_000
 priv const CLOSE_NS: u64 = 10_000_000_000
 priv const ATTACH_LATE: str = "Timed out waiting for the guest server."
@@ -102,13 +110,18 @@ priv fn read_ids(mut child: std.sys.IoChild, found: std.sync.Sink<Watched>, stop
             let end: u64 = 0
             while end < input.len() && input.view_of()[end] != '\n' { end += 1 }
             if end == input.len() { break }
-            if end > 15 { fail omcore.Invalid { message: "Invalid X11 window ID from agent." } }
+            if end > LINE_LIMIT { fail omcore.Invalid { message: "Invalid X11 window ID from agent." } }
             let line = std.text.from_utf8_slice(input.view_of()[0..end]) ?? ""
-            let _ = found.send(.Window(omcore.parse_window_id(line)?))
+            let _ = found.send(match omcore.parse_watch_line(line)? {
+                .Window(id) => Watched.Window(id.clone())
+                .DockNew => Watched.DockNew
+                .Choose => Watched.Choose
+                .Agent(id) => Watched.Agent(id.clone())
+            })
             appkit.wake()
             input.consume(end + 1)
         }
-        if input.len() > 15 { fail omcore.Invalid { message: "Invalid X11 window ID from agent." } }
+        if input.len() > LINE_LIMIT { fail omcore.Invalid { message: "Invalid X11 window ID from agent." } }
     }
 }
 
@@ -290,6 +303,10 @@ pub linear struct Session {
     priv guest: Vec<Guest>
     pub viewers: Vec<Viewer>
     priv opened: bool
+    /// The guest said that opening this app again means another window.
+    priv again: bool
+    /// The agents to choose from, when the guest asked for a choice.
+    priv agents: Vec<str>
     /// `omcore.HEALTHY_NS` and `omcore.RECONNECT_ATTEMPTS`; tests shorten them.
     pub healthy_ns: u64
     pub attempt_limit: u32
@@ -386,6 +403,8 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
         guest: Vec.new_linear<Guest>()
         viewers: Vec.new_linear<Viewer>()
         opened: false
+        again: false
+        agents: Vec.new<str>()
         healthy_ns: omcore.HEALTHY_NS
         attempt_limit: omcore.RECONNECT_ATTEMPTS
         started: std.sys.Clock.now()
@@ -426,6 +445,41 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
         }
     }
     .Some(session)
+}
+
+/// Whether opening the app again should make another window.
+pub fn Session.opens_again(s: Session) -> bool { s.again }
+
+/// Whether another can be started for the next opening. Not before this one has
+/// a window: it may still be about to ask for an agent, and so would the other.
+pub fn Session.another_may_start(s: Session) -> bool { s.again && s.opened }
+
+/// Whether a window has ever opened.
+pub fn Session.has_opened(s: Session) -> bool { s.opened }
+
+/// The agents the user is to choose from, once the guest has asked and its
+/// watch has ended. Empty otherwise.
+pub fn Session.agent_choice(s: Session) -> Vec<str> {
+    if s.watch.len() > 0 { return Vec.new<str>() }
+    s.agents.clone()
+}
+
+/// Makes `agent` the default in the guest and opens it.
+pub fn Session.choose_agent(mut s: Session, paths: omcore.Paths, agent: str)
+    needs { std.sys.Process, std.sys.Threads, appkit.Rt, appkit.App }
+{
+    s.agents = Vec.new<str>()
+    let argv = agent_argv(paths, s.host, s.helper, ["open-agent", s.token.clone(), s.app.id.clone(), agent.clone()], .None)
+    if start_watch(move argv) is .Some(watch) {
+        s.watch.push_linear(watch)
+    } else {
+        s.failure = "Cannot start SSH."
+    }
+}
+
+/// The user chose no agent: the next `tick` ends the session.
+pub fn Session.decline_agent(mut s: Session) {
+    s.agents = Vec.new<str>()
 }
 
 /// Whether this session already shows `app_id` of `host`.
@@ -521,8 +575,7 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
                         out.push(.Report { message: "Window limit reached for this launch." })
                         continue
                     }
-                    let window: u32 = id
-                    let args: Vec<str> = ["attach-app", s.token.clone(), "$window", s.app.id.clone()]
+                    let args: Vec<str> = ["attach-app", s.token.clone(), id.clone(), s.app.id.clone()]
                     let argv = agent_argv(paths, s.host, s.helper, args.view_of(), .None)
                     if open_viewer(move argv, delegate, s.started) is .Some(viewer) {
                         s.viewers.push_linear(move viewer)
@@ -531,11 +584,16 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
                         out.push(.Report { message: "Cannot open another window." })
                     }
                 }
+                .DockNew => s.again = true
+                // The agents arrive on the lines that follow.
+                .Choose => s.agents = Vec.new<str>()
+                .Agent(id) => if s.agents.len() < AGENT_LIMIT && !s.agents.contains(id) { s.agents.push(id.clone()) }
                 .Done(message) => {
                     done = true
                     if !message.is_empty() {
-                        out.push(.Report { message: message })
-                    } else if !s.opened {
+                        s.agents = Vec.new<str>()
+                        out.push(.Report { message: update_hint(message) })
+                    } else if !s.opened && s.agents.is_empty() {
                         out.push(.Report { message: "No capturable windows opened for ${s.app.name}." })
                     }
                 }
@@ -562,7 +620,14 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
         }
     }
     held.drain_with({ move v => v.close() })
-    s.viewers.len() > 0 || (!s.opened && s.watch.len() > 0)
+    s.viewers.len() > 0 || (!s.opened && (s.watch.len() > 0 || !s.agents.is_empty()))
+}
+
+/// An agent from before Wayland windows says this of an application that has
+/// only those.
+pub fn update_hint(message: str) -> str {
+    if !message.contains("No launch-owned X11 window appeared") { return message.clone() }
+    "$message If this is a Wayland application, run Set up access in Manage Machines to update the bridge agent."
 }
 
 priv fn take_outcome(links: Vec<Link>) -> Option<GuestOutcome> {
@@ -674,6 +739,13 @@ priv fn closed(window: appkit.Obj, events: [appkit.Event]) -> bool {
 /// Releases what is held in any of the session's windows.
 pub fn Session.release_input(mut s: Session) needs { appkit.Ui } {
     for i in 0..s.viewers.len() { s.viewers[i].release_inputs() }
+}
+
+pub fn Session.has_visible_window(s: Session) -> bool needs { appkit.Ui } {
+    for i in 0..s.viewers.len() {
+        if appkit.Window.is_visible(s.viewers[i].window) != 0 { return true }
+    }
+    false
 }
 
 /// Brings an existing window forward (the Dock icon was clicked, or the app was

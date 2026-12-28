@@ -81,6 +81,42 @@ jobs:
           docker cp "$container:/usr/local/bin/x11-bridge-agent" "x11-bridge-agent-$AGENT_ARCH"
           docker rm "$container"
 
+      - name: Read pinned wayland-bridge revision
+        id: wayland
+        working-directory: omsubsys
+        run: |
+          set -euo pipefail
+          rev=$(. scripts/try-pins; echo "$wayland_bridge_rev")
+          [[ "$rev" =~ ^[0-9a-f]{40}$ ]] || { echo "No wayland-bridge revision in scripts/try-pins" >&2; exit 1; }
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
+
+      - name: Check out pinned wayland-bridge
+        uses: actions/checkout@v4
+        with:
+          repository: omsubsys/wayland-bridge
+          ref: ${{ steps.wayland.outputs.rev }}
+          path: wayland-bridge
+          persist-credentials: false
+
+      - name: Build and checksum static Wayland agent
+        working-directory: wayland-bridge
+        env:
+          AGENT_ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          case "$AGENT_ARCH" in
+            x86_64) docker_arch=amd64 ;;
+            aarch64) docker_arch=arm64 ;;
+            *) exit 1 ;;
+          esac
+          docker build --build-arg TARGETARCH="$docker_arch" -f scripts/Dockerfile.blood -t wayland-bridge-blood .
+          container=$(docker create wayland-bridge-blood)
+          binary="wayland-bridge-agent-$AGENT_ARCH"
+          docker cp "$container:/usr/local/bin/wayland-bridge-agent" "../x11-bridge/$binary"
+          docker rm "$container"
+          cd ../x11-bridge
+          sha256sum "$binary" > "$binary.sha256"
+
       - name: Read pinned guest server revision
         id: server
         working-directory: omsubsys
@@ -139,6 +175,8 @@ jobs:
           name: linux-agent-${{ matrix.arch }}
           path: |
             x11-bridge/x11-bridge-agent-${{ matrix.arch }}
+            x11-bridge/wayland-bridge-agent-${{ matrix.arch }}
+            x11-bridge/wayland-bridge-agent-${{ matrix.arch }}.sha256
             x11-bridge/omsubsys-server-${{ matrix.arch }}
             x11-bridge/omsubsys-server-${{ matrix.arch }}.sha256
           if-no-files-found: error
@@ -214,6 +252,7 @@ jobs:
         run: |
           for arch in aarch64 x86_64; do
             test -s "dist/linux-agents/omsubsys-server-$arch"
+            test -s "dist/linux-agents/wayland-bridge-agent-$arch"
           done
           make dmg
           mv dist/omsubsys.dmg "dist/omsubsys-${VERSION}-macos.dmg"

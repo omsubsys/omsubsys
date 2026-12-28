@@ -100,3 +100,23 @@ test "the lab transport replaces ssh and needs a scratch target" {
     // Without OMSUBSYS_CONFIG the override is ignored.
     assert fixture("", .Some("/l/transport.sh"), .None) == .None
 }
+
+test "watch lines are windows of either kind, or what to do about them" {
+    assert parse_watch_line("42")? is .Window("42")
+    assert parse_watch_line("wl:4294967295")? is .Window("wl:4294967295")
+    assert parse_watch_line("dock-new")? is .DockNew
+    assert parse_watch_line("choose")? is .Choose
+    assert parse_watch_line("agent\tclaude")? is .Agent("claude")
+    for bad in ["", "0", "wl:", "wl:0", "wl:x", "wl:4294967296", "agent\t", "agent\tA", "agent\ta b", "agent\t$$(x)", "choose "] {
+        assert (try parse_watch_line(bad)).is_err()
+    }
+}
+
+test "only the commands that open windows ask for Wayland ones" {
+    for verb in ["open", "attach-app", "open-agent"] {
+        assert agent_command(false, "", [verb.clone(), "token"]).contains("export X11_BRIDGE_WAYLAND=1\n")
+        assert agent_command(true, "helper", [verb.clone(), "token"]).contains("export X11_BRIDGE_WAYLAND=1\n")
+    }
+    assert !agent_command(false, "", ["list"]).contains("WAYLAND")
+    assert !agent_command(false, "", ["launch", "token", "a.desktop"]).contains("WAYLAND")
+}

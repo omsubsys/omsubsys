@@ -1,0 +1,64 @@
+namespace client
+
+test "each request is taken once" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/dist/request-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let directory = request_directory("$root/viewer.app")
+        assert directory == "$root/viewer.requests"
+        assert take_requests(directory) == 0
+        assert leave_request(directory).is_some()
+        assert leave_request(directory).is_some()
+        assert take_requests(directory) == 2
+        assert take_requests(directory) == 0
+        // A full directory takes no more, so clicks cannot pile up.
+        for _ in 0..8 { assert leave_request(directory).is_some() }
+        assert leave_request(directory).is_none()
+        assert take_requests(directory) == 8
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "open is repeated only while a request waits" {
+    let pending = PendingLaunch { request: "r", argv: Vec.new<str>(), since: 0, woken: 0, wakes: true }
+    assert pending_step(pending, false, 0) is .Drop
+    assert pending_step(pending, true, 500_000_000) is .Wait
+    assert pending_step(pending, true, 1_000_000_000) is .Wake
+    let last = PendingLaunch { request: "r", argv: Vec.new<str>(), since: 0, woken: 3, wakes: true }
+    // The process the last one started has a while to take it.
+    assert pending_step(last, true, 7_100_000_000) is .Wait
+    assert pending_step(last, true, 10_000_000_000) is .GiveUp
+    assert pending_step(last, false, 10_000_000_000) is .Drop
+}
+
+test "an app that may not take requests is never opened again" {
+    let old = PendingLaunch { request: "r", argv: Vec.new<str>(), since: 0, woken: 0, wakes: false }
+    for second in 0..10u64 { assert pending_step(old, true, second * 1_000_000_000) is .Wait }
+    assert pending_step(old, true, 10_000_000_000) is .GiveUp
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let root = "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/dist/taker-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let directory = request_directory("$root/viewer.app")
+        // One from before requests says nothing, nor does a later process of
+        // the same app speak for it.
+        assert !takes_requests(directory, 41)
+        announce_taker(directory, 42)
+        assert takes_requests(directory, 42) && !takes_requests(directory, 41)
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a request given up on does not count for the next launch" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Clock.Live, DockTools } {
+        let root = "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/dist/give-up-test"
+        let _ = try std.sys.Fs.remove_tree(root)
+        let directory = request_directory("$root/viewer.app")
+        let left = leave_request(directory) ?? ""
+        assert !left.is_empty()
+        let now = std.sys.Clock.now()
+        let pending = PendingLaunch { request: left, argv: ["/usr/bin/false"], since: now - 11_000_000_000, woken: 3, wakes: true }
+        assert !wake_dock_app(mut pending)
+        assert take_requests(directory) == 0
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
