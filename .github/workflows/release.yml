@@ -238,7 +238,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          args=(--verify-tag --generate-notes --title "$TAG")
+          # gh puts --notes above the changelog it generates.
+          args=(--verify-tag --generate-notes --notes "$(cat .github/release-install.md)" --title "$TAG")
           [[ "$VERSION" == *-* ]] && args+=(--prerelease)
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/*.dmg dist/SHA256SUMS --clobber
@@ -263,6 +264,7 @@ jobs:
           git tag --force "$CHANNEL" "$SHA"
           git push origin "refs/tags/$CHANNEL" --force
           notes="Automated $title build of [$SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SHA)."
+          notes+=$'\n\n'"$(cat .github/release-install.md)"
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
             gh release edit "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease
             gh release upload "$CHANNEL" dist/*.dmg dist/SHA256SUMS --clobber

@@ -1,0 +1,34 @@
+#!/bin/sh
+# Put APP in a disk image whose window shows it beside an Applications shortcut.
+# Usage: scripts/make-dmg APP DMG [SETTINGS]
+# dmgbuild runs from a temporary scripts/dmg-venv. SETTINGS replaces
+# packaging/dmg/settings.py, for scripts/test-dmg.
+set -eu
+[ $# -eq 2 ] || [ $# -eq 3 ] || { echo 'Usage: scripts/make-dmg APP DMG [SETTINGS]' >&2; exit 2; }
+# dmgbuild runs from the repository root, so make the arguments absolute.
+app=$(cd "$1" && pwd)
+dmg=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+settings=packaging/dmg/settings.py
+[ $# -eq 2 ] || settings=$(cd "$(dirname "$3")" && pwd)/$(basename "$3")
+cd "$(dirname "$0")/.."
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/omsubsys-dmg.XXXXXX")
+cleanup() {
+    trap '' INT TERM
+    # An interrupted dmgbuild leaves its image attached. Keep the files if it
+    # cannot be detached.
+    if [ -x "$work/venv/bin/python" ]; then
+        "$work/venv/bin/python" -I packaging/dmg/detach-images.py "$work" ||
+            { echo "Left $work in place." >&2; return; }
+    fi
+    rm -rf "$work"
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+scripts/dmg-venv "$work/venv"
+# dmgbuild writes its attached, writable image beside the output, so give it a
+# directory of this run's own.
+mkdir "$work/image"
+"$work/venv/bin/dmgbuild" -s "$settings" -D "app=$app" omsubsys "$work/image/omsubsys.dmg"
+mv -f "$work/image/omsubsys.dmg" "$dmg"
