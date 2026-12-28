@@ -147,7 +147,7 @@ pub fn show_running(class: str) needs { Tray, Shell, Kernel, std.Unsafe } {
 pub fn set_window_visible(title: str, visible: bool) needs { Tray, Shell, Kernel, std.Unsafe } {
     let window = own_window(title)
     if window == 0u64 { return }
-    // SW_SHOW or SW_HIDE
-    let _ = Tray.show(window, if visible { 5 } else { 0 })
+    // SW_RESTORE, which also brings back a minimised window, or SW_HIDE
+    let _ = Tray.show(window, if visible { 9 } else { 0 })
     if visible { let _ = Shell.set_foreground(window) }
 }

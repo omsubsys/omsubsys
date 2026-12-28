@@ -347,17 +347,11 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             .Cancel => { s.form = false; s.focus = "search" }
             .Save => s.submit_form()
             .Refresh => s.connect()
-            // A click leaves the keyboard on what was clicked: hand it back.
-            .Trust => {
-                s.focus = "search"
-                s.trust()
-            }
+            .Trust => s.trust()
             .Setup => if s.can_install && !s.installing && (s.load is .Failed { problem: .AgentMissing }) {
                 s.installing = true
-                s.focus = "search"
             }
             .WheelUp | .WheelDown => {
-                s.focus = "search"
                 s.top = omcore.wheel_top(s.top, s.shown.len(), s.rows, if msg == .WheelDown { 120.0 } else { -120.0 })
                 // Enter opens something on screen.
                 s.cursor = std.num.clamp(s.cursor, s.top, s.top + std.num.max(s.rows, 1u64) - 1u64)
@@ -377,10 +371,7 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             } else {
                 s.visible = false
             }
-            .OpenApp { at } => {
-                s.focus = "search"
-                s.open_app(at)
-            }
+            .OpenApp { at } => s.open_app(at)
             .Close => s.visible = false
             .Tick | .Typed => {}
         }

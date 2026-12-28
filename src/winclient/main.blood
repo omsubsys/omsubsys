@@ -1,15 +1,11 @@
 /// The Windows launcher.
 namespace winclient
 
-priv fn on(mut s: State, move event: Event, mut cmds: ui.Cmds<Event>) needs { std.sys.Fs } {
-    let tick = event is .Plain(.Tick)
-    s.update(move event)
-    // On a tick, so the field asked for has been drawn.
-    if tick && !s.focus.is_empty() {
-        let inside = if s.focus == "search" { ui.key("root").child("search") } else { ui.key("root").child("form").child(s.focus) }
-        cmds.focus(inside)
-        s.focus = ""
-    }
+priv fn on(mut s: State, move event: Event) needs { std.sys.Fs } { s.update(move event) }
+
+/// The id of the field `State.focus` names, as `draw` declares it.
+priv fn field_id(name: str) -> ui.Id {
+    if name == "search" { ui.key("root").child("search") } else { ui.key("root").child("form").child(name) }
 }
 
 priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure } {
@@ -84,7 +80,6 @@ priv fn serve(class: str) -> u8
     let opened = false
     let quit = false
     let showing = true
-    let was_active = false
     let install_started = false
     while !quit && !r.should_exit() {
         r.sh.clear()
@@ -127,23 +122,30 @@ priv fn serve(class: str) -> u8
                 }
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
-                    on(mut s, move msg, mut sink)
+                    on(mut s, move msg)
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => pump = .Done
             }
         }
         let changed = false
-        // Typing always reaches the search: take the keyboard when the window
-        // is activated, or when nothing holds it.
-        if !s.form {
-            let active = (r.window(ui.app.MAIN)).map({ move w => w.focused }) ?? false
-            if active && !was_active { s.focus = "search" }
-            was_active = active
-            if r.find_slot(ui.app.MAIN) is .Some(at) {
-                if r.take_slot(at) is .Some(lw) {
-                    if lw.session.scene.focused().is_none() { s.focus = "search" }
-                    r.restore_slot(at, move lw)
+        // Typing always reaches the search: outside the form it keeps the
+        // keyboard, whatever was clicked and however the window came forward.
+        if r.find_slot(ui.app.MAIN) is .Some(at) {
+            if r.take_slot(at) is .Some(lw) {
+                let held = lw.session.scene.focused()
+                r.restore_slot(at, move lw)
+                if !s.form && held != field_id("search") { s.focus = "search" }
+                // Asked for again until the field has it: it may not be drawn yet.
+                if !s.focus.is_empty() && (s.form || s.load != .NoMachine) {
+                    if held == field_id(s.focus) {
+                        s.focus = ""
+                    } else if r.begin_send(ui.app.MAIN) is .Some((slot, floor)) {
+                        let cmds = r.take_slot_cmds(slot)
+                        cmds.focus(field_id(s.focus))
+                        let _ = r.advance_slot_send(slot, floor, move cmds)
+                        changed = true
+                    }
                 }
             }
         }
