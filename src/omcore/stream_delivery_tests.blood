@@ -2,6 +2,8 @@
 /// right when reading and writing at once.
 namespace omcore
 
+// The tests that run a child use /bin/sh, so they run on the Mac.
+
 priv fn picture(width: u32, height: u32) -> Picture {
     Picture { width: width, height: height, pixels: Vec.new<u8>() }
 }
@@ -185,6 +187,7 @@ priv fn watch(updates: std.sync.Channel<StreamUpdate>, mut seen: Running, done: 
     }
 }
 
+@target(os: "macos")
 test "a child that writes a lot to standard error does not stall, and its last line is reported" {
     provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         let updates = std.sync.Channel.new<StreamUpdate>(1)
@@ -277,6 +280,7 @@ priv fn deaf_guest(destroys: bool) -> (Running, u64)
     (seen.clone(), took)
 }
 
+@target(os: "macos")
 test "a write the guest is not taking does not stop what it sends" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         let (seen, took) = deaf_guest(true)?
@@ -286,6 +290,7 @@ test "a write the guest is not taking does not stop what it sends" {
     }
 }
 
+@target(os: "macos")
 test "closing does not wait for a guest that has stopped reading" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         let (seen, took) = deaf_guest(false)?
@@ -294,6 +299,7 @@ test "closing does not wait for a guest that has stopped reading" {
     }
 }
 
+@target(os: "macos")
 test "a single large frame after a quiet spell is shown without waiting for more" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         assert frame_delay()? < 1_000_000_000
@@ -416,6 +422,7 @@ priv fn sent(move messages: Vec<(u64, protocol.Message)>) -> Vec<u8> fails { pro
     recorded(move all)?
 }
 
+@target(os: "macos")
 test "what is queued while connecting is sent after the greeting" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         let early: Vec<StreamControl> = [.Clipboard("copied on the Mac"), .Input([.ReleaseAll])]
@@ -424,6 +431,7 @@ test "what is queued while connecting is sent after the greeting" {
     }
 }
 
+@target(os: "macos")
 test "motion during a stalled link takes one place, and a key still follows it" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         // More than a pipe holds, so that nothing behind it can be written yet.
@@ -485,6 +493,7 @@ priv fn await_closed_output(marker: str) needs { std.sys.Fs, std.sys.Clock } {
     std.sys.Clock.sleep(std.time.millis(100))
 }
 
+@target(os: "macos")
 test "a frame followed by some other message is shown" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         let pixels = Vec.filled<u8>(8 + 2 * 2 * 4, 0)
@@ -526,6 +535,7 @@ test "a frame followed by some other message is shown" {
     }
 }
 
+@target(os: "macos")
 test "input behind a guest that has stopped reading fills the queue" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         // A greeting by hand, so that the worker has something to write to and
@@ -567,6 +577,7 @@ test "input behind a guest that has stopped reading fills the queue" {
     }
 }
 
+@target(os: "macos")
 test "closing does not wait for an SSH that has closed its output and not exited" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         let dir = std.r#test.TempDir.with_prefix("viewer-closed")?
@@ -608,6 +619,7 @@ priv fn fails_within(updates: std.sync.Channel<StreamUpdate>, ns: u64) -> bool n
     false
 }
 
+@target(os: "macos")
 test "a flood of standard error does not end an idle stream" {
     provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live } {
         let updates = std.sync.Channel.new<StreamUpdate>(1)
