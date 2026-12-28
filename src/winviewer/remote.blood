@@ -26,6 +26,8 @@ pub linear struct Remote {
     priv retries: u32
     priv adopted: bool
     priv write_failed: bool
+    /// The first half of a character outside the BMP.
+    priv high: u32
     priv engine: wininput.Engine
     priv clipboard: omcore.ClipboardState
     priv frame: Option<omcore.Picture>
@@ -88,6 +90,7 @@ pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner
         retries: 0
         adopted: false
         write_failed: false
+        high: 0
         engine: wininput.Engine.new(wininput.DEFAULT_QUEUE_CAPACITY)
         clipboard: omcore.ClipboardState {}
         frame: .None
@@ -118,9 +121,9 @@ pub fn Remote.reconnect(move r: Remote) -> Remote
 {
     if r.retry_at == 0 || win.Kernel.tick_count() * 1000000u64 < r.retry_at { return r }
     let .Some(fresh) = connect(r.argv.clone()) else { return r }
-    let Remote { window, block, link, argv, host, retries, adopted, write_failed, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
+    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
     link.close()
-    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
 }
 
 /// Once there is a window: lets a second launch find it.
@@ -243,6 +246,12 @@ priv fn Remote.key(mut r: Remote, message: win.Message, pressed: bool) needs { D
     }
     let held = modifiers()
     let _ = r.engine.set_modifiers(held)
+    // An input method's key, or a character sent as one (VK_PACKET): Windows
+    // turns these into WM_CHAR.
+    if pressed && (vkey == 0xE5u16 || vkey == 0xE7u16) {
+        let _ = win.User.translate(message)
+        return
+    }
     if pressed {
         let found = win.key_text(vkey.to_u32(), event.scancode.to_u32(), wininput.is_shortcut(held))
         let translation: wininput.Translation = if found.dead != 0u32 {
@@ -256,6 +265,23 @@ priv fn Remote.key(mut r: Remote, message: win.Message, pressed: bool) needs { D
     } else {
         let _ = r.engine.key_up(event)
     }
+}
+
+/// Committed text: one UTF-16 unit of it.
+priv fn Remote.character(mut r: Remote, unit: u32) {
+    if unit >= 0xD800u32 && unit < 0xDC00u32 {
+        r.high = unit
+        return
+    }
+    let units = Vec.new<u16>()
+    if r.high != 0u32 { units.push(r.high.to_u16()) }
+    units.push(unit.to_u16())
+    units.push(0u16)
+    r.high = 0u32
+    // The result arrives before the end of composition is heard of.
+    r.engine.set_composing(false)
+    // Keys with their own WM_CHAR were already sent as keys.
+    if unit >= 0x20u32 && unit != 0x7Fu32 { let _ = r.engine.text(win.narrow(units.view_of())) }
 }
 
 priv fn point_of(lparam: i64) -> (i32, i32) {
@@ -319,6 +345,10 @@ pub fn Remote.handle(mut r: Remote, message: win.Message) -> bool needs { Deskto
         r.closed = true
     } else if kind == win.WM_CLIPBOARDUPDATE {
         if r.focused { r.offer_clipboard() }
+    } else if kind == win.WM_CHAR {
+        r.character((message.wparam & 0xFFFFu64).to_u32())
+    } else if kind == win.EVENT_COMPOSING {
+        r.engine.set_composing(message.wparam != 0u64)
     } else if kind == win.EVENT_FOCUS {
         r.focus(message.wparam != 0u64)
     } else if kind == win.WM_KEYDOWN || kind == win.WM_SYSKEYDOWN {

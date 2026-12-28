@@ -20,3 +20,9 @@ test "an untitled window is called by the app" {
     assert app_name("xeyes.desktop") == "xeyes"
     assert app_name("netsurf-gtk.desktop") == "netsurf-gtk"
 }
+
+test "mouse parameters are two signed halves" {
+    let at = point_of(0xFFFE_0005i64)
+    assert at.0 == 5 && at.1 == -2
+    assert signed16(0x0078u64) == 120 && signed16(0xFF88u64) == -120
+}

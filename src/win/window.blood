@@ -6,6 +6,10 @@ namespace win
 pub const WM_KEYDOWN: u32 = 0x0100
 pub const WM_KEYUP: u32 = 0x0101
 pub const WM_CHAR: u32 = 0x0102
+pub const WM_IME_STARTCOMPOSITION: u32 = 0x010D
+pub const WM_IME_ENDCOMPOSITION: u32 = 0x010E
+/// wparam 1 while an input method is composing.
+pub const EVENT_COMPOSING: u32 = 0x8003
 pub const WM_SYSKEYDOWN: u32 = 0x0104
 pub const WM_SYSKEYUP: u32 = 0x0105
 pub const WM_MOUSEMOVE: u32 = 0x0200
@@ -53,6 +57,7 @@ pub shareable extern service User {
     fn peek_message(mut message: Message, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
     fn wait_messages(count: u32, handles: u64, ms: u32, mask: u32, flags: u32) -> u32 = "MsgWaitForMultipleObjectsEx";
     fn dispatch(message: Message) -> i64 = "DispatchMessageW";
+    fn translate(message: Message) -> i32 = "TranslateMessage";
     fn post_message(window: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW";
     fn set_dpi_awareness(context: i64) -> i32 = "SetProcessDpiAwarenessContext";
     fn dpi_for_system() -> u32 = "GetDpiForSystem";
@@ -209,6 +214,14 @@ pub fn window_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 n
                 let _ = User.set_window_pos(window, 0u64, suggested.left, suggested.top, suggested.right - suggested.left, suggested.bottom - suggested.top, 0x14u32)
                 keep_on_screen(window)
                 0i64
+            }
+            WM_IME_STARTCOMPOSITION => {
+                let _ = User.post_message(window, EVENT_COMPOSING, 1u64, 0i64)
+                User.default_proc(window, message, wparam, lparam)
+            }
+            WM_IME_ENDCOMPOSITION => {
+                let _ = User.post_message(window, EVENT_COMPOSING, 0u64, 0i64)
+                User.default_proc(window, message, wparam, lparam)
             }
             // WM_DISPLAYCHANGE, and WM_SETTINGCHANGE for SPI_SETWORKAREA.
             0x007Eu32 => { keep_on_screen(window); User.default_proc(window, message, wparam, lparam) }

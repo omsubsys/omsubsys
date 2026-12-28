@@ -54,7 +54,7 @@ priv fn discard(move parked: Option<Open>) needs { win.User, win.Kernel, win.Dir
 priv fn is_input(kind: u32) -> bool {
     (kind >= win.WM_KEYDOWN && kind <= win.WM_KEYUP) || kind == win.WM_SYSKEYDOWN || kind == win.WM_SYSKEYUP ||
         (kind >= win.WM_MOUSEMOVE && kind <= win.WM_MOUSEWHEEL) || kind == win.EVENT_FOCUS || kind == win.EVENT_CLOSE ||
-        kind == win.WM_CLIPBOARDUPDATE
+        kind == win.WM_CLIPBOARDUPDATE || kind == win.WM_CHAR || kind == win.EVENT_COMPOSING
 }
 
 /// One turn from inside the modal loop. True when the message was taken.
