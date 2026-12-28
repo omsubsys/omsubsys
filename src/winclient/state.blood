@@ -21,7 +21,6 @@ pub enum Msg {
     Submit
     Escape
     OpenApp { at: u64 }
-    Typed
     Close
 }
 
@@ -29,6 +28,7 @@ pub enum Msg {
 pub enum Event {
     Plain(Msg)
     Query(str)
+    Typed(str)
     Name(str)
     Target(str)
 }
@@ -131,8 +131,13 @@ pub fn State.connect(mut s: State) {
     s.installing = false
     s.focus = "search"
     let target = target_of(s)
-    if target.is_empty() {
+    if s.selected >= s.machines.len() || is_vm(s, s.selected) {
         s.load = .NoMachine
+        return
+    }
+    if !usable(target) {
+        s.load = .Failed { problem: .Other }
+        s.detail = UNUSABLE
         return
     }
     s.load = .Loading
@@ -152,6 +157,7 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
                 s.apps = apps.clone()
                 s.load = .Ready
                 s.filter()
+                if !s.form { s.focus = "search" }
                 if !icon_script.is_empty() && !s.apps.is_empty() {
                     let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
                     omcore.push_shell_arg(mut remote, icon_script)
@@ -178,7 +184,10 @@ pub fn State.listed(mut s: State, reply: Reply, icon_script: str) {
     } else {
         omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
     }
-    if problem == .UnknownHost {
+    if problem == .UnknownHost && !s.locked.is_empty() {
+        // The scan would write there.
+        s.notice = UNSAFE_FOLDER
+    } else if problem == .UnknownHost {
         s.wanted.push(Request { gen: s.gen, work: .Scan { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(), program_data: s.program_data.clone(), scratch: "${s.paths.directory}\\scan-${s.gen}", target: target_of(s) } })
     }
 }
@@ -193,7 +202,7 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
         std.sys.Fs.make_dir_all(s.paths.directory)?
         omcore.save_machines(machines_path(s), next.view_of())?
         if select < next.len() {
-            if next[select].connection is .Remote { destination } {
+            if next[select].connection is .Remote { destination } && usable(destination) {
                 omcore.save_host(s.paths.target, .Ssh(destination.clone()))?
             }
         }
@@ -206,7 +215,26 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
     true
 }
 
+/// VM profiles are kept as saved: this client cannot edit or open them.
+pub fn is_vm(s: State, at: u64) -> bool {
+    at < s.machines.len() && (s.machines[at].connection is .Vm { .. })
+}
+
+/// Whether a saved destination may reach ssh or the viewer. The file may hold
+/// anything (it is shared and hand-edited), so each use asks.
+pub fn usable(target: str) -> bool {
+    target.trim() == target && ((try omcore.parse_host(target)) is .Ok(.Ssh(_)))
+}
+
+priv const UNUSABLE: str = "This machine’s SSH address cannot be used. Edit or remove it."
+
+priv const VM_KEPT: str = "VM profiles cannot be changed here."
+
 priv fn State.submit_form(mut s: State) needs { std.sys.Fs } {
+    if s.editing is .Some(at) && is_vm(s, at) {
+        s.form_error = VM_KEPT
+        return
+    }
     let target: str = s.target.trim().clone()
     match try omcore.parse_host(target) {
         .Ok(host) => {
@@ -252,7 +280,14 @@ priv fn target_is(m: omcore.Machine, target: str) -> bool {
     }
 }
 
+priv const UNSAFE_FOLDER: str = "The settings folder is not private, so a new host key cannot be trusted here."
+
 priv fn State.trust(mut s: State) {
+    if !usable(target_of(s)) { return }
+    if !s.locked.is_empty() {
+        s.notice = UNSAFE_FOLDER
+        return
+    }
     // Only ever for an unknown host whose fingerprint is on screen.
     if !(s.load is .Failed { problem: .UnknownHost }) || s.key_lines.is_empty() || s.prints.is_empty() { return }
     s.wanted.push(Request { gen: s.gen, work: .Trust { ssh: scan_ssh(s), tools: s.tools.clone(), home: s.home.clone(),
@@ -291,13 +326,14 @@ pub fn State.saved(mut s: State, outcome: Saved) {
 }
 
 priv fn State.open_app(mut s: State, at: u64) {
-    if at >= s.shown.len() { return }
+    if at >= s.shown.len() || !usable(target_of(s)) { return }
     s.cursor = at
     s.failure = ""
     s.launch = s.shown[at].id.clone()
 }
 
 priv fn State.open_form(mut s: State, editing: Option<u64>) {
+    if (editing.map({ move at => is_vm(s, at) })) ?? false { return }
     s.editing = editing
     s.form = true
     s.form_error = ""
@@ -317,12 +353,18 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             s.query = text.clone()
             s.filter()
         }
+        // A character typed while a button had the keyboard.
+        .Typed(text) => {
+            s.query.push(text)
+            s.filter()
+            s.focus = "search"
+        }
         .Name(text) => s.name = text.clone()
         .Target(text) => s.target = text.clone()
         .Plain(msg) => match msg {
             .Select { at } => if at < s.machines.len() && !s.form {
                 s.selected = at
-                if !target_of(s).is_empty() {
+                if usable(target_of(s)) && s.locked.is_empty() {
                     let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
                 }
                 s.connect()
@@ -330,7 +372,9 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             .Add => s.open_form(.None)
             .Edit => if s.selected < s.machines.len() { s.open_form(.Some(s.selected)) }
             .Remove => {
-                if !s.confirm_remove {
+                if s.editing is .Some(at) && is_vm(s, at) {
+                    s.form_error = VM_KEPT
+                } else if !s.confirm_remove {
                     s.confirm_remove = true
                 } else if s.editing is .Some(at) {
                     let next = Vec.new<omcore.Machine>()
@@ -373,7 +417,7 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             }
             .OpenApp { at } => s.open_app(at)
             .Close => s.visible = false
-            .Tick | .Typed => {}
+            .Tick => {}
         }
     }
 }

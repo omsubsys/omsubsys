@@ -17,11 +17,11 @@ priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure 
         .Ok(_) => {}
         .Err(_) => s.locked = "Could not make the settings folder private."
     }
-    s.notice = s.locked.clone()
+    let problem = s.locked.clone()
     match try omcore.load_machines(machines_path(s)) {
         // VM profiles have no place here yet, but are kept when saving.
         .Ok(machines) => s.machines = machines.clone()
-        .Err(e) => s.notice = e.message.clone()
+        .Err(e) => problem = e.message.clone()
     }
     if (try omcore.load_host(s.paths.target)) is .Ok(host) {
         for i in 0u64..s.machines.len() {
@@ -29,6 +29,8 @@ priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure 
         }
     }
     s.connect()
+    // After connecting, which starts with a clean footer.
+    s.notice = problem.clone()
     s
 }
 
@@ -80,6 +82,7 @@ priv fn serve(class: str) -> u8
     let opened = false
     let quit = false
     let showing = true
+    let was_active = false
     let install_started = false
     while !quit && !r.should_exit() {
         r.sh.clear()
@@ -129,13 +132,17 @@ priv fn serve(class: str) -> u8
             }
         }
         let changed = false
-        // Typing always reaches the search: outside the form it keeps the
-        // keyboard, whatever was clicked and however the window came forward.
+        // The search has the keyboard by default: on start, on activation and
+        // after a click. Focus moved by Tab stays where it is.
+        let active = (r.window(ui.app.MAIN)).map({ move w => w.focused }) ?? false
+        if active && !was_active && !s.form { s.focus = "search" }
+        was_active = active
         if r.find_slot(ui.app.MAIN) is .Some(at) {
             if r.take_slot(at) is .Some(lw) {
                 let held = lw.session.scene.focused()
+                let by_keyboard = lw.session.scene.focus_visible()
                 r.restore_slot(at, move lw)
-                if !s.form && held != field_id("search") { s.focus = "search" }
+                if !s.form && held != field_id("search") && (held.is_none() || !by_keyboard) { s.focus = "search" }
                 // Asked for again until the field has it: it may not be drawn yet.
                 if !s.focus.is_empty() && (s.form || s.load != .NoMachine) {
                     if held == field_id(s.focus) {

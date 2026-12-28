@@ -455,3 +455,20 @@ priv fn port_of(m: Machine) -> Port {
 }
 
 priv fn one(port: Port) -> Vec<Port> { [port] }
+
+test "a remote entry holding a vm address loads with the others intact" {
+    let loaded = parse_machines("[{\"name\":\"a\",\"kind\":\"remote\",\"destination\":\"vm://u:2222\"},{\"name\":\"b\",\"kind\":\"remote\",\"destination\":\"user@host\"}]")?
+    assert loaded.len() == 2
+    assert loaded[0].connection == .Remote { destination: "vm://u:2222" }
+    assert loaded[1].connection == .Remote { destination: "user@host" }
+}
+
+@target(os: "macos")
+test "a folder whose name ends in a colon is made like any other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = scratch()?
+        write_private("$dir/odd:/file", std.bytes.of_str("x").view_of())?
+        assert read("$dir/odd:/file")? == "x"
+        remove_quietly(dir)
+    }
+}
