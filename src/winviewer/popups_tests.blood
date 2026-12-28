@@ -1,0 +1,62 @@
+namespace winviewer
+
+priv fn slot(id: str, parent: str) -> Slot { Slot { id: id.clone(), parent: parent.clone(), shown: true } }
+
+test "typing in a second ordinary window goes to no other stream" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", ""), slot("3", "1")]
+    assert key_target(slots.view_of(), 1) == 1
+    // The first window's popup takes the first window's keys only.
+    assert key_target(slots.view_of(), 0) == 2
+}
+
+test "keys go to the newest open popup of the focused window" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", "1"), slot("3", "2")]
+    assert key_target(slots.view_of(), 0) == 2
+    slots[2].shown = false
+    assert key_target(slots.view_of(), 0) == 1
+    slots[1].shown = false
+    assert key_target(slots.view_of(), 0) == 0
+}
+
+test "a click outside closes the window's popups, a click in one does not" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", ""), slot("3", "1"), slot("4", "3")]
+    assert dismissed_by_click(slots.view_of(), 0).len() == 2
+    assert dismissed_by_click(slots.view_of(), 1).len() == 0
+    assert dismissed_by_click(slots.view_of(), 2).len() == 0
+}
+
+test "typed characters and composition are routed as keys are" {
+    assert is_keyboard(win.WM_CHAR) && is_keyboard(win.EVENT_COMPOSING) && is_keyboard(win.WM_KEYDOWN)
+    assert !is_keyboard(win.WM_LBUTTONDOWN)
+}
+
+test "closing a window takes its own popups only" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", ""), slot("3", "1"), slot("4", "3"), slot("5", "2")]
+    assert belongs_to(slots.view_of(), 2, 0) && belongs_to(slots.view_of(), 3, 0)
+    assert !belongs_to(slots.view_of(), 4, 0) && !belongs_to(slots.view_of(), 1, 0)
+}
+
+test "without the agent's word every window is ordinary" {
+    assert popup_owner(.None, ["1"]).is_none()
+    assert popup_owner(.Some(omcore.Place { popup: false, parent: 1, x: 0, y: 0 }), ["1"]).is_none()
+    assert popup_owner(.Some(omcore.Place { popup: true, parent: 1, x: 0, y: 0 }), []).is_none()
+}
+
+test "a popup's parent is one of the viewer's windows, else it goes by the pointer" {
+    let .Some(named) = popup_owner(.Some(omcore.Place { popup: true, parent: 2, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
+    assert named.id == "2" && !named.by_pointer
+    for parent in [0u32, 9u32] {
+        let .Some(owner) = popup_owner(.Some(omcore.Place { popup: true, parent: parent, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
+        assert owner.id == "1" && owner.by_pointer
+    }
+}
+
+test "a popup is placed over its parent at the parent's scale and kept on the monitor" {
+    let work: (i32, i32, i32, i32) = (0, 0, 1920, 1040)
+    assert popup_rect((100, 50), (800, 600), (800, 600), (10, 20), (304, 355), work) == (110, 70, 304, 355)
+    assert popup_rect((100, 50), (800, 600), (1200, 900), (10, 20), (304, 355), work) == (115, 80, 456, 533)
+    assert popup_rect((1800, 900), (800, 600), (800, 600), (0, 0), (304, 355), work) == (1616, 685, 304, 355)
+    assert popup_rect((0, 0), (800, 600), (800, 600), (-5, -5), (10, 10), work) == (0, 0, 10, 10)
+    // Whatever the agent says, it stays on the monitor.
+    assert popup_rect((0, 0), (800, 600), (800, 600), (2147483647, -2147483647), (10, 10), work) == (1910, 0, 10, 10)
+}

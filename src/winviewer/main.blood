@@ -4,6 +4,8 @@ namespace winviewer
 
 /// The longest a frame or a queued control waits for the loop.
 priv const TURN_MS: u32 = 8
+/// How long an Escape to a popup has to get there before its stream ends.
+priv const LEAVE_MS: u64 = 300
 priv const TITLE: str = "omsubsys"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } {
@@ -154,6 +156,80 @@ priv fn watch_thread(move args: omcore.WindowWatch) -> u8 needs { std.sys.Proces
     omcore.run_window_watch(move args)
 }
 
+/// Gives a message to its window. Keys go to that window's open popup, if it
+/// has one, and to no other window.
+pub fn deliver(mut windows: Vec<Remote>, message: win.Message) -> bool
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, std.Unsafe }
+{
+    for i in 0u64..windows.len() {
+        if windows[i].window == 0 || windows[i].window != message.window { continue }
+        let slots = Vec.new<Slot>()
+        for j in 0u64..windows.len() { slots.push(windows[j].slot()) }
+        if is_keyboard(message.message) {
+            let target = key_target(slots.view_of(), i)
+            return windows[target].handle(message)
+        }
+        // Another program came forward: the window's popups go.
+        if message.message == win.EVENT_FOCUS && message.wparam == 0u64 {
+            for j in 0u64..windows.len() {
+                if belongs_to(slots.view_of(), j, i) { windows[j].escape() }
+            }
+        }
+        // A click outside an ordinary window's popups closes them, and is not
+        // passed on, as with a Windows menu.
+        if is_press(message.message) {
+            let dismissed = dismissed_by_click(slots.view_of(), i)
+            for j in dismissed.view_of() { windows[j].escape() }
+            if dismissed.len() > 0 { return true }
+        }
+        return windows[i].handle(message)
+    }
+    false
+}
+
+/// Makes new popups, and closes what the user asked to: a window's popups are
+/// sent Escape on their own streams first.
+priv fn arrange(mut windows: Vec<Remote>) needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, std.Unsafe } {
+    let anchors = Vec.new<(str, u64, (u32, u32))>()
+    for i in 0u64..windows.len() {
+        if !windows[i].is_popup() { anchors.push(windows[i].anchor()) }
+    }
+    for i in 0u64..windows.len() {
+        let was = windows[i].is_popup()
+        windows[i].adopt_owner(anchors.view_of())
+        if !was && windows[i].is_popup() {
+            // What the owner holds would otherwise never be released.
+            let owner = windows[i].slot().parent.clone()
+            for j in 0u64..windows.len() {
+                if windows[j].slot().id == owner { windows[j].release_keys() }
+            }
+        }
+    }
+    let slots = Vec.new<Slot>()
+    for i in 0u64..windows.len() { slots.push(windows[i].slot()) }
+    // Windows destroys a popup's window with its owner's.
+    for i in 0u64..windows.len() {
+        if windows[i].orphaned(anchors.view_of()) && !windows[i].closing() {
+            windows[i].escape()
+            windows[i].close_by(win.Kernel.tick_count() + LEAVE_MS)
+        }
+    }
+    let now = win.Kernel.tick_count()
+    for i in 0u64..windows.len() {
+        if !windows[i].asked_to_close() || windows[i].closing() { continue }
+        let popups = false
+        for j in 0u64..windows.len() {
+            if belongs_to(slots.view_of(), j, i) {
+                popups = true
+                if slots[j].shown { windows[j].escape() }
+                windows[j].close_by(now + LEAVE_MS)
+            }
+        }
+        windows[i].close_by(if popups { now + LEAVE_MS } else { now })
+    }
+    for i in 0u64..windows.len() { windows[i].close_if_due(now) }
+}
+
 /// The message loop. Ends when the app has no window left and none can appear.
 priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omcore.Watched>, icons: std.sync.Channel<Vec<u8>>, name: str, instance: u64) -> str
     needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, win.Icons, win.Instance, win.Relaunch, std.Unsafe,
@@ -177,12 +253,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
         let message = win.empty_message()
         while win.User.peek_message(mut message, 0u64, 0u32, 0u32, 1u32) != 0 {
             let taken = false
-            for i in 0u64..windows.len() {
-                if windows[i].window != 0 && windows[i].window == message.window {
-                    taken = windows[i].handle(message)
-                    break
-                }
-            }
+            taken = deliver(mut windows, message)
             if !taken {
                 // A drag or resize starts inside this call.
                 park(owner, Open { windows: windows, errors: errors })
@@ -201,7 +272,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                             errors.push(LIMIT_NOTICE.clone())
                         } else {
                             let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
-                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner) is .Some(remote) {
+                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner, windows.len() > 0, id.clone()) is .Some(remote) {
                                 windows.push_linear(remote)
                                 opened = true
                             } else {
@@ -237,6 +308,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
             windows[i].set_icon(small, big)
             if lock != 0u64 { windows[i].adopt(name, agent.relaunch) }
         }
+        arrange(mut windows)
         // Popping twice keeps the order.
         let held = Vec.new_linear<Remote>()
         while windows.len() > 0 {

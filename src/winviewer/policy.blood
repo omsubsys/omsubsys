@@ -74,3 +74,13 @@ pub fn key_event(wparam: u64, lparam: i64) -> wininput.KeyEvent {
         extended: (bits & 0x1000000u64) != 0u64
     }
 }
+
+/// Keys, the characters Windows makes of them, and input method changes.
+pub fn is_keyboard(kind: u32) -> bool {
+    kind == win.WM_KEYDOWN || kind == win.WM_KEYUP || kind == win.WM_SYSKEYDOWN || kind == win.WM_SYSKEYUP ||
+        kind == win.WM_CHAR || kind == win.EVENT_COMPOSING
+}
+
+pub fn is_press(kind: u32) -> bool {
+    kind == win.WM_LBUTTONDOWN || kind == win.WM_RBUTTONDOWN || kind == win.WM_MBUTTONDOWN
+}

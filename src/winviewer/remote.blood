@@ -30,6 +30,23 @@ pub linear struct Remote {
     priv unsent: bool
     /// The new connection has not drawn yet.
     priv stale: bool
+    /// Opened after another window: it keeps the guest's size.
+    priv own_size: bool
+    /// The guest's id for the window.
+    priv id: str
+    /// What the agent last said of it; an agent without `Place` says nothing.
+    priv place: Option<omcore.Place>
+    /// While this is a popup: its owner's id, Win32 window and guest size.
+    priv parent: str
+    priv owner: u64
+    priv owner_guest: (u32, u32)
+    /// A popup's owner has been looked for.
+    priv decided: bool
+    /// Where the pointer was, for a popup with no parent named.
+    priv by_pointer: Option<(i32, i32)>
+    /// The user clicked close, and the tick at which it takes effect.
+    priv asked: bool
+    priv close_at: u64
     priv engine: wininput.Engine
     priv clipboard: omcore.ClipboardState
     priv frame: Option<omcore.Picture>
@@ -37,7 +54,7 @@ pub linear struct Remote {
     /// The title of a window that has none.
     priv name: str
     priv focused: bool
-    /// The user closed the window.
+    /// The window is finished.
     priv closed: bool
     priv has_icon: bool
 }
@@ -75,7 +92,7 @@ priv fn Link.close(move l: Link) needs { std.sys.Threads } {
     std.sync.Channel.release(move updates)
 }
 
-pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64) -> Option<Remote>
+pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64, own_size: bool, move id: str) -> Option<Remote>
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, win.Kernel, std.Unsafe }
 {
     let .Some(link) = connect(argv.clone()) else { return .None }
@@ -95,6 +112,16 @@ pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner
         high: 0
         unsent: false
         stale: false
+        own_size: own_size
+        id: id
+        place: .None
+        parent: ""
+        owner: 0
+        owner_guest: (0, 0)
+        by_pointer: .None
+        decided: false
+        asked: false
+        close_at: 0
         engine: wininput.Engine.new(wininput.DEFAULT_QUEUE_CAPACITY)
         clipboard: omcore.ClipboardState {}
         frame: .None
@@ -125,9 +152,9 @@ pub fn Remote.reconnect(move r: Remote) -> Remote
 {
     if r.retry_at == 0 || win.Kernel.tick_count() * 1000000u64 < r.retry_at { return r }
     let .Some(fresh) = connect(r.argv.clone()) else { return r }
-    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
+    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, own_size, id, place, parent, owner, owner_guest, by_pointer, decided, asked, close_at, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
     link.close()
-    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, own_size: own_size, id: id, place: place, parent: parent, owner: owner, owner_guest: owner_guest, by_pointer: by_pointer, decided: decided, asked: asked, close_at: close_at, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
 }
 
 /// Once there is a window: lets a second launch find it.
@@ -164,6 +191,10 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
     loop {
         let .Ok(update) = r.link.updates.try_recv() else { break }
         r.link.delivery.apply(update)
+        if update.place is .Some(place) {
+            r.place = .Some(place)
+            if !r.parent.is_empty() && r.window != 0 { win.move_popup(r.window, r.popup_at()) }
+        }
         if update.title is .Some(title) {
             r.title = if title.is_empty() { r.name.clone() } else { title.clone() }
             if r.window != 0 { win.title_window(r.window, r.title) }
@@ -191,9 +222,14 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
         if update.destroyed { alive = false }
     }
     let state = std.ffi.MutPtr.from_raw<u64>(r.block)
-    if fresh {
+    // A popup's window waits until its owner is known.
+    let popup = if r.place is .Some(p) { p.popup } else { false }
+    let waiting = popup && r.window == 0 && !r.decided
+    if !waiting && (fresh || (popup && r.window == 0 && r.frame.is_some())) {
+        fresh = true
         if r.retries > 0 && r.window != 0 { win.title_window(r.window, r.title) }
         r.retries = 0
+        let reconnected = r.stale
         if r.stale {
             // Anything recorded while down never reached this connection.
             restart_input(mut r.engine, r.focused)
@@ -202,7 +238,12 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
         }
         let shown = r.window == 0
         if shown {
-            r.window = win.open_window(r.title, r.block)
+            r.window = if r.parent.is_empty() {
+                let own: Option<(u32, u32)> = if r.own_size && r.frame is .Some(picture) { .Some((picture.width, picture.height)) } else { .None }
+                win.open_window(r.title, r.block, own)
+            } else {
+                win.open_popup(r.owner, r.popup_at(), r.block)
+            }
             if r.window == 0 {
                 errors.push("Cannot create a window.")
                 return false
@@ -212,6 +253,15 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
             let _ = win.User.show_window(r.window, 4)
         }
         r.engine.shown()
+        if !r.parent.is_empty() {
+            // It takes keys without the Windows focus.
+            r.engine.focus_gained()
+            win.move_popup(r.window, r.popup_at())
+        } else if r.own_size && (shown || reconnected) {
+            // Its size is the guest's until the user changes it.
+            let client = win.client_size(r.window)
+            r.link.delivery.keep_size((client.0.to_f64(), client.1.to_f64()))
+        }
     }
     if fresh || state.read_at(win.SURFACE_LOST) != 0u64 {
         state.write_at(win.SURFACE_LOST, 0u64)
@@ -224,7 +274,10 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
     if r.window != 0 && r.frame is .Some(picture) {
         let client = win.client_size(r.window)
         r.engine.set_view((picture.width, picture.height), client)
-        r.link.delivery.sync_viewport((client.0.to_f64(), client.1.to_f64()), state.read_at(win.SURFACE_SIZING) != 0u64, win.Kernel.tick_count() * 1000000u64)
+        // A popup is never resized.
+        if r.parent.is_empty() {
+            r.link.delivery.sync_viewport((client.0.to_f64(), client.1.to_f64()), state.read_at(win.SURFACE_SIZING) != 0u64, win.Kernel.tick_count() * 1000000u64)
+        }
     }
     r.send_input()
     r.link.delivery.flush_motion()
@@ -354,7 +407,7 @@ priv fn Remote.write_clipboard(mut r: Remote) needs { Desktop, std.Unsafe } {
 pub fn Remote.handle(mut r: Remote, message: win.Message) -> bool needs { Desktop, std.Unsafe } {
     let kind = message.message
     if kind == win.EVENT_CLOSE {
-        r.closed = true
+        r.asked = true
     } else if kind == win.WM_CLIPBOARDUPDATE {
         if r.focused { r.offer_clipboard() }
     } else if kind == win.WM_CHAR {
@@ -416,4 +469,87 @@ pub fn Remote.set_icon(mut r: Remote, small: u64, big: u64) needs { win.Icons } 
     if r.has_icon || r.window == 0 || (small == 0 && big == 0) { return }
     win.set_app_icon(r.window, small, big)
     r.has_icon = true
+}
+
+pub fn Remote.slot(r: Remote) -> Slot needs { win.User } {
+    Slot { id: r.id.clone(), parent: r.parent.clone(), shown: r.window != 0 && r.frame.is_some() && win.User.is_visible(r.window) != 0 }
+}
+
+pub fn Remote.is_popup(r: Remote) -> bool { !r.parent.is_empty() }
+
+/// A popup whose owner is not among `anchors` any more.
+pub fn Remote.orphaned(r: Remote, anchors: [(str, u64, (u32, u32))]) -> bool {
+    if !r.is_popup() { return false }
+    for anchor in anchors {
+        if anchor.0 == r.parent && anchor.1 == r.owner { return false }
+    }
+    true
+}
+
+/// Its id, Win32 window and guest size, for a popup to be placed against.
+pub fn Remote.anchor(r: Remote) -> (str, u64, (u32, u32)) {
+    let size = if r.frame is .Some(picture) { (picture.width, picture.height) } else { (0u32, 0u32) }
+    (r.id.clone(), r.window, size)
+}
+
+/// Before its first window: makes it a popup, if the agent said so, of one of
+/// `anchors`, the ordinary windows on screen.
+pub fn Remote.adopt_owner(mut r: Remote, anchors: [(str, u64, (u32, u32))]) needs { win.User } {
+    if r.window != 0 || !r.parent.is_empty() { return }
+    if r.place is .Some(p) { r.decided = p.popup }
+    let ids = Vec.new<str>()
+    for anchor in anchors {
+        if anchor.1 != 0 && anchor.0 != r.id { ids.push(anchor.0.clone()) }
+    }
+    let .Some(owner) = popup_owner(r.place, ids.view_of()) else { return }
+    for anchor in anchors {
+        if anchor.0 == owner.id {
+            r.owner = anchor.1
+            r.owner_guest = anchor.2
+        }
+    }
+    r.parent = owner.id.clone()
+    if owner.by_pointer { r.by_pointer = .Some(win.pointer_position()) }
+}
+
+/// Where this popup belongs on screen.
+priv fn Remote.popup_at(r: Remote) -> (i32, i32, i32, i32) needs { win.User } {
+    let size = if r.frame is .Some(picture) { (picture.width, picture.height) } else { (1u32, 1u32) }
+    let (origin, work) = win.client_origin(r.owner)
+    let client = win.client_size(r.owner)
+    if r.by_pointer is .Some(at) {
+        // At the owner's scale, with no offset to go by.
+        let sized = popup_rect(origin, r.owner_guest, client, (0, 0), size, work)
+        return on_monitor(at, (sized.2, sized.3), work)
+    }
+    let offset: (i32, i32) = if r.place is .Some(p) { (p.x, p.y) } else { (0, 0) }
+    popup_rect(origin, r.owner_guest, client, offset, size, work)
+}
+
+/// Escape, on this popup's own stream only.
+pub fn Remote.escape(mut r: Remote) needs { Desktop } {
+    if !r.is_popup() { return }
+    let key = wininput.KeyEvent { vkey: 0x1B, scancode: 1, extended: false }
+    let _ = r.engine.key_down(key, .Nothing)
+    let _ = r.engine.key_up(key)
+    r.send_input()
+}
+
+/// Releases what is held, when a popup takes the keys from this window.
+pub fn Remote.release_keys(mut r: Remote) {
+    restart_input(mut r.engine, r.focused)
+    r.send_input()
+}
+
+pub fn Remote.asked_to_close(r: Remote) -> bool { r.asked }
+
+pub fn Remote.closing(r: Remote) -> bool { r.close_at != 0 }
+
+/// Closes it at `at`, in ticks.
+pub fn Remote.close_by(mut r: Remote, at: u64) {
+    if r.close_at == 0 { r.close_at = at }
+}
+
+pub fn Remote.close_if_due(mut r: Remote, now: u64) {
+    if r.close_at != 0 && now >= r.close_at { r.closed = true }
 }

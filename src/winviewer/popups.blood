@@ -1,0 +1,104 @@
+/// The rules for popup windows (menus, tooltips, combo lists), apart from
+/// Win32. An agent says which windows are popups; one that cannot leaves every
+/// window ordinary.
+namespace winviewer
+
+/// One viewer window, as the rules need it.
+pub struct Slot {
+    pub id: str
+    /// The parent's id for a popup, "" for an ordinary window.
+    pub parent: str
+    /// It has a window on screen.
+    pub shown: bool
+}
+
+/// Where a popup goes: the window that owns it, and whether it is placed by the
+/// pointer because the agent named no window the viewer has.
+pub struct Owner {
+    pub id: str
+    pub by_pointer: bool
+}
+
+/// The owner of a window the agent calls a popup, from `ids`, the ordinary
+/// windows the viewer has. `.None` for an ordinary window. The agent is not
+/// trusted: a parent the viewer does not have counts as none.
+pub fn popup_owner(place: Option<omcore.Place>, ids: [str]) -> Option<Owner> {
+    let .Some(p) = place else { return .None }
+    if !p.popup || ids.len() == 0 { return .None }
+    let named = "${p.parent}"
+    for id in ids {
+        if id == named { return .Some(Owner { id: named.clone(), by_pointer: false }) }
+    }
+    .Some(Owner { id: ids[0].clone(), by_pointer: true })
+}
+
+/// Whether the popup at `at` belongs to window `of`, directly or through other
+/// popups.
+pub fn belongs_to(slots: [Slot], at: u64, of: u64) -> bool {
+    let id: str = slots[at].parent.clone()
+    for _ in 0..slots.len() {
+        if id.is_empty() { return false }
+        if id == slots[of].id { return true }
+        let above: str = ""
+        for slot in slots {
+            if slot.id == id { above = slot.parent.clone() }
+        }
+        id = above
+    }
+    false
+}
+
+/// The window whose stream takes a key that Windows gave to window `focused`:
+/// its newest open popup, else itself. Never another ordinary window.
+pub fn key_target(slots: [Slot], focused: u64) -> u64 {
+    let target = focused
+    for i in 0..slots.len() {
+        if slots[i].shown && belongs_to(slots, i, focused) { target = i }
+    }
+    target
+}
+
+/// The popups a button press in window `at` closes: its own, if it is an
+/// ordinary window. A press in a popup is the guest's to handle.
+pub fn dismissed_by_click(slots: [Slot], at: u64) -> Vec<u64> {
+    let found = Vec.new<u64>()
+    if !slots[at].parent.is_empty() { return found }
+    for i in 0u64..slots.len() {
+        if slots[i].shown && belongs_to(slots, i, at) { found.push(i) }
+    }
+    found
+}
+
+/// A popup's place on screen: `left`, `top`, `width`, `height`. `origin` is the
+/// parent's client area, `parent` its guest and client sizes, which give the
+/// scale, and `work` the monitor's work area as left, top, right, bottom.
+pub fn popup_rect(origin: (i32, i32), guest: (u32, u32), client: (u32, u32), offset: (i32, i32), size: (u32, u32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let scale: f64 = 1.0
+    let inset: (i32, i32) = (0, 0)
+    if wininput.fit(guest.0, guest.1, client.0, client.1) is .Some(picture) {
+        scale = picture.width.to_f64() / guest.0.to_f64()
+        inset = (picture.x.to_i32(), picture.y.to_i32())
+    }
+    let width = std.num.min((size.0.to_f64() * scale + 0.5).floor().to_u32().to_i32(), work.2 - work.0)
+    let height = std.num.min((size.1.to_f64() * scale + 0.5).floor().to_u32().to_i32(), work.3 - work.1)
+    let left = origin.0 + inset.0 + scaled(offset.0, scale)
+    let top = origin.1 + inset.1 + scaled(offset.1, scale)
+    on_monitor((left, top), (width, height), work)
+}
+
+/// A rectangle of `size` at `at`, or as near as the work area allows.
+pub fn on_monitor(at: (i32, i32), size: (i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let width = std.num.min(size.0, work.2 - work.0)
+    let height = std.num.min(size.1, work.3 - work.1)
+    (std.num.max(work.0, std.num.min(at.0, work.2 - width)), std.num.max(work.1, std.num.min(at.1, work.3 - height)), width, height)
+}
+
+priv fn scaled(v: i32, scale: f64) -> i32 {
+    // The agent's numbers are not trusted.
+    let v = std.num.clamp(v, -65536, 65536)
+    if v < 0 { return 0 - magnitude(0 - v, scale) }
+    magnitude(v, scale)
+}
+
+priv fn magnitude(v: i32, scale: f64) -> i32 { (v.to_f64() * scale + 0.5).floor().to_u32().to_i32()
+}
