@@ -39,9 +39,6 @@ programs, `icons.py`, `install-linux.sh` and `linux-agents.tar`, which the
 launcher reads from beside itself. They are unsigned build outputs, not
 releases.
 
-A second set of jobs still checks the Rust crates in `crates/` with Cargo. They
-go when the crates do.
-
 No hosted job needs Docker Desktop, Hyper-V, an interactive desktop or elevation.
 
 ### Caching

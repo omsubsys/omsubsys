@@ -1,17 +1,11 @@
 # Build and test output
-debug
-target
 dist/
-**/*.rs.bk
 *.pdb
-**/mutants.out*/
-rustc-ice-*.txt
 __pycache__/
 *.pyc
 
 # Local settings and diagnostics
 .DS_Store
-/.cargo/
 /omarchy-launchpad.local
 /omarchy-launchpad.machines.json
 /errors.txt
