@@ -194,7 +194,7 @@ read (see the security review for the seed-authenticity residual risk).
   "schema_version": 1,
   "provisioning_id": "3f0c8a52-9b7e-4c21-8d64-1a2b3c4d5e6f",
   "guest": {
-    "username": "scott",
+    "username": "dev",
     "hostname": "omarchy",
     "authorized_ssh_public_key": "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIKCapfR6Z1mAL/lV+NwtKhSlyZ0jvpf4ZBJ/+Tg0VaTw omsubsys-fixture-client"
   },

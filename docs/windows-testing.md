@@ -67,8 +67,9 @@ cache (`%LOCALAPPDATA%\blood\cache`) is cleared.
 `C:\dev\tools\linux-agents`, after checking their checksums. Without them the
 launcher cannot set up a machine. For the development VM, run
 `scripts/windows/linux-agents` on the Mac: it fetches the ones the workflow
-built for the pinned revisions, so the workflow must have run once since a pin
-changed.
+built for the pinned revisions and build scripts, from a commit on `main` or the
+current branch. After a pin changes, or a rebase, the workflow may have to run
+first.
 
 ## Self-hosted hardware checks (`.github/workflows/windows-hardware.yml`)
 
@@ -84,6 +85,17 @@ The workflow runs `scripts/windows/provision-tools.ps1` and
 `scripts/windows/test.ps1`. These are the hosted x64 tests again, on a real
 desktop with Hyper-V: a test that needs elevation checks for it as it runs. No
 test creates a VM or drives a window yet, so those are still checked by hand.
+
+## The development VM
+
+`scripts/windows/fixture` and `scripts/windows/linux-agents` run on the Mac and
+need two variables, which this repository does not hold:
+
+    export WINDEV_HOST=user@host       # the Linux machine that runs the Windows VM
+    export WINDEV_VM=/path/to/vm.sh    # runs PowerShell in the VM: vm.sh ps CODE
+
+`linux-agents` also uses `WINDEV_USER` (by default the VM's own user name),
+`WINDEV_PORT` (12222) and `WINDEV_KEY` (`~/.ssh/id_ed25519`) to copy files.
 
 ## Linux fixture (`scripts/windows/fixture`)
 

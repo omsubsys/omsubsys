@@ -159,7 +159,7 @@ test "the fixture seed has the required contents" {
     provide { std.sys.SystemFs } {
         let seed = parse_seed(fixture("seed/seed.json")?.view_of())?
         assert seed.schema_version == 1 && seed.provisioning_id == SEED_ID
-        assert seed.username == "scott" && seed.hostname == "omarchy"
+        assert seed.username == "dev" && seed.hostname == "omarchy"
         let client = parse_ssh_ed25519_public_key("client", seed.authorized_ssh_public_key)?
         assert client.comment == (.Some("omsubsys-fixture-client"))
         assert seed.password_hash.starts_with("$$6$$rounds=")

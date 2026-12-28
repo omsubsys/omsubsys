@@ -68,9 +68,10 @@ A source build does not bundle the Linux bridge agent. To build the agent, or to
 ## Development
 
 `src/` holds the Blood packages: `omcore` (platform-neutral logic), `appkit`
-and `client` (the macOS app), `win`, `wininput`, `winclient`, `winviewer` and
-`winhyperv` (the Windows app), `vmcontract` (local VM contracts), `smoke`
-(end-to-end scenarios, never packaged) and `proof` (AppKit feasibility checks).
+and `client` (the macOS app), `win`, `wininput`, `winclient`, `winviewer`,
+`winhyperv` and `winhyperv_helper` (the Windows app), `vmcontract` and `winvm`
+(local VM contracts and image delivery), `smoke` (end-to-end scenarios, never
+packaged) and `proof` (AppKit feasibility checks).
 See [package boundaries](docs/architecture.md) and
 [Windows testing](docs/windows-testing.md).
 
