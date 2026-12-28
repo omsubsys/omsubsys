@@ -505,7 +505,7 @@ pub fn Remote.anchor(r: Remote) -> (str, u64, (u32, u32)) {
 }
 
 /// Before its first window: makes it a popup, if the agent said so, of one of
-/// `anchors`, the ordinary windows on screen.
+/// `anchors`, the windows on screen with the ordinary ones first.
 pub fn Remote.adopt_owner(mut r: Remote, anchors: [(str, u64, (u32, u32))]) needs { win.User } {
     if r.window != 0 || !r.parent.is_empty() { return }
     if r.place is .Some(p) { r.decided = p.popup }

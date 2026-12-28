@@ -194,6 +194,10 @@ priv fn arrange(mut windows: Vec<Remote>) needs { win.User, win.Kernel, win.Dire
     for i in 0u64..windows.len() {
         if !windows[i].is_popup() { anchors.push(windows[i].anchor()) }
     }
+    // A submenu's parent is a popup. Ordinary windows stay first.
+    for i in 0u64..windows.len() {
+        if windows[i].is_popup() { anchors.push(windows[i].anchor()) }
+    }
     for i in 0u64..windows.len() {
         windows[i].adopt_owner(anchors.view_of())
     }
