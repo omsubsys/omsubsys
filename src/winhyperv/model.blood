@@ -1,0 +1,184 @@
+/// Plain data: what the probe finds and what evaluation reports.
+namespace winhyperv
+
+/// Windows 11 21H2.
+pub const MIN_WINDOWS_BUILD: u32 = 22_000
+pub const GIB: u64 = 1_073_741_824
+pub const MIN_TOTAL_MEMORY_BYTES: u64 = 8_589_934_592
+pub const MIN_AVAILABLE_MEMORY_BYTES: u64 = 2_147_483_648
+pub const MIN_FREE_DISK_BYTES: u64 = 21_474_836_480
+pub const ADMINISTRATORS_SID: str = "S-1-5-32-544"
+/// Built-in group that grants medium-integrity VM management rights.
+pub const HYPERV_ADMIN_GROUP_SID: str = "S-1-5-32-578"
+
+pub fn required_features() -> Vec<str> {
+    ["Microsoft-Hyper-V-Hypervisor", "Microsoft-Hyper-V-Services", "Microsoft-Hyper-V-Management-Clients"]
+}
+
+pub fn required_services() -> Vec<str> { ["vmms", "hvhost"] }
+
+@derive(Eq, Show)
+pub enum WindowsEdition { Home, Pro, Enterprise, Education, Server, Other { raw: str } }
+
+/// From the non-localized `EditionID`, falling back to `ProductName` ("" if none)
+/// only when the id is empty or unfamiliar.
+pub fn classify_edition(edition_id: str, product_name: str) -> WindowsEdition {
+    let id = std.text.lower(std.text.trim(edition_id))
+    let home: Vec<str> = ["core", "coren", "coresinglelanguage", "corecountryspecific", "starter"]
+    if home.contains(id) { return .Home }
+    let pro: Vec<str> = ["professional", "professionaln", "professionalworkstation"]
+    if pro.contains(id) { return .Pro }
+    let enterprise: Vec<str> = ["enterprise", "enterprisen", "enterprises", "enterprisesn", "iotenterprise", "iotenterprisem"]
+    if enterprise.contains(id) { return .Enterprise }
+    let education: Vec<str> = ["education", "educationn"]
+    if education.contains(id) { return .Education }
+    if id.starts_with("server") { return .Server }
+    let product = std.text.lower(product_name)
+    if product.contains("enterprise") { return .Enterprise }
+    if product.contains("education") { return .Education }
+    if product.contains("server") { return .Server }
+    if product.contains("home") { return .Home }
+    if product.contains("pro") || product.contains("workstation") { return .Pro }
+    let raw = std.text.trim(edition_id)
+    if !raw.is_empty() { return .Other { raw: raw } }
+    let name = std.text.trim(product_name)
+    .Other { raw: if name.is_empty() { "unknown" } else { name } }
+}
+
+pub fn WindowsEdition.supports_local_vms(e: WindowsEdition) -> bool {
+    match e { .Pro | .Enterprise => true, _ => false }
+}
+
+pub fn WindowsEdition.label(e: WindowsEdition) -> str {
+    match e {
+        .Home => "Home", .Pro => "Pro", .Enterprise => "Enterprise",
+        .Education => "Education", .Server => "Server", .Other { raw } => raw.clone(),
+    }
+}
+
+@derive(Eq, Show)
+pub enum HostArchitecture { X86_64, Aarch64, Other { raw: str } }
+
+pub fn HostArchitecture.label(a: HostArchitecture) -> str {
+    match a { .X86_64 => "x86_64", .Aarch64 => "aarch64", .Other { raw } => raw.clone() }
+}
+
+@derive(Copy, Eq, Show)
+pub enum FeatureState { Enabled, EnablePendingReboot, Disabled, Unknown }
+
+pub struct FeatureStatus { pub name: str, pub state: FeatureState }
+
+@derive(Copy, Eq, Show)
+pub enum ServiceState { Running, Stopped, StartPending, StopPending, Paused, Disabled, NotInstalled, Unknown }
+
+pub fn ServiceState.label(s: ServiceState) -> str {
+    match s {
+        .Running => "running", .Stopped => "stopped", .StartPending => "start pending",
+        .StopPending => "stop pending", .Paused => "paused", .Disabled => "disabled",
+        .NotInstalled => "not installed", .Unknown => "unknown",
+    }
+}
+
+pub struct ServiceStatus { pub name: str, pub state: ServiceState }
+
+@derive(Copy)
+pub struct MemoryStatus { pub total_bytes: u64, pub available_bytes: u64 }
+
+@derive(Copy)
+pub struct DiskStatus { pub total_bytes: u64, pub available_bytes: u64 }
+
+/// Machine policy that rules out local VMs while SSH still works.
+@derive(Copy)
+pub struct PolicyStatus { pub local_vm_creation_denied: bool = false, pub applocker_blocks_hyperv: bool = false }
+
+@derive(Copy)
+pub struct UserStatus {
+    pub is_elevated: bool = false
+    pub is_admin: bool = false
+    pub has_hyperv_admin_token: bool = false
+    pub in_hyperv_administrators_group: bool = false
+}
+
+/// The launcher stays medium integrity, so it needs the group in its token.
+pub fn UserStatus.can_manage_vms(u: UserStatus) -> bool {
+    u.has_hyperv_admin_token || (u.is_elevated && u.is_admin)
+}
+
+pub struct HostSnapshot {
+    pub edition: WindowsEdition
+    pub edition_id: str
+    pub product_name: Option<str>
+    pub build: u32
+    pub ubr: u32
+    pub architecture: HostArchitecture
+    pub hyperv_features: Vec<FeatureStatus>
+    pub firmware_virtualization_enabled: bool
+    pub services: Vec<ServiceStatus>
+    pub memory: MemoryStatus
+    pub disk: DiskStatus
+    pub pending_reboot: bool
+    pub policy: PolicyStatus
+    pub user: UserStatus
+}
+
+/// A missing entry is not assumed enabled.
+pub fn HostSnapshot.feature_state(s: HostSnapshot, name: str) -> Option<FeatureState> {
+    for f in s.hyperv_features {
+        if std.text.eq_ignore_ascii_case(f.name, name) { return .Some(f.state) }
+    }
+    .None
+}
+
+pub fn HostSnapshot.service_state(s: HostSnapshot, name: str) -> Option<ServiceState> {
+    for v in s.services {
+        if std.text.eq_ignore_ascii_case(v.name, name) { return .Some(v.state) }
+    }
+    .None
+}
+
+@derive(Copy, Eq, Show)
+pub enum CapabilityStatus {
+    Ready, SetupRequired, RebootRequired, SignOutRequired, Unsupported,
+    /// Feature state could not be read, so setup is not offered.
+    Unknown,
+}
+
+@derive(Copy, Eq, Show)
+pub enum IssueCode {
+    WindowsEditionHome, WindowsEditionUnsupported, UnsupportedArchitecture, UnsupportedWindowsBuild,
+    VmCreationDeniedByPolicy, AppLockerBlocksHyperV, FirmwareVirtualizationDisabled, LowMemory, LowDisk,
+    HyperVFeaturesMissing, HyperVFeatureStateUnknown, HyperVFeatureEnablePendingReboot, RebootPending,
+    RequiredServiceNotRunning, UserLacksVmManagementRights, SignOutPending,
+}
+
+pub struct CapabilityIssue { pub code: IssueCode, pub explanation: str, pub next_action: str }
+
+pub struct CapabilityReport {
+    pub status: CapabilityStatus
+    pub issues: Vec<CapabilityIssue>
+    /// SSH machines never depend on Hyper-V.
+    pub ssh_machines_available: bool
+    pub local_vms_available: bool
+    /// About the probing token; an elevated probe does not describe the launcher.
+    pub can_manage_vms: bool
+}
+
+pub fn CapabilityReport.is_ready(r: CapabilityReport) -> bool { r.status == CapabilityStatus.Ready }
+
+pub struct LocalVmBlocked { pub status: CapabilityStatus, pub message: str }
+
+/// Gate every local VM operation on this.
+pub fn CapabilityReport.require_local_vm_ready(r: CapabilityReport) fails { LocalVmBlocked } {
+    if r.is_ready() && r.local_vms_available { return }
+    let message = "local VM operation blocked (${r.status})"
+    if r.issues.len() > 0u64 {
+        message = "$message: ${r.issues[0u64].explanation} Next: ${r.issues[0u64].next_action}"
+    }
+    fail LocalVmBlocked { status: r.status, message: message }
+}
+
+/// GiB with one decimal place.
+pub fn gib_text(bytes: u64) -> str {
+    let tenths = bytes / GIB * 10u64 + (bytes % GIB * 10u64 + GIB / 2u64) / GIB
+    "${tenths / 10u64}.${tenths % 10u64}"
+}

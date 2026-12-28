@@ -1,5 +1,5 @@
 # Build a Windows program: scripts\windows\build.ps1 [-Out DIR] [ENTRY=NAME.exe ...]
-param([string]$Out = 'C:\dev\target\omsubsys-blood', [string[]]$Program = @('winclient.main=omsubsys.exe', 'winviewer.main=omsubsys-viewer.exe'))
+param([string]$Out = 'C:\dev\target\omsubsys-blood', [string[]]$Program = @('winclient.main=omsubsys.exe', 'winviewer.main=omsubsys-viewer.exe', 'winhyperv.main=omsubsys-hyperv-helper.exe'))
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 # Runs on x86-64 processors older than v3 too.
@@ -13,5 +13,6 @@ try {
         $entry, $name = $p -split '=', 2
         cmd /c "`"$env:BLOOD`" build $entry -o `"$Out\$name`" 2>&1"
         if ($LASTEXITCODE) { throw "building $entry failed" }
+        if ($name -eq 'omsubsys-hyperv-helper.exe') { & "$PSScriptRoot\require-admin.ps1" "$Out\$name" }
     }
 } finally { Pop-Location }

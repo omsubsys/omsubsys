@@ -1,0 +1,13 @@
+/// `omsubsys-hyperv-helper.exe`. Takes one fixed flag, prints JSON, and exits with a code the launcher decodes.
+namespace winhyperv
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
+    let args = std.os.args()
+    provide { std.Unsafe } {
+        provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, HostApi, SetupApi, DismApi } {
+            provide { HelperOps.Native } {
+                run_helper(args.view_of())?
+            }
+        }
+    }
+}

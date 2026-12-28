@@ -1,0 +1,232 @@
+/// The helper's fixed command surface, exit codes and preflight. No argument ever
+/// names a user, path, command, service or registry key.
+namespace winhyperv
+
+pub const HELPER_USAGE: str = "usage: omsubsys-hyperv-helper (--status | --enable-hyperv | --grant-user | --setup)"
+
+pub const EXIT_OK: i32 = 0
+pub const EXIT_USAGE: i32 = 2
+pub const EXIT_NOT_ELEVATED: i32 = 3
+pub const EXIT_UNSUPPORTED_HOST: i32 = 4
+pub const EXIT_REBOOT_REQUIRED: i32 = 10
+pub const EXIT_SIGN_OUT_REQUIRED: i32 = 11
+pub const EXIT_REBOOT_AND_SIGN_OUT_REQUIRED: i32 = 12
+pub const EXIT_ENABLE_FAILED: i32 = 20
+pub const EXIT_GRANT_FAILED: i32 = 21
+pub const EXIT_POLICY_BLOCKED: i32 = 22
+pub const EXIT_PROBE_FAILED: i32 = 23
+pub const EXIT_UNKNOWN_FAILURE: i32 = 24
+
+@derive(Copy, Eq, Show)
+pub enum HelperCommand { Status, EnableHyperV, GrantUser, Setup }
+
+pub fn helper_commands() -> Vec<HelperCommand> { [.Status, .EnableHyperV, .GrantUser, .Setup] }
+
+pub fn HelperCommand.flag(c: HelperCommand) -> str {
+    match c { .Status => "--status", .EnableHyperV => "--enable-hyperv", .GrantUser => "--grant-user", .Setup => "--setup" }
+}
+
+@derive(Eq, Show)
+pub enum HelperError {
+    InvalidArguments { why: str }
+    NotElevated
+    UnsupportedPlatform
+    UnsupportedHost { why: str }
+    PolicyBlocked { why: str }
+    ProbeFailed { why: str }
+    EnableFailed { why: str }
+    GrantFailed { why: str }
+    UnknownExitCode { code: i32 }
+}
+
+pub fn HelperError.exit_code(e: HelperError) -> i32 {
+    match e {
+        .InvalidArguments { .. } => EXIT_USAGE,
+        .NotElevated => EXIT_NOT_ELEVATED,
+        .UnsupportedPlatform | .UnsupportedHost { .. } => EXIT_UNSUPPORTED_HOST,
+        .PolicyBlocked { .. } => EXIT_POLICY_BLOCKED,
+        .ProbeFailed { .. } => EXIT_PROBE_FAILED,
+        .EnableFailed { .. } => EXIT_ENABLE_FAILED,
+        .GrantFailed { .. } => EXIT_GRANT_FAILED,
+        .UnknownExitCode { .. } => EXIT_UNKNOWN_FAILURE,
+    }
+}
+
+pub fn HelperError.message(e: HelperError) -> str {
+    match e {
+        .InvalidArguments { why } => "invalid arguments: $why",
+        .NotElevated => "helper process is not elevated",
+        .UnsupportedPlatform => "helper is only supported on Windows",
+        .UnsupportedHost { why } => "unsupported host: $why",
+        .PolicyBlocked { why } => "blocked by policy: $why",
+        .ProbeFailed { why } => "host probe failed: $why",
+        .EnableFailed { why } => "enabling Hyper-V failed: $why",
+        .GrantFailed { why } => "granting VM management rights failed: $why",
+        .UnknownExitCode { code } => "unknown helper exit code $code",
+    }
+}
+
+/// Exactly one known flag, matched whole.
+pub fn parse_helper_args(args: [str]) -> HelperCommand fails { HelperError } {
+    if args.len() == 0u64 { fail .InvalidArguments { why: "missing flag; $HELPER_USAGE" } }
+    if args.len() != 1u64 { fail .InvalidArguments { why: "expected exactly one flag; $HELPER_USAGE" } }
+    for c in helper_commands() {
+        if c.flag() == args[0u64] { return c }
+    }
+    fail .InvalidArguments { why: "unknown argument `${args[0u64]}`; $HELPER_USAGE" }
+}
+
+pub struct HelperStatus { pub snapshot: HostSnapshot, pub report: CapabilityReport }
+
+@derive(Copy, Eq, Show)
+pub struct EnableOutcome { pub already_enabled: bool, pub reboot_required: bool }
+
+@derive(Copy, Eq, Show)
+pub struct GrantOutcome { pub already_member: bool, pub sign_out_required: bool }
+
+/// What the helper does to the machine: native on Windows, faked in tests.
+pub service HelperOps {
+    fn is_elevated() -> bool;
+    fn status() -> HelperStatus fails { HelperError };
+    fn probe_report() -> CapabilityReport fails { HelperError };
+    fn enable_hyperv() -> EnableOutcome fails { HelperError };
+    fn grant_user() -> GrantOutcome fails { HelperError };
+}
+
+pub enum HelperResult {
+    Status { status: HelperStatus }
+    Enable { outcome: EnableOutcome }
+    Grant { outcome: GrantOutcome }
+    Setup { enable: EnableOutcome, grant: GrantOutcome }
+}
+
+@derive(Copy, Eq, Show)
+pub struct HelperExitStatus { pub success: bool, pub reboot_required: bool, pub sign_out_required: bool }
+
+pub fn exit_success(reboot_required: bool, sign_out_required: bool) -> HelperExitStatus {
+    HelperExitStatus { success: true, reboot_required: reboot_required, sign_out_required: sign_out_required }
+}
+
+pub fn HelperExitStatus.exit_code(s: HelperExitStatus) -> i32 {
+    if !s.success { EXIT_ENABLE_FAILED }
+    else if s.reboot_required && s.sign_out_required { EXIT_REBOOT_AND_SIGN_OUT_REQUIRED }
+    else if s.reboot_required { EXIT_REBOOT_REQUIRED }
+    else if s.sign_out_required { EXIT_SIGN_OUT_REQUIRED }
+    else { EXIT_OK }
+}
+
+pub fn HelperResult.exit_status(r: HelperResult) -> HelperExitStatus {
+    match r {
+        .Status { .. } => exit_success(false, false),
+        .Enable { outcome } => exit_success(outcome.reboot_required, false),
+        .Grant { outcome } => exit_success(false, outcome.sign_out_required),
+        .Setup { enable, grant } => exit_success(enable.reboot_required, grant.sign_out_required),
+    }
+}
+
+pub fn HelperResult.exit_code(r: HelperResult) -> i32 { r.exit_status().exit_code() }
+
+pub fn decode_exit_code(code: i32) -> HelperExitStatus fails { HelperError } {
+    if code == EXIT_OK { return exit_success(false, false) }
+    if code == EXIT_REBOOT_REQUIRED { return exit_success(true, false) }
+    if code == EXIT_SIGN_OUT_REQUIRED { return exit_success(false, true) }
+    if code == EXIT_REBOOT_AND_SIGN_OUT_REQUIRED { return exit_success(true, true) }
+    if code == EXIT_USAGE { fail .InvalidArguments { why: "helper rejected its arguments" } }
+    if code == EXIT_NOT_ELEVATED { fail .NotElevated }
+    if code == EXIT_UNSUPPORTED_HOST { fail .UnsupportedHost { why: "helper reported an unsupported host" } }
+    if code == EXIT_POLICY_BLOCKED { fail .PolicyBlocked { why: "helper reported a policy-blocked host" } }
+    if code == EXIT_ENABLE_FAILED { fail .EnableFailed { why: "helper could not enable Hyper-V" } }
+    if code == EXIT_GRANT_FAILED { fail .GrantFailed { why: "helper could not grant VM management rights" } }
+    if code == EXIT_PROBE_FAILED { fail .ProbeFailed { why: "helper could not probe the host" } }
+    fail .UnknownExitCode { code: code }
+}
+
+/// Nothing privileged runs on Home, unsupported, policy-blocked or unreadable hosts.
+priv fn preflight() needs { HelperOps } fails { HelperError } {
+    let report = HelperOps.probe_report()?
+    // Policy first: no status may carry a policy blocker into a change.
+    for i in report.issues {
+        if i.code == IssueCode.VmCreationDeniedByPolicy || i.code == IssueCode.AppLockerBlocksHyperV {
+            fail .PolicyBlocked { why: i.explanation.clone() }
+        }
+    }
+    for i in report.issues {
+        if i.code == IssueCode.HyperVFeatureStateUnknown { fail .ProbeFailed { why: i.explanation.clone() } }
+    }
+    match report.status {
+        .SetupRequired | .SignOutRequired | .Ready => {}
+        .RebootRequired => fail .UnsupportedHost { why: "Windows has a pending restart; restart Windows before retrying Hyper-V setup." }
+        .Unknown => fail .ProbeFailed { why: "could not determine the state of required Hyper-V features" }
+        .Unsupported => {
+            let why: str = "host cannot run local Hyper-V VMs"
+            if report.issues.len() > 0u64 { why = report.issues[0u64].explanation.clone() }
+            fail .UnsupportedHost { why: why }
+        }
+    }
+}
+
+pub fn execute_helper(args: [str]) -> HelperResult needs { HelperOps } fails { HelperError } {
+    let command = parse_helper_args(args)?
+    if !HelperOps.is_elevated() { fail .NotElevated }
+    match command {
+        .Status => .Status { status: HelperOps.status()? },
+        .EnableHyperV => {
+            preflight()?
+            .Enable { outcome: HelperOps.enable_hyperv()? }
+        }
+        .GrantUser => {
+            preflight()?
+            .Grant { outcome: HelperOps.grant_user()? }
+        }
+        .Setup => {
+            preflight()?
+            let enable = HelperOps.enable_hyperv()?
+            let grant = HelperOps.grant_user()?
+            .Setup { enable: enable, grant: grant }
+        }
+    }
+}
+
+/// Runs a command, prints its JSON (errors on stderr) and returns the exit code.
+pub fn run_helper(args: [str]) -> u8 needs { HelperOps, std.sys.Stdio } fails { std.sys.IoError } {
+    try {
+        let result = execute_helper(args)?
+        let line = "${result_json(result)}\n"
+        std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())?
+        result.exit_code().to_u8()
+    } catch {
+        std.sys.IoError { path, kind } => fail std.sys.IoError { path: path.clone(), kind: kind }
+        e => {
+            std.sys.Stdio.eprintln(error_json(e))
+            e.exit_code().to_u8()
+        }
+    }
+}
+
+/// A transient account name from Windows, checked before it reaches NetAPI.
+pub fn valid_account_component(text: str) -> bool {
+    if text.is_empty() { return false }
+    let units = 0u64
+    for c in text.chars() {
+        // Control characters, `\` and `/`.
+        if c < 32u32 || (c >= 127u32 && c < 160u32) || c == 92u32 || c == 47u32 { return false }
+        units += if c >= 0x10000u32 { 2u64 } else { 1u64 }
+    }
+    units <= 256u64
+}
+
+/// What `NetLocalGroupAddMembers` returned for `user`.
+pub fn grant_status_outcome(status: u32, user: str) -> GrantOutcome fails { HelperError } {
+    if status == 0u32 { return GrantOutcome { already_member: false, sign_out_required: true } }
+    // ERROR_MEMBER_IN_ALIAS
+    if status == 1378u32 { return GrantOutcome { already_member: true, sign_out_required: true } }
+    // ERROR_NO_SUCH_ALIAS, NERR_GroupNotFound
+    if status == 1376u32 || status == 2220u32 {
+        fail .GrantFailed { why: "Hyper-V Administrators group is unavailable. Enable Hyper-V and finish any pending restart before granting access." }
+    }
+    // ERROR_NO_SUCH_USER, NERR_UserNotFound
+    if status == 1317u32 || status == 2221u32 {
+        fail .GrantFailed { why: "Windows could not resolve the interactive session account `$user` as a local account when adding it to Hyper-V Administrators. Microsoft account and Azure AD session names may not be valid local SAM names; add the account to Hyper-V Administrators manually or sign in with a local/domain account, then sign out and back in." }
+    }
+    fail .GrantFailed { why: "NetLocalGroupAddMembers failed: Windows error $status" }
+}
