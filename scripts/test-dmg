@@ -8,4 +8,27 @@ mkdir -p dist/test-dmg
 scripts/bundle-blood /usr/bin/true dist/test-dmg/omsubsys.app omsubsys dev.omarchy.omsubsys.dmg-test
 scripts/make-dmg dist/test-dmg/omsubsys.app dist/test-dmg/omsubsys.dmg
 scripts/check-dmg dist/test-dmg/omsubsys.dmg
+
+# must_reject NAME MESSAGE SETTING...: build an image with the settings changed
+# and require check-dmg to reject its layout.
+must_reject() {
+    name=$1 message=$2
+    shift 2
+    { cat packaging/dmg/settings.py; printf '%s\n' "$@"; } > "dist/test-dmg/$name.py"
+    scripts/make-dmg dist/test-dmg/omsubsys.app "dist/test-dmg/$name.dmg" "dist/test-dmg/$name.py"
+    if scripts/check-dmg "dist/test-dmg/$name.dmg" 2> "dist/test-dmg/$name.log"; then
+        echo "check-dmg accepted the image with $name." >&2
+        exit 1
+    fi
+    cat "dist/test-dmg/$name.log"
+    grep -q "$message" "dist/test-dmg/$name.log" ||
+        { echo "check-dmg rejected the image with $name for another reason." >&2; exit 1; }
+}
+must_reject no-icon-positions 'the position of omsubsys.app is None' 'icon_locations = {}'
+must_reject wrong-window 'the view is' \
+    'default_view = "list-view"' \
+    'include_icon_view_settings = True' \
+    'show_toolbar = show_sidebar = True' \
+    'window_rect = ((200, 200), (200, 100))' \
+    'icon_locations = {name: (470, 188), "Applications": (170, 188)}'
 rm -rf dist/test-dmg
