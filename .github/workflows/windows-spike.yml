@@ -66,6 +66,8 @@ jobs:
 
       - name: CPU requirement
         if: ${{ !cancelled() }}
+        # Two cold compiles run under Intel's CPU emulator, about five minutes each.
+        timeout-minutes: 25
         shell: pwsh
         run: >
           .\spike\windows-blood\cpu.ps1 -Blood $env:BLOOD -Clang "$env:LLVM\clang.exe"
