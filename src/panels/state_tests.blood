@@ -82,6 +82,11 @@ test "a VM profile is read-only" {
         assert screen(s) == .Details && read_only(s, 0u64)
         for msg in [Msg.EditMachine, Msg.Remove, Msg.Remove, Msg.Connect, Msg.InstallAgent, Msg.Save] { s.update(.Plain(msg)) }
         assert s.machines.len() == 1u64 && screen(s) == .Details && s.wanted.is_empty()
+        // The state refuses to save an edit of it, however the form was reached.
+        s.manage.editing = true
+        s.target = "user@host"
+        s.update(.Plain(.Save))
+        assert s.machines.len() == 1u64 && is_vm(s, 0u64) && s.machines[0u64].name == "vm"
     }
 }
 
@@ -126,5 +131,16 @@ test "an unusable address runs nothing, and can still be edited and removed" {
             s.update(.Plain(.Remove))
             assert s.machines.is_empty() && screen(s) == .Empty
         }
+    }
+}
+
+test "without ssh nothing is probed, and the panel stays to say so" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = trusting()
+        s.caps = Caps { ssh_missing: true }
+        s.connect()
+        s.present()
+        s.tick(1u64)
+        assert s.wanted.is_empty() && s.visible && s.detail == omcore.SSH_NOT_FOUND
     }
 }

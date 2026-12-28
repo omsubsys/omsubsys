@@ -8,9 +8,31 @@ pub shareable extern service Panel {
     fn set_attribute(window: u64, attribute: u32, @ptr value: [i32], size: u32) -> i32 = "DwmSetWindowAttribute";
     fn set_named(window: u64, @ptr name: [u16], value: u64) -> i32 = "SetPropW";
     fn get_named(window: u64, @ptr name: [u16]) -> u64 = "GetPropW";
+    fn remove_named(window: u64, @ptr name: [u16]) -> u64 = "RemovePropW";
+    fn create_tooltip(ex: u32, @ptr class: [u16], title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn add_tool(window: u64, message: u32, wparam: u64, info: ToolInfo) -> i64 = "SendMessageW";
+    fn init_controls() = "InitCommonControls";
     fn extend_frame(window: u64, @ptr margins: [i32]) -> i32 = "DwmExtendFrameIntoClientArea";
     @c_symbol("omsubsys_panel_proc")
     fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+/// TOOLINFOW up to `lParam`, the size every common-controls version accepts.
+@repr(C) @derive(Copy)
+pub struct ToolInfo { size: u32, flags: u32, window: u64, id: u64, area: Rect, instance: u64, text: u64, param: u64 }
+
+/// Shows the system tooltip over an area, given in points.
+pub fn add_tooltip(window: u64, id: u64, x: i32, y: i32, w: i32, h: i32, words: str) needs { Panel, Kernel, std.Unsafe } {
+    if window == 0u64 { return }
+    Panel.init_controls()
+    // WS_EX_TOPMOST; WS_POPUP | TTS_ALWAYSTIP. Owned by `window`, so it goes with it.
+    let tip = Panel.create_tooltip(8u32, wide("tooltips_class32"), 0u64, 0x80000001u32, 0, 0, 0, 0, window, 0u64, 0u64, 0u64)
+    let dpi = std.num.max(Panel.dpi_for_window(window).to_i32(), 96)
+    let area = Rect { left: x * dpi / 96, top: y * dpi / 96, right: (x + w) * dpi / 96, bottom: (y + h) * dpi / 96 }
+    // TTF_SUBCLASS; TTM_ADDTOOLW. The control keeps its own copy of the text.
+    let text = wide_alloc(words)
+    let _ = Panel.add_tool(tip, 0x0432u32, 0u64, ToolInfo { size: 64u32, flags: 0x10u32, window: window, id: id, area: area, instance: 0u64, text: text, param: 0u64 })
+    free(text)
 }
 
 /// A rectangle in logical points where a press is the window's own, not a drag.
@@ -84,7 +106,7 @@ priv fn signed(word: i64) -> i32 {
 
 @c_fn("omsubsys_panel_proc")
 pub fn panel_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
-    provide { Panel, User, std.Unsafe } {
+    provide { Panel, User, Kernel, std.Unsafe } {
         // WM_NCCALCSIZE: the whole window is client area.
         if message == 0x0083u32 && wparam != 0u64 { return 0i64 }
         // WM_NCHITTEST
@@ -106,6 +128,13 @@ pub fn panel_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
             // HTCAPTION
             return 2i64
         }
-        Panel.call_window_proc(Panel.get_named(window, proc_key()), window, message, wparam, lparam)
+        let inner = Panel.get_named(window, proc_key())
+        // WM_NCDESTROY: the last message.
+        if message == 0x0082u32 {
+            let block = Panel.remove_named(window, holes_key())
+            let _ = Panel.remove_named(window, proc_key())
+            if block != 0u64 { free(block) }
+        }
+        Panel.call_window_proc(inner, window, message, wparam, lparam)
     }
 }

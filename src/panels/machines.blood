@@ -8,6 +8,8 @@ pub struct Manage {
     pub raise: bool = false
     /// The highlighted machine.
     pub at: u64 = 0u64
+    /// The first row the list shows.
+    pub top: u64 = 0u64
     /// Its own page is up.
     pub details: bool = false
     pub adding: bool = false
@@ -48,6 +50,8 @@ pub fn screen(s: State) -> Screen {
 }
 
 pub const MANAGE_WIDTH: i32 = 520
+/// Whole rows the list of saved machines shows.
+pub const SAVED_ROWS: u64 = 3u64
 
 /// The height of the list of saved machines, at 64 points a row.
 pub fn list_height(s: State) -> i32 {
@@ -71,7 +75,13 @@ pub fn State.open_machines(mut s: State) {
         s.manage.confirming = false
         if s.selected < s.machines.len() { s.manage.at = s.selected }
         if s.manage.at >= s.machines.len() { s.manage.at = 0u64 }
+        s.reveal()
     }
+}
+
+/// Scrolls the highlighted row into view, so no key acts on an unseen one.
+priv fn State.reveal(mut s: State) {
+    s.manage.top = omcore.scroll_top(s.manage.top, s.manage.at, s.machines.len(), SAVED_ROWS)
 }
 
 priv fn State.show_list(mut s: State) {
@@ -110,6 +120,11 @@ pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
             s.manage.at = omcore.move_cursor(s.manage.at, s.machines.len(), msg == .MachineDown)
         }
         .Machine { at } => if at < s.machines.len() && !busy { s.manage.at = at }
+        .MachineWheelUp | .MachineWheelDown => if shown == .List && !busy {
+            s.manage.top = omcore.wheel_top(s.manage.top, s.machines.len(), SAVED_ROWS, if msg == .MachineWheelDown { 120.0 } else { -120.0 })
+            // The highlight stays on screen.
+            s.manage.at = std.num.clamp(s.manage.at, s.manage.top, std.num.min(s.manage.top + SAVED_ROWS, s.machines.len()) - 1u64)
+        }
         .ConnectTo { at } => if at < s.machines.len() && !busy {
             s.manage.at = at
             s.begin_connect(false)
@@ -160,6 +175,7 @@ pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
         .InstallAgent => if s.caps.agent_install && shown == .Details { s.begin_connect(true) }
         _ => {}
     }
+    if msg != .MachineWheelUp && msg != .MachineWheelDown { s.reveal() }
     // Only a form has a field to give the keyboard.
     if (!s.manage.open || (screen(s) != .Add && screen(s) != .Edit)) && s.focus != "search" { s.focus = "" }
 }

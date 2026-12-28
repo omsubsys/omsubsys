@@ -69,3 +69,15 @@ test "going offline hides the launcher and the menu says so" {
         assert s.load == .Loading && s.wanted.len() == 1u64
     }
 }
+
+test "the highlighted machine is always on screen" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = in_folder("scroll")
+        for name in ["a", "b", "c", "d", "e"] { s.machines.push(omcore.Machine { name: name.clone(), connection: .Remote { destination: name.clone() } }) }
+        s.open_machines()
+        for _ in 0..4 { s.update(.Plain(.MachineDown)) }
+        assert s.manage.at == 4u64 && s.manage.top == 2u64
+        for _ in 0..5 { s.update(.Plain(.MachineWheelUp)) }
+        assert s.manage.top == 0u64 && s.manage.at < SAVED_ROWS
+    }
+}

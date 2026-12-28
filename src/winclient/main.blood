@@ -74,6 +74,17 @@ priv fn request(s: panels.State, host: Host, move command: panels.Command) -> Op
     }
 }
 
+priv fn tooltips(window: u64, tips: [panels.Tip]) needs { win.Panel, win.Kernel, std.Unsafe } {
+    for i in 0u64..tips.len() {
+        let a = tips[i].area
+        win.add_tooltip(window, i, a.x, a.y, a.w, a.h, tips[i].text)
+    }
+}
+
+priv fn window_spec(width: i32, height: i32, visible: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: width.to_f32(), h: height.to_f32() }, visible: visible } }
+}
+
 priv fn holes(controls: [panels.Area]) -> Vec<win.Hole> {
     let holes = Vec.new<win.Hole>()
     for i in 0u64..controls.len() {
@@ -115,28 +126,37 @@ priv fn serve(class: str) -> u8
     let r = ui.app.Runner.open<panels.Pane, panels.Event>()
     let opened = false
     let quit = false
-    let showing = true
     let was_active = false
     let manager = 0u64
     let manager_height = 0
     while !quit && !r.should_exit() {
         r.sh.clear()
-        let spec = ui.app.WindowSpec.standard(panels.WIDTH.to_f32(), panels.HEIGHT.to_f32())
-        r.sh.window_with(.Launcher, TITLE, spec)
+        // A window is made a panel while still hidden, so it never flashes.
+        let managing = manager != 0u64
+        r.sh.window_with(.Launcher, TITLE, window_spec(panels.WIDTH, panels.HEIGHT, opened && s.visible))
         r.sh.on_close(.Plain(.Close))
         let height = panels.manage_height(s)
         if s.manage.open {
-            r.sh.window_with(.Machines, MACHINES_TITLE, ui.app.WindowSpec.standard(panels.MANAGE_WIDTH.to_f32(), height.to_f32()))
+            r.sh.window_with(.Machines, MACHINES_TITLE, window_spec(panels.MANAGE_WIDTH, height, managing))
             r.sh.on_close(.Plain(.CloseMachines))
         }
         r.sh.every("poll", std.time.millis(100), .Plain(.Tick))
         r.reconcile_windows()
+        if opened && s.raise {
+            s.raise = false
+            if s.visible { win.set_window_visible(TITLE, true) }
+        }
+        if managing && s.manage.raise {
+            s.manage.raise = false
+            win.set_window_visible(MACHINES_TITLE, true)
+        }
         if !opened {
             if !r.is_open(.Launcher) { break }
             opened = true
             let window = win.own_window(TITLE)
             win.set_window_icon(window)
             win.make_panel(window, panels.WIDTH, panels.HEIGHT, holes(panels.launcher_controls()).view_of(), EDGE)
+            tooltips(window, panels.launcher_tips())
         }
         if !r.is_open(.Machines) {
             manager = 0u64
@@ -145,6 +165,7 @@ priv fn serve(class: str) -> u8
             manager_height = height
             win.set_window_icon(manager)
             win.make_panel(manager, panels.MANAGE_WIDTH, height, holes(panels.machines_controls()).view_of(), EDGE)
+            tooltips(manager, panels.machines_tips())
         } else if manager_height != height {
             manager_height = height
             win.resize_panel(manager, panels.MANAGE_WIDTH, height)
@@ -188,6 +209,7 @@ priv fn serve(class: str) -> u8
         let changed = panels.keep_focus(mut s, mut r, mut was_active)
         let asked = win.tray_take(tray)
         if asked == win.TRAY_SHOW { s.show_launcher(); changed = true }
+        if asked == win.TRAY_RESTORE { win.tray_add(tray, "Omarchy") }
         if asked == win.TRAY_MENU {
             match status_menu(mut s, host, tray) {
                 .Show => s.show_launcher()
@@ -199,19 +221,6 @@ priv fn serve(class: str) -> u8
         }
         s.tick(std.sys.Clock.now())
         if s.manage.connecting is .Some(_) { changed = true }
-        if s.visible != showing {
-            showing = s.visible
-            win.set_window_visible(TITLE, showing)
-        }
-        if s.raise {
-            s.raise = false
-            if s.visible { win.set_window_visible(TITLE, true) }
-        }
-        // A window opened this turn is raised on the next.
-        if s.manage.raise && manager != 0u64 {
-            s.manage.raise = false
-            win.set_window_visible(MACHINES_TITLE, true)
-        }
         while !s.wanted.is_empty() {
             let .Ok(command) = try s.wanted.pop() else { break }
             if command is .Launch { target, id, name } {

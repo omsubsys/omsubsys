@@ -31,7 +31,7 @@ priv fn head(s: State, mut v: ui.View<Event>) {
         }
         v.spacer("fill", .Fill, .Fixed(1.0))
         button(mut v, "close", "×", 18.0, 28.0, MUTED, 0u32, .CloseMachines)
-        v.spacer("right", .Fixed(26.0), .Fixed(1.0))
+        v.spacer("right", .Fixed(28.0), .Fixed(1.0))
     }
     gap(mut v, "above", 2.0)
 }
@@ -83,6 +83,7 @@ priv fn saved_row(s: State, mut v: ui.View<Event>, i: u64) {
     }
     v.on_input({ move e => match e.kind {
         .Down { clicks, .. } => if clicks >= 2u32 { .Send(Event.Plain(.ConnectTo { at: i })) } else { .Pass }
+        .Wheel { dy, .. } => .Send(Event.Plain(if dy > 0.0 { Msg.MachineWheelDown } else { Msg.MachineWheelUp }))
         _ => .Pass
     } })
 }
@@ -91,8 +92,9 @@ priv fn saved_list(s: State, mut v: ui.View<Event>) {
     let height = list_height(s).to_f32()
     plain(mut v, "add", "+ Add remote", 150.0, .AddRemote)
     gap(mut v, "above", 8.0)
-    v.scroll("saved", ui.Box { h: .Fixed(height), gap: 2.0 }) { mut v =>
-        for i in 0u64..s.machines.len() { saved_row(s, mut v, i) }
+    let st = v.style(ui.Style { clip_children: true })
+    v.col("saved", ui.Box { h: .Fixed(height), gap: 2.0, style: st }) { mut v =>
+        for i in s.manage.top..std.num.min(s.machines.len(), s.manage.top + SAVED_ROWS + 1u64) { saved_row(s, mut v, i) }
     }
     gap(mut v, "below", 28.0)
     v.row("actions", ui.Box { h: .Fixed(36.0), align: .Center }) { mut v =>

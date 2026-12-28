@@ -2,21 +2,29 @@
 namespace omcore
 
 /// Runs Omarchy's own lock command and waits for Hyprland to say it is locked.
-/// The Mac client has the same script in `unlock.blood`.
+/// The text is the Mac client's `lock_command`, byte for byte; the test holds it
+/// to that.
 pub fn lock_session_command() -> str {
-    let script = "export XDG_RUNTIME_DIR=\"$${XDG_RUNTIME_DIR:-/run/user/$$(id -u)}\"
-if [ -z \"$$HYPRLAND_INSTANCE_SIGNATURE\" ]; then
-    HYPRLAND_INSTANCE_SIGNATURE=$$(ls -t \"$$XDG_RUNTIME_DIR/hypr\" 2>/dev/null | head -n1)
-    export HYPRLAND_INSTANCE_SIGNATURE
-fi
+    let hyprland = "
+signature=$$(systemctl --user show-environment | sed -n 's/^HYPRLAND_INSTANCE_SIGNATURE=//p')
+if [ -n \"$$signature\" ]; then export HYPRLAND_INSTANCE_SIGNATURE=\"$$signature\"; fi
+"
+    let locked = "hyprctl -j locked | grep -Eq '\"locked\"[[:space:]]*:[[:space:]]*true'"
+    let script = "
 locker=$$(command -v omarchy-system-lock) ||
     { echo 'Omarchy’s lock command is unavailable on this host.' >&2; exit 1; }
 systemd-run --user --quiet --wait --pipe --collect \"$$locker\" || exit
 for attempt in 1 2 3 4 5 6 7 8 9 10; do
-    if hyprctl -j locked | grep -Eq '\"locked\"[[:space:]]*:[[:space:]]*true'; then exit 0; fi
+    if $locked; then exit 0; fi
     sleep 0.3
 done
 echo 'Omarchy did not confirm the lock.' >&2
-exit 1"
-    script
+exit 1
+"
+    "$hyprland\n$script"
+}
+
+test "locking picks the desktop's Hyprland as systemd knows it" {
+    let command = lock_session_command()
+    assert command.contains("systemctl --user show-environment") && !command.contains("ls -t")
 }

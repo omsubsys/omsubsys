@@ -30,8 +30,22 @@ pub fn machines_controls() -> [Area; 3] {
 
 /// The launcher's controls. A press elsewhere may drag the window.
 pub fn launcher_controls() -> [Area; 5] {
-    [Area { x: 324, y: 24, w: 28, h: 28 }, Area { x: 256, y: 57, w: 96, h: 26 }, Area { x: 24, y: 98, w: 328, h: 30 },
+    [Area { x: 324, y: 24, w: 28, h: 31 }, Area { x: 256, y: 57, w: 96, h: 26 }, Area { x: 24, y: 98, w: 328, h: 30 },
         Area { x: 24, y: 138, w: 328, h: 320 }, Area { x: 24, y: 508, w: 328, h: 30 }]
+}
+
+/// A tooltip over part of a window, in the Mac's words. The platform shows it.
+pub struct Tip { pub area: Area, pub text: str }
+
+pub fn launcher_tips() -> [Tip; 4] {
+    [Tip { area: Area { x: 24, y: 98, w: 328, h: 30 }, text: "Search by app name or desktop ID" },
+        Tip { area: Area { x: 324, y: 24, w: 28, h: 31 }, text: "Close launcher" },
+        Tip { area: Area { x: 24, y: 508, w: 60, h: 30 }, text: "Refresh apps" },
+        Tip { area: Area { x: 92, y: 508, w: 48, h: 30 }, text: "Lock Omarchy" }]
+}
+
+pub fn machines_tips() -> [Tip; 1] {
+    [Tip { area: Area { x: 464, y: 18, w: 28, h: 30 }, text: "Close machines" }]
 }
 
 fn label(mut v: ui.View<Event>, key: str, text: str, size: f32, face: u8, color: u32) {

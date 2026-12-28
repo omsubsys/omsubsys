@@ -22,6 +22,8 @@ pub enum Msg {
     Close
     // Manage Machines.
     Machine { at: u64 }
+    MachineWheelUp
+    MachineWheelDown
     /// A double click on a saved machine.
     ConnectTo { at: u64 }
     Details
@@ -332,6 +334,28 @@ priv fn State.restore(mut s: State, previous: u64) {
     }
 }
 
+/// Refresh: the saved target may have changed, as on the Mac.
+priv fn State.reload(mut s: State) needs { std.sys.Fs } {
+    match try omcore.load_host(s.paths.target) {
+        .Ok(host) => {
+            let at = s.machines.len()
+            for i in 0u64..s.machines.len() {
+                if s.machines[i].matches(host) { at = i }
+            }
+            if at == s.machines.len() { s.machines.push(omcore.Machine.from_host(host)) }
+            s.selected = at
+            s.connect()
+        }
+        .Err(e) => {
+            s.selected = s.machines.len()
+            s.connect()
+            s.visible = false
+            s.open_machines()
+            s.manage.say(e.message.clone(), true)
+        }
+    }
+}
+
 pub fn State.present(mut s: State) {
     s.show_pending = false
     s.visible = true
@@ -351,7 +375,7 @@ pub fn can_show(s: State) -> bool {
 /// Call each turn with a monotonic clock: probes every five seconds.
 pub fn State.tick(mut s: State, now: u64) {
     s.ticks += 1u64
-    if s.probing || now < s.next_probe || s.load == .Loading || s.manage.connecting is .Some(_) || !usable(target_of(s)) { return }
+    if s.probing || now < s.next_probe || s.load == .Loading || s.manage.connecting is .Some(_) || s.caps.ssh_missing || !usable(target_of(s)) { return }
     s.next_probe = now + 5_000_000_000u64
     s.probing = true
     s.wanted.push(.Probe { gen: s.gen, target: target_of(s) })
@@ -552,7 +576,7 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
         .Plain(msg) => match msg {
             .Pick { at } => if at < s.shown.len() { s.cursor = at }
             .OpenApp { at } => s.open_app(at)
-            .Refresh => s.connect()
+            .Refresh => s.reload()
             .Trust => s.trust()
             .Setup => s.install()
             .Lock => if s.caps.lock {

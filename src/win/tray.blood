@@ -11,6 +11,8 @@ pub const TRAY_SHOW: u64 = 1u64
 pub const TRAY_QUIT: u64 = 2u64
 /// A right click: the caller shows the menu with `tray_menu`.
 pub const TRAY_MENU: u64 = 3u64
+/// Explorer restarted and dropped the icon: call `tray_add`.
+pub const TRAY_RESTORE: u64 = 4u64
 
 /// A row of the icon's menu. `id` 0 cannot be chosen.
 pub struct TrayItem {
@@ -44,7 +46,13 @@ pub struct TrayData {
     rest: [u32; 170] = [0u32; 170]
 }
 
+@repr(C) @derive(Copy)
+struct FlashInfo { size: u32, window: u64, flags: u32, count: u32, timeout: u32 }
+
 pub shareable extern service Tray {
+    fn register_message(@ptr name: [u16]) -> u32 = "RegisterWindowMessageW";
+    fn flash(info: FlashInfo) -> i32 = "FlashWindowEx";
+    fn position(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
     fn register_class(info: TrayClass) -> u16 = "RegisterClassExW";
     fn create_window(ex: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
     fn default_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "DefWindowProcW";
@@ -80,7 +88,11 @@ pub fn tray_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
     provide { Tray, std.Unsafe } {
         // GWLP_USERDATA holds the slot the main loop reads.
         let slot = Tray.get_data(window, -21)
-        let asked = if message == SHOW_MESSAGE {
+        // "TaskbarCreated", on the stack: nothing is allocated here.
+        let restarted = [84u16, 97u16, 115u16, 107u16, 98u16, 97u16, 114u16, 67u16, 114u16, 101u16, 97u16, 116u16, 101u16, 100u16, 0u16]
+        let asked = if message >= 0xC000u32 && message == Tray.register_message(restarted) {
+            TRAY_RESTORE
+        } else if message == SHOW_MESSAGE {
             TRAY_SHOW
         } else if message == TRAY_MESSAGE && (lparam == 0x0202 || lparam == 0x0203) {
             // WM_LBUTTONUP, WM_LBUTTONDBLCLK
@@ -117,11 +129,18 @@ pub fn tray_open(tip: str, class: str) -> TrayIcon needs { Tray, TraySymbols, Ke
     let _ = Tray.register_class(TrayClass { size: 80u32, style: 0u32, procedure: procedure, class_extra: 0, window_extra: 0, instance: instance, icon: 0u64, cursor: 0u64, background: 0u64, menu: 0u64, name: name, small_icon: 0u64 })
     let window = Tray.create_window(0u32, name, 0u64, 0u32, 0, 0, 0, 0, 0u64, 0u64, instance, 0u64)
     let _ = Tray.set_data(window, -21, slot)
+    let tray = TrayIcon { window: window, slot: slot }
+    tray_add(tray, tip)
+    tray
+}
+
+/// Puts the icon in the notification area; again after Explorer restarts.
+pub fn tray_add(tray: TrayIcon, tip: str) needs { Tray, Kernel } {
     // Resource 1, else IDI_APPLICATION
-    let icon = Tray.load_icon(instance, 1u64)
+    let icon = Tray.load_icon(Kernel.module_handle(0u64), 1u64)
     let shown = if icon != 0u64 { icon } else { Tray.load_icon(0u64, 32512u64) }
-    let _ = Tray.notify(0u32, data(window, shown, tip))
-    TrayIcon { window: window, slot: slot }
+    // NIM_ADD
+    let _ = Tray.notify(0u32, data(tray.window, shown, tip))
 }
 
 /// The program's icon as a bitmap a menu can show, or 0.
@@ -153,7 +172,8 @@ pub fn tray_menu(tray: TrayIcon, items: [TrayItem]) -> u64 needs { Tray, Shell, 
             let _ = Tray.append(menu, 0x800u32, 0u64, 0u64)
             continue
         }
-        let text = wide_alloc(items[i].text)
+        // A lone "&" would underline what follows it.
+        let text = wide_alloc(items[i].text.replace("&", "&&"))
         let _ = Tray.append(menu, if items[i].enabled { 0u32 } else { 1u32 }, items[i].id, text)
         free(text)
         // MF_BYPOSITION
@@ -200,5 +220,12 @@ pub fn set_window_visible(title: str, visible: bool) needs { Tray, Shell, Kernel
     if window == 0u64 { return }
     // SW_RESTORE, which also brings back a minimised window, or SW_HIDE
     let _ = Tray.show(window, if visible { 9 } else { 0 })
-    if visible { let _ = Shell.set_foreground(window) }
+    if visible && Shell.set_foreground(window) == 0 {
+        // Windows kept the keyboard elsewhere: come to the front without it,
+        // and stop the taskbar button flashing.
+        let _ = Tray.flash(FlashInfo { size: 32u32, window: window, flags: 0u32, count: 0u32, timeout: 0u32 })
+        // HWND_TOPMOST then HWND_NOTOPMOST; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+        let _ = Tray.position(window, 0xFFFFFFFFFFFFFFFFu64, 0, 0, 0, 0, 0x13u32)
+        let _ = Tray.position(window, 0xFFFFFFFFFFFFFFFEu64, 0, 0, 0, 0, 0x13u32)
+    }
 }

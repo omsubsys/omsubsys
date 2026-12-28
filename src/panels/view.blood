@@ -22,11 +22,9 @@ priv fn header(s: State, mut v: ui.View<Event>) {
 }
 
 priv fn footer(s: State, mut v: ui.View<Event>) {
-    let vm = is_vm(s, s.selected)
     v.row("actions", ui.Box { h: .Fixed(30.0), gap: 8.0, align: .Center }) { mut v =>
         button(mut v, "refresh", "Refresh", 12.0, 60.0, MUTED, 0u32, .Refresh)
         if s.caps.lock { button(mut v, "lock", "Lock", 12.0, 48.0, MUTED, 0u32, .Lock) }
-        if s.caps.local_vms && vm { button(mut v, "install", "Install apps…", 12.0, 96.0, MUTED, 0u32, .Tick) }
         v.spacer("fill", .Fill, .Fixed(1.0))
         let ready = !s.shown.is_empty()
         button(mut v, "open", "Open App", 13.0, 100.0, if ready { TEXT } else { MUTED }, if ready { BORDER } else { SELECTION }, .Submit)
