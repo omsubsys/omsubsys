@@ -9,6 +9,8 @@ Push-Location "$PSScriptRoot\..\..\src"
 try {
     cmd /c "`"$env:BLOOD`" pkg fetch 2>&1"
     if ($LASTEXITCODE) { throw 'blood pkg fetch failed' }
+    # The launcher sends this to the machine to read app icons.
+    Copy-Item ..\crates\omsubsys-core\src\remote\icons.py $Out
     foreach ($p in $Program) {
         $entry, $name = $p -split '=', 2
         cmd /c "`"$env:BLOOD`" build $entry -o `"$Out\$name`" 2>&1"

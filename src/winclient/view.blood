@@ -1,0 +1,166 @@
+/// The window.
+namespace winclient
+
+pub const ROW: f32 = 48.0
+/// Height taken by everything above and below the list.
+pub const CHROME: f32 = 176.0
+
+priv fn label(mut v: ui.View<Event>, key: str, text: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(color), font: ui.Font.sized(size, ui.FACE_REGULAR) })
+    v.text(key, text, st)
+}
+
+priv fn heading(mut v: ui.View<Event>, key: str, text: str) {
+    let t = ui.Theme.dark()
+    let st = v.style(ui.Style { color: .Some(t.text), font: ui.Font.sized(17.0, ui.FACE_MEDIUM) })
+    v.text(key, text, st)
+}
+
+priv fn press(mut v: ui.View<Event>, key: str, text: str, primary: bool, msg: Msg) {
+    let kind: ui.kit.ButtonKind = if primary { .Primary } else { .Secondary }
+    ui.kit.button(mut v, key, text, ui.kit.ButtonStyle { kind: kind }, .Dark, Event.Plain(msg))
+}
+
+priv fn boxed_field(mut v: ui.View<Event>) -> ui.StyleId {
+    let t = ui.Theme.dark()
+    v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(t.text) })
+}
+
+priv fn tabs(s: State, mut v: ui.View<Event>) {
+    let t = ui.Theme.dark()
+    v.row("machines", ui.Box { gap: 6.0, align: .Center }) { mut v =>
+        for i in 0u64..s.machines.len() {
+            let on = i == s.selected
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(12.0, 6.0)
+                radius: 15.0
+                bg: .Some(if on { ui.Color.over_srgb(t.bg, t.accent, 0.28) } else { t.surface })
+                hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08))
+            })
+            v.row_ix(i, ui.Box { w: .Hug, style: st }) { mut v =>
+                v.on_click(.Plain(.Select { at: i }))
+                label(mut v, "n", s.machines[i].name, 13.0, if on { t.text } else { t.muted })
+            }
+        }
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        if !s.machines.is_empty() { press(mut v, "edit", "Edit", false, .Edit) }
+        press(mut v, "add", "Add", false, .Add)
+    }
+}
+
+priv fn lines(mut v: ui.View<Event>, key: str, text: Vec<str>, size: f32, color: ui.Color) {
+    v.col(key, ui.Box { gap: 3.0, align: .Center }) { mut v =>
+        for i in 0u64..text.len() {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", text[i], size, color) }
+        }
+    }
+}
+
+priv fn centred(mut v: ui.View<Event>, title: str, text: str, detail: str, action: str, msg: Msg) {
+    let t = ui.Theme.dark()
+    v.col("state", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
+        heading(mut v, "title", title)
+        lines(mut v, "advice", omcore.wrap(text, 52u64), 13.0, t.muted)
+        lines(mut v, "detail", omcore.wrap(detail, 60u64), 12.0, t.subtle)
+        if !action.is_empty() {
+            v.spacer("gap", .Fixed(1.0), .Fixed(6.0))
+            press(mut v, "action", action, true, msg)
+        }
+    }
+}
+
+priv fn list(s: State, mut v: ui.View<Event>) {
+    let t = ui.Theme.dark()
+    v.col("list", ui.Box { h: .Fill, gap: 2.0 }) { mut v =>
+        let end = std.num.min(s.shown.len(), s.top + s.rows)
+        for i in s.top..end {
+            let on = i == s.cursor
+            let st = v.style(ui.Style {
+                pad: ui.Insets.xy(10.0, 0.0)
+                radius: 8.0
+                bg: .Some(if on { ui.Color.over_srgb(t.bg, t.accent, 0.24) } else { t.bg })
+                hover_bg: .Some(ui.Color.over_srgb(t.bg, t.text, 0.07))
+            })
+            v.row_ix(i, ui.Box { h: .Fixed(ROW - 2.0), gap: 12.0, align: .Center, style: st }) { mut v =>
+                v.on_click(.Plain(.OpenApp { at: i }))
+                let icon = ui.ImageId.none()
+                for known in s.icons {
+                    if known.id == s.shown[i].id { icon = known.image }
+                }
+                if icon.is_none() {
+                    let tile = v.style(ui.Style { bg: .Some(t.surface), radius: 7.0 })
+                    v.rect("tile", ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), style: tile })
+                } else {
+                    v.image("icon", ui.Size { w: 30.0, h: 30.0 }, icon)
+                }
+                label(mut v, "name", s.shown[i].name, 14.0, t.text)
+            }
+        }
+    }
+}
+
+priv fn form(s: State, mut v: ui.View<Event>) {
+    let t = ui.Theme.dark()
+    v.col("form", ui.Box { h: .Fill, gap: 8.0 }) { mut v =>
+        heading(mut v, "title", if s.editing is .Some(_) { "Edit machine" } else { "Add an SSH machine" })
+        v.spacer("a", .Fixed(1.0), .Fixed(4.0))
+        label(mut v, "tl", "SSH address", 12.0, t.muted)
+        v.field("target", "user@host or SSH alias", s.target, ui.FieldSpec { style: boxed_field(mut v) }) { move text => Event.Target(text) }
+        label(mut v, "nl", "Name (optional)", 12.0, t.muted)
+        v.field("name", "Name", s.name, ui.FieldSpec { style: boxed_field(mut v) }) { move text => Event.Name(text) }
+        label(mut v, "error", s.form_error, 12.0, ui.Color.over_srgb(t.text, t.accent, 0.3))
+        v.row("actions", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            if s.confirm_remove {
+                press(mut v, "remove", "Remove this machine", true, .Remove)
+                press(mut v, "keep", "Keep", false, .KeepMachine)
+            } else {
+                if s.editing is .Some(_) { press(mut v, "remove", "Remove", false, .Remove) }
+                v.spacer("fill", .Fill, .Fixed(1.0))
+                press(mut v, "cancel", "Cancel", false, .Cancel)
+                press(mut v, "save", "Save", true, .Save)
+            }
+        }
+    }
+}
+
+pub fn draw(s: State, mut v: ui.View<Event>) {
+    let t = ui.Theme.dark()
+    let root = v.style(ui.Style { bg: .Some(t.bg), pad: ui.Insets.all(16.0) })
+    v.col("root", ui.Box { h: .Fill, gap: 12.0, style: root }) { mut v =>
+        v.key(.Escape, ui.Mods {}, .Plain(.Escape))
+        v.key(.Enter, ui.Mods {}, .Plain(.Submit))
+        v.key(.Up, ui.Mods {}, .Plain(.Up))
+        v.key(.Down, ui.Mods {}, .Plain(.Down))
+        v.key(.F { n: 5u8 }, ui.Mods {}, .Plain(.Refresh))
+        if s.form {
+            form(s, mut v)
+        } else if s.load == .NoMachine {
+            tabs(s, mut v)
+            centred(mut v, "No machine yet", "Add a Linux machine you can reach over SSH.", "", "Add SSH machine", .Add)
+        } else {
+            tabs(s, mut v)
+            let boxed = boxed_field(mut v)
+            v.field("search", "Search apps", s.query, ui.FieldSpec { style: boxed }) { move text => Event.Query(text) }
+            match s.load {
+                .Loading => centred(mut v, "Connecting…", target_of(s), "", "", .Tick)
+                .Failed { problem } => if problem == .UnknownHost && !s.prints.is_empty() {
+                    centred(mut v, problem.title(), problem.advice(), s.prints, "Trust and connect", .Trust)
+                } else if problem == .UnknownHost && s.notice.is_empty() {
+                    centred(mut v, "Reading the host key…", target_of(s), "", "", .Tick)
+                } else if problem == .UnknownHost {
+                    centred(mut v, "Couldn’t read the host key", "Connect to it once with ssh in a terminal to check its key.", s.notice, "Try again", .Refresh)
+                } else {
+                    centred(mut v, problem.title(), problem.advice(), if s.notice.is_empty() { s.detail } else { s.notice }, "Try again", .Refresh)
+                }
+                _ => if s.shown.is_empty() {
+                    let why: str = if s.apps.is_empty() { "No desktop apps found on this machine." } else { "No matching apps. Try another search." }
+                    centred(mut v, "Nothing to show", why, "", "Refresh", .Refresh)
+                } else {
+                    list(s, mut v)
+                    let count: str = if s.notice.is_empty() { "${s.shown.len()} apps  ·  Enter opens  ·  F5 refreshes" } else { s.notice.clone() }
+                    label(mut v, "status", count, 12.0, t.subtle)
+                }
+            }
+        }
+    }
+}

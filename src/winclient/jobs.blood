@@ -1,0 +1,129 @@
+/// ssh.exe on worker threads, so the window never waits on the network. The
+/// standard library gives piped children no console and ends them with us.
+namespace winclient
+
+pub struct Reply {
+    /// -1 when stopped or never started.
+    pub code: i32 = -1
+    pub out: Vec<u8> = Vec.new()
+    pub err: str = ""
+}
+
+pub enum Work {
+    List { argv: Vec<str> }
+    Icons { argv: Vec<str>, input: Vec<u8> }
+    Scan { tools: str, home: str, scratch: str, target: str }
+}
+
+pub struct Request { pub gen: u64, pub work: Work }
+
+pub enum Answer {
+    Listed(Reply)
+    Icons(Reply)
+    /// `lines` go into `file` if the user accepts the fingerprints.
+    Scanned { prints: str, lines: str, file: str, error: str }
+}
+
+pub struct Done { pub gen: u64, pub answer: Answer }
+
+priv fn exchange(mut child: std.sys.IoChild, input: [u8], mut out: std.bytes.Bytes, mut err: std.bytes.Bytes, deadline: u64) -> bool
+    needs { std.sys.Process, std.sys.Clock }
+{
+    // The requests here are a few KiB, well inside the pipe's buffer.
+    let sent = 0u64
+    while sent < input.len() && std.sys.Clock.now() < deadline {
+        match try child.write_some(input[sent..std.num.min(input.len(), sent + 512u64)]) {
+            .Ok(n) => sent += n
+            .Err(e) => { if !(e.kind is .WouldBlock) { break } }
+        }
+    }
+    child.close_stdin()
+    while std.sys.Clock.now() < deadline && out.len() <= omcore.ICONS_LIMIT {
+        let _ = try child.read_stderr_within(mut err, 1_000_000u64)
+        if err.len() > 8192u64 { err.consume(err.len() - 8192u64) }
+        match try child.read_stdout_within(mut out, 20_000_000u64) {
+            .Ok(n) => { if n == 0u64 { return true } }
+            .Err(e) => { if !(e.kind is .TimedOut) { return false } }
+        }
+    }
+    false
+}
+
+priv fn text(bytes: [u8]) -> str {
+    let copy = Vec.new<u8>()
+    for b in bytes { copy.push(b) }
+    std.sys.decode_utf8_lossy(copy).trim().clone()
+}
+
+priv fn run_child(argv: [str], input: [u8]) -> Reply needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let deadline = std.sys.Clock.now() + 30_000_000_000u64
+    let command = std.sys.command(argv[0u64])
+    for i in 1u64..argv.len() { command.args.push(argv[i].clone()) }
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    if !exchange(mut child, input, mut out, mut err, deadline) {
+        child.abort()
+        return Reply { err: text(err.view_of()) }
+    }
+    let output = child.close()?
+    err.push_bytes(std.bytes.of_str(output.stderr).view_of())
+    let code = match output.status {
+        .Code { code } => code.to_i32()
+        _ => -1
+    }
+    let bytes = Vec.new<u8>()
+    for b in out.view_of() { bytes.push(b) }
+    Reply { code: code, out: bytes, err: text(err.view_of()) }
+}
+
+priv fn run(argv: [str], input: [u8]) -> Reply needs { std.sys.Process, std.sys.Clock } {
+    try { run_child(argv, input)? } catch {
+        std.sys.IoError { kind, .. } => Reply { err: "Cannot start ${argv[0u64]}: $kind" }
+    }
+}
+
+priv fn refused(error: str) -> Answer { .Scanned { prints: "", lines: "", file: "", error: error.clone() } }
+
+/// Learns the machine's host key into a scratch file, which ssh does before it
+/// authenticates; nothing is trusted until the user accepts. `ssh-keyscan` in
+/// Windows OpenSSH cannot negotiate with current servers.
+priv fn scan(tools: str, home: str, scratch: str, target: str) -> Answer needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let none = Vec.new<u8>()
+    let config = run(["$tools\\ssh.exe", "-G", "--", target.clone()], none.view_of())
+    let shown = text(config.out.view_of())
+    let _ = try std.sys.Fs.remove(scratch)
+    let known: str = "-oUserKnownHostsFile=\"${scratch.replace("\\", "/")}\""
+    let asked = run(["$tools\\ssh.exe", "-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=accept-new", known,
+        "-oGlobalKnownHostsFile=NUL", "-oHashKnownHosts=no", "-oUpdateHostKeys=no", "-oPreferredAuthentications=none",
+        "-oClearAllForwardings=yes", "-oConnectTimeout=8", "--", target.clone(), "exit"], none.view_of())
+    let lines: str = std.sys.Fs.read_text(scratch) ?? ""
+    let _ = try std.sys.Fs.remove(scratch)
+    if lines.is_empty() { return refused("The machine did not give its host key. ${asked.err}") }
+    let input = std.bytes.of_str(lines)
+    let prints = run(["$tools\\ssh-keygen.exe", "-l", "-f", "-"], input.view_of())
+    if prints.code != 0 { return refused("Could not read the fingerprint. ${prints.err}") }
+    // Each line is "bits SHA256:... name (TYPE)".
+    let out = ""
+    for line in text(prints.out.view_of()).lines() {
+        let fields = line.split(" ")
+        if fields.len() >= 3u64 { out.push("${(fields.get_cloned(fields.len() - 1u64) ?? "").replace("(", "").replace(")", "")}\n${fields.get_cloned(1u64) ?? ""}\n") }
+    }
+    let files = omcore.ssh_setting(shown, "userknownhostsfile")
+    let first = files.split(" ").get_cloned(0u64) ?? "~/.ssh/known_hosts"
+    let file: str = if first.starts_with("~") { "$home${first[1u64..first.len()]}" } else { first.clone() }
+    .Scanned { prints: out.trim().clone(), lines: lines, file: file, error: "" }
+}
+
+pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let Request { gen, work } = request
+    let answer: Answer = match move work {
+        .List { argv } => {
+            let none = Vec.new<u8>()
+            .Listed(run(argv.view_of(), none.view_of()))
+        }
+        .Icons { argv, input } => .Icons(run(argv.view_of(), input.view_of()))
+        .Scan { tools, home, scratch, target } => scan(tools, home, scratch, target)
+    }
+    Done { gen: gen, answer: answer }
+}

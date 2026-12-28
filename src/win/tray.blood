@@ -1,0 +1,155 @@
+/// The notification-area icon, owned by a hidden window that also hears a second
+/// instance asking the first to come forward.
+namespace win
+
+const TRAY_MESSAGE: u32 = 0x8001
+const SHOW_MESSAGE: u32 = 0x8002
+
+/// What the user asked of the tray since the last look.
+pub const TRAY_NONE: u64 = 0u64
+pub const TRAY_SHOW: u64 = 1u64
+pub const TRAY_QUIT: u64 = 2u64
+
+@repr(C) @derive(Copy)
+pub struct TrayClass { size: u32, style: u32, procedure: u64, class_extra: i32, window_extra: i32, instance: u64, icon: u64, cursor: u64, background: u64, menu: u64, name: u64, small_icon: u64 }
+
+/// NOTIFYICONDATAW up to the tip, as 32-bit words: 40 bytes of header and 128
+/// UTF-16 units. Shell accepts this as version 1's `size`.
+@repr(C)
+pub struct TrayData {
+    size: u32
+    pad: u32 = 0u32
+    window: u64
+    id: u32
+    flags: u32
+    message: u32
+    pad2: u32 = 0u32
+    icon: u64
+    tip: [u16; 128]
+    rest: [u32; 156] = [0u32; 156]
+}
+
+pub shareable extern service Tray {
+    fn register_class(info: TrayClass) -> u16 = "RegisterClassExW";
+    fn create_window(ex: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn default_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "DefWindowProcW";
+    fn set_data(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn get_data(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn find_window(class: u64, title: u64) -> u64 = "FindWindowW";
+    fn post(window: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW";
+    fn show(window: u64, command: i32) -> i32 = "ShowWindow";
+    fn load_icon(instance: u64, name: u64) -> u64 = "LoadIconW";
+    fn notify(message: u32, data: TrayData) -> i32 = "Shell_NotifyIconW";
+    fn create_popup() -> u64 = "CreatePopupMenu";
+    fn append(menu: u64, flags: u32, id: u64, text: u64) -> i32 = "AppendMenuW";
+    fn track(menu: u64, flags: u32, x: i32, y: i32, reserved: i32, window: u64, rect: u64) -> i32 = "TrackPopupMenu";
+    fn destroy_menu(menu: u64) -> i32 = "DestroyMenu";
+    fn cursor(mut at: Point) -> i32 = "GetCursorPos";
+}
+
+shareable extern service TraySymbols {
+    @c_symbol("omsubsys_tray_proc")
+    fn procedure() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+const CLASS: str = "omsubsys.tray"
+
+priv fn menu_choice(window: u64) -> u64 needs { Tray, Shell, Kernel, std.Unsafe } {
+    let menu = Tray.create_popup()
+    let open = wide_alloc("Open Omarchy Subsystem")
+    let quit = wide_alloc("Quit")
+    let _ = Tray.append(menu, 0u32, TRAY_SHOW, open)
+    let _ = Tray.append(menu, 0u32, TRAY_QUIT, quit)
+    let at = Point { x: 0, y: 0 }
+    let _ = Tray.cursor(mut at)
+    // The menu closes on an outside click only if its owner is in front.
+    let _ = Shell.set_foreground(window)
+    // TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON
+    let picked = Tray.track(menu, 0x0182u32, at.x, at.y, 0, window, 0u64)
+    let _ = Tray.destroy_menu(menu)
+    free(open)
+    free(quit)
+    if picked < 0 { 0u64 } else { picked.to_u64() }
+}
+
+@c_fn("omsubsys_tray_proc")
+pub fn tray_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { Tray, Shell, Kernel, std.Unsafe } {
+        // GWLP_USERDATA holds the slot the main loop reads.
+        let slot = Tray.get_data(window, -21)
+        let asked = if message == SHOW_MESSAGE {
+            TRAY_SHOW
+        } else if message == TRAY_MESSAGE && (lparam == 0x0202 || lparam == 0x0203) {
+            // WM_LBUTTONUP, WM_LBUTTONDBLCLK
+            TRAY_SHOW
+        } else if message == TRAY_MESSAGE && lparam == 0x0205 {
+            // WM_RBUTTONUP
+            menu_choice(window)
+        } else {
+            TRAY_NONE
+        }
+        if asked != TRAY_NONE && slot != 0u64 { std.ffi.MutPtr.from_raw<u64>(slot).write_at(0u64, asked) }
+        if message == TRAY_MESSAGE || message == SHOW_MESSAGE { return 0 }
+        Tray.default_proc(window, message, wparam, lparam)
+    }
+}
+
+priv fn data(window: u64, icon: u64, tip: str) -> TrayData {
+    let units = wide(tip)
+    let text = [0u16; 128]
+    for i in 0u64..std.num.min(units.len(), 127u64) { text[i] = units[i] }
+    // NIF_MESSAGE | NIF_ICON | NIF_TIP
+    TrayData { size: 936u32, window: window, id: 1u32, flags: 7u32, message: TRAY_MESSAGE, icon: icon, tip: text }
+}
+
+/// The hidden window and the slot it writes to.
+@derive(Copy)
+pub struct TrayIcon { pub window: u64, pub slot: u64 }
+
+pub fn tray_open(tip: str) -> TrayIcon needs { Tray, TraySymbols, Kernel, std.Unsafe } {
+    let instance = Kernel.module_handle(0u64)
+    let name = wide_alloc(CLASS)
+    let slot = alloc(8u64)
+    let procedure = TraySymbols.procedure().raw()
+    let _ = Tray.register_class(TrayClass { size: 80u32, style: 0u32, procedure: procedure, class_extra: 0, window_extra: 0, instance: instance, icon: 0u64, cursor: 0u64, background: 0u64, menu: 0u64, name: name, small_icon: 0u64 })
+    let window = Tray.create_window(0u32, name, 0u64, 0u32, 0, 0, 0, 0, 0u64, 0u64, instance, 0u64)
+    let _ = Tray.set_data(window, -21, slot)
+    // IDI_APPLICATION
+    let _ = Tray.notify(0u32, data(window, Tray.load_icon(0u64, 32512u64), tip))
+    TrayIcon { window: window, slot: slot }
+}
+
+/// The last thing asked, then forgotten.
+pub fn tray_take(tray: TrayIcon) -> u64 needs { std.Unsafe } {
+    let p = std.ffi.MutPtr.from_raw<u64>(tray.slot)
+    let asked = p.read_at(0u64)
+    p.write_at(0u64, TRAY_NONE)
+    asked
+}
+
+pub fn tray_close(tray: TrayIcon) needs { Tray } {
+    // NIM_DELETE
+    let _ = Tray.notify(2u32, data(tray.window, 0u64, ""))
+}
+
+/// Asks the running instance to show its window.
+pub fn show_running() needs { Tray, Shell, Kernel, std.Unsafe } {
+    let name = wide_alloc(CLASS)
+    let window = Tray.find_window(name, 0u64)
+    free(name)
+    // ASFW_ANY
+    let _ = Shell.allow_set_foreground(0xFFFFFFFFu32)
+    if window != 0u64 { let _ = Tray.post(window, SHOW_MESSAGE, 0u64, 0) }
+}
+
+/// Hides or shows the window with this title. It stays open either way, so the
+/// message loop and its images live on.
+pub fn set_window_visible(title: str, visible: bool) needs { Tray, Shell, Kernel, std.Unsafe } {
+    let name = wide_alloc(title)
+    let window = Tray.find_window(0u64, name)
+    free(name)
+    if window == 0u64 { return }
+    // SW_SHOW or SW_HIDE
+    let _ = Tray.show(window, if visible { 5 } else { 0 })
+    if visible { let _ = Shell.set_foreground(window) }
+}
