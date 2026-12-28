@@ -77,6 +77,34 @@ runs `omsubsys-hyperv-setup` and `omsubsys-viewer` with `--include-ignored
 --test-threads=1` on the self-hosted machine. If a test can run hosted, keep it
 in the normal test suite instead.
 
+## Linux fixture (`scripts/windows/fixture`)
+
+A throwaway Linux host for trying the Windows client against, run from the Mac
+with `up`, `down` or `status`. It is one container, `omsubsys-win-fixture`, on
+the VM's Linux host: published on that host's `127.0.0.1:12322` only, limited to
+2 CPUs and 2 GB, with no mounts. The VM reaches it at `10.0.2.2:12322`. It runs
+sshd, Xvfb with openbox, the agents pinned in `scripts/try-pins` and a few
+applications (XTerm, Mousepad, NetSurf, XEyes and the smoke fixture). `down`
+removes the container, its image and `C:\dev\fixture`; Docker keeps its build
+cache and base images.
+
+`up` makes the client key in the VM (`C:\dev\fixture`, owner only) and pins the
+host key read from inside the container. In the VM:
+
+    ssh -F C:\dev\fixture\ssh_config omsubsys-fixture
+
+To point a client at it, set both:
+
+    OMSUBSYS_CONFIG=C:\dev\fixture\target.local
+    OMSUBSYS_FIXTURE_SSH_CONFIG=C:\dev\fixture\ssh_config
+
+The first names the host alias, the second is passed to ssh as `-F`
+(`omcore.Paths.fixture_ssh_config`). Windows OpenSSH has no connection sharing:
+with `-oControlMaster=auto` it prints `getsockname failed: Not a socket` and
+hangs, so a Windows client must leave the control options out.
+
+A window stays attached only while `open`'s standard input stays open.
+
 ## Where release evidence is recorded
 
 Hosted Windows results are the GitHub Actions run logs on the pull request or
