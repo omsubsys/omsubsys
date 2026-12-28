@@ -1,6 +1,6 @@
 namespace winviewer
 
-priv fn slot(id: str, parent: str) -> Slot { Slot { id: id.clone(), parent: parent.clone(), shown: true } }
+priv fn slot(id: str, parent: str) -> Slot { Slot { id: id.clone(), parent: parent.clone(), shown: true, menu: !parent.is_empty() } }
 
 test "typing in a second ordinary window goes to no other stream" {
     let slots: Vec<Slot> = [slot("1", ""), slot("2", ""), slot("3", "1")]
@@ -23,6 +23,15 @@ test "a click outside closes the window's popups, a click in one does not" {
     assert dismissed_by_click(slots.view_of(), 0).len() == 2
     assert dismissed_by_click(slots.view_of(), 1).len() == 0
     assert dismissed_by_click(slots.view_of(), 2).len() == 0
+}
+
+test "a tooltip takes no keys and swallows no click" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", "1")]
+    slots[1].menu = false
+    assert key_target(slots.view_of(), 0) == 0
+    assert dismissed_by_click(slots.view_of(), 0).len() == 0
+    assert opens_as_menu(5000, 4000, false) && opens_as_menu(9000, 1000, true)
+    assert !opens_as_menu(9000, 1000, false) && !opens_as_menu(9000, 0, false)
 }
 
 test "typed characters and composition are routed as keys are" {

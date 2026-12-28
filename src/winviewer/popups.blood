@@ -10,6 +10,8 @@ pub struct Slot {
     pub parent: str
     /// It has a window on screen.
     pub shown: bool
+    /// A popup the user opened: it takes keys, and a click outside closes it.
+    pub menu: bool
 }
 
 /// Where a popup goes: the window that owns it, and whether it is placed by the
@@ -53,9 +55,19 @@ pub fn belongs_to(slots: [Slot], at: u64, of: u64) -> bool {
 pub fn key_target(slots: [Slot], focused: u64) -> u64 {
     let target = focused
     for i in 0..slots.len() {
-        if slots[i].shown && belongs_to(slots, i, focused) { target = i }
+        if slots[i].shown && slots[i].menu && belongs_to(slots, i, focused) { target = i }
     }
     target
+}
+
+/// How long after a press a popup that appears is the user's menu.
+pub const OPENED_MS: u64 = 1500
+
+/// The agent does not say whether a popup is a menu or a tooltip. It is a menu
+/// if the user had just pressed for it, or has one open already (a submenu
+/// opens on hover).
+pub fn opens_as_menu(now: u64, pressed_at: u64, menu_open: bool) -> bool {
+    menu_open || (pressed_at != 0 && now >= pressed_at && now - pressed_at <= OPENED_MS)
 }
 
 /// The popups a button press in window `at` closes: its own, if it is an
@@ -64,7 +76,7 @@ pub fn dismissed_by_click(slots: [Slot], at: u64) -> Vec<u64> {
     let found = Vec.new<u64>()
     if !slots[at].parent.is_empty() { return found }
     for i in 0u64..slots.len() {
-        if slots[i].shown && belongs_to(slots, i, at) { found.push(i) }
+        if slots[i].shown && slots[i].menu && belongs_to(slots, i, at) { found.push(i) }
     }
     found
 }

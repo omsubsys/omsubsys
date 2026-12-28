@@ -44,6 +44,11 @@ pub linear struct Remote {
     priv decided: bool
     /// Where the pointer was, for a popup with no parent named.
     priv by_pointer: Option<(i32, i32)>
+    /// A popup the user opened, and whether this showing has been judged.
+    priv menu: bool
+    priv judged: bool
+    /// The tick of the last press in this window that can open a menu.
+    priv pressed_at: u64
     /// The user clicked close, and the tick at which it takes effect.
     priv asked: bool
     priv close_at: u64
@@ -120,6 +125,9 @@ pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner
         owner_guest: (0, 0)
         by_pointer: .None
         decided: false
+        menu: false
+        judged: false
+        pressed_at: 0
         asked: false
         close_at: 0
         engine: wininput.Engine.new(wininput.DEFAULT_QUEUE_CAPACITY)
@@ -152,9 +160,9 @@ pub fn Remote.reconnect(move r: Remote) -> Remote
 {
     if r.retry_at == 0 || win.Kernel.tick_count() * 1000000u64 < r.retry_at { return r }
     let .Some(fresh) = connect(r.argv.clone()) else { return r }
-    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, own_size, id, place, parent, owner, owner_guest, by_pointer, decided, asked, close_at, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
+    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, own_size, id, place, parent, owner, owner_guest, by_pointer, decided, menu, judged, pressed_at, asked, close_at, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
     link.close()
-    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, own_size: own_size, id: id, place: place, parent: parent, owner: owner, owner_guest: owner_guest, by_pointer: by_pointer, decided: decided, asked: asked, close_at: close_at, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, own_size: own_size, id: id, place: place, parent: parent, owner: owner, owner_guest: owner_guest, by_pointer: by_pointer, decided: decided, menu: menu, judged: judged, pressed_at: pressed_at, asked: asked, close_at: close_at, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
 }
 
 /// Once there is a window: lets a second launch find it.
@@ -406,6 +414,10 @@ priv fn Remote.write_clipboard(mut r: Remote) needs { Desktop, std.Unsafe } {
 /// A queued message for this window. False when Windows should still have it.
 pub fn Remote.handle(mut r: Remote, message: win.Message) -> bool needs { Desktop, std.Unsafe } {
     let kind = message.message
+    // A button, Alt, F10 or the menu key.
+    if is_press(kind) || kind == win.WM_SYSKEYDOWN || (kind == win.WM_KEYDOWN && (message.wparam == 0x79u64 || message.wparam == 0x5Du64)) {
+        r.pressed_at = win.Kernel.tick_count()
+    }
     if kind == win.EVENT_CLOSE {
         r.asked = true
     } else if kind == win.WM_CLIPBOARDUPDATE {
@@ -472,7 +484,7 @@ pub fn Remote.set_icon(mut r: Remote, small: u64, big: u64) needs { win.Icons } 
 }
 
 pub fn Remote.slot(r: Remote) -> Slot needs { win.User } {
-    Slot { id: r.id.clone(), parent: r.parent.clone(), shown: r.window != 0 && r.frame.is_some() && win.User.is_visible(r.window) != 0 }
+    Slot { id: r.id.clone(), parent: r.parent.clone(), shown: r.window != 0 && r.frame.is_some() && win.User.is_visible(r.window) != 0, menu: r.menu }
 }
 
 pub fn Remote.is_popup(r: Remote) -> bool { !r.parent.is_empty() }
@@ -526,9 +538,24 @@ priv fn Remote.popup_at(r: Remote) -> (i32, i32, i32, i32) needs { win.User } {
     popup_rect(origin, r.owner_guest, client, offset, size, work)
 }
 
-/// Escape, on this popup's own stream only.
+pub fn Remote.pressed_at(r: Remote) -> u64 { r.pressed_at }
+
+/// Judges a popup once each time it appears; true when it turns out a menu.
+pub fn Remote.judge(mut r: Remote, shown: bool, menu: bool) -> bool {
+    if !shown {
+        r.judged = false
+        r.menu = false
+        return false
+    }
+    if r.judged { return false }
+    r.judged = true
+    r.menu = menu
+    menu
+}
+
+/// Escape, on a menu's own stream only. A tooltip's would reach the document.
 pub fn Remote.escape(mut r: Remote) needs { Desktop } {
-    if !r.is_popup() { return }
+    if !r.is_popup() || !r.menu { return }
     let key = wininput.KeyEvent { vkey: 0x1B, scancode: 1, extended: false }
     let _ = r.engine.key_down(key, .Nothing)
     let _ = r.engine.key_up(key)
