@@ -12,9 +12,36 @@ pub enum SshMode {
     Tty
 }
 
+pub const SSH_NOT_FOUND: str = "Windows OpenSSH (ssh.exe) was not found in System32\\OpenSSH or Program Files\\OpenSSH."
+
+/// `value` when it is a full drive path, else `fallback`.
+priv fn drive_path(move value: Option<str>, fallback: str) -> str {
+    let found: str = value ?? ""
+    if found.len() > 3 && found.byte(1) == ':' && found.byte(2) == '\\' { found } else { fallback.clone() }
+}
+
+/// Windows OpenSSH: the copy that ships with Windows, else the installed one.
+/// The current directory and `PATH` are never searched.
+pub fn find_windows_ssh() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let system = drive_path(std.sys.Env.var("SystemRoot"), "C:\\Windows")
+    let programs = drive_path(std.sys.Env.var("ProgramFiles"), "C:\\Program Files")
+    for path in ["$system\\System32\\OpenSSH\\ssh.exe", "$programs\\OpenSSH\\ssh.exe"] {
+        if (try std.sys.Fs.lstat(path)) is .Ok(found) {
+            if found.kind is .File { return .Some(path.clone()) }
+        }
+    }
+    .None
+}
+
 /// The argument vector, program first. `remote` is the shell command to run on
 /// the host; "" adds none.
 pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+    ssh_argv_on(on_windows(), paths, host, mode, remote)
+}
+
+/// Windows OpenSSH has no control master, so it gets no `Control*` options.
+fn ssh_argv_on(windows: bool, paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+    let null: str = if windows { "NUL" } else { "/dev/null" }
     let trial = paths.host_dir.is_some()
     // A trial's own virtual machines are all its own, so they are set up as usual.
     let shared_host = host is .Ssh(_)
@@ -35,14 +62,22 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
         }
         return lab
     }
-    let argv: Vec<str> = ["/usr/bin/ssh"]
+    // Without a found program, a full path that fails to start beats a search.
+    let program: str = if !windows {
+        "/usr/bin/ssh"
+    } else if paths.ssh.is_empty() {
+        "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+    } else {
+        paths.ssh.clone()
+    }
+    let argv: Vec<str> = [program]
     let destination: str = ""
     let is_vm: bool = false
     match host {
         .Ssh(name) => {
             destination = name.clone()
             if paths.fixture_ssh_config is .Some(config) {
-                if !(mode is .Probe) {
+                if !(mode is .Probe) && !windows {
                     argv.push("-S")
                     argv.push("${without_extension(config)}.sock")
                 }
@@ -53,7 +88,9 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
         .LocalVm { user, port, .. } => {
             is_vm = true
             destination = "127.0.0.1"
-            for a in ["-F", "/dev/null", "-p"] { argv.push(a.clone()) }
+            argv.push("-F")
+            argv.push(null.clone())
+            argv.push("-p")
             argv.push("$port")
             if !user.is_empty() && user != "local" {
                 argv.push("-l")
@@ -62,18 +99,26 @@ pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str
             argv.push("-i")
             argv.push("${paths.vm_ssh}/client")
             argv.push("-o")
-            argv.push("UserKnownHostsFile=${config_path("${paths.vm_ssh}/known_hosts")}")
+            let known: str = "${paths.vm_ssh}/known_hosts"
+            // Forward slashes work on Windows and need no escaping.
+            argv.push("UserKnownHostsFile=${config_path(if windows { known.replace("\\", "/") } else { known })}")
             for a in ["-oHostKeyAlgorithms=ssh-ed25519", "-oUpdateHostKeys=no", "-oIdentitiesOnly=yes",
-                "-oIdentityAgent=none", "-oGlobalKnownHostsFile=/dev/null", "-oControlPath=none"] {
+                "-oIdentityAgent=none"] {
                 argv.push(a.clone())
             }
+            argv.push("-oGlobalKnownHostsFile=$null")
+            if !windows { argv.push("-oControlPath=none") }
         }
     }
     if mode is .Probe {
         // A fresh connection cannot get stuck waiting for a stale control master.
-        for a in ["-q", "-S", "none", "-oControlMaster=no", "-oConnectTimeout=3"] { argv.push(a.clone()) }
+        argv.push("-q")
+        if !windows {
+            for a in ["-S", "none", "-oControlMaster=no"] { argv.push(a.clone()) }
+        }
+        argv.push("-oConnectTimeout=3")
     } else {
-        if !is_vm {
+        if !is_vm && !windows {
             let shared: str = if trial { "omsubsys-try" } else { "omarchy-launchpad" }
             for a in ["-oControlMaster=auto", "-oControlPersist=120", "-oControlPath=~/.ssh/$shared-z-%C"] {
                 argv.push(a.clone())

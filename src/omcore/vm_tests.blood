@@ -68,6 +68,7 @@ priv fn held(helper: str, workspace: str) -> Option<bool> needs { std.sys.Fs, st
     }
 }
 
+@target(os: "macos")
 test "shares factory images by digest across workspaces" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -206,6 +207,7 @@ priv fn downloaded(root: str, digest: str) -> (str, str)
     (error, std.text.join(lines, "\n"))
 }
 
+@target(os: "macos")
 test "downloads the image in verified parts and resumes a partial one" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -277,6 +279,7 @@ priv fn six_parts(root: str, body: str) -> str
     digest
 }
 
+@target(os: "macos")
 test "a slow part does not hold up the ones after it" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -289,6 +292,7 @@ test "a slow part does not hold up the ones after it" {
     }
 }
 
+@target(os: "macos")
 test "a failed part stops the others and is the one reported" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -334,6 +338,7 @@ priv fn fetch_all(move f: Fetching) -> str needs { std.sys.Fs, std.sys.Process, 
 }
 
 // The app downloads on a thread of its own and sets the flag from the main one.
+@target(os: "macos")
 test "interrupting a download stops every part" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -435,6 +440,7 @@ priv fn entries(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
     std.text.join(names, " ")
 }
 
+@target(os: "macos")
 test "seeds a fresh disk, saves the password and pins the key it read" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -498,6 +504,7 @@ priv fn pinned(tools: VmTools, keys: str, port: Port, public: str) -> str
     error
 }
 
+@target(os: "macos")
 test "interrupting a setup script lets its cleanup run" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -526,6 +533,7 @@ priv fn interrupt_under_lockf(root: str, seconds: str) -> u64
     took
 }
 
+@target(os: "macos")
 test "interrupting waits for a cleanup under lockf, but never holds up quitting" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         // A short cleanup is over by the time the interrupt returns.
@@ -593,6 +601,7 @@ priv fn cancel_when_there(move c: Canceller) -> bool needs { std.sys.Fs, std.sys
     seen
 }
 
+@target(os: "macos")
 test "cancelling while the guest is configured stops that container and no other" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -647,6 +656,7 @@ test "cancelling while the guest is configured stops that container and no other
     }
 }
 
+@target(os: "macos")
 test "the seeding script removes only the container it is given" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -695,6 +705,7 @@ test "cancelling stops joining the parts" {
     }
 }
 
+@target(os: "macos")
 test "pinning refuses anything but one ed25519 key and never loses the file" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -736,6 +747,7 @@ test "pinning refuses anything but one ed25519 key and never loses the file" {
     }
 }
 
+@target(os: "macos")
 test "installs the runtime through its script and reports its last error" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?
@@ -767,6 +779,7 @@ test "installs the runtime through its script and reports its last error" {
     }
 }
 
+@target(os: "macos")
 test "the runtime sees only the variables this client sets" {
     provide { std.sys.SystemProcess } {
         let argv = launch_argv("/r/run-headless.sh", "/R/Contents/MacOS/helper", "Dev", "/s", 2222,

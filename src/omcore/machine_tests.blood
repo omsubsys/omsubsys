@@ -24,7 +24,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
 
 /// A new empty directory; a failed test leaves it behind for inspection.
 priv fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
-    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
     let dir = "$base/omsubsys-test-${token()?}"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     std.sys.Fs.resolve(dir)?
@@ -35,6 +35,8 @@ priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }
 }
 
 priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    // Windows has no modes.
+    if on_windows() { return }
     let command = std.sys.command("/bin/chmod")
     std.sys.arg(mut command, mode)
     std.sys.arg(mut command, path)
@@ -43,6 +45,10 @@ priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.Io
 
 priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn has_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    on_windows() || mode_of(path)? == mode
 }
 
 priv fn encoded(machines: [Machine]) -> str {
@@ -171,7 +177,7 @@ test "new files are private, existing permissions and links are kept" {
         let path = "$dir/nested/machines.json"
         assert load_machines(path)?.len() == 0
         save_machines(path, fixture_machines()?.view_of())?
-        assert mode_of(path)? == 0o600
+        assert has_mode(path, 0o600)?
         assert read(path)? == read("$FIXTURES/machines.json")?
         // Only the store itself is left behind.
         assert names("$dir/nested")? == 1
@@ -181,23 +187,26 @@ test "new files are private, existing permissions and links are kept" {
         std.sys.Fs.write(readable, std.bytes.of_str("[]"))?
         chmod("640", readable)?
         let before = mode_of(readable)?
-        assert before == 0o640
+        assert on_windows() || before == 0o640
         save_machines(readable, fixture_machines()?.view_of())?
-        assert mode_of(readable)? == before
+        assert on_windows() || mode_of(readable)? == before
 
-        let link = "$dir/link.json"
-        std.sys.Fs.symlink(path, link)?
-        save_machines(link, Vec.new<Machine>().view_of())?
-        assert std.sys.Fs.lstat(link)?.kind is .Symlink
-        assert read(path)? == "[]"
-        assert mode_of(path)? == 0o600
+        // Blood 0.0.23 cannot make links on Windows.
+        if !on_windows() {
+            let link = "$dir/link.json"
+            std.sys.Fs.symlink(path, link)?
+            save_machines(link, Vec.new<Machine>().view_of())?
+            assert std.sys.Fs.lstat(link)?.kind is .Symlink
+            assert read(path)? == "[]"
+            assert has_mode(path, 0o600)?
 
-        let dangling = "$dir/dangling.json"
-        std.sys.Fs.symlink("$dir/missing", dangling)?
-        let lost = "Could not read saved machines. The file is a link to a file that does not exist."
-        assert load_error(dangling) == lost
-        assert save_error(dangling, Vec.new<Machine>().view_of()) == lost
-        assert std.sys.Fs.lstat(dangling)?.kind is .Symlink
+            let dangling = "$dir/dangling.json"
+            std.sys.Fs.symlink("$dir/missing", dangling)?
+            let lost = "Could not read saved machines. The file is a link to a file that does not exist."
+            assert load_error(dangling) == lost
+            assert save_error(dangling, Vec.new<Machine>().view_of()) == lost
+            assert std.sys.Fs.lstat(dangling)?.kind is .Symlink
+        }
         remove_quietly(dir)
     }
 }
@@ -272,9 +281,9 @@ test "multiple machines keep their addresses and independent vm workspaces" {
             let port = port_of(saved[i])
             let workspace = saved[i].vm_storage(vm_root)?
             let settings = "$workspace/settings.json"
-            assert mode_of(settings)? == 0o600
-            assert mode_of("$workspace/.omarchy-qemu-storage")? == 0o600
-            assert mode_of(workspace)? == 0o700
+            assert has_mode(settings, 0o600)?
+            assert has_mode("$workspace/.omarchy-qemu-storage", 0o600)?
+            assert has_mode(workspace, 0o700)?
             let initial = read(settings)?
             assert initial.contains("\"mappings\":[{\"guestPort\":22,\"hostPort\":$port,\"protocol\":\"tcp\"}]")
             put(settings, "{\"userPreference\":true}")?
@@ -285,7 +294,10 @@ test "multiple machines keep their addresses and independent vm workspaces" {
         // The shared factory cache survives the removal of a VM that links to it.
         std.sys.Fs.create_dir("$dir/VMs/shell-factory")?
         put("$dir/VMs/shell-factory/image", "image")?
-        std.sys.Fs.symlink("../shell-factory", "$first_storage/shell-factory")?
+        // Blood 0.0.23 cannot make links on Windows.
+        if !on_windows() {
+            std.sys.Fs.symlink("../shell-factory", "$first_storage/shell-factory")?
+        }
         saved[2].remove_vm_storage(vm_root)?
         assert !std.sys.Fs.exists(first_storage)?
         assert read("$dir/VMs/shell-factory/image")? == "image"
@@ -314,23 +326,26 @@ test "workspace operations distinguish remote legacy and invalid profiles" {
         assert removal_error(bad, root) == "Invalid VM workspace ID."
         assert !std.sys.Fs.exists(root)?
 
-        // A link where the workspace should be is refused, and so is its target.
         let managed = Machine { name: "m", connection: .Vm { workspace: W1, user: "g", port: 2222, unattended: true, specs: VmSpecs {} } }
-        std.sys.Fs.make_dir_all("$dir/elsewhere")?
-        std.sys.Fs.make_dir_all(root)?
-        std.sys.Fs.symlink("$dir/elsewhere", "$root/$W1")?
-        assert storage_error(managed, root) == "Could not prepare the VM workspace. VM workspace is not a directory"
-        assert removal_error(managed, root) == "Could not remove the VM disk. Workspace is not a directory."
-        assert std.sys.Fs.exists("$dir/elsewhere")?
-
+        // Blood 0.0.23 cannot make links on Windows.
+        if !on_windows() {
+            // A link where the workspace should be is refused, and so is its target.
+            std.sys.Fs.make_dir_all("$dir/elsewhere")?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.symlink("$dir/elsewhere", "$root/$W1")?
+            assert storage_error(managed, root) == "Could not prepare the VM workspace. VM workspace is not a directory"
+            assert removal_error(managed, root) == "Could not remove the VM disk. Workspace is not a directory."
+            assert std.sys.Fs.exists("$dir/elsewhere")?
+            std.sys.Fs.remove("$root/$W1")?
+        }
         // Only an owner-only password file is offered.
-        std.sys.Fs.remove("$root/$W1")?
         let workspace = managed.vm_storage(root)?
         std.sys.Fs.create_dir("$workspace/shell")?
         let password = "$workspace/shell/guest-password"
         std.sys.Fs.write(password, std.bytes.of_str("x\n"))?
         chmod("644", password)?
-        assert managed.guest_password_file(root) == .None
+        // Windows relies on the directory's ACL instead.
+        assert on_windows() || managed.guest_password_file(root) == .None
         std.sys.Fs.remove(password)?
         write_private(password, std.bytes.of_str("x\n").view_of())?
         assert managed.guest_password_file(root) == .Some(password)
