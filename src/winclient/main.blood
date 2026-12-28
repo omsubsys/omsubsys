@@ -229,9 +229,8 @@ priv fn serve(class: str) -> u8
             }
             changed = true
         }
-        s.tick(std.sys.Clock.now())
-        // The progress bar moves.
-        if s.manage.open && s.manage.connecting is .Some(_) { changed = true }
+        // Only the window with the progress bar, and only when the bar moves.
+        if s.tick(std.sys.Clock.now()) { r.invalidate(.Machines) }
         while !s.wanted.is_empty() {
             let .Ok(command) = try s.wanted.pop() else { break }
             if command is .Launch { target, id, name } {
@@ -247,7 +246,10 @@ priv fn serve(class: str) -> u8
             } else if request(s, host, move command) is .Some(wanted) {
                 match std.sys.Thread.spawn(move wanted, std.sys.Thread.Options {}, perform) {
                     .Ok(thread) => jobs.push_linear(thread)
-                    .Err(_) => s.notice = "Could not start a worker thread."
+                    .Err(_) => {
+                        s.notice = "Could not start a worker thread."
+                        changed = true
+                    }
                 }
             }
         }

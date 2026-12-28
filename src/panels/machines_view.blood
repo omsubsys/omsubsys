@@ -156,7 +156,7 @@ priv fn progress(s: State, mut v: ui.View<Event>) {
     let track = v.style(ui.Style { bg: .Some(rgb(SELECTION)), radius: 3.0, clip_children: true })
     let bar = v.style(ui.Style { bg: .Some(rgb(GREEN)), radius: 3.0 })
     v.row("progress", ui.Box { h: .Fixed(6.0), style: track }) { mut v =>
-        v.spacer("before", .Fixed((s.ticks % 24u64).to_f32() * 16.0), .Fixed(1.0))
+        v.spacer("before", .Fixed(s.bar.to_f32() * 16.0), .Fixed(1.0))
         v.col("bar", ui.Box { w: .Fixed(96.0), h: .Fixed(6.0), style: bar }) { mut v => gap(mut v, "g", 1.0) }
     }
 }

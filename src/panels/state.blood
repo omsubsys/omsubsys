@@ -130,8 +130,8 @@ pub struct State {
     pub raise: bool = false
     pub next_probe: u64 = 0u64
     pub probing: bool = false
-    /// Turns the progress bar.
-    pub ticks: u64 = 0u64
+    /// Where the progress bar is, set from the clock.
+    pub bar: u64 = 0u64
     pub name: str = ""
     pub target: str = ""
     pub notice: str = ""
@@ -374,9 +374,21 @@ pub fn can_show(s: State) -> bool {
     s.selected < s.machines.len() && !(is_vm(s, s.selected) && !s.caps.local_vms) && s.connection != .Offline
 }
 
-/// Call each turn with a monotonic clock: probes every five seconds.
-pub fn State.tick(mut s: State, now: u64) {
-    s.ticks += 1u64
+/// Call each turn with a monotonic clock: probes every five seconds. True when
+/// the clock alone has changed Manage Machines: its progress bar moves ten
+/// times a second while connecting, however often this is called.
+pub fn State.tick(mut s: State, now: u64) -> bool {
+    let moved = false
+    if s.manage.open && s.manage.connecting is .Some(_) {
+        let bar = now / 100_000_000u64 % 24u64
+        moved = bar != s.bar
+        s.bar = bar
+    }
+    s.probe_when_due(now)
+    moved
+}
+
+priv fn State.probe_when_due(mut s: State, now: u64) {
     if s.probing || now < s.next_probe || s.load == .Loading || s.manage.connecting is .Some(_) || s.caps.ssh_missing || !usable(target_of(s)) { return }
     s.next_probe = now + 5_000_000_000u64
     s.probing = true
