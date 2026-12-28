@@ -55,7 +55,9 @@ priv fn instance_suffix(config: str) -> str {
 
 priv fn show_icons(mut s: State, reply: Reply, window: u64) needs { ui.WindowHost } {
     if reply.code != 0 { return }
-    let icons = omcore.parse_icons(reply.out.view_of()) catch { _ => return }
+    // Icons are decoration: a malformed reply leaves the letter tiles.
+    let parsed = try omcore.parse_icons(reply.out.view_of())
+    let .Ok(icons) = move parsed else { return }
     for old in s.icons { let _ = ui.WindowHost.release_image(window, 0u64) }
     s.icons.clear()
     for icon in icons {

@@ -145,8 +145,7 @@ pub fn wheel_top(top: u64, count: u64, rows: u64, dy: f32) -> u64 {
 
 /// The letter shown for an app without an icon.
 pub fn tile_letter(name: str) -> str {
-    let name = name.trim()
-    for c in name.chars() {
+    for c in name.trim().chars() {
         let out = ""
         out.push_char(c)
         return std.text.upper(out)
