@@ -24,8 +24,8 @@ priv fn token() -> str needs { std.sys.Random } {
     let digits = "0123456789abcdef"
     let out: str = ""
     for b in bytes {
-        out.push_byte(digits.byte((b >> 4).to_u64()))
-        out.push_byte(digits.byte((b & 15).to_u64()))
+        out.push_byte(digits.byte((b >> 4).to_u64()) & 127u8)
+        out.push_byte(digits.byte((b & 15).to_u64()) & 127u8)
     }
     out
 }

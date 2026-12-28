@@ -290,6 +290,6 @@ pub fn Remote.turn(mut r: Remote, mut errors: Vec<str>) needs { Desktop, std.Uns
 
 pub fn Remote.set_icon(mut r: Remote, small: u64, big: u64) needs { win.Icons } {
     if r.has_icon || r.window == 0 || (small == 0 && big == 0) { return }
-    win.set_window_icon(r.window, small, big)
+    win.set_app_icon(r.window, small, big)
     r.has_icon = true
 }

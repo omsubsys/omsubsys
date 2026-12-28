@@ -13,7 +13,7 @@ pub fn icon_from_png(png: [u8], side: i32) -> u64 needs { Icons } {
 }
 
 /// The title bar's small icon and the taskbar's big one.
-pub fn set_window_icon(window: u64, small: u64, big: u64) needs { Icons } {
+pub fn set_app_icon(window: u64, small: u64, big: u64) needs { Icons } {
     // WM_SETICON
     if small != 0u64 { let _ = Icons.send(window, 0x80u32, 0u64, small.to_i64()) }
     if big != 0u64 { let _ = Icons.send(window, 0x80u32, 1u64, big.to_i64()) }
