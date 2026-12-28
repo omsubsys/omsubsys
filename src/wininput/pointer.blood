@@ -1,0 +1,68 @@
+/// Client pixels to frame pixels through the centred aspect-fit rectangle.
+namespace wininput
+
+@derive(Copy, Eq)
+pub struct Rect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq)
+pub enum PointerButton { Left, Middle, Right, X1, X2 }
+
+/// One wheel notch, `WHEEL_DELTA`.
+pub const WHEEL_DELTA: i64 = 120
+pub const MAX_WHEEL_NOTCHES: i64 = 10
+
+/// The X11 core button. The agent has none for the side buttons.
+pub fn x11_button(button: PointerButton) -> Option<u8> {
+    match button {
+        .Left => .Some(1)
+        .Middle => .Some(2)
+        .Right => .Some(3)
+        .X1 | .X2 => .None
+    }
+}
+
+/// Where the frame is drawn in the client area, for the renderer too. An odd
+/// leftover pixel goes right or below. `.None` when either is empty.
+pub fn fit(frame_width: u32, frame_height: u32, client_width: u32, client_height: u32) -> Option<Rect> {
+    if frame_width == 0 || frame_height == 0 || client_width == 0 || client_height == 0 { return .None }
+    let fw = frame_width.to_u64()
+    let fh = frame_height.to_u64()
+    let vw = client_width.to_u64()
+    let vh = client_height.to_u64()
+    let width = vw
+    let height = vh
+    if fw * vh <= vw * fh {
+        width = std.num.clamp((vh * fw + fh / 2) / fh, 1, vw)
+    } else {
+        height = std.num.clamp((vw * fh + fw / 2) / fw, 1, vh)
+    }
+    .Some(Rect {
+        x: ((vw - width) / 2).to_u32()
+        y: ((vh - height) / 2).to_u32()
+        width: width.to_u32()
+        height: height.to_u32()
+    })
+}
+
+/// The frame pixel under a client pixel, sampled at its centre. With `clamp`
+/// a point outside the picture takes the nearest edge; otherwise it is `.None`.
+pub fn map_point(frame: (u32, u32), client: (u32, u32), x: i32, y: i32, clamp: bool) -> Option<(u32, u32)> {
+    let .Some(dest) = fit(frame.0, frame.1, client.0, client.1) else { return .None }
+    let left = dest.x.to_i64()
+    let top = dest.y.to_i64()
+    let right = left + dest.width.to_i64() - 1
+    let bottom = top + dest.height.to_i64() - 1
+    let px = x.to_i64()
+    let py = y.to_i64()
+    if !clamp && (px < left || px > right || py < top || py > bottom) { return .None }
+    let dx = (std.num.clamp(px, left, right) - left).to_u64()
+    let dy = (std.num.clamp(py, top, bottom) - top).to_u64()
+    let sx = (2 * dx + 1) * frame.0.to_u64() / (2 * dest.width.to_u64())
+    let sy = (2 * dy + 1) * frame.1.to_u64() / (2 * dest.height.to_u64())
+    .Some((std.num.min(sx, frame.0.to_u64() - 1).to_u32(), std.num.min(sy, frame.1.to_u64() - 1).to_u32()))
+}

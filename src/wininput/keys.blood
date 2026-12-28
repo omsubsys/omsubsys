@@ -1,5 +1,151 @@
-/// Turns Windows key and pointer events into X11 bridge input.
+/// Windows virtual keys, characters and dead keys to X11 keysyms.
 namespace wininput
 
 /// X11 keysym for Escape.
 pub const ESCAPE: u32 = 0xFF1B
+pub const SHIFT_L: u32 = 0xFFE1
+pub const CONTROL_L: u32 = 0xFFE3
+pub const ALT_L: u32 = 0xFFE9
+pub const SUPER_L: u32 = 0xFFEB
+
+/// Host modifier and lock state. `alt_gr` is right Alt held with Ctrl.
+@derive(Copy, Eq)
+pub struct Modifiers {
+    pub shift: bool = false
+    pub control: bool = false
+    pub alt: bool = false
+    pub alt_gr: bool = false
+    pub meta: bool = false
+    pub caps_lock: bool = false
+    pub num_lock: bool = false
+}
+
+/// True when Ctrl, Alt or the Windows key make a shortcut, not an AltGr character.
+pub fn is_shortcut(m: Modifiers) -> bool {
+    (m.control || m.alt || m.meta) && !m.alt_gr
+}
+
+/// The modifiers to give `ToUnicodeEx` for a key pressed while `m` is held: a
+/// shortcut is translated without Ctrl, Alt, Win and Caps Lock.
+pub fn translation_modifiers(m: Modifiers) -> Modifiers {
+    if !is_shortcut(m) { return m }
+    Modifiers { control: false, alt: false, meta: false, caps_lock: false, ..m }
+}
+
+/// A character as the guest's unshifted US keysym and whether Shift is needed.
+@derive(Copy, Eq)
+pub struct Stroke {
+    pub keysym: u32
+    pub shift: bool
+}
+
+priv fn index_of(s: str, c: u32) -> Option<u64> {
+    let at: u64 = 0
+    for ch in s.chars() {
+        if ch + 0 == c { return .Some(at) }
+        at += 1
+    }
+    .None
+}
+
+priv fn char_at(s: str, index: u64) -> u32 {
+    let at: u64 = 0
+    for ch in s.chars() {
+        if at == index { return ch + 0 }
+        at += 1
+    }
+    0
+}
+
+/// `.None` for anything but printable ASCII: the guest resolves keysyms at
+/// shift level zero only and cannot take another character.
+pub fn stroke(c: u32) -> Option<Stroke> {
+    if c == 32 || (c >= 97 && c <= 122) { return .Some(Stroke { keysym: c, shift: false }) }
+    if c >= 65 && c <= 90 { return .Some(Stroke { keysym: c + 32, shift: true }) }
+    let base = r#"`1234567890-=[]\;',./"#
+    let shifted = r#"~!@#$%^&*()_+{}|:"<>?"#
+    if index_of(base, c) is .Some(_) { return .Some(Stroke { keysym: c, shift: false }) }
+    if index_of(shifted, c) is .Some(at) { return .Some(Stroke { keysym: char_at(base, at), shift: true }) }
+    .None
+}
+
+/// Combining accents as their spacing forms.
+pub fn normalize_dead(dead: u32) -> u32 {
+    match dead {
+        0x300 => 0x60
+        0x301 => 0xB4
+        0x302 => 0x5E
+        0x303 => 0x7E
+        0x308 => 0xA8
+        0x327 => 0xB8
+        0x30A => 0x2DA
+        _ => dead
+    }
+}
+
+priv fn composed(bases: str, results: str, base: u32) -> Option<u32> {
+    let .Some(at) = index_of(bases, base) else { return .None }
+    .Some(char_at(results, at))
+}
+
+/// The character a dead accent followed by `base` makes, if any.
+pub fn compose_dead(dead: u32, base: u32) -> Option<u32> {
+    let accent = normalize_dead(dead)
+    if base == 32 { return .Some(accent) }
+    match accent {
+        0xB4 => composed("aeiouycnszlrAEIOUYCNSZLR", "áéíóúýćńśźĺŕÁÉÍÓÚÝĆŃŚŹĹŔ", base)
+        0x60 => composed("aeiouAEIOU", "àèìòùÀÈÌÒÙ", base)
+        0x5E => composed("aeiouAEIOU", "âêîôûÂÊÎÔÛ", base)
+        0xA8 => composed("aeiouyAEIOUY", "äëïöüÿÄËÏÖÜŸ", base)
+        0x7E => composed("anoiuANOIU", "ãñõĩũÃÑÕĨŨ", base)
+        0xB8 => composed("cstCST", "çşţÇŞŢ", base)
+        0x2DA => composed("auAU", "åůÅŮ", base)
+        _ => .None
+    }
+}
+
+/// Modifier and lock keys, sided or not: none is sent as a key.
+pub fn is_modifier_vkey(vkey: u16) -> bool {
+    (vkey >= 0x10 && vkey <= 0x12) || vkey == 0x14 || vkey == 0x5B || vkey == 0x5C ||
+        vkey == 0x90 || vkey == 0x91 || (vkey >= 0xA0 && vkey <= 0xA5)
+}
+
+/// Shift and Caps Lock leave a dead key pending; other modifiers cancel it.
+pub fn preserves_pending_dead_key(vkey: u16) -> bool {
+    vkey == 0x10 || vkey == 0xA0 || vkey == 0xA1 || vkey == 0x14
+}
+
+/// Keys that are not characters. As from the Mac client, keypad digits, decimal
+/// and Enter arrive as the main keys do: the guest has no KP digit at level
+/// zero. F13 and up and other keys a guest keymap lacks are not sent.
+pub fn named_keysym(vkey: u16) -> Option<u32> {
+    if vkey >= 0x60 && vkey <= 0x69 { return .Some(0x30 + (vkey.to_u32() - 0x60)) }
+    if vkey >= 0x70 && vkey <= 0x7B { return .Some(0xFFBE + (vkey.to_u32() - 0x70)) }
+    let keysym: u32 = match vkey {
+        0x08 => 0xFF08
+        0x09 => 0xFF09
+        0x0D => 0xFF0D
+        0x13 => 0xFF13
+        0x1B => ESCAPE
+        0x21 => 0xFF55
+        0x22 => 0xFF56
+        0x23 => 0xFF57
+        0x24 => 0xFF50
+        0x25 => 0xFF51
+        0x26 => 0xFF52
+        0x27 => 0xFF53
+        0x28 => 0xFF54
+        0x2A | 0x2C => 0xFF61
+        0x2D => 0xFF63
+        0x2E => 0xFFFF
+        0x2F => 0xFF6A
+        0x5D => 0xFF67
+        0x6A => 0xFFAA
+        0x6B => 0xFFAB
+        0x6D => 0xFFAD
+        0x6E => 0x2E
+        0x6F => 0xFFAF
+        _ => 0
+    }
+    if keysym == 0 { .None } else { .Some(keysym) }
+}
