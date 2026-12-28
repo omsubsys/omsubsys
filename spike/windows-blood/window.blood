@@ -1,0 +1,514 @@
+/// Probe 3: a Win32 window that draws an RGBA frame with Direct2D, reads the
+/// pixels back, and handles input and DPI messages in a Blood window procedure.
+///
+/// By default input is posted to the window, which needs no desktop. With
+/// `--desktop` the window is brought forward and driven with `SendInput`, and
+/// stays up a few seconds so it can be seen.
+namespace winspike.window
+
+const WIDTH: i32 = 320
+const HEIGHT: i32 = 200
+
+// Slots of the per-window block. The window procedure has no other state.
+const PAINTS: u64 = 0
+const KEY: u64 = 1
+const CHARACTER: u64 = 2
+const MOUSE_X: u64 = 3
+const MOUSE_Y: u64 = 4
+const CLICKS: u64 = 5
+const DPI: u64 = 6
+const DESTROYED: u64 = 7
+const TARGET: u64 = 8
+const BITMAP: u64 = 9
+const DRAW_RESULT: u64 = 10
+const WHEEL: u64 = 11
+const RELEASED: u64 = 12
+/// 1 when drawing goes through an ID2D1DCRenderTarget, which needs no desktop.
+const DC_MODE: u64 = 13
+const SLOTS: u64 = 16
+
+@repr(C) @derive(Copy)
+struct WindowClass { size: u32, style: u32, procedure: u64, class_extra: i32, window_extra: i32, instance: u64, icon: u64, cursor: u64, background: u64, menu: u64, name: u64, small_icon: u64 }
+
+@repr(C) @derive(Copy)
+struct Message { window: u64, message: u32, wparam: u64, lparam: i64, time: u32, at: winspike.Point, private: u32 }
+
+@repr(C) @derive(Copy)
+struct PaintStruct { dc: u64, erase: i32, paint: winspike.Rect, restore: i32, update: i32, reserved: [u8; 32] }
+
+@repr(C) @derive(Copy)
+struct PixelFormat { format: u32, alpha: u32 }
+
+@repr(C) @derive(Copy)
+struct TargetProperties { kind: u32, pixels: PixelFormat, dpi_x: f32, dpi_y: f32, usage: u32, level: u32 }
+
+@repr(C) @derive(Copy)
+struct HwndProperties { window: u64, width: u32, height: u32, present: u32 }
+
+@repr(C) @derive(Copy)
+struct BitmapProperties { pixels: PixelFormat, dpi_x: f32, dpi_y: f32 }
+
+@repr(C) @derive(Copy)
+struct RectF { left: f32, top: f32, right: f32, bottom: f32 }
+
+@repr(C) @derive(Copy)
+struct DibHeader { size: u32, width: i32, height: i32, planes: u16, bits: u16, compression: u32, image: u32, xppm: i32, yppm: i32, used: u32, important: u32 }
+
+@repr(C) @derive(Copy)
+struct KeyboardInput { kind: u32, pad: u32, vk: u16, scan: u16, flags: u32, time: u32, pad2: u32, extra: u64, tail: u64 }
+
+@repr(C) @derive(Copy)
+struct MouseInput { kind: u32, pad: u32, dx: i32, dy: i32, data: u32, flags: u32, time: u32, pad2: u32, extra: u64 }
+
+shareable extern service User {
+    fn register_class(info: WindowClass) -> u16 = "RegisterClassExW";
+    fn create_window(ex: u32, class: u64, title: u64, style: u32, x: i32, y: i32, w: i32, h: i32, parent: u64, menu: u64, instance: u64, param: u64) -> u64 = "CreateWindowExW";
+    fn default_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "DefWindowProcW";
+    fn destroy_window(window: u64) -> i32 = "DestroyWindow";
+    fn show_window(window: u64, command: i32) -> i32 = "ShowWindow";
+    fn update_window(window: u64) -> i32 = "UpdateWindow";
+    fn invalidate(window: u64, rect: u64, erase: i32) -> i32 = "InvalidateRect";
+    fn begin_paint(window: u64, mut paint: PaintStruct) -> u64 = "BeginPaint";
+    fn end_paint(window: u64, paint: PaintStruct) -> i32 = "EndPaint";
+    fn set_data(window: u64, index: i32, value: u64) -> u64 = "SetWindowLongPtrW";
+    fn get_data(window: u64, index: i32) -> u64 = "GetWindowLongPtrW";
+    fn peek_message(mut message: Message, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn translate(message: Message) -> i32 = "TranslateMessage";
+    fn dispatch(message: Message) -> i64 = "DispatchMessageW";
+    fn post_message(window: u64, message: u32, wparam: u64, lparam: i64) -> i32 = "PostMessageW";
+    fn send_message(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 = "SendMessageW";
+    fn set_dpi_awareness(context: i64) -> i32 = "SetProcessDpiAwarenessContext";
+    fn dpi_for_window(window: u64) -> u32 = "GetDpiForWindow";
+    fn client_rect(window: u64, mut rect: winspike.Rect) -> i32 = "GetClientRect";
+    fn window_rect(window: u64, mut rect: winspike.Rect) -> i32 = "GetWindowRect";
+    fn adjust_for_dpi(mut rect: winspike.Rect, style: u32, menu: i32, ex: u32, dpi: u32) -> i32 = "AdjustWindowRectExForDpi";
+    fn set_window_pos(window: u64, after: u64, x: i32, y: i32, w: i32, h: i32, flags: u32) -> i32 = "SetWindowPos";
+    fn window_dc(window: u64) -> u64 = "GetDC";
+    fn release_dc(window: u64, dc: u64) -> i32 = "ReleaseDC";
+    fn print_window(window: u64, dc: u64, flags: u32) -> i32 = "PrintWindow";
+    fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn foreground() -> u64 = "GetForegroundWindow";
+    fn client_to_screen(window: u64, mut point: winspike.Point) -> i32 = "ClientToScreen";
+    fn set_cursor(x: i32, y: i32) -> i32 = "SetCursorPos";
+    fn send_key(count: u32, input: KeyboardInput, size: i32) -> u32 = "SendInput";
+    fn send_mouse(count: u32, input: MouseInput, size: i32) -> u32 = "SendInput";
+}
+
+shareable extern service Gdi {
+    fn compatible_dc(dc: u64) -> u64 = "CreateCompatibleDC";
+    fn dib_section(dc: u64, header: DibHeader, usage: u32, @ptr mut bits: [u64], section: u64, offset: u32) -> u64 = "CreateDIBSection";
+    fn select(dc: u64, object: u64) -> u64 = "SelectObject";
+    fn delete(object: u64) -> i32 = "DeleteObject";
+    fn delete_dc(dc: u64) -> i32 = "DeleteDC";
+}
+
+shareable extern service Clock {
+    fn counter(@ptr mut value: [i64]) -> i32 = "QueryPerformanceCounter";
+    fn frequency(@ptr mut value: [i64]) -> i32 = "QueryPerformanceFrequency";
+}
+
+shareable extern service Direct2D {
+    fn create_factory(kind: u32, @ptr iid: [u8], options: u64, @ptr mut out: [u64]) -> i32 = "D2D1CreateFactory";
+    @indirect fn create_hwnd_target(fp: u64, factory: u64, target: TargetProperties, window: HwndProperties, @ptr mut out: [u64]) -> i32;
+    @indirect fn create_dc_target(fp: u64, factory: u64, target: TargetProperties, @ptr mut out: [u64]) -> i32;
+    @indirect fn bind_dc(fp: u64, target: u64, dc: u64, area: winspike.Rect) -> i32;
+    @indirect fn create_bitmap(fp: u64, target: u64, size: u64, data: u64, pitch: u32, properties: BitmapProperties, @ptr mut out: [u64]) -> i32;
+    @indirect fn copy_from_memory(fp: u64, bitmap: u64, rect: u64, data: u64, pitch: u32) -> i32;
+    @indirect fn begin_draw(fp: u64, target: u64);
+    @indirect fn clear(fp: u64, target: u64, color: RectF);
+    @indirect fn draw_bitmap(fp: u64, target: u64, bitmap: u64, dest: RectF, opacity: f32, mode: u32, source: u64);
+    @indirect fn end_draw(fp: u64, target: u64, tag1: u64, tag2: u64) -> i32;
+}
+
+shareable extern service Symbols {
+    @c_symbol("winspike_window_proc")
+    fn window_proc() -> std.ffi.CFn<fn(u64, u32, u64, i64) -> i64>;
+}
+
+priv fn low_word(value: i64) -> u64 { value.to_u64() & 0xFFFFu64 }
+priv fn high_word(value: i64) -> u64 { (value.to_u64() >> 16u64) & 0xFFFFu64 }
+
+/// Clears the target and draws the frame bitmap at 1:1 in its top left corner.
+priv fn draw(state: std.ffi.MutPtr<u64>, dc: u64) needs { Direct2D, std.Unsafe } {
+    let target = state.read_at(TARGET)
+    let bitmap = state.read_at(BITMAP)
+    if target == 0u64 || bitmap == 0u64 { return }
+    if state.read_at(DC_MODE) == 1u64 {
+        let area = winspike.Rect { left: 0, top: 0, right: WIDTH, bottom: HEIGHT }
+        let bound = Direct2D.bind_dc(winspike.slot(target, 57u64), target, dc, area)
+        if bound != 0 {
+            state.write_at(DRAW_RESULT, bound.to_u64())
+            return
+        }
+    }
+    Direct2D.begin_draw(winspike.slot(target, 48u64), target)
+    Direct2D.clear(winspike.slot(target, 47u64), target, RectF { left: 0.0f32, top: 0.0f32, right: 0.0f32, bottom: 1.0f32 })
+    let dest = RectF { left: 0.0f32, top: 0.0f32, right: WIDTH.to_f32(), bottom: HEIGHT.to_f32() }
+    Direct2D.draw_bitmap(winspike.slot(target, 26u64), target, bitmap, dest, 1.0f32, 0u32, 0u64)
+    let result = Direct2D.end_draw(winspike.slot(target, 49u64), target, 0u64, 0u64)
+    state.write_at(DRAW_RESULT, result.to_u64())
+}
+
+@c_fn("winspike_window_proc")
+pub fn window_proc_imp(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 {
+    provide { std.Unsafe } { provide { User, Direct2D } {
+        // WM_NCCREATE: CREATESTRUCTW starts with the pointer given to CreateWindowExW.
+        if message == 0x0081u32 {
+            let param = std.ffi.Ptr.from_raw<u64>(lparam.to_u64()).read()
+            let _ = User.set_data(window, -21, param)
+            return User.default_proc(window, message, wparam, lparam)
+        }
+        let data = User.get_data(window, -21)
+        if data == 0u64 { return User.default_proc(window, message, wparam, lparam) }
+        let state = std.ffi.MutPtr.from_raw<u64>(data)
+        match message {
+            // WM_PAINT
+            0x000Fu32 => {
+                let paint = PaintStruct { dc: 0u64, erase: 0, paint: winspike.Rect { left: 0, top: 0, right: 0, bottom: 0 }, restore: 0, update: 0, reserved: [0u8; 32] }
+                let dc = User.begin_paint(window, mut paint)
+                draw(state, dc)
+                let _ = User.end_paint(window, paint)
+                state.write_at(PAINTS, state.read_at(PAINTS) + 1u64)
+                0
+            }
+            // WM_PRINTCLIENT: PrintWindow asks this way when there is no compositor.
+            0x0318u32 => { if state.read_at(DC_MODE) == 1u64 { draw(state, wparam) }; 0 }
+            // WM_KEYDOWN, WM_CHAR
+            0x0100u32 => { state.write_at(KEY, wparam); 0 }
+            0x0102u32 => { state.write_at(CHARACTER, wparam); 0 }
+            // WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEWHEEL
+            0x0200u32 => { state.write_at(MOUSE_X, low_word(lparam)); state.write_at(MOUSE_Y, high_word(lparam)); 0 }
+            0x0201u32 => { state.write_at(CLICKS, state.read_at(CLICKS) + 1u64); 0 }
+            0x0202u32 => { state.write_at(RELEASED, state.read_at(RELEASED) + 1u64); 0 }
+            0x020Au32 => { state.write_at(WHEEL, (wparam >> 16u64) & 0xFFFFu64); 0 }
+            // WM_DPICHANGED: move to the rectangle Windows suggests.
+            0x02E0u32 => {
+                state.write_at(DPI, wparam & 0xFFFFu64)
+                let suggested = std.ffi.Ptr.from_raw<winspike.Rect>(lparam.to_u64()).read()
+                let _ = User.set_window_pos(window, 0u64, suggested.left, suggested.top, suggested.right - suggested.left, suggested.bottom - suggested.top, 0x14u32)
+                0
+            }
+            // WM_DESTROY
+            0x0002u32 => { state.write_at(DESTROYED, 1u64); 0 }
+            _ => User.default_proc(window, message, wparam, lparam)
+        }
+    } }
+}
+
+priv fn pump() needs { User } {
+    let message = Message { window: 0u64, message: 0u32, wparam: 0u64, lparam: 0, time: 0u32, at: winspike.Point { x: 0, y: 0 }, private: 0u32 }
+    while User.peek_message(mut message, 0u64, 0u32, 0u32, 1u32) != 0 {
+        let _ = User.translate(message)
+        let _ = User.dispatch(message)
+    }
+}
+
+priv fn now() -> i64 needs { Clock } {
+    let value = Vec.filled<i64>(1u64, 0)
+    let _ = Clock.counter(mut value)
+    value[0u64]
+}
+
+priv fn micros(from: i64, to: i64) -> u64 needs { Clock } {
+    let frequency = Vec.filled<i64>(1u64, 0)
+    let _ = Clock.frequency(mut frequency)
+    ((to - from) * 1000000 / frequency[0u64]).to_u64()
+}
+
+/// Straight-alpha RGBA to the premultiplied BGRA Direct2D takes, as the Rust
+/// viewer's `frame.rs` does.
+priv fn premultiply(rgba: [u8], mut bgra: [u8]) {
+    let i = 0u64
+    while i < rgba.len() {
+        let a = rgba[i + 3u64].to_u32()
+        bgra[i] = ((rgba[i + 2u64].to_u32() * a + 127u32) / 255u32).to_u8()
+        bgra[i + 1u64] = ((rgba[i + 1u64].to_u32() * a + 127u32) / 255u32).to_u8()
+        bgra[i + 2u64] = ((rgba[i].to_u32() * a + 127u32) / 255u32).to_u8()
+        bgra[i + 3u64] = a.to_u8()
+        i += 4u64
+    }
+}
+
+/// Four quadrants: red, green, blue, and white at half alpha (grey over black).
+priv fn test_frame(width: i32, height: i32) -> Vec<u8> {
+    let out = Vec.filled<u8>((width * height * 4).to_u64(), 0u8)
+    let i = 0u64
+    for y in 0..height {
+        for x in 0..width {
+            let right = x >= width / 2
+            let bottom = y >= height / 2
+            out[i] = if (!right && !bottom) || (right && bottom) { 255u8 } else { 0u8 }
+            out[i + 1u64] = if right { 255u8 } else { 0u8 }
+            out[i + 2u64] = if bottom { 255u8 } else { 0u8 }
+            out[i + 3u64] = if right && bottom { 128u8 } else { 255u8 }
+            i += 4u64
+        }
+    }
+    out
+}
+
+/// A top-down 32-bit DIB selected into a memory DC: [dc, bitmap, previous, bits].
+priv fn canvas(width: i32, height: i32) -> [u64; 4] needs { Gdi } {
+    let memory = Gdi.compatible_dc(0u64)
+    let bits = Vec.filled<u64>(1u64, 0u64)
+    // A negative height makes the rows top-down.
+    let header = DibHeader { size: 40u32, width: width, height: 0 - height, planes: 1u16, bits: 32u16, compression: 0u32, image: 0u32, xppm: 0, yppm: 0, used: 0u32, important: 0u32 }
+    let bitmap = Gdi.dib_section(memory, header, 0u32, mut bits, 0u64, 0u32)
+    let previous = Gdi.select(memory, bitmap)
+    [memory, bitmap, previous, bits[0u64]]
+}
+
+priv fn discard(c: [u64; 4]) needs { Gdi } {
+    let _ = Gdi.select(c[0u64], c[2u64])
+    let _ = Gdi.delete(c[1u64])
+    let _ = Gdi.delete_dc(c[0u64])
+}
+
+priv fn sample(bits: u64, width: i32, points: [winspike.Point]) -> Vec<u32> needs { std.Unsafe } {
+    let out = Vec.new<u32>()
+    if bits != 0u64 {
+        let pixels = std.ffi.Ptr.from_raw<u32>(bits)
+        for p in points { out.push(pixels.read_at((p.y * width + p.x).to_u64()) & 0xFFFFFFu32) }
+    }
+    out
+}
+
+/// Red, green, blue and grey, allowing for rounding.
+priv fn quadrants(seen: [u32]) -> bool {
+    seen.len() == 4u64 && close(seen[0u64], 0xFF0000u32) && close(seen[1u64], 0x00FF00u32) && close(seen[2u64], 0x0000FFu32) && close(seen[3u64], 0x808080u32)
+}
+
+priv fn colours(seen: [u32]) -> str {
+    let shown = Vec.new<str>()
+    for colour in seen { shown.push(winspike.hex32(colour.to_i32())) }
+    std.text.join(shown, " ")
+}
+
+/// The `0xRRGGBB` at (x, y) of what the window shows, read through PrintWindow.
+priv fn read_back(window: u64, width: i32, height: i32, points: [winspike.Point]) -> Vec<u32> needs { User, Gdi, std.Unsafe } {
+    let c = canvas(width, height)
+    // PW_CLIENTONLY | PW_RENDERFULLCONTENT
+    let printed = User.print_window(window, c[0u64], 3u32)
+    let out = if printed != 0 { sample(c[3u64], width, points) } else { Vec.new<u32>() }
+    discard(c)
+    out
+}
+
+priv fn close(a: u32, b: u32) -> bool {
+    for shift in [0u32, 8u32, 16u32] {
+        let x = (a >> shift) & 0xFFu32
+        let y = (b >> shift) & 0xFFu32
+        if std.num.max(x, y) - std.num.min(x, y) > 2u32 { return false }
+    }
+    true
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env } fails { std.sys.IoError } {
+    let failures = 0u64
+    let desktop = std.os.args().contains("--desktop")
+    provide { std.Unsafe } { provide { User, Gdi, Clock, Direct2D, Symbols, winspike.Kernel, winspike.Unknown } {
+        // DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2. The manifest Blood embeds
+        // may have set it already, and then this returns 0.
+        let _ = User.set_dpi_awareness(-4)
+        let state_address = winspike.alloc(SLOTS * 8u64)
+        let state = std.ffi.MutPtr.from_raw<u64>(state_address)
+        let class_name = winspike.wide_alloc("omsubsys-spike")
+        let title = winspike.wide_alloc("omsubsys spike \u{2014} \u{4e2d}")
+        let instance = winspike.Kernel.module_handle(0u64)
+        let info = WindowClass {
+            size: std.mem.size_of<WindowClass>().to_u32()
+            style: 3u32
+            procedure: Symbols.window_proc().raw()
+            class_extra: 0
+            window_extra: 0
+            instance: instance
+            icon: 0u64
+            cursor: 0u64
+            background: 0u64
+            menu: 0u64
+            name: class_name
+            small_icon: 0u64
+        }
+        let atom = User.register_class(info)
+        winspike.check(mut failures, "register window class", atom != 0u16 && std.mem.size_of<WindowClass>() == 80u64, "size ${std.mem.size_of<WindowClass>()}")?
+
+        // WS_OVERLAPPEDWINDOW
+        let style = 0x00CF0000u32
+        let window = User.create_window(0u32, class_name, title, style, 40, 40, 400, 300, 0u64, 0u64, instance, state_address)
+        winspike.check(mut failures, "create window", window != 0u64, "")?
+        if window == 0u64 { return 1u8 }
+
+        let dpi = User.dpi_for_window(window)
+        let outer = winspike.Rect { left: 0, top: 0, right: WIDTH, bottom: HEIGHT }
+        let _ = User.adjust_for_dpi(mut outer, style, 0, 0u32, dpi)
+        // SWP_NOMOVE | SWP_NOZORDER
+        let _ = User.set_window_pos(window, 0u64, 0, 0, outer.right - outer.left, outer.bottom - outer.top, 6u32)
+        let client = winspike.Rect { left: 0, top: 0, right: 0, bottom: 0 }
+        let _ = User.client_rect(window, mut client)
+        winspike.check(mut failures, "client area sized for the DPI", client.right == WIDTH && client.bottom == HEIGHT, "dpi $dpi, client ${client.right}x${client.bottom}")?
+
+        let factory = Vec.filled<u64>(1u64, 0u64)
+        // IID_ID2D1Factory
+        let iid = winspike.guid(0x06152247u32, 0x6f50u16, 0x465au16, [0x92u8, 0x45u8, 0x11u8, 0x8bu8, 0xfdu8, 0x3bu8, 0x60u8, 0x07u8])
+        let made = Direct2D.create_factory(0u32, iid.view_of(), 0u64, mut factory)
+        winspike.check(mut failures, "D2D1CreateFactory", made == 0, winspike.hex32(made))?
+
+        let rgba = test_frame(WIDTH, HEIGHT)
+        let bgra = Vec.filled<u8>(rgba.len(), 0u8)
+        premultiply(rgba.view_of(), mut bgra)
+        let pixels = winspike.alloc(bgra.len())
+        let native = std.ffi.MutPtr.from_raw<u8>(pixels)
+        for i in 0u64..bgra.len() { native.write_at(i, bgra[i]) }
+        let size = WIDTH.to_u64() | (HEIGHT.to_u64() << 32u64)
+        let format = BitmapProperties { pixels: PixelFormat { format: 87u32, alpha: 1u32 }, dpi_x: 96.0f32, dpi_y: 96.0f32 }
+        let points = [winspike.Point { x: 80, y: 50 }, winspike.Point { x: 240, y: 50 }, winspike.Point { x: 80, y: 150 }, winspike.Point { x: 240, y: 150 }]
+        // 96 DPI, so one Direct2D unit is one pixel.
+        let properties = TargetProperties { kind: 0u32, pixels: PixelFormat { format: 0u32, alpha: 0u32 }, dpi_x: 96.0f32, dpi_y: 96.0f32, usage: 0u32, level: 0u32 }
+        let gdi_properties = TargetProperties { pixels: PixelFormat { format: 87u32, alpha: 1u32 }, ..properties }
+
+        // Offscreen: the same drawing into a memory DC, which needs no desktop.
+        let offscreen = Vec.filled<u64>(1u64, 0u64)
+        let made_dc = Direct2D.create_dc_target(winspike.slot(factory[0u64], 16u64), factory[0u64], gdi_properties, mut offscreen)
+        winspike.check(mut failures, "CreateDCRenderTarget through the vtable", made_dc == 0 && offscreen[0u64] != 0u64, winspike.hex32(made_dc))?
+        if offscreen[0u64] == 0u64 { return 1u8 }
+        let bitmap = Vec.filled<u64>(1u64, 0u64)
+        let created = Direct2D.create_bitmap(winspike.slot(offscreen[0u64], 4u64), offscreen[0u64], size, pixels, (WIDTH * 4).to_u32(), format, mut bitmap)
+        winspike.check(mut failures, "CreateBitmap from the RGBA frame", created == 0 && bitmap[0u64] != 0u64, winspike.hex32(created))?
+        let c = canvas(WIDTH, HEIGHT)
+        state.write_at(TARGET, offscreen[0u64])
+        state.write_at(BITMAP, bitmap[0u64])
+        state.write_at(DC_MODE, 1u64)
+        draw(state, c[0u64])
+        let drawn = sample(c[3u64], WIDTH, points)
+        winspike.check(mut failures, "Direct2D frame read back (offscreen)", state.read_at(DRAW_RESULT) == 0u64 && quadrants(drawn.view_of()), colours(drawn.view_of()))?
+        discard(c)
+
+        // On the window, the way the Rust viewer does it.
+        let target = Vec.filled<u64>(1u64, 0u64)
+        let surface = HwndProperties { window: window, width: WIDTH.to_u32(), height: HEIGHT.to_u32(), present: 0u32 }
+        let targeted = Direct2D.create_hwnd_target(winspike.slot(factory[0u64], 14u64), factory[0u64], properties, surface, mut target)
+        let window_bitmap = Vec.filled<u64>(1u64, 0u64)
+        if targeted == 0 && target[0u64] != 0u64 {
+            std.sys.Stdio.write_out("PASS  CreateHwndRenderTarget through the vtable\n")?
+            let _ = Direct2D.create_bitmap(winspike.slot(target[0u64], 4u64), target[0u64], size, pixels, (WIDTH * 4).to_u32(), format, mut window_bitmap)
+            state.write_at(TARGET, target[0u64])
+            state.write_at(BITMAP, window_bitmap[0u64])
+            state.write_at(DC_MODE, 0u64)
+        } else {
+            // DXGI_ERROR_NOT_CURRENTLY_AVAILABLE in session 0: nothing to present to.
+            std.sys.Stdio.write_out("NOTE  CreateHwndRenderTarget ${winspike.hex32(targeted)}: the window paints through the DC target\n")?
+        }
+        // SW_SHOWNORMAL, or SW_SHOWNOACTIVATE when nobody is meant to watch.
+        let _ = User.show_window(window, if desktop { 1 } else { 4 })
+        let _ = User.invalidate(window, 0u64, 0)
+        let _ = User.update_window(window)
+        pump()
+        if state.read_at(PAINTS) > 0u64 {
+            winspike.check(mut failures, "WM_PAINT drew the frame", state.read_at(DRAW_RESULT) == 0u64, "${state.read_at(PAINTS)} paint(s), EndDraw ${state.read_at(DRAW_RESULT)}")?
+            let seen = read_back(window, WIDTH, HEIGHT, points)
+            winspike.check(mut failures, "pixels read back from the window", quadrants(seen.view_of()), colours(seen.view_of()))?
+        } else {
+            std.sys.Stdio.write_out("SKIP  WM_PAINT and window read-back: no desktop, Windows sent no paint\n")?
+        }
+
+        // Posted input: the message loop, TranslateMessage and lParam decoding.
+        let at = (30i64 << 16) | 20i64
+        let _ = User.post_message(window, 0x0100u32, 0x41u64, 0x001E0001)
+        let _ = User.post_message(window, 0x0200u32, 0u64, at)
+        let _ = User.post_message(window, 0x0201u32, 1u64, at)
+        let _ = User.post_message(window, 0x0202u32, 0u64, at)
+        let _ = User.post_message(window, 0x020Au32, 120u64 << 16u64, at)
+        pump()
+        winspike.check(mut failures, "keyboard messages", state.read_at(KEY) == 0x41u64 && state.read_at(CHARACTER) == 97u64, "key ${state.read_at(KEY)}, translated char ${state.read_at(CHARACTER)}")?
+        winspike.check(mut failures, "mouse messages", state.read_at(MOUSE_X) == 20u64 && state.read_at(MOUSE_Y) == 30u64 && state.read_at(CLICKS) == 1u64 && state.read_at(RELEASED) == 1u64 && state.read_at(WHEEL) == 120u64, "at ${state.read_at(MOUSE_X)},${state.read_at(MOUSE_Y)}, wheel ${state.read_at(WHEEL)}")?
+
+        // A DPI change, delivered the way Windows delivers it: a rectangle by pointer.
+        let suggestion = winspike.alloc(16u64)
+        std.ffi.MutPtr.from_raw<winspike.Rect>(suggestion).write(winspike.Rect { left: 10, top: 20, right: 610, bottom: 470 })
+        let _ = User.send_message(window, 0x02E0u32, (144u64 << 16u64) | 144u64, suggestion.to_i64())
+        let moved = winspike.Rect { left: 0, top: 0, right: 0, bottom: 0 }
+        let _ = User.window_rect(window, mut moved)
+        winspike.check(mut failures, "WM_DPICHANGED", state.read_at(DPI) == 144u64 && moved.left == 10 && moved.right - moved.left == 600, "dpi ${state.read_at(DPI)}, window ${moved.left},${moved.top} ${moved.right - moved.left}x${moved.bottom - moved.top}")?
+
+        if desktop {
+            let _ = User.set_foreground(window)
+            pump()
+            let ours = User.foreground() == window
+            winspike.check(mut failures, "window came to the foreground", ours, "")?
+            // Only send real input while our window has the focus.
+            if ours {
+                state.write_at(KEY, 0u64)
+                state.write_at(CLICKS, 0u64)
+                // VK_F13, which nothing binds.
+                let key = KeyboardInput { kind: 1u32, pad: 0u32, vk: 0x7Cu16, scan: 0u16, flags: 0u32, time: 0u32, pad2: 0u32, extra: 0u64, tail: 0u64 }
+                let sent = User.send_key(1u32, key, 40)
+                let _ = User.send_key(1u32, KeyboardInput { flags: 2u32, ..key }, 40)
+                let centre = winspike.Point { x: WIDTH / 2, y: HEIGHT / 2 }
+                let _ = User.client_to_screen(window, mut centre)
+                let _ = User.set_cursor(centre.x, centre.y)
+                let button = MouseInput { kind: 0u32, pad: 0u32, dx: 0, dy: 0, data: 0u32, flags: 2u32, time: 0u32, pad2: 0u32, extra: 0u64 }
+                let _ = User.send_mouse(1u32, button, 40)
+                let _ = User.send_mouse(1u32, MouseInput { flags: 4u32, ..button }, 40)
+                winspike.Kernel.sleep(200u32)
+                pump()
+                winspike.check(mut failures, "real input through SendInput", sent == 1u32 && state.read_at(KEY) == 0x7Cu64 && state.read_at(CLICKS) >= 1u64, "key ${state.read_at(KEY)}, clicks ${state.read_at(CLICKS)}")?
+                let _ = User.invalidate(window, 0u64, 0)
+                for _ in 0..300 {
+                    pump()
+                    winspike.Kernel.sleep(10u32)
+                }
+            }
+        }
+
+        // Cost of the conversion and upload for a full-HD frame.
+        let big = test_frame(1920, 1080)
+        let out = Vec.filled<u8>(big.len(), 0u8)
+        let t0 = now()
+        for _ in 0..20 { premultiply(big.view_of(), mut out) }
+        let t1 = now()
+        std.sys.Stdio.write_out("TIME  premultiply 1920x1080: ${micros(t0, t1) / 20u64} us per frame\n")?
+
+        // A full-HD frame into native memory, uploaded and drawn, offscreen.
+        let big_pixels = winspike.alloc(out.len())
+        let big_native = std.ffi.MutPtr.from_raw<u8>(big_pixels)
+        let t2 = now()
+        for _ in 0..10 {
+            for i in 0u64..out.len() { big_native.write_at(i, out[i]) }
+        }
+        let t3 = now()
+        std.sys.Stdio.write_out("TIME  copy 1920x1080 to native memory byte by byte: ${micros(t2, t3) / 10u64} us per frame\n")?
+        let full = canvas(1920, 1080)
+        let big_bitmap = Vec.filled<u64>(1u64, 0u64)
+        let big_size = 1920u64 | (1080u64 << 32u64)
+        let _ = Direct2D.create_bitmap(winspike.slot(offscreen[0u64], 4u64), offscreen[0u64], big_size, big_pixels, 7680u32, format, mut big_bitmap)
+        let _ = Direct2D.bind_dc(winspike.slot(offscreen[0u64], 57u64), offscreen[0u64], full[0u64], winspike.Rect { left: 0, top: 0, right: 1920, bottom: 1080 })
+        let whole = RectF { left: 0.0f32, top: 0.0f32, right: 1920.0f32, bottom: 1080.0f32 }
+        let t4 = now()
+        for _ in 0..20 {
+            let _ = Direct2D.copy_from_memory(winspike.slot(big_bitmap[0u64], 10u64), big_bitmap[0u64], 0u64, big_pixels, 7680u32)
+            Direct2D.begin_draw(winspike.slot(offscreen[0u64], 48u64), offscreen[0u64])
+            Direct2D.draw_bitmap(winspike.slot(offscreen[0u64], 26u64), offscreen[0u64], big_bitmap[0u64], whole, 1.0f32, 0u32, 0u64)
+            let _ = Direct2D.end_draw(winspike.slot(offscreen[0u64], 49u64), offscreen[0u64], 0u64, 0u64)
+        }
+        let t5 = now()
+        std.sys.Stdio.write_out("TIME  upload and draw 1920x1080 (software DC target): ${micros(t4, t5) / 20u64} us per frame\n")?
+        winspike.release(big_bitmap[0u64])
+        discard(full)
+        winspike.free(big_pixels)
+
+        winspike.release(window_bitmap[0u64])
+        winspike.release(bitmap[0u64])
+        winspike.release(target[0u64])
+        winspike.release(offscreen[0u64])
+        winspike.release(factory[0u64])
+        state.write_at(TARGET, 0u64)
+        let _ = User.destroy_window(window)
+        winspike.check(mut failures, "WM_DESTROY", state.read_at(DESTROYED) == 1u64, "")?
+        winspike.free(pixels)
+        winspike.free(suggestion)
+        winspike.free(class_name)
+        winspike.free(title)
+        winspike.free(state_address)
+    } }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

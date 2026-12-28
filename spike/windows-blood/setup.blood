@@ -1,0 +1,151 @@
+/// Probe 4b: the rest of what Hyper-V setup calls, read-only. DISM loaded at run
+/// time, services, the token, the registry, a SID lookup and `ShellExecuteExW`.
+namespace winspike.setup
+
+@repr(C) @derive(Copy)
+struct ShellExecute { size: u32, mask: u32, window: u64, verb: u64, file: u64, parameters: u64, directory: u64, show: i32, instance: u64, id_list: u64, class: u64, class_key: u64, hot_key: u32, monitor: u64, process: u64 }
+
+shareable extern service System {
+    fn load_library(path: u64, file: u64, flags: u32) -> u64 = "LoadLibraryExW";
+    fn symbol(module: u64, name: std.ffi.CStr) -> u64 = "GetProcAddress";
+    fn open_manager(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn open_service(manager: u64, name: u64, access: u32) -> u64 = "OpenServiceW";
+    fn service_status(service: u64, level: u32, @ptr mut buffer: [u32], size: u32, @ptr mut needed: [u32]) -> i32 = "QueryServiceStatusEx";
+    fn close_service(handle: u64) -> i32 = "CloseServiceHandle";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn process_token(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    fn token_information(token: u64, kind: u32, @ptr mut buffer: [u32], size: u32, @ptr mut needed: [u32]) -> i32 = "GetTokenInformation";
+    fn registry_value(key: u64, subkey: u64, value: u64, flags: u32, kind: u64, @ptr mut data: [u16], @ptr mut size: [u32]) -> i32 = "RegGetValueW";
+    fn sid_from_text(text: u64, @ptr mut sid: [u64]) -> i32 = "ConvertStringSidToSidW";
+    fn account_of_sid(system: u64, sid: u64, @ptr mut name: [u16], @ptr mut name_length: [u32], @ptr mut domain: [u16], @ptr mut domain_length: [u32], @ptr mut use_: [u32]) -> i32 = "LookupAccountSidW";
+    fn feature_present(feature: u32) -> i32 = "IsProcessorFeaturePresent";
+    fn shell_execute(mut info: ShellExecute) -> i32 = "ShellExecuteExW";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn exit_code(process: u64, @ptr mut code: [u32]) -> i32 = "GetExitCodeProcess";
+}
+
+shareable extern service Dism {
+    @indirect fn initialize(fp: u64, log_level: i32, log_path: u64, scratch: u64) -> i32;
+    @indirect fn open_session(fp: u64, image: u64, windows: u64, drive: u64, @ptr mut session: [u32]) -> i32;
+    @indirect fn feature_info(fp: u64, session: u32, name: u64, identifier: u64, kind: i32, @ptr mut info: [u64]) -> i32;
+    @indirect fn delete(fp: u64, block: u64) -> i32;
+    @indirect fn close_session(fp: u64, session: u32) -> i32;
+    @indirect fn shutdown(fp: u64) -> i32;
+}
+
+priv fn dism(mut failures: u64) needs { System, Dism, winspike.Kernel, std.Unsafe, std.sys.Stdio } fails { std.sys.IoError } {
+    let path = winspike.wide_alloc("C:\\Windows\\System32\\dismapi.dll")
+    // LOAD_LIBRARY_SEARCH_SYSTEM32
+    let module = System.load_library(path, 0u64, 0x800u32)
+    winspike.free(path)
+    let initialize = System.symbol(module, c"DismInitialize")
+    let open = System.symbol(module, c"DismOpenSession")
+    let get = System.symbol(module, c"DismGetFeatureInfo")
+    let delete = System.symbol(module, c"DismDelete")
+    let close = System.symbol(module, c"DismCloseSession")
+    let shutdown = System.symbol(module, c"DismShutdown")
+    winspike.check(mut failures, "dismapi.dll loaded at run time", module != 0u64 && initialize != 0u64 && get != 0u64, "")?
+    // DismLogErrorsWarningsInfo
+    let started = Dism.initialize(initialize, 2, 0u64, 0u64)
+    if started != 0 {
+        std.sys.Stdio.write_out("SKIP  DismInitialize ${winspike.hex32(started)} (needs elevation)\n")?
+        return
+    }
+    let image = winspike.wide_alloc("DISM_{53BFAE52-B167-4E2F-A258-0A37B57FF845}")
+    let session = Vec.filled<u32>(1u64, 0u32)
+    let opened = Dism.open_session(open, image, 0u64, 0u64, mut session)
+    winspike.free(image)
+    let name = winspike.wide_alloc("Microsoft-Hyper-V")
+    let info = Vec.filled<u64>(1u64, 0u64)
+    let asked = Dism.feature_info(get, session[0u64], name, 0u64, 0, mut info)
+    winspike.free(name)
+    let state = 0i32
+    if asked == 0 && info[0u64] != 0u64 {
+        // DismFeatureInfo: the name pointer, then the state.
+        state = std.ffi.Ptr.from_raw<i32>(info[0u64] + 8u64).read()
+        let _ = Dism.delete(delete, info[0u64])
+    }
+    let _ = Dism.close_session(close, session[0u64])
+    let _ = Dism.shutdown(shutdown)
+    winspike.check(mut failures, "DismGetFeatureInfo(Microsoft-Hyper-V)", opened == 0 && asked == 0, "state $state (0 absent, 4 installed), ${winspike.hex32(asked)}")?
+}
+
+priv fn service_state(manager: u64, name: str) -> str needs { System, winspike.Kernel, std.Unsafe } {
+    let wide = winspike.wide_alloc(name)
+    // SERVICE_QUERY_STATUS
+    let service = System.open_service(manager, wide, 4u32)
+    winspike.free(wide)
+    if service == 0u64 { return "absent (${winspike.Kernel.get_last_error()})" }
+    // SERVICE_STATUS_PROCESS: the state is the second field.
+    let buffer = Vec.filled<u32>(9u64, 0u32)
+    let needed = Vec.filled<u32>(1u64, 0u32)
+    let got = System.service_status(service, 0u32, mut buffer, 36u32, mut needed)
+    let _ = System.close_service(service)
+    if got == 0 { "unknown" } else if buffer[1u64] == 4u32 { "running" } else { "state ${buffer[1u64]}" }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let failures = 0u64
+    provide { std.Unsafe } { provide { System, Dism, winspike.Kernel } {
+        let manager = System.open_manager(0u64, 0u64, 1u32)
+        let wmi = service_state(manager, "Winmgmt")
+        winspike.check(mut failures, "service state", wmi == "running", "Winmgmt $wmi, vmms ${service_state(manager, "vmms")}")?
+        let _ = System.close_service(manager)
+
+        let token = Vec.filled<u64>(1u64, 0u64)
+        let _ = System.process_token(System.current_process(), 8u32, mut token)
+        let elevation = Vec.filled<u32>(1u64, 0u32)
+        let needed = Vec.filled<u32>(1u64, 0u32)
+        // TokenElevation
+        let asked = System.token_information(token[0u64], 20u32, mut elevation, 4u32, mut needed)
+        winspike.check(mut failures, "token elevation", asked != 0, "elevated ${elevation[0u64]}")?
+        let _ = winspike.Kernel.close_handle(token[0u64])
+
+        let subkey = winspike.wide_alloc("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion")
+        let value = winspike.wide_alloc("CurrentBuildNumber")
+        let data = Vec.filled<u16>(64u64, 0u16)
+        let size = Vec.filled<u32>(1u64, 128u32)
+        // HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ
+        let read = System.registry_value(0xFFFF_FFFF_8000_0002u64, subkey, value, 2u32, 0u64, mut data, mut size)
+        winspike.check(mut failures, "registry value", read == 0, "build ${winspike.narrow(data.view_of())}")?
+        winspike.free(subkey)
+        winspike.free(value)
+
+        // Hyper-V Administrators, by SID so the name may be in any language.
+        let text = winspike.wide_alloc("S-1-5-32-578")
+        let sid = Vec.filled<u64>(1u64, 0u64)
+        let parsed = System.sid_from_text(text, mut sid)
+        let account = Vec.filled<u16>(256u64, 0u16)
+        let domain = Vec.filled<u16>(256u64, 0u16)
+        let account_length = Vec.filled<u32>(1u64, 256u32)
+        let domain_length = Vec.filled<u32>(1u64, 256u32)
+        let kind = Vec.filled<u32>(1u64, 0u32)
+        let found = System.account_of_sid(0u64, sid[0u64], mut account, mut account_length, mut domain, mut domain_length, mut kind)
+        winspike.check(mut failures, "well-known SID to group name", parsed != 0 && found != 0, winspike.narrow(account.view_of()))?
+        winspike.free(text)
+
+        // PF_VIRT_FIRMWARE_ENABLED
+        std.sys.Stdio.write_out("NOTE  firmware virtualisation reported ${System.feature_present(21u32)}\n")?
+
+        // The call that raises a UAC prompt with "runas"; "open" here, hidden.
+        let verb = winspike.wide_alloc("open")
+        let file = winspike.wide_alloc("C:\\Windows\\System32\\cmd.exe")
+        let parameters = winspike.wide_alloc("/d /c exit 7")
+        // SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC, SW_HIDE
+        let info = ShellExecute { size: std.mem.size_of<ShellExecute>().to_u32(), mask: 0x140u32, window: 0u64, verb: verb, file: file, parameters: parameters, directory: 0u64, show: 0, instance: 0u64, id_list: 0u64, class: 0u64, class_key: 0u64, hot_key: 0u32, monitor: 0u64, process: 0u64 }
+        let launched = System.shell_execute(mut info)
+        let code = Vec.filled<u32>(1u64, 0u32)
+        if info.process != 0u64 {
+            let _ = System.wait(info.process, 10000u32)
+            let _ = System.exit_code(info.process, mut code)
+            let _ = winspike.Kernel.close_handle(info.process)
+        }
+        winspike.check(mut failures, "ShellExecuteExW returns a process", std.mem.size_of<ShellExecute>() == 112u64 && launched != 0 && code[0u64] == 7u32, "exit ${code[0u64]}")?
+        winspike.free(verb)
+        winspike.free(file)
+        winspike.free(parameters)
+
+        dism(mut failures)?
+    } }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

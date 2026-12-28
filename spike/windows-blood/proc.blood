@@ -1,0 +1,160 @@
+/// Probe 6: child processes over pipes with `std.sys`, to `ssh.exe` and to this
+/// program as a peer that echoes binary data.
+namespace winspike.proc
+
+const TOTAL: u64 = 33554432
+
+shareable extern service Win {
+    fn console_window() -> u64 = "GetConsoleWindow";
+    fn open_process(access: u32, inherit: i32, id: u32) -> u64 = "OpenProcess";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn exit_process(code: u32) = "ExitProcess";
+}
+
+priv fn piped(args: [str]) -> std.sys.Command {
+    let command = std.sys.command(args[0u64])
+    for i in 1u64..args.len() { command.args.push(args[i].clone()) }
+    command
+}
+
+/// The peer: stdin back to stdout until it closes.
+priv fn echo() needs { Win, std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.eprintln("console=${Win.console_window()}")
+    let buffer = std.bytes.Bytes.new()
+    loop {
+        buffer.clear()
+        if std.sys.Stdio.read_in(mut buffer)? == 0u64 { break }
+        std.sys.Stdio.write_out(buffer.view_of())?
+    }
+}
+
+// `std.sys.IoChild` is linear, so nothing between spawn and wait may use `?`:
+// the fallible part runs in a helper and the child is consumed afterwards.
+priv fn drain(mut child: std.sys.IoChild, mut out: std.bytes.Bytes, mut err: std.bytes.Bytes) fails { std.sys.IoError } {
+    while std.sys.IoChild.read_stdout_some(mut child, mut out)? > 0u64 {}
+    while std.sys.IoChild.read_stderr_some(mut child, mut err)? > 0u64 {}
+}
+
+priv fn run(args: [str]) -> (u8, str, str) needs { std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let child = std.sys.spawn_io(piped(args), std.sys.SpawnOptions.piped())?
+    std.sys.IoChild.close_stdin(mut child)
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let drained = try drain(mut child, mut out, mut err)
+    let exit = try std.sys.IoChild.wait(move child)
+    drained?
+    let code = match move exit? {
+        .Code { code } => code
+        _ => 254u8
+    }
+    (code, (try out.to_str()).ok() ?? "(not UTF-8)", (try err.to_str()).ok() ?? "(not UTF-8)")
+}
+
+/// Writes `TOTAL` bytes to the peer while reading them back.
+priv fn exchange(mut child: std.sys.IoChild, block: [u8], mut got: std.bytes.Bytes) needs { std.sys.Process, winspike.Kernel } fails { std.sys.IoError } {
+    let queued = 0u64
+    let began = winspike.Kernel.tick_count()
+    while got.len() < TOTAL && winspike.Kernel.tick_count() - began < 60000u64 {
+        // A full pipe is `WouldBlock` and a quiet one `TimedOut`; neither is an end.
+        if queued < TOTAL {
+            let at = queued % 65536u64
+            match try child.write_some(block[at..65536u64]) {
+                .Ok(n) => queued += n
+                .Err(e) => { if !(e.kind is .WouldBlock) { fail e } }
+            }
+        }
+        match try std.sys.IoChild.read_stdout_within(mut child, mut got, 1000000u64) {
+            .Ok(_) => {}
+            .Err(e) => { if !(e.kind is .TimedOut) { fail e } }
+        }
+    }
+}
+
+priv fn first_line(text: str) -> str {
+    let lines = text.lines()
+    if lines.len() == 0u64 { "" } else { lines[0u64].trim().clone() }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let failures = 0u64
+    let args = std.os.args()
+    provide { Win, winspike.Kernel } {
+        if args.contains("--echo") {
+            echo()?
+            return 0u8
+        }
+        if args.contains("--sleep") {
+            winspike.Kernel.sleep(30000u32)
+            return 0u8
+        }
+        let self_path = (try std.sys.Process.self_path()).ok() ?? ""
+        if args.len() > 0u64 && args[0u64] == "--args" {
+            std.sys.Stdio.write_out(std.text.join(args.clone(), "|"))?
+            return 0u8
+        }
+        if args.contains("--orphan") {
+            // Start a child, report its id and die without cleaning up.
+            let child = std.sys.spawn_io(piped([self_path.clone(), "--sleep"]), std.sys.SpawnOptions.piped())?
+            let told = try std.sys.Stdio.write_out("${std.sys.IoChild.pid(child)}\n")
+            Win.exit_process(0u32)
+            std.sys.IoChild.abort(move child)
+            told?
+        }
+
+        let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+        let ssh = "$system\\System32\\OpenSSH\\ssh.exe"
+        let (code, _, version) = run([ssh.clone(), "-V"])?
+        winspike.check(mut failures, "ssh.exe -V over a pipe", code == 0u8 && version.contains("OpenSSH"), first_line(version))?
+        let (code3, _, refused) = run([ssh.clone(), "-o", "BatchMode=yes", "-o", "ConnectTimeout=3", "-p", "1", "127.0.0.1", "true"])?
+        winspike.check(mut failures, "ssh.exe exit code and stderr", code3 == 255u8 && !refused.is_empty(), "$code3: ${first_line(refused)}")?
+
+        // Spaces, quotes, trailing backslashes and non-ASCII survive the command line.
+        let awkward = Vec.new<str>()
+        for text in ["two words", "a \"quoted\" one", "trailing\\", "C:\\dir with space\\", "", "\u{4e2d}\u{1F600}", "%PATH% & echo"] { awkward.push(text.clone()) }
+        let argv = Vec.new<str>()
+        argv.push(self_path.clone())
+        argv.push("--args")
+        for text in awkward { argv.push(text.clone()) }
+        let (_, echoed_args, _) = run(argv.view_of())?
+        let wanted = "--args|${std.text.join(awkward.clone(), "|")}"
+        winspike.check(mut failures, "arguments are quoted correctly", echoed_args == wanted, echoed_args)?
+
+        // Both directions at once, as the window stream does, with every byte value.
+        let child = std.sys.spawn_io(piped([self_path.clone(), "--echo"]), std.sys.SpawnOptions.piped())?
+        let block = Vec.filled<u8>(65536u64, 0u8)
+        for i in 0u64..block.len() { block[i] = ((i * 7u64) & 0xFFu64).to_u8() }
+        let got = std.bytes.Bytes.with_capacity(TOTAL)
+        let began = winspike.Kernel.tick_count()
+        let exchanged = try exchange(mut child, block.view_of(), mut got)
+        let elapsed = winspike.Kernel.tick_count() - began
+        std.sys.IoChild.close_stdin(mut child)
+        let said = std.bytes.Bytes.new()
+        let unread = std.bytes.Bytes.new()
+        let drained = try drain(mut child, mut unread, mut said)
+        let exit = try std.sys.IoChild.wait(move child)
+        // Each failure is reported rather than raised, so a run shows which step broke.
+        if move exchanged is .Err(e) { std.sys.Stdio.write_out("NOTE  exchange: $e\n")? }
+        if move drained is .Err(e) { std.sys.Stdio.write_out("NOTE  drain: $e\n")? }
+        if move exit is .Err(e) { std.sys.Stdio.write_out("NOTE  wait: $e\n")? }
+        let echoed = got.view_of()
+        let intact = echoed.len() == TOTAL
+        if intact {
+            for i in 0u64..TOTAL {
+                if echoed[i] != (((i % 65536u64) * 7u64) & 0xFFu64).to_u8() { intact = false; break }
+            }
+        }
+        winspike.check(mut failures, "32 MiB of binary both ways", intact, "${got.len()} bytes in $elapsed ms")?
+        let told = (try said.to_str()).ok() ?? ""
+        winspike.check(mut failures, "piped child gets no console window", told.contains("console=0"), told.trim().clone())?
+
+        // A child must not outlive a parent that died.
+        let (_, reported, _) = run([self_path.clone(), "--orphan"])?
+        let id = (try std.num.parse_u64(reported.trim())).ok() ?? 0u64
+        // SYNCHRONIZE
+        let handle = Win.open_process(0x00100000u32, 0, (id & 0xFFFF_FFFFu64).to_u32())
+        let gone = handle == 0u64 || Win.wait(handle, 3000u32) == 0u32
+        if handle != 0u64 { let _ = winspike.Kernel.close_handle(handle) }
+        winspike.check(mut failures, "kill-on-close job: child dies with its parent", id != 0u64 && gone, "child $id")?
+    }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

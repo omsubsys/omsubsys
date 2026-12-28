@@ -1,0 +1,112 @@
+name: Windows Blood spike
+
+# OMS-56: can Blood build the Windows app? Delete this with spike/windows-blood
+# once the question is settled. Reads only, uses no secrets and publishes nothing.
+
+on:
+  pull_request:
+    paths: ['spike/windows-blood/**', '.github/workflows/windows-spike.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: windows-spike-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  x64:
+    name: x64 probes
+    runs-on: windows-2025
+    timeout-minutes: 45
+    env:
+      BLOOD_CACHE_DIR: ${{ github.workspace }}\spike\windows-blood\out\cache
+      LLVM: C:\Program Files\LLVM\bin
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Fetch Blood (checksum pinned)
+        shell: pwsh
+        run: |
+          & "$env:LLVM\clang.exe" --version
+          $blood = .\spike\windows-blood\fetch-blood.ps1 -Dest "$env:RUNNER_TEMP\blood"
+          & $blood --version
+          "BLOOD=$blood" >> $env:GITHUB_ENV
+
+      - name: Build and run the probes
+        shell: pwsh
+        run: .\spike\windows-blood\run.ps1 -Blood $env:BLOOD -Clang "$env:LLVM\clang.exe"
+
+      - name: Drive the window as a desktop user would (informational)
+        continue-on-error: true
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          .\spike\windows-blood\out\window.exe --desktop
+          exit $LASTEXITCODE
+
+      - name: Cross-compile the probes for ARM64
+        shell: pwsh
+        run: >
+          .\spike\windows-blood\run.ps1 -Blood $env:BLOOD -Clang "$env:LLVM\clang.exe"
+          -Target windows-arm64 -Out "$env:RUNNER_TEMP\arm64" -BuildOnly
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: spike-arm64
+          path: ${{ runner.temp }}\arm64\*.exe
+          retention-days: 3
+
+      - name: CPU requirement
+        shell: pwsh
+        run: >
+          .\spike\windows-blood\cpu.ps1 -Blood $env:BLOOD -Clang "$env:LLVM\clang.exe"
+          -Objdump "$env:LLVM\llvm-objdump.exe" -Work "$env:RUNNER_TEMP\cpu"
+
+  arm64-cross:
+    name: ARM64 binaries cross-built on x64
+    needs: x64
+    if: ${{ !cancelled() }}
+    runs-on: windows-11-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: spike-arm64
+          path: arm64
+      - name: Run them natively
+        shell: pwsh
+        run: |
+          $failed = @()
+          foreach ($exe in Get-ChildItem arm64\*.exe) {
+              "== $($exe.BaseName)"
+              & $exe.FullName
+              if ($LASTEXITCODE) { $failed += "$($exe.BaseName) (exit $LASTEXITCODE)" }
+          }
+          if ($failed) { "FAILED: $($failed -join ', ')"; exit 1 }
+
+  arm64-toolchain:
+    name: x64 Blood emulated on ARM64
+    runs-on: windows-11-arm
+    timeout-minutes: 45
+    env:
+      BLOOD_CACHE_DIR: ${{ github.workspace }}\spike\windows-blood\out\cache
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Build on the ARM64 machine for itself
+        shell: pwsh
+        run: |
+          $clang = (Get-Command clang.exe).Source
+          & $clang --version
+          $blood = .\spike\windows-blood\fetch-blood.ps1 -Dest "$env:RUNNER_TEMP\blood"
+          & $blood --version
+          .\spike\windows-blood\run.ps1 -Blood $blood -Clang $clang -Target windows-arm64

@@ -1,0 +1,115 @@
+/// Probe 2: Win32 through FFI. Struct layouts, wide strings, and callbacks that
+/// Windows invokes, on this thread and on one of its own.
+namespace winspike.ffi
+
+/// OSVERSIONINFOW: a fixed array inside the struct.
+@repr(C)
+struct VersionInfo { size: u32, major: u32, minor: u32, build: u32, platform: u32, csd: [u16; 128] }
+
+/// MEMORYSTATUSEX.
+@repr(C) @derive(Copy)
+struct MemoryStatus { length: u32, load: u32, total_phys: u64, avail_phys: u64, total_page: u64, avail_page: u64, total_virtual: u64, avail_virtual: u64, avail_extended: u64 }
+
+/// MONITORINFOEXW: nested structs and a trailing array.
+@repr(C)
+struct MonitorInfo { size: u32, monitor: winspike.Rect, work: winspike.Rect, flags: u32, device: [u16; 32] }
+
+shareable extern service Sys {
+    fn system_directory(@ptr mut buffer: [u16], size: u32) -> u32 = "GetSystemDirectoryW";
+    fn set_env(@ptr name: [u16], @ptr value: [u16]) -> i32 = "SetEnvironmentVariableW";
+    fn get_env(@ptr name: [u16], @ptr mut buffer: [u16], size: u32) -> u32 = "GetEnvironmentVariableW";
+    fn memory_status(mut status: MemoryStatus) -> i32 = "GlobalMemoryStatusEx";
+    fn version(mut info: VersionInfo) -> i32 = "RtlGetVersion";
+    fn monitor_info(monitor: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW";
+    fn enum_monitors(dc: u64, clip: u64, callback: std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>, data: u64) -> i32 = "EnumDisplayMonitors";
+    fn queue_work(callback: std.ffi.CFn<fn(u64) -> u32>, context: u64, flags: u32) -> i32 = "QueueUserWorkItem";
+}
+
+shareable extern service Symbols {
+    @c_symbol("winspike_on_monitor")
+    fn on_monitor() -> std.ffi.CFn<fn(u64, u64, u64, u64) -> i32>;
+    @c_symbol("winspike_on_pool")
+    fn on_pool() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+/// `data` points at [count, last monitor handle].
+@c_fn("winspike_on_monitor")
+pub fn on_monitor_imp(monitor: u64, dc: u64, rect: u64, data: u64) -> i32 {
+    provide { std.Unsafe } {
+        let slots = std.ffi.MutPtr.from_raw<u64>(data)
+        slots.write_at(0u64, slots.read_at(0u64) + 1u64)
+        slots.write_at(1u64, monitor)
+    }
+    1
+}
+
+/// Runs on a Windows thread pool thread that Blood did not create. It allocates,
+/// so the runtime has to work there. `data` points at [thread id, check value].
+@c_fn("winspike_on_pool")
+pub fn on_pool_imp(data: u64) -> u32 {
+    provide { std.Unsafe, winspike.Kernel } {
+        let parts = Vec.new<str>()
+        for i in 0u64..1000u64 { parts.push("item $i") }
+        let joined = std.text.join(parts, ",")
+        let slots = std.ffi.MutPtr.from_raw<u64>(data)
+        slots.write_at(1u64, joined.len())
+        slots.write_at(0u64, winspike.Kernel.current_thread_id().to_u64())
+    }
+    0u32
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let failures = 0u64
+    provide { Sys, Symbols, winspike.Kernel, std.Unsafe } {
+        // Wide string out of Windows.
+        let buffer = Vec.filled<u16>(260u64, 0u16)
+        let n = Sys.system_directory(mut buffer, 260u32)
+        let dir = winspike.narrow(buffer.view_of())
+        winspike.check(mut failures, "wide string out", n > 0u32 && dir.ends_with("32"), dir)?
+
+        // Round trip with characters outside the BMP.
+        let text = "omsubsys \u{e9}\u{4e2d}\u{1F600} end"
+        let name = winspike.wide("WINSPIKE_TEXT")
+        let value = winspike.wide(text)
+        let set = Sys.set_env(name.view_of(), value.view_of())
+        let back = Vec.filled<u16>(128u64, 0u16)
+        let got = Sys.get_env(name.view_of(), mut back, 128u32)
+        winspike.check(mut failures, "wide string round trip", set != 0 && winspike.narrow(back.view_of()) == text, "$got units")?
+
+        let memory = MemoryStatus { length: std.mem.size_of<MemoryStatus>().to_u32(), load: 0u32, total_phys: 0, avail_phys: 0, total_page: 0, avail_page: 0, total_virtual: 0, avail_virtual: 0, avail_extended: 0 }
+        let ok = Sys.memory_status(mut memory)
+        winspike.check(mut failures, "struct MEMORYSTATUSEX", ok != 0 && std.mem.size_of<MemoryStatus>() == 64u64 && memory.total_phys > 0u64, "size ${std.mem.size_of<MemoryStatus>()}, ${memory.total_phys / 1048576u64} MB")?
+
+        let version = VersionInfo { size: std.mem.size_of<VersionInfo>().to_u32(), major: 0u32, minor: 0u32, build: 0u32, platform: 0u32, csd: [0u16; 128] }
+        let status = Sys.version(mut version)
+        winspike.check(mut failures, "struct OSVERSIONINFOW", status == 0 && std.mem.size_of<VersionInfo>() == 276u64 && version.major >= 10u32, "size ${std.mem.size_of<VersionInfo>()}, Windows ${version.major}.${version.minor}.${version.build}")?
+
+        // A callback Windows runs on this thread, with a context pointer.
+        let slots = winspike.alloc(16u64)
+        let listed = Sys.enum_monitors(0u64, 0u64, Symbols.on_monitor(), slots)
+        let p = std.ffi.Ptr.from_raw<u64>(slots)
+        let count = p.read_at(0u64)
+        let monitor = p.read_at(1u64)
+        winspike.check(mut failures, "callback from EnumDisplayMonitors", listed != 0 && count >= 1u64, "$count monitor(s)")?
+
+        let info = MonitorInfo { size: std.mem.size_of<MonitorInfo>().to_u32(), monitor: winspike.Rect { left: 0, top: 0, right: 0, bottom: 0 }, work: winspike.Rect { left: 0, top: 0, right: 0, bottom: 0 }, flags: 0u32, device: [0u16; 32] }
+        let got_info = Sys.monitor_info(monitor, mut info)
+        let width = info.monitor.right - info.monitor.left
+        winspike.check(mut failures, "struct MONITORINFOEXW", got_info != 0 && std.mem.size_of<MonitorInfo>() == 104u64 && width > 0, "size ${std.mem.size_of<MonitorInfo>()}, ${width}x${info.monitor.bottom - info.monitor.top}")?
+        winspike.free(slots)
+
+        // A callback on a thread Windows owns.
+        let shared = winspike.alloc(16u64)
+        let queued = Sys.queue_work(Symbols.on_pool(), shared, 0u32)
+        let result = std.ffi.Ptr.from_raw<u64>(shared)
+        let waited = 0u32
+        while result.read_at(0u64) == 0u64 && waited < 5000u32 {
+            winspike.Kernel.sleep(10u32)
+            waited += 10u32
+        }
+        let worker = result.read_at(0u64)
+        winspike.check(mut failures, "callback on a foreign thread", queued != 0 && worker != 0u64 && worker != winspike.Kernel.current_thread_id().to_u64() && result.read_at(1u64) > 0u64, "thread $worker, built ${result.read_at(1u64)} bytes")?
+        winspike.free(shared)
+    }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

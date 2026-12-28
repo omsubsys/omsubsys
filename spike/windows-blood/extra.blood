@@ -1,0 +1,173 @@
+/// Probe 7: what `omsubsys-windows` is built from. A named pipe for the current
+/// user with the peer's SID checked, a named mutex, a Job Object limit, DPAPI
+/// and system random bytes.
+namespace winspike.extra
+
+@repr(C) @derive(Copy)
+struct SecurityAttributes { length: u32, descriptor: u64, inherit: i32 }
+
+/// DATA_BLOB.
+@repr(C) @derive(Copy)
+struct Blob { size: u32, data: u64 }
+
+@repr(C) @derive(Copy)
+struct BasicLimits { process_time: i64, job_time: i64, flags: u32, min_set: u64, max_set: u64, active: u32, affinity: u64, priority: u32, scheduling: u32 }
+
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION: nested structs.
+@repr(C) @derive(Copy)
+struct ExtendedLimits { basic: BasicLimits, io: [u64; 6], process_memory: u64, job_memory: u64, peak_process: u64, peak_job: u64 }
+
+shareable extern service Pipes {
+    fn descriptor(text: u64, revision: u32, @ptr mut out: [u64], size: u64) -> i32 = "ConvertStringSecurityDescriptorToSecurityDescriptorW";
+    fn create_pipe(name: u64, open: u32, mode: u32, instances: u32, out_size: u32, in_size: u32, timeout: u32, security: SecurityAttributes) -> u64 = "CreateNamedPipeW";
+    fn connect_pipe(pipe: u64, overlapped: u64) -> i32 = "ConnectNamedPipe";
+    fn open_file(@ptr name: [u16], access: u32, share: u32, security: u64, disposition: u32, flags: u32, template: u64) -> u64 = "CreateFileW";
+    fn read_file(file: u64, @ptr mut buffer: [u8], size: u32, @ptr mut read: [u32], overlapped: u64) -> i32 = "ReadFile";
+    fn write_file(file: u64, @ptr buffer: [u8], size: u32, @ptr mut written: [u32], overlapped: u64) -> i32 = "WriteFile";
+    fn impersonate(pipe: u64) -> i32 = "ImpersonateNamedPipeClient";
+    fn revert() -> i32 = "RevertToSelf";
+    fn current_thread() -> u64 = "GetCurrentThread";
+    fn current_process() -> u64 = "GetCurrentProcess";
+    fn thread_token(thread: u64, access: u32, open_as_self: i32, @ptr mut token: [u64]) -> i32 = "OpenThreadToken";
+    fn process_token(process: u64, access: u32, @ptr mut token: [u64]) -> i32 = "OpenProcessToken";
+    fn token_information(token: u64, kind: u32, @ptr mut buffer: [u64], size: u32, @ptr mut needed: [u32]) -> i32 = "GetTokenInformation";
+    fn equal_sid(a: u64, b: u64) -> i32 = "EqualSid";
+    fn create_mutex(security: u64, owned: i32, name: u64) -> u64 = "CreateMutexW";
+}
+
+shareable extern service Protect {
+    fn protect(input: Blob, description: u64, entropy: u64, reserved: u64, prompt: u64, flags: u32, mut output: Blob) -> i32 = "CryptProtectData";
+    fn unprotect(input: Blob, description: u64, entropy: u64, reserved: u64, prompt: u64, flags: u32, mut output: Blob) -> i32 = "CryptUnprotectData";
+    fn local_free(block: u64) -> u64 = "LocalFree";
+    fn random(algorithm: u64, @ptr mut buffer: [u8], size: u32, flags: u32) -> i32 = "BCryptGenRandom";
+}
+
+shareable extern service Jobs {
+    fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn set_job(job: u64, class: u32, info: ExtendedLimits, size: u32) -> i32 = "SetInformationJobObject";
+    fn query_job(job: u64, class: u32, mut info: ExtendedLimits, size: u32, returned: u64) -> i32 = "QueryInformationJobObject";
+}
+
+priv struct Client { name: str }
+
+/// Opens the pipe on another thread, sends a greeting and reads the answer.
+priv fn client(move args: Client) -> u8 needs { Pipes, winspike.Kernel } {
+    // A thread entry cannot hold `std.Unsafe`, so the name goes as a slice.
+    let name = winspike.wide(args.name)
+    // GENERIC_READ | GENERIC_WRITE, OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION
+    let pipe = Pipes.open_file(name.view_of(), 0xC0000000u32, 0u32, 0u64, 3u32, 0x00110000u32, 0u64)
+    let count = Vec.filled<u32>(1u64, 0u32)
+    let answer = Vec.filled<u8>(16u64, 0u8)
+    let hello = std.bytes.of_str("hello")
+    let _ = Pipes.write_file(pipe, hello.view_of(), 5u32, mut count, 0u64)
+    let _ = Pipes.read_file(pipe, mut answer, 16u32, mut count, 0u64)
+    let _ = winspike.Kernel.close_handle(pipe)
+    if count[0u64] == 5u32 && answer[0u64] == 'w' { 1u8 } else { 0u8 }
+}
+
+/// TOKEN_USER of a token: a SID pointer, attributes, then the SID itself.
+priv fn user_of(token: u64) -> Vec<u64> needs { Pipes } {
+    let buffer = Vec.filled<u64>(32u64, 0u64)
+    let needed = Vec.filled<u32>(1u64, 0u32)
+    let _ = Pipes.token_information(token, 1u32, mut buffer, 256u32, mut needed)
+    buffer
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError } {
+    let failures = 0u64
+    provide { std.Unsafe } { provide { Pipes, Protect, Jobs, winspike.Kernel } {
+        let descriptor = Vec.filled<u64>(1u64, 0u64)
+        // Owner only, no inherited entries.
+        let sddl = winspike.wide_alloc("D:P(A;;GA;;;OW)")
+        let converted = Pipes.descriptor(sddl, 1u32, mut descriptor, 0u64)
+        winspike.free(sddl)
+        let security = SecurityAttributes { length: 24u32, descriptor: descriptor[0u64], inherit: 0 }
+        let name = "\\\\.\\pipe\\winspike-${winspike.Kernel.tick_count()}"
+        let wide_name = winspike.wide_alloc(name)
+        // PIPE_ACCESS_DUPLEX | FILE_FLAG_FIRST_PIPE_INSTANCE, PIPE_REJECT_REMOTE_CLIENTS
+        let server = Pipes.create_pipe(wide_name, 0x00080003u32, 8u32, 1u32, 4096u32, 4096u32, 0u32, security)
+        winspike.free(wide_name)
+        winspike.check(mut failures, "named pipe with an owner-only descriptor", converted != 0 && server != 0xFFFF_FFFF_FFFF_FFFFu64, name)?
+
+        let greeted = false
+        let same_user = false
+        let answered = 0u8
+        match std.sys.Thread.spawn(move Client { name: name.clone() }, std.sys.Thread.Options {}, client) {
+            .Ok(peer) => {
+                // ERROR_PIPE_CONNECTED means the client got there first.
+                let connected = Pipes.connect_pipe(server, 0u64) != 0 || winspike.Kernel.get_last_error() == 535u32
+                let count = Vec.filled<u32>(1u64, 0u32)
+                let buffer = Vec.filled<u8>(16u64, 0u8)
+                let got = Pipes.read_file(server, mut buffer, 16u32, mut count, 0u64)
+                greeted = connected && got != 0 && count[0u64] == 5u32 && buffer[0u64] == 'h'
+                let theirs = Vec.filled<u64>(1u64, 0u64)
+                let ours = Vec.filled<u64>(1u64, 0u64)
+                if Pipes.impersonate(server) != 0 {
+                    // TOKEN_QUERY
+                    let _ = Pipes.thread_token(Pipes.current_thread(), 8u32, 1, mut theirs)
+                    let _ = Pipes.revert()
+                    let _ = Pipes.process_token(Pipes.current_process(), 8u32, mut ours)
+                    let a = user_of(theirs[0u64])
+                    let b = user_of(ours[0u64])
+                    same_user = theirs[0u64] != 0u64 && Pipes.equal_sid(a[0u64], b[0u64]) != 0
+                }
+                let reply = std.bytes.of_str("world")
+                let _ = Pipes.write_file(server, reply.view_of(), 5u32, mut count, 0u64)
+                answered = std.sys.Thread.join(move peer)
+            }
+            .Err(_) => {}
+        }
+        let _ = winspike.Kernel.close_handle(server)
+        let _ = Protect.local_free(descriptor[0u64])
+        winspike.check(mut failures, "named pipe round trip between threads", greeted && answered == 1u8, "")?
+        winspike.check(mut failures, "peer SID checked by impersonation", same_user, "")?
+
+        let mutex_name = winspike.wide_alloc("Local\\winspike-mutex")
+        let first = Pipes.create_mutex(0u64, 0, mutex_name)
+        let second = Pipes.create_mutex(0u64, 0, mutex_name)
+        // ERROR_ALREADY_EXISTS
+        let existed = winspike.Kernel.get_last_error()
+        winspike.check(mut failures, "named mutex", first != 0u64 && second != 0u64 && existed == 183u32, "error $existed")?
+        let _ = winspike.Kernel.close_handle(first)
+        let _ = winspike.Kernel.close_handle(second)
+        winspike.free(mutex_name)
+
+        let zero = BasicLimits { process_time: 0, job_time: 0, flags: 0u32, min_set: 0u64, max_set: 0u64, active: 0u32, affinity: 0u64, priority: 0u32, scheduling: 0u32 }
+        // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+        let wanted = ExtendedLimits { basic: BasicLimits { flags: 0x2000u32, ..zero }, io: [0u64; 6], process_memory: 0u64, job_memory: 0u64, peak_process: 0u64, peak_job: 0u64 }
+        let job = Jobs.create_job(0u64, 0u64)
+        // JobObjectExtendedLimitInformation
+        let set = Jobs.set_job(job, 9u32, wanted, 144u32)
+        let read = ExtendedLimits { basic: zero, ..wanted }
+        let queried = Jobs.query_job(job, 9u32, mut read, 144u32, 0u64)
+        winspike.check(mut failures, "Job Object limits (nested structs)", set != 0 && queried != 0 && read.basic.flags == 0x2000u32 && std.mem.size_of<ExtendedLimits>() == 144u64, "size ${std.mem.size_of<ExtendedLimits>()}")?
+        let _ = winspike.Kernel.close_handle(job)
+
+        let random = Vec.filled<u8>(32u64, 0u8)
+        // BCRYPT_USE_SYSTEM_PREFERRED_RNG
+        let drew = Protect.random(0u64, mut random, 32u32, 2u32)
+        let nonzero = false
+        for byte in random { if byte != 0u8 { nonzero = true } }
+        winspike.check(mut failures, "BCryptGenRandom", drew == 0 && nonzero, "")?
+
+        let secret = "owner-only secret"
+        let plain = winspike.wide_alloc(secret)
+        let sealed = Blob { size: 0u32, data: 0u64 }
+        let opened = Blob { size: 0u32, data: 0u64 }
+        // CRYPTPROTECT_UI_FORBIDDEN
+        let protected_ = Protect.protect(Blob { size: (secret.len() * 2u64 + 2u64).to_u32(), data: plain }, 0u64, 0u64, 0u64, 0u64, 1u32, mut sealed)
+        let why = winspike.Kernel.get_last_error()
+        if protected_ == 0 {
+            // A logon without a password (SSH key, S4U) has no DPAPI master key.
+            std.sys.Stdio.write_out("SKIP  DPAPI: CryptProtectData failed with ${winspike.hex32(why.to_i32())} in this logon session\n")?
+        } else {
+            let back = Protect.unprotect(sealed, 0u64, 0u64, 0u64, 0u64, 1u32, mut opened)
+            let text = if back != 0 { winspike.wide_at(opened.data) } else { "" }
+            winspike.check(mut failures, "DPAPI protect and unprotect", text == secret, "${sealed.size} bytes sealed")?
+            let _ = Protect.local_free(sealed.data)
+            let _ = Protect.local_free(opened.data)
+        }
+        winspike.free(plain)
+    } }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,114 @@
+/// Probe 5: a Win32 message loop on the main thread while other threads work.
+/// A Blood thread and a task pool both hand results over a channel and wake the
+/// loop with a posted message; the loop sends commands back.
+namespace winspike.threads
+
+const WM_APP: u32 = 0x8000
+const WM_TIMER: u32 = 0x0113
+
+@repr(C) @derive(Copy)
+struct Message { window: u64, message: u32, wparam: u64, lparam: i64, time: u32, at: winspike.Point, private: u32 }
+
+shareable extern service Queue {
+    fn get_message(mut message: Message, window: u64, first: u32, last: u32) -> i32 = "GetMessageW";
+    fn peek_message(mut message: Message, window: u64, first: u32, last: u32, remove: u32) -> i32 = "PeekMessageW";
+    fn post_thread(thread: u32, message: u32, wparam: u64, lparam: i64) -> i32 = "PostThreadMessageW";
+    fn set_timer(window: u64, id: u64, ms: u32, procedure: u64) -> u64 = "SetTimer";
+    fn kill_timer(window: u64, id: u64) -> i32 = "KillTimer";
+}
+
+struct Work {
+    ui: u32
+    frames: std.sync.Sink<Vec<u8>>
+    replies: std.sync.Channel<u8>
+}
+
+/// Sends `count` frames, waiting for the UI to acknowledge each one.
+priv fn produce(move work: Work) -> u64 needs { Queue } {
+    let Work { ui, frames, replies } = work
+    let sent = 0u64
+    for n in 0u64..200u64 {
+        let frame = Vec.filled<u8>(65536u64, (n & 0xFFu64).to_u8())
+        if frames.send(move frame) is .Err(_) { break }
+        let _ = Queue.post_thread(ui, WM_APP, n, 0)
+        if (try replies.recv()) is .Err(_) { break }
+        sent += 1u64
+    }
+    std.sync.Sink.release(move frames)
+    std.sync.Channel.release(move replies)
+    sent
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } fails { std.sys.IoError } {
+    let failures = 0u64
+    provide { Queue, winspike.Kernel } {
+        let ui = winspike.Kernel.current_thread_id()
+        let message = Message { window: 0u64, message: 0u32, wparam: 0u64, lparam: 0, time: 0u32, at: winspike.Point { x: 0, y: 0 }, private: 0u32 }
+        // A thread has no queue until it asks for a message.
+        let _ = Queue.peek_message(mut message, 0u64, 0u32, 0u32, 0u32)
+
+        let frames = std.sync.Channel.new<Vec<u8>>(1)
+        let replies = std.sync.Channel.new<u8>(1)
+        let ack = replies.sink()
+        let work = Work { ui: ui, frames: frames.sink(), replies: replies }
+        // Linear values may not be live across a `?`, so the checks come after
+        // both channels are released.
+        let good = 0u64
+        let sent = 0u64
+        let ticks = 0u64
+        let took = 0u64
+        match std.sys.Thread.spawn(move work, std.sys.Thread.Options {}, produce) {
+            .Err(refused) => {
+                let std.sys.Thread.SpawnError { arg, error } = refused
+                let Work { ui: _, frames: unused, replies: untouched } = arg
+                std.sync.Sink.release(move unused)
+                std.sync.Channel.release(move untouched)
+                let _ = error
+            }
+            .Ok(worker) => {
+                let received = 0u64
+                // A timer shares the loop with the posted wake-ups.
+                let timer = Queue.set_timer(0u64, 0u64, 1u32, 0u64)
+                let began = winspike.Kernel.tick_count()
+                while (received < 200u64 || ticks == 0u64) && winspike.Kernel.tick_count() - began < 20000u64 {
+                    if Queue.get_message(mut message, 0u64, 0u32, 0u32) <= 0 { break }
+                    if message.message == WM_TIMER { ticks += 1u64 }
+                    if message.message == WM_APP {
+                        if frames.try_recv() is .Ok(frame) {
+                            if frame.len() == 65536u64 && frame[65535u64] == (message.wparam & 0xFFu64).to_u8() { good += 1u64 }
+                            received += 1u64
+                            let _ = ack.send(1u8)
+                        }
+                    }
+                }
+                let _ = Queue.kill_timer(0u64, timer)
+                std.sync.Sink.close(ack)
+                sent = std.sys.Thread.join(move worker)
+                took = winspike.Kernel.tick_count() - began
+            }
+        }
+        std.sync.Sink.release(move ack)
+        std.sync.Channel.close(frames)
+        std.sync.Channel.release(move frames)
+        winspike.check(mut failures, "worker thread feeds a message loop", good == 200u64 && sent == 200u64 && ticks > 0u64, "$good of 200 frames of 64 KiB, $ticks timer tick(s), $took ms")?
+
+        // Structured tasks on a pool, with the loop on the calling thread.
+        provide { std.tasks.PoolTasks } {
+            scope {
+                let task = fork {
+                    let total = 0u64
+                    for i in 0u64..1000000u64 { total += i }
+                    let _ = Queue.post_thread(ui, WM_APP, total, 0)
+                    total
+                }
+                let answer = 0u64
+                while Queue.get_message(mut message, 0u64, 0u32, 0u32) > 0 {
+                    if message.message == WM_APP { answer = message.wparam; break }
+                }
+                let joined = std.tasks.Task.join_ok(move task)
+                winspike.check(mut failures, "PoolTasks fork wakes the loop", answer == joined && joined == 499999500000u64, "$joined")?
+            }
+        }
+    }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

@@ -1,0 +1,37 @@
+/// Just enough COM to call a vtable slot from Blood with `@indirect`.
+namespace winspike
+
+/// The function pointer in slot `n` of the object's vtable.
+pub fn slot(object: u64, n: u64) -> u64 needs { std.Unsafe } {
+    let table = std.ffi.Ptr.from_raw<u64>(object).read()
+    std.ffi.Ptr.from_raw<u64>(table).read_at(n)
+}
+
+/// A GUID in memory order, from its usual four parts.
+pub fn guid(a: u32, b: u16, c: u16, d: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0u32..4u32 { out.push(((a >> (i * 8u32)) & 0xFFu32).to_u8()) }
+    out.push((b & 0xFFu16).to_u8())
+    out.push((b >> 8u16).to_u8())
+    out.push((c & 0xFFu16).to_u8())
+    out.push((c >> 8u16).to_u8())
+    for i in 0u64..d.len() { out.push(d[i]) }
+    out
+}
+
+pub shareable extern service Unknown {
+    @indirect fn release(fp: u64, object: u64) -> u32;
+}
+
+pub fn release(object: u64) needs { Unknown, std.Unsafe } {
+    if object != 0u64 { let _ = Unknown.release(slot(object, 2u64), object) }
+}
+
+pub fn hex32(value: i32) -> str {
+    let digits = "0123456789abcdef"
+    let v = value.to_u64() & 0xFFFF_FFFFu64
+    let out = std.bytes.Bytes.new()
+    out.push_str("0x")
+    for i in 0u64..8u64 { out.push_byte(digits.byte((v >> ((7u64 - i) * 4u64)) & 15u64)) }
+    (try out.to_str()).ok() ?? ""
+}

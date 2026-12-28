@@ -1,0 +1,328 @@
+/// Probe 4: COM, BSTR, VARIANT, SAFEARRAY and real WMI calls, including the
+/// `Win32_OptionalFeature` query Hyper-V setup makes, a method call with input
+/// parameters, and `root\virtualization\v2`. Everything here only reads.
+namespace winspike.wmi
+
+const VT_NULL: u16 = 1
+const VT_I4: u16 = 3
+const VT_BSTR: u16 = 8
+const VT_ARRAY: u16 = 0x2000
+
+/// VARIANT on 64-bit Windows: the tag, then a 16-byte union.
+@repr(C) @derive(Copy)
+struct Variant { kind: u16, r1: u16, r2: u16, r3: u16, value: u64, extra: u64 }
+
+fn empty() -> Variant { Variant { kind: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, value: 0u64, extra: 0u64 } }
+
+shareable extern service Com {
+    fn initialize(reserved: u64, flags: u32) -> i32 = "CoInitializeEx";
+    fn uninitialize() = "CoUninitialize";
+    fn security(descriptor: u64, count: i32, services: u64, r1: u64, authn: u32, imp: u32, list: u64, caps: u32, r3: u64) -> i32 = "CoInitializeSecurity";
+    fn create(@ptr class: [u8], outer: u64, context: u32, @ptr iid: [u8], @ptr mut out: [u64]) -> i32 = "CoCreateInstance";
+    fn blanket(proxy: u64, authn: u32, authz: u32, principal: u64, level: u32, imp: u32, identity: u64, caps: u32) -> i32 = "CoSetProxyBlanket";
+    fn atomic_release(@ptr mut object: [u64]) = "IUnknown_AtomicRelease";
+}
+
+shareable extern service Automation {
+    fn alloc_string(text: u64) -> u64 = "SysAllocString";
+    fn free_string(bstr: u64) = "SysFreeString";
+    fn clear(mut value: Variant) -> i32 = "VariantClear";
+    fn array_vector(kind: u16, first: i32, count: u32) -> u64 = "SafeArrayCreateVector";
+    fn array_put(array: u64, @ptr index: [i32], element: u64) -> i32 = "SafeArrayPutElement";
+    fn array_upper(array: u64, dimension: u32, @ptr mut bound: [i32]) -> i32 = "SafeArrayGetUBound";
+    fn array_get(array: u64, @ptr index: [i32], @ptr mut element: [u64]) -> i32 = "SafeArrayGetElement";
+}
+
+shareable extern service Wbem {
+    @indirect fn connect(fp: u64, locator: u64, namespace_: u64, user: u64, password: u64, locale: u64, flags: i32, authority: u64, context: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn exec_query(fp: u64, services: u64, language: u64, query: u64, flags: i32, context: u64, @ptr mut out: [u64]) -> i32;
+    @indirect fn next(fp: u64, enumerator: u64, timeout: i32, count: u32, @ptr mut objects: [u64], @ptr mut returned: [u32]) -> i32;
+    @indirect fn get(fp: u64, object: u64, name: u64, flags: i32, mut value: Variant, cim: u64, flavor: u64) -> i32;
+    @indirect fn put(fp: u64, object: u64, name: u64, flags: i32, value: Variant, cim: i32) -> i32;
+    @indirect fn get_object(fp: u64, services: u64, path: u64, flags: i32, context: u64, @ptr mut out: [u64], result: u64) -> i32;
+    @indirect fn get_method(fp: u64, class: u64, name: u64, flags: i32, @ptr mut input: [u64], output: u64) -> i32;
+    @indirect fn spawn_instance(fp: u64, class: u64, flags: i32, @ptr mut out: [u64]) -> i32;
+    @indirect fn exec_method(fp: u64, services: u64, path: u64, method: u64, flags: i32, context: u64, input: u64, @ptr mut output: [u64], result: u64) -> i32;
+}
+
+// A COM object implemented in Blood: IUnknown only, its reference count in the
+// block after the vtable pointer.
+shareable extern service Symbols {
+    @c_symbol("winspike_query_interface")
+    fn query_interface() -> std.ffi.CFn<fn(u64, u64, u64) -> i32>;
+    @c_symbol("winspike_add_ref")
+    fn add_ref() -> std.ffi.CFn<fn(u64) -> u32>;
+    @c_symbol("winspike_release")
+    fn release_ref() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+@c_fn("winspike_query_interface")
+pub fn query_interface_imp(this: u64, iid: u64, out: u64) -> i32 {
+    // E_NOINTERFACE
+    -2147467262
+}
+
+@c_fn("winspike_add_ref")
+pub fn add_ref_imp(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        let count = std.ffi.MutPtr.from_raw<u64>(this + 8u64)
+        count.write(count.read() + 1u64)
+        count.read().to_u32()
+    }
+}
+
+@c_fn("winspike_release")
+pub fn release_imp(this: u64) -> u32 {
+    provide { std.Unsafe } {
+        let count = std.ffi.MutPtr.from_raw<u64>(this + 8u64)
+        count.write(count.read() - 1u64)
+        count.read().to_u32()
+    }
+}
+
+priv fn bstr(text: str) -> u64 needs { Automation, winspike.Kernel, std.Unsafe } {
+    let units = winspike.wide_alloc(text)
+    let out = Automation.alloc_string(units)
+    winspike.free(units)
+    out
+}
+
+/// A VARIANT as text, for strings, integers, nulls and string arrays.
+priv fn show(value: Variant) -> str needs { Automation, std.Unsafe } {
+    if value.kind == VT_BSTR { return winspike.wide_at(value.value) }
+    if value.kind == VT_I4 { return "${value.value & 0xFFFF_FFFFu64}" }
+    if value.kind == VT_NULL { return "null" }
+    if value.kind == (VT_ARRAY | VT_BSTR) {
+        let upper = Vec.filled<i32>(1u64, -1)
+        let _ = Automation.array_upper(value.value, 1u32, mut upper)
+        let parts = Vec.new<str>()
+        for i in 0..(upper[0u64] + 1) {
+            let index = Vec.filled<i32>(1u64, i)
+            let element = Vec.filled<u64>(1u64, 0u64)
+            if Automation.array_get(value.value, index.view_of(), mut element) == 0 {
+                parts.push(winspike.wide_at(element[0u64]))
+                Automation.free_string(element[0u64])
+            }
+        }
+        return std.text.join(parts, ";")
+    }
+    "vt=${value.kind}"
+}
+
+/// The property `name` of a WMI object, as text.
+priv fn property(object: u64, name: str) -> str needs { Wbem, Automation, winspike.Kernel, std.Unsafe } {
+    let wanted = winspike.wide_alloc(name)
+    let value = empty()
+    let hr = Wbem.get(winspike.slot(object, 4u64), object, wanted, 0, mut value, 0u64, 0u64)
+    winspike.free(wanted)
+    if hr != 0 { return winspike.hex32(hr) }
+    let out = show(value)
+    let _ = Automation.clear(mut value)
+    out
+}
+
+/// IWbemServices for `path`, or the HRESULT of what failed.
+priv fn connect(locator: u64, path: str) -> Result<u64, i32> needs { Com, Wbem, Automation, winspike.Kernel, std.Unsafe } {
+    let name = bstr(path)
+    let out = Vec.filled<u64>(1u64, 0u64)
+    let hr = Wbem.connect(winspike.slot(locator, 3u64), locator, name, 0u64, 0u64, 0u64, 0, 0u64, 0u64, mut out)
+    Automation.free_string(name)
+    if hr != 0 { return .Err(hr) }
+    // WINNT authentication, call level, impersonate.
+    let set = Com.blanket(out[0u64], 10u32, 0u32, 0u64, 3u32, 3u32, 0u64, 0u32)
+    if set != 0 { return .Err(set) }
+    .Ok(out[0u64])
+}
+
+/// The objects a WQL query returns. The caller releases them.
+priv fn query(services: u64, text: str) -> Result<Vec<u64>, i32> needs { Wbem, Automation, winspike.Kernel, winspike.Unknown, std.Unsafe } {
+    let language = bstr("WQL")
+    let body = bstr(text)
+    let enumerator = Vec.filled<u64>(1u64, 0u64)
+    // WBEM_FLAG_FORWARD_ONLY | WBEM_FLAG_RETURN_IMMEDIATELY
+    let hr = Wbem.exec_query(winspike.slot(services, 20u64), services, language, body, 0x30, 0u64, mut enumerator)
+    Automation.free_string(language)
+    Automation.free_string(body)
+    if hr != 0 { return .Err(hr) }
+    let found = Vec.new<u64>()
+    loop {
+        let object = Vec.filled<u64>(1u64, 0u64)
+        let returned = Vec.filled<u32>(1u64, 0u32)
+        // WBEM_INFINITE; S_FALSE with nothing returned ends the set.
+        let step = Wbem.next(winspike.slot(enumerator[0u64], 4u64), enumerator[0u64], -1, 1u32, mut object, mut returned)
+        if step < 0 {
+            winspike.release(enumerator[0u64])
+            return .Err(step)
+        }
+        if returned[0u64] == 0u32 { break }
+        found.push(object[0u64])
+    }
+    winspike.release(enumerator[0u64])
+    .Ok(found)
+}
+
+/// Calls `method` of `class` on the object at `path`, with `inputs` set on the
+/// parameter object, and returns the output object.
+priv fn invoke(services: u64, class: str, path: str, method: str, inputs: Vec<(str, Variant)>) -> Result<u64, i32>
+    needs { Wbem, Automation, winspike.Kernel, winspike.Unknown, std.Unsafe }
+{
+    let class_name = bstr(class)
+    let method_name = bstr(method)
+    let target = bstr(path)
+    let definition = Vec.filled<u64>(1u64, 0u64)
+    let parameters = Vec.filled<u64>(1u64, 0u64)
+    let instance = Vec.filled<u64>(1u64, 0u64)
+    let output = Vec.filled<u64>(1u64, 0u64)
+    let hr = Wbem.get_object(winspike.slot(services, 6u64), services, class_name, 0, 0u64, mut definition, 0u64)
+    if hr == 0 { hr = Wbem.get_method(winspike.slot(definition[0u64], 19u64), definition[0u64], method_name, 0, mut parameters, 0u64) }
+    if hr == 0 { hr = Wbem.spawn_instance(winspike.slot(parameters[0u64], 15u64), parameters[0u64], 0, mut instance) }
+    if hr == 0 {
+        for (name, value) in inputs {
+            let wanted = winspike.wide_alloc(name)
+            let put = Wbem.put(winspike.slot(instance[0u64], 5u64), instance[0u64], wanted, 0, value, 0)
+            winspike.free(wanted)
+            if put != 0 { hr = put }
+        }
+    }
+    if hr == 0 { hr = Wbem.exec_method(winspike.slot(services, 24u64), services, target, method_name, 0, 0u64, instance[0u64], mut output, 0u64) }
+    winspike.release(instance[0u64])
+    winspike.release(parameters[0u64])
+    winspike.release(definition[0u64])
+    Automation.free_string(class_name)
+    Automation.free_string(method_name)
+    Automation.free_string(target)
+    if hr != 0 { return .Err(hr) }
+    .Ok(output[0u64])
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let failures = 0u64
+    provide { std.Unsafe } { provide { Com, Automation, Wbem, Symbols, winspike.Kernel, winspike.Unknown } {
+        // COINIT_MULTITHREADED
+        let initialised = Com.initialize(0u64, 0u32)
+        winspike.check(mut failures, "CoInitializeEx", initialised == 0, winspike.hex32(initialised))?
+        let secured = Com.security(0u64, -1, 0u64, 0u64, 0u32, 3u32, 0u64, 0u32, 0u64)
+        winspike.check(mut failures, "CoInitializeSecurity", secured == 0, winspike.hex32(secured))?
+
+        // Windows calling a vtable written in Blood.
+        let table = winspike.alloc(24u64)
+        let slots = std.ffi.MutPtr.from_raw<u64>(table)
+        slots.write_at(0u64, Symbols.query_interface().raw())
+        slots.write_at(1u64, Symbols.add_ref().raw())
+        slots.write_at(2u64, Symbols.release_ref().raw())
+        let object = winspike.alloc(16u64)
+        let fields = std.ffi.MutPtr.from_raw<u64>(object)
+        fields.write_at(0u64, table)
+        fields.write_at(1u64, 1u64)
+        let held = Vec.filled<u64>(1u64, object)
+        Com.atomic_release(mut held)
+        winspike.check(mut failures, "COM object implemented in Blood", held[0u64] == 0u64 && fields.read_at(1u64) == 0u64, "count ${fields.read_at(1u64)}")?
+        winspike.free(object)
+        winspike.free(table)
+
+        // CLSID_WbemLocator and IID_IWbemLocator
+        let class = winspike.guid(0x4590f811u32, 0x1d3au16, 0x11d0u16, [0x89u8, 0x1fu8, 0x00u8, 0xaau8, 0x00u8, 0x4bu8, 0x2eu8, 0x24u8])
+        let iid = winspike.guid(0xdc12a687u32, 0x737fu16, 0x11cfu16, [0x88u8, 0x4du8, 0x00u8, 0xaau8, 0x00u8, 0x4bu8, 0x2eu8, 0x24u8])
+        let locator = Vec.filled<u64>(1u64, 0u64)
+        let made = Com.create(class.view_of(), 0u64, 1u32, iid.view_of(), mut locator)
+        winspike.check(mut failures, "CoCreateInstance(WbemLocator)", made == 0, winspike.hex32(made))?
+        if made != 0 { return 1u8 }
+
+        match connect(locator[0u64], "ROOT\\CIMV2") {
+            .Err(hr) => winspike.check(mut failures, "ConnectServer ROOT\\CIMV2", false, winspike.hex32(hr))?
+            .Ok(services) => {
+                match query(services, "SELECT * FROM Win32_OperatingSystem") {
+                    .Err(hr) => winspike.check(mut failures, "Win32_OperatingSystem", false, winspike.hex32(hr))?
+                    .Ok(found) => {
+                        for object in found {
+                            // Memory is a uint64, which WMI hands over as a BSTR.
+                            let detail = "${property(object, "Caption")}, build ${property(object, "BuildNumber")}, ${property(object, "TotalVisibleMemorySize")} KB, MUI ${property(object, "MUILanguages")}"
+                            winspike.check(mut failures, "Win32_OperatingSystem", !property(object, "Caption").is_empty(), detail)?
+                            winspike.release(object)
+                        }
+                    }
+                }
+                let features = "SELECT Name, InstallState FROM Win32_OptionalFeature WHERE Name = 'Microsoft-Hyper-V' OR Name = 'Microsoft-Hyper-V-Hypervisor' OR Name = 'Microsoft-Hyper-V-Services' OR Name = 'Microsoft-Hyper-V-Management-PowerShell'"
+                match query(services, features) {
+                    .Err(hr) => winspike.check(mut failures, "Win32_OptionalFeature", false, winspike.hex32(hr))?
+                    .Ok(found) => {
+                        let states = Vec.new<str>()
+                        for object in found {
+                            states.push("${property(object, "Name")}=${property(object, "InstallState")}")
+                            winspike.release(object)
+                        }
+                        winspike.check(mut failures, "Win32_OptionalFeature (the query Hyper-V setup makes)", states.len() > 0u64, std.text.join(states, " "))?
+                    }
+                }
+                // A method with input parameters, as Msvm management calls have.
+                let hive = Variant { kind: VT_I4, r1: 0u16, r2: 0u16, r3: 0u16, value: 0x8000_0002u64, extra: 0u64 }
+                let key = Variant { kind: VT_BSTR, r1: 0u16, r2: 0u16, r3: 0u16, value: bstr("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"), extra: 0u64 }
+                let name = Variant { kind: VT_BSTR, r1: 0u16, r2: 0u16, r3: 0u16, value: bstr("EditionID"), extra: 0u64 }
+                match invoke(services, "StdRegProv", "StdRegProv", "GetStringValue", [("hDefKey", hive), ("sSubKeyName", key), ("sValueName", name)]) {
+                    .Err(hr) => winspike.check(mut failures, "ExecMethod StdRegProv.GetStringValue", false, winspike.hex32(hr))?
+                    .Ok(output) => {
+                        let edition = property(output, "sValue")
+                        winspike.check(mut failures, "ExecMethod StdRegProv.GetStringValue", property(output, "ReturnValue") == "0" && !edition.is_empty(), "EditionID $edition")?
+                        winspike.release(output)
+                    }
+                }
+                Automation.free_string(key.value)
+                Automation.free_string(name.value)
+                winspike.release(services)
+            }
+        }
+
+        // A SAFEARRAY of BSTR built here and read back.
+        let array = Automation.array_vector(VT_BSTR, 0, 2u32)
+        for (i, text) in [(0i32, "one"), (1i32, "tw\u{f6}")] {
+            let item = bstr(text)
+            let index = Vec.filled<i32>(1u64, i)
+            // PutElement copies the string.
+            let _ = Automation.array_put(array, index.view_of(), item)
+            Automation.free_string(item)
+        }
+        let list = Variant { kind: VT_ARRAY | VT_BSTR, r1: 0u16, r2: 0u16, r3: 0u16, value: array, extra: 0u64 }
+        let joined = show(list)
+        winspike.check(mut failures, "SAFEARRAY of BSTR", joined == "one;tw\u{f6}" && std.mem.size_of<Variant>() == 24u64, joined)?
+        let _ = Automation.clear(mut list)
+
+        // Present only where Hyper-V is enabled.
+        match connect(locator[0u64], "ROOT\\virtualization\\v2") {
+            .Err(hr) => std.sys.Stdio.write_out("SKIP  ROOT\\virtualization\\v2: ConnectServer ${winspike.hex32(hr)} (0x8004100e is an unknown namespace: no Hyper-V here)\n")?
+            .Ok(services) => {
+                match query(services, "SELECT * FROM Msvm_VirtualSystemManagementService") {
+                    .Err(hr) => winspike.check(mut failures, "Msvm_VirtualSystemManagementService", false, winspike.hex32(hr))?
+                    .Ok(found) => {
+                        winspike.check(mut failures, "Msvm_VirtualSystemManagementService", found.len() == 1u64, "${found.len()} instance(s)")?
+                        for object in found {
+                            // GetSummaryInformation only reads. RequestedInformation
+                            // is a uint32[] (VT_ARRAY|VT_I4): 1 is the name.
+                            let path = property(object, "__PATH")
+                            let wanted = Automation.array_vector(VT_I4, 0, 1u32)
+                            let one = winspike.alloc(4u64)
+                            std.ffi.MutPtr.from_raw<i32>(one).write(1)
+                            let index = Vec.filled<i32>(1u64, 0)
+                            let _ = Automation.array_put(wanted, index.view_of(), one)
+                            winspike.free(one)
+                            let requested = Variant { kind: VT_ARRAY | VT_I4, r1: 0u16, r2: 0u16, r3: 0u16, value: wanted, extra: 0u64 }
+                            match invoke(services, "Msvm_VirtualSystemManagementService", path, "GetSummaryInformation", [("RequestedInformation", requested)]) {
+                                .Err(hr) => winspike.check(mut failures, "ExecMethod GetSummaryInformation", false, winspike.hex32(hr))?
+                                .Ok(output) => {
+                                    let code = property(output, "ReturnValue")
+                                    winspike.check(mut failures, "ExecMethod GetSummaryInformation", code == "0", "ReturnValue $code")?
+                                    winspike.release(output)
+                                }
+                            }
+                            let _ = Automation.clear(mut requested)
+                            winspike.release(object)
+                        }
+                    }
+                }
+                winspike.release(services)
+            }
+        }
+        winspike.release(locator[0u64])
+        Com.uninitialize()
+    } }
+    if failures == 0u64 { 0u8 } else { 1u8 }
+}

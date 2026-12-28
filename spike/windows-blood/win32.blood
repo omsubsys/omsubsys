@@ -1,0 +1,116 @@
+/// Shared Win32 bindings and helpers for the OMS-56 probes.
+namespace winspike
+
+@repr(C) @derive(Copy)
+pub struct Rect { pub left: i32, pub top: i32, pub right: i32, pub bottom: i32 }
+
+@repr(C) @derive(Copy)
+pub struct Point { pub x: i32, pub y: i32 }
+
+pub shareable extern service Kernel {
+    fn get_last_error() -> u32 = "GetLastError";
+    fn get_process_heap() -> u64 = "GetProcessHeap";
+    fn heap_alloc(heap: u64, flags: u32, bytes: u64) -> u64 = "HeapAlloc";
+    fn heap_free(heap: u64, flags: u32, block: u64) -> i32 = "HeapFree";
+    fn module_handle(name: u64) -> u64 = "GetModuleHandleW";
+    fn close_handle(handle: u64) -> i32 = "CloseHandle";
+    fn sleep(ms: u32) = "Sleep";
+    fn tick_count() -> u64 = "GetTickCount64";
+    fn current_thread_id() -> u32 = "GetCurrentThreadId";
+}
+
+/// UTF-16 with a trailing NUL.
+pub fn wide(text: str) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    for c in text.chars() {
+        if c >= 0x10000u32 {
+            let v = c - 0x10000u32
+            out.push((0xD800u32 + (v >> 10u32)).to_u16())
+            out.push((0xDC00u32 + (v & 0x3FFu32)).to_u16())
+        } else {
+            out.push(c.to_u16())
+        }
+    }
+    out.push(0u16)
+    out
+}
+
+priv fn push_utf8(mut out: std.bytes.Bytes, c: u32) {
+    if c < 0x80u32 {
+        out.push_byte(c.to_u8())
+    } else if c < 0x800u32 {
+        out.push_byte((0xC0u32 | (c >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else if c < 0x10000u32 {
+        out.push_byte((0xE0u32 | (c >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (c >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((c >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (c & 0x3Fu32)).to_u8())
+    }
+}
+
+/// Text up to the first NUL. Unpaired surrogates become U+FFFD.
+pub fn narrow(units: [u16]) -> str {
+    let out = std.bytes.Bytes.new()
+    let i = 0u64
+    while i < units.len() && units[i] != 0u16 {
+        let u = units[i].to_u32()
+        i += 1u64
+        let c = u
+        if u >= 0xD800u32 && u < 0xE000u32 {
+            c = 0xFFFDu32
+            if u < 0xDC00u32 && i < units.len() {
+                let low = units[i].to_u32()
+                if low >= 0xDC00u32 && low < 0xE000u32 {
+                    c = 0x10000u32 + ((u - 0xD800u32) << 10u32) + (low - 0xDC00u32)
+                    i += 1u64
+                }
+            }
+        }
+        push_utf8(mut out, c)
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+/// A zeroed block on the process heap, for memory whose address Windows keeps.
+pub fn alloc(bytes: u64) -> u64 needs { Kernel } {
+    // HEAP_ZERO_MEMORY
+    Kernel.heap_alloc(Kernel.get_process_heap(), 8u32, bytes)
+}
+
+pub fn free(block: u64) needs { Kernel } {
+    let _ = Kernel.heap_free(Kernel.get_process_heap(), 0u32, block)
+}
+
+/// A heap copy of `text` as NUL-terminated UTF-16; release it with `free`.
+pub fn wide_alloc(text: str) -> u64 needs { Kernel, std.Unsafe } {
+    let units = wide(text)
+    let block = alloc(units.len() * 2u64)
+    let p = std.ffi.MutPtr.from_raw<u16>(block)
+    for i in 0u64..units.len() { p.write_at(i, units[i]) }
+    block
+}
+
+/// The NUL-terminated UTF-16 string at `address`.
+pub fn wide_at(address: u64) -> str needs { std.Unsafe } {
+    if address == 0u64 { return "" }
+    let p = std.ffi.Ptr.from_raw<u16>(address)
+    let units = Vec.new<u16>()
+    let i = 0u64
+    loop {
+        let u = p.read_at(i)
+        if u == 0u16 { break }
+        units.push(u)
+        i += 1u64
+    }
+    narrow(units.view_of())
+}
+
+pub fn check(mut failures: u64, name: str, ok: bool, detail: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let word = if ok { "PASS" } else { failures += 1u64; "FAIL" }
+    std.sys.Stdio.write_out("$word  $name  $detail\n")?
+}
