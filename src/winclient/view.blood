@@ -26,25 +26,45 @@ priv fn boxed_field(mut v: ui.View<Event>) -> ui.StyleId {
     v.style(ui.Style { bg: .Some(t.surface), border: .Some(t.border), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(10.0, 6.0), color: .Some(t.text) })
 }
 
+pub const PILL_ROW: f32 = 34.0
+
+/// The machine names as the pills show them, and how many go on each row.
+pub fn pills(s: State) -> (Vec<str>, Vec<u64>) {
+    let names = Vec.new<str>()
+    for machine in s.machines { names.push(omcore.short_name(machine.name, 18u64)) }
+    let rows = omcore.pill_rows(names.view_of(), 290.0, 420.0)
+    (names, rows)
+}
+
 priv fn tabs(s: State, mut v: ui.View<Event>) {
     let t = ui.Theme.dark()
-    v.row("machines", ui.Box { gap: 6.0, align: .Center }) { mut v =>
-        for i in 0u64..s.machines.len() {
-            let on = i == s.selected
-            let st = v.style(ui.Style {
-                pad: ui.Insets.xy(12.0, 6.0)
-                radius: 15.0
-                bg: .Some(if on { ui.Color.over_srgb(t.bg, t.accent, 0.28) } else { t.surface })
-                hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08))
-            })
-            v.row_ix(i, ui.Box { w: .Hug, style: st }) { mut v =>
-                v.on_click(.Plain(.Select { at: i }))
-                label(mut v, "n", s.machines[i].name, 13.0, if on { t.text } else { t.muted })
+    let (names, rows) = pills(s)
+    v.col("machines", ui.Box { gap: 4.0 }) { mut v =>
+        let next = 0u64
+        for r in 0u64..rows.len() {
+            let from = next
+            next += rows[r]
+            v.row_ix(r, ui.Box { gap: 6.0, align: .Center }) { mut v =>
+                for i in from..next {
+                    let on = i == s.selected
+                    let st = v.style(ui.Style {
+                        pad: ui.Insets.xy(12.0, 6.0)
+                        radius: 15.0
+                        bg: .Some(if on { ui.Color.over_srgb(t.bg, t.accent, 0.28) } else { t.surface })
+                        hover_bg: .Some(ui.Color.over_srgb(t.surface, t.text, 0.08))
+                    })
+                    v.row_ix(i, ui.Box { w: .Hug, style: st }) { mut v =>
+                        v.on_click(.Plain(.Select { at: i }))
+                        label(mut v, "n", names[i], 13.0, if on { t.text } else { t.muted })
+                    }
+                }
+                if r == 0u64 {
+                    v.spacer("fill", .Fill, .Fixed(1.0))
+                    if !s.machines.is_empty() { press(mut v, "edit", "Edit", false, .Edit) }
+                    press(mut v, "add", "Add", false, .Add)
+                }
             }
         }
-        v.spacer("fill", .Fill, .Fixed(1.0))
-        if !s.machines.is_empty() { press(mut v, "edit", "Edit", false, .Edit) }
-        press(mut v, "add", "Add", false, .Add)
     }
 }
 

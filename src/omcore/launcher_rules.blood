@@ -72,6 +72,49 @@ pub fn ssh_setting(config: str, key: str) -> str {
     ""
 }
 
+/// `name` on one line of at most `most` columns, cut with an ellipsis. Anything
+/// past ASCII counts as two, so wide scripts stay inside.
+pub fn short_name(name: str, most: u64) -> str {
+    if columns(name) <= most { return name.clone() }
+    let out = ""
+    let used = 1u64
+    for c in name.chars() {
+        used += if c < 128u32 { 1u64 } else { 2u64 }
+        if used > most { break }
+        out.push_char(c)
+    }
+    out.push("…")
+    out
+}
+
+priv fn columns(name: str) -> u64 {
+    let n = 0u64
+    for c in name.chars() { n += if c < 128u32 { 1u64 } else { 2u64 } }
+    n
+}
+
+/// How many pills each row takes, in order: whole pills only. A pill is its
+/// name's columns and padding wide; the first row is `first` points (it shares
+/// the line with the buttons), later rows `width`.
+pub fn pill_rows(names: [str], first: f32, width: f32) -> Vec<u64> {
+    let rows = Vec.new<u64>()
+    let count = 0u64
+    let used: f32 = 0.0
+    for name in names {
+        let wide = columns(name).to_f32() * 8.0 + 30.0
+        let room = if rows.is_empty() { first } else { width }
+        if count > 0u64 && used + wide > room {
+            rows.push(count)
+            count = 0u64
+            used = 0.0
+        }
+        count += 1u64
+        used += wide
+    }
+    rows.push(count)
+    rows
+}
+
 /// The names ssh looks up in known_hosts, from `ssh -G` output: HostKeyAlias,
 /// else the host, as `[host]:port` and (ssh falls back to it) bare for another
 /// port. Empty when there is no host to look up.

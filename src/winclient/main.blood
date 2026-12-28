@@ -4,7 +4,8 @@ namespace winclient
 priv fn on(mut s: State, move event: Event, mut cmds: ui.Cmds<Event>) needs { std.sys.Fs } {
     let tick = event is .Plain(.Tick)
     s.update(move event)
-    if !tick && !s.focus.is_empty() {
+    // On a tick, so the field asked for has been drawn.
+    if tick && !s.focus.is_empty() {
         let inside = if s.focus == "search" { ui.key("root").child("search") } else { ui.key("root").child("form").child(s.focus) }
         cmds.focus(inside)
         s.focus = ""
@@ -83,11 +84,14 @@ priv fn serve(class: str) -> u8
     let opened = false
     let quit = false
     let showing = true
+    let was_active = false
     let install_started = false
     while !quit && !r.should_exit() {
         r.sh.clear()
         let height = if opened { (r.window(ui.app.MAIN)).map({ move i => i.h }) ?? 640.0 } else { 640.0 }
-        s.rows = std.num.max((height - CHROME) / ROW, 1.0).to_u64()
+        let (_, pill_lines) = pills(s)
+        let chrome = CHROME + (pill_lines.len() - 1u64).to_f32() * PILL_ROW
+        s.rows = std.num.max((height - chrome) / ROW, 1.0).to_u64()
         let spec = ui.app.WindowSpec.standard(460.0, 640.0)
         r.sh.window_with(ui.app.MAIN, "Omarchy Subsystem", spec)
         r.sh.on_close(.Plain(.Close))
@@ -130,6 +134,19 @@ priv fn serve(class: str) -> u8
             }
         }
         let changed = false
+        // Typing always reaches the search: take the keyboard when the window
+        // is activated, or when nothing holds it.
+        if !s.form {
+            let active = (r.window(ui.app.MAIN)).map({ move w => w.focused }) ?? false
+            if active && !was_active { s.focus = "search" }
+            was_active = active
+            if r.find_slot(ui.app.MAIN) is .Some(at) {
+                if r.take_slot(at) is .Some(lw) {
+                    if lw.session.scene.focused().is_none() { s.focus = "search" }
+                    r.restore_slot(at, move lw)
+                }
+            }
+        }
         let asked = win.tray_take(tray)
         if asked == win.TRAY_QUIT { quit = true }
         if asked == win.TRAY_SHOW {

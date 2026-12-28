@@ -68,3 +68,12 @@ test "only a clean miss counts as not listed" {
     assert lookup_verdict(255, "").is_none()
     assert lookup_verdict(-1, "").is_none()
 }
+
+test "pills keep their names on one line and wrap whole" {
+    assert short_name("good", 18) == "good"
+    assert short_name("a-very-long-machine-name", 10) == "a-very-lo…"
+    assert short_name("機械機械機械", 7) == "機械機…"
+    assert pill_rows(["aaaaa", "bbbbb", "ccccc"], 150.0, 400.0) == [2u64, 1u64]
+    assert pill_rows(["aaaaa"], 10.0, 400.0) == [1u64]
+    assert pill_rows([], 300.0, 400.0) == [0u64]
+}
