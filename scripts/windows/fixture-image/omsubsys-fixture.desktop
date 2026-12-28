@@ -1,0 +1,5 @@
+[Desktop Entry]
+Type=Application
+Name=omsubsys smoke fixture
+Exec=/usr/local/bin/omsubsys-fixture
+Icon=applications-graphics
