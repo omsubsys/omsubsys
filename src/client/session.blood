@@ -39,6 +39,8 @@ pub struct WatchArgs {
 }
 
 priv const WINDOW_LIMIT: u64 = 32
+/// Omarchy has 23. The list shows no more than this many, each once.
+priv const AGENT_LIMIT: u64 = 100
 /// `agent`, a tab and the longest agent ID.
 priv const LINE_LIMIT: u64 = 70
 priv const ATTACH_NS: u64 = 40_000_000_000
@@ -585,7 +587,7 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
                 .DockNew => s.again = true
                 // The agents arrive on the lines that follow.
                 .Choose => s.agents = Vec.new<str>()
-                .Agent(id) => s.agents.push(id.clone())
+                .Agent(id) => if s.agents.len() < AGENT_LIMIT && !s.agents.contains(id) { s.agents.push(id.clone()) }
                 .Done(message) => {
                     done = true
                     if !message.is_empty() {

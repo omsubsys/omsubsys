@@ -94,6 +94,13 @@ priv fn ViewerApp.answer_requests(mut v: ViewerApp) needs { Client } {
     }
 }
 
+/// Forgets the launches still waiting, when the user has seen this one end:
+/// they would only open again what was just closed.
+priv fn ViewerApp.drop_requests(mut v: ViewerApp) needs { std.sys.Fs, std.sys.Clock } {
+    v.extra = 0
+    if !v.requests.is_empty() { let _ = take_requests(v.requests) }
+}
+
 /// Brings forward the newest session with a window on screen, else the newest.
 priv fn ViewerApp.reopen(mut v: ViewerApp) needs { appkit.Ui, SessionWidgets } {
     let count = v.session.len()
@@ -297,7 +304,7 @@ pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Pasteboard, appkit.Ui, 
 
 /// Asks for an agent if a session is waiting for one. Tests choose no agent.
 priv fn choose_agent_for(mut v: ViewerApp, alerts: Alerts) needs { Client } {
-    answer_agent_choices(mut v.session, v.paths, if alerts.modal { .Ask } else { .Answer("") })
+    if answer_agent_choices(mut v.session, v.paths, if alerts.modal { .Ask } else { .Answer("") }) { v.drop_requests() }
 }
 
 priv const DETAIL_HEAD: u64 = 300
@@ -345,6 +352,7 @@ pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Re
     // A process that will open no session still takes its launch, or the
     // launcher would keep waking it.
     let requests = own_requests()
+    if !requests.is_empty() { announce_taker(requests, std.sys.Process.pid()) }
     let session_follows = match entry {
         .Ok(wanted) => !wants_terminal(wanted)
         .Err(_) => false
@@ -357,6 +365,7 @@ pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Re
                 if failure.is_empty() { return 0 }
                 std.sys.Stdio.eprintln(failure)
                 show_error(mut alerts, failure)
+                if !requests.is_empty() { let _ = take_requests(requests) }
                 return 1
             }
             view_until_done(new_viewer_app(paths, delegate, wanted.clone()), mut alerts)
@@ -364,6 +373,7 @@ pub fn run_viewer_with(delegate: appkit.Obj, paths: omcore.Paths, move entry: Re
         .Err(error) => {
             std.sys.Stdio.eprintln(error)
             show_error(mut alerts, error)
+            if !requests.is_empty() { let _ = take_requests(requests) }
             1
         }
     }
@@ -378,9 +388,12 @@ priv fn view_until_done(move viewer: ViewerApp, mut alerts: Alerts) -> u8 needs 
         let ViewerState { app, errors, alive } = next
         for error in errors { std.sys.Stdio.eprintln(error) }
         if !alive {
+            app.drop_requests()
             if !errors.is_empty() {
                 failed = true
                 show_error(mut alerts, std.text.join(errors, "\n"))
+                // Opening it again brought the alert forward.
+                app.drop_requests()
             }
             break app
         }

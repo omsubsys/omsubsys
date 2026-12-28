@@ -122,6 +122,8 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 .None => {
                     let (window, view) = appkit.window("omsubsys", DEFAULT_WIDTH, DEFAULT_HEIGHT, delegate)
                     appkit.remember_frame(window, FRAME_NAME)
+                    // Each starts where the last one was, exactly over it.
+                    appkit.stagger(window)
                     (Shell { window: window, view: view, layer: appkit.frame_layer(view), drew: false, asked: asked }, false)
                 }
             }

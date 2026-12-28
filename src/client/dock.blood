@@ -30,6 +30,10 @@ pub shareable extern service DockTools {
     fn set_current_context(cls: appkit.Obj, context: appkit.Obj);
     @objc("TIFFRepresentation")
     fn tiff(bitmap: appkit.Obj) -> Option<appkit.Obj>;
+    @objc("runningApplicationsWithBundleIdentifier:")
+    fn running_with(cls: appkit.Obj, id: appkit.Obj) -> appkit.Obj;
+    @objc("processIdentifier")
+    fn process_id(app: appkit.Obj) -> i32;
     @objc("writeToFile:atomically:")
     fn write_data(data: appkit.Obj, path: appkit.Obj, atomically: u8) -> u8;
 }
@@ -510,13 +514,21 @@ pub fn open_in_dock(paths: omcore.Paths, host: omcore.Host, app: omcore.App, mov
         DockError { message } => return .Failed("Could not prepare ${app.name}: $message")
         std.sys.IoError { path, .. } => return .Failed("Could not prepare ${app.name}: cannot write $path")
     }
+    let requests = request_directory(bundle)
+    let running = dock_process(dock_identifier(executable, host, app))
+    // With no process to take them, those waiting are from launches that ended.
+    if running.is_none() { let _ = take_requests(requests) }
+    let wakes = match running {
+        .Some(pid) => takes_requests(requests, pid)
+        .None => true
+    }
     // Before `open`, so that the process it starts finds the request.
-    let request = leave_request(request_directory(bundle))
+    let request = leave_request(requests)
     let argv = open_argv(executable, bundle)
     match try dock_run_tool(argv.clone()) {
         .Ok(_) => {
             match move request {
-                .Some(path) => .Opened(.Some(PendingLaunch { request: path.clone(), argv: argv, since: std.sys.Clock.now(), woken: 0 }))
+                .Some(path) => .Opened(.Some(PendingLaunch { request: path.clone(), argv: argv, since: std.sys.Clock.now(), woken: 0, wakes: wakes }))
                 .None => .Opened(.None)
             }
         }
@@ -538,6 +550,21 @@ pub fn wake_dock_app(mut pending: PendingLaunch) -> bool needs { DockTools, std.
             true
         }
         .Drop => false
+        .GiveUp => {
+            let _ = try std.sys.Fs.remove(pending.request)
+            false
+        }
+    }
+}
+
+/// The running Dock app with this bundle identifier.
+priv fn dock_process(id: str) -> Option<u32> needs { appkit.Rt, DockTools } {
+    appkit.pooled() {
+        let name = appkit.string(id)
+        defer appkit.Rt.release(name)
+        let found = DockTools.running_with(appkit.class("NSRunningApplication"), name)
+        if appkit.Rt.count(found) == 0 { return .None }
+        .Some(DockTools.process_id(appkit.Rt.object_at(found, 0)).to_u32())
     }
 }
 

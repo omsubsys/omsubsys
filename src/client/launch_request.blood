@@ -6,6 +6,11 @@
 /// opened again. Each is removed exactly once, by the process that acts on it.
 /// The request is the launch and `open` only wakes someone up, so `open` may be
 /// repeated while a request is waiting, as when the Dock process was quitting.
+///
+/// Nothing waits for long: the launcher removes a request it gives up on, and a
+/// Dock process those waiting when it ends, since the user has seen it end. A
+/// Dock process from before requests takes none, and must not be opened again
+/// after the user quits it, so each that does take them says so.
 namespace client
 
 priv const REQUEST_SLOTS: u64 = 8
@@ -45,6 +50,18 @@ pub fn take_requests(directory: str) -> u64 needs { std.sys.Fs, std.sys.Clock } 
     count
 }
 
+/// Says that process `pid` takes the requests left in `directory`.
+pub fn announce_taker(directory: str, pid: u32) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.make_dir_all(directory)
+    let _ = try std.sys.write_text("$directory/taker", "$pid")
+}
+
+/// Whether process `pid` said so.
+pub fn takes_requests(directory: str, pid: u32) -> bool needs { std.sys.Fs } {
+    let said: str = (try std.sys.Fs.read_text("$directory/taker")).ok() ?? ""
+    said == "$pid"
+}
+
 priv fn request_age(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock } {
     match try std.sys.Fs.stat(path) {
         .Ok(stat) => .Some(std.sys.Clock.wall().ns - stat.modified.ns)
@@ -54,6 +71,8 @@ priv fn request_age(path: str) -> Option<i64> needs { std.sys.Fs, std.sys.Clock 
 
 /// Seconds after the first `open` at which it is repeated.
 priv const WAKE_AFTER: [u64; 3] = [1, 3, 7]
+/// And at which the request is withdrawn.
+priv const GIVE_UP_AFTER: u64 = 10
 
 /// A request the launcher is still waiting to see taken.
 pub struct PendingLaunch {
@@ -63,19 +82,25 @@ pub struct PendingLaunch {
     /// Monotonic time of the first `open`.
     pub since: u64
     pub woken: u64
+    /// Whether `open` may be repeated. Not when a process was running that may
+    /// never take the request: the user could quit it meanwhile.
+    pub wakes: bool
 }
 
 pub enum PendingStep {
     Wait
     /// Run `open` again.
     Wake
-    /// Taken, or given up on.
+    /// Taken.
     Drop
+    /// Nobody took it: remove it.
+    GiveUp
 }
 
 pub fn pending_step(pending: PendingLaunch, waiting: bool, now: u64) -> PendingStep {
     if !waiting { return .Drop }
-    if pending.woken >= 3 { return .Drop }
+    if now >= pending.since + GIVE_UP_AFTER * 1_000_000_000 { return .GiveUp }
+    if !pending.wakes || pending.woken >= 3 { return .Wait }
     if now < pending.since + WAKE_AFTER[pending.woken] * 1_000_000_000 { return .Wait }
     .Wake
 }

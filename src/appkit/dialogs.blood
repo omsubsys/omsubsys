@@ -10,6 +10,14 @@ pub shareable extern service Dialogs {
     fn add_button(alert: Obj, title: Obj) -> Obj;
     @objc("setKeyEquivalent:")
     fn set_button_key(button: Obj, key: Obj);
+    @objc("setAccessoryView:")
+    fn set_accessory(alert: Obj, view: Obj);
+    @objc("initWithFrame:pullsDown:")
+    fn init_popup(popup: Obj, move frame: Rect, pulls_down: u8) -> Obj;
+    @objc("addItemWithTitle:")
+    fn add_choice(popup: Obj, title: Obj);
+    @objc("indexOfSelectedItem")
+    fn selected(popup: Obj) -> i64;
     @objc("runModal")
     fn run_modal(alert: Obj) -> i64;
     @objc("initWithTitle:")
@@ -53,6 +61,59 @@ pub fn alert(message: str, detail: str, buttons: [str]) -> u64 needs { Rt, App, 
         // NSAlertFirstButtonReturn is 1000.
         let response = Dialogs.run_modal(box)
         if response >= 1000 { (response - 1000).to_u64() } else { 0 }
+    }
+}
+
+/// How a `choose` alert was left.
+pub enum Chosen {
+    Cancelled
+    /// OK, with nothing picked from the list.
+    Nothing
+    Item(u64)
+}
+
+/// What the button and the list item, which counts the prompt, stand for.
+pub fn chosen(response: i64, item: i64) -> Chosen {
+    if response != 1000i64 { return .Cancelled }
+    if item < 1i64 { return .Nothing }
+    .Item((item - 1i64).to_u64())
+}
+
+/// A modal alert with a pop-up list, which starts on `prompt`. Return presses
+/// no button, so that one meant for another window chooses nothing. The titles
+/// must differ. It blocks the main loop as `alert` does.
+pub fn choose(message: str, detail: str, prompt: str, titles: [str]) -> Chosen needs { Rt, App, Dialogs } {
+    pooled() {
+        let box = Rt.new_object(class("NSAlert"))
+        defer Rt.release(box)
+        let heading = string(message)
+        let body = string(detail)
+        Dialogs.set_message(box, heading)
+        Dialogs.set_informative(box, body)
+        Rt.release(heading)
+        Rt.release(body)
+        for (title, key) in [("OK", ""), ("Cancel", "\u{1b}")] {
+            let name = string(title)
+            let shortcut = string(key)
+            Dialogs.set_button_key(Dialogs.add_button(box, name), shortcut)
+            Rt.release(name)
+            Rt.release(shortcut)
+        }
+        let frame = Rect { x: 0.0, y: 0.0, width: 260.0, height: 26.0 }
+        let list = Dialogs.init_popup(Rt.alloc(class("NSPopUpButton")), frame, 0)
+        defer Rt.release(list)
+        let first = string(prompt)
+        Dialogs.add_choice(list, first)
+        Rt.release(first)
+        for title in titles {
+            let name = string(title)
+            Dialogs.add_choice(list, name)
+            Rt.release(name)
+        }
+        Dialogs.set_accessory(box, list)
+        App.activate(application(), 1)
+        let response = Dialogs.run_modal(box)
+        chosen(response, Dialogs.selected(list))
     }
 }
 

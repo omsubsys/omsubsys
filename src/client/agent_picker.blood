@@ -13,31 +13,40 @@ priv fn chosen_agent(picker: AgentPicker, agents: Vec<str>) -> Option<str> needs
     match picker {
         .Answer(agent) => if agents.contains(agent) { .Some(agent.clone()) } else { .None }
         .Ask => {
-            let buttons = agents.clone()
-            buttons.push("Cancel")
-            let index = appkit.alert(
-                "Choose an AI agent",
-                "Omarchy has no default agent yet. The one you choose becomes its default.",
-                buttons.view_of(),
-            )
-            if index < agents.len() { .Some(agents[index].clone()) } else { .None }
+            loop {
+                match appkit.choose(
+                    "Choose an AI agent",
+                    "Omarchy has no default agent yet. The one you choose becomes its default.",
+                    "Choose…",
+                    agents.view_of(),
+                ) {
+                    .Item(index) => return if index < agents.len() { .Some(agents[index].clone()) } else { .None }
+                    .Nothing => {}
+                    .Cancelled => return .None
+                }
+            }
         }
     }
 }
 
 /// Asks for an agent for each session waiting for one. An alert holds the loop
 /// until it is dismissed, so what is held in any window is released first, and
-/// this is not for the menus' timers.
-pub fn answer_agent_choices(mut sessions: Vec<Session>, paths: omcore.Paths, picker: AgentPicker)
+/// this is not for the menus' timers. True when the user chose none.
+pub fn answer_agent_choices(mut sessions: Vec<Session>, paths: omcore.Paths, picker: AgentPicker) -> bool
     needs { appkit.Ui, std.sys.Process, std.sys.Threads, appkit.Rt, appkit.App }
 {
+    let declined = false
     for i in 0..sessions.len() {
         let agents = sessions[i].agent_choice()
         if agents.is_empty() { continue }
         for n in 0..sessions.len() { sessions[n].release_input() }
         match chosen_agent(picker, agents) {
             .Some(agent) => sessions[i].choose_agent(paths, agent)
-            .None => sessions[i].decline_agent()
+            .None => {
+                sessions[i].decline_agent()
+                declined = true
+            }
         }
     }
+    declined
 }

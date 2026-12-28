@@ -422,7 +422,7 @@ pub fn Application.step(mut a: Application) needs { Client } {
 /// Asks for an agent if a session here is waiting for one. Not part of `turn`,
 /// which the menu timer also runs.
 pub fn Application.choose_agents(mut a: Application) needs { Client } {
-    answer_agent_choices(mut a.sessions, a.paths, a.agent_picker)
+    let _ = answer_agent_choices(mut a.sessions, a.paths, a.agent_picker)
 }
 
 /// Everything `step` does after waiting; the menu timer does just this.
