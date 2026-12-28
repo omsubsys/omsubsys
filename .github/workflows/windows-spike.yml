@@ -21,7 +21,6 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 45
     env:
-      BLOOD_CACHE_DIR: ${{ github.workspace }}\spike\windows-blood\out\cache
       LLVM: C:\Program Files\LLVM\bin
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
@@ -35,6 +34,8 @@ jobs:
           $blood = .\spike\windows-blood\fetch-blood.ps1 -Dest "$env:RUNNER_TEMP\blood"
           & $blood --version
           "BLOOD=$blood" >> $env:GITHUB_ENV
+          # Blood refuses a cache inside the checkout.
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" >> $env:GITHUB_ENV
 
       - name: Build and run the probes
         shell: pwsh
@@ -96,8 +97,6 @@ jobs:
     name: x64 Blood emulated on ARM64
     runs-on: windows-11-arm
     timeout-minutes: 45
-    env:
-      BLOOD_CACHE_DIR: ${{ github.workspace }}\spike\windows-blood\out\cache
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -109,4 +108,5 @@ jobs:
           & $clang --version
           $blood = .\spike\windows-blood\fetch-blood.ps1 -Dest "$env:RUNNER_TEMP\blood"
           & $blood --version
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\blood-cache"
           .\spike\windows-blood\run.ps1 -Blood $blood -Clang $clang -Target windows-arm64
