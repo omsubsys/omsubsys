@@ -1,6 +1,5 @@
-/// One guest server control connection over SSH, on its own thread. The I/O
-/// half of `crates/omsubsys-core/src/guest_server.rs`, with the bounds of
-/// `Task` in `transport.rs`.
+/// One guest server control connection over SSH, on its own thread. It does the
+/// I/O for `omcore`'s protocol, with a deadline and a limit on each reply.
 namespace client
 
 /// What the connection is for.

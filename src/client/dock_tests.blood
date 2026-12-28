@@ -8,8 +8,8 @@ fn identifier(host: str, id: str) -> str {
     }
 }
 
-// Taken from the Rust client's `bundle_id`, compiled on its own.
-test "bundle identifiers match the Rust client's" {
+// The identifiers earlier releases gave these apps.
+test "bundle identifiers do not change" {
     let prefix = "dev.app-omarchy-launchpad.viewer."
     assert identifier("studio", "omsubsys-fixture.desktop") == "${prefix}fafa913d2fc4d768"
     assert identifier("omsubsys-fixture", "omsubsys-fixture.desktop") == "${prefix}b24b62295388ca6f"
@@ -33,17 +33,17 @@ test "only the released client's Dock apps take its identifiers" {
     }
 }
 
-// Written by the Rust `prepare`, byte for byte.
-priv const RUST_METADATA: str = "[\"studio\",\"org.example.Edit.desktop\",\"Éditeur \\\"Pro\\\" & Co \\\\ <x>\",\"3:16777233:68429399:1579320:1798276862:150444127\"]"
+// As earlier releases wrote it, byte for byte.
+priv const GOLDEN_METADATA: str = "[\"studio\",\"org.example.Edit.desktop\",\"Éditeur \\\"Pro\\\" & Co \\\\ <x>\",\"3:16777233:68429399:1579320:1798276862:150444127\"]"
 
-test "reads and writes the Rust client's bundle metadata" {
-    match try parse_dock_metadata(RUST_METADATA) {
+test "reads and writes earlier releases' bundle metadata" {
+    match try parse_dock_metadata(GOLDEN_METADATA) {
         .Ok(saved) => {
             assert saved.host == "studio"
             assert saved.id == "org.example.Edit.desktop"
             assert saved.name == "Éditeur \"Pro\" & Co \\ <x>"
             assert saved.revision == "3:16777233:68429399:1579320:1798276862:150444127"
-            assert encode_dock_metadata(saved) == RUST_METADATA
+            assert encode_dock_metadata(saved) == GOLDEN_METADATA
         }
         .Err(_) => assert false
     }
@@ -52,7 +52,7 @@ test "reads and writes the Rust client's bundle metadata" {
     }
 }
 
-// As `Path::with_extension` names it in the Rust client.
+// The marker replaces the target file's extension.
 test "the guest server marker sits beside the target file" {
     provide { std.sys.SystemFs } {
         assert guest_marker("/a.b/omarchy-launchpad.local") == "/a.b/omarchy-launchpad.guest-server"

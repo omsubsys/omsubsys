@@ -1,0 +1,18 @@
+namespace omcore
+
+test "a changed host key never passes for an unknown one" {
+    let changed = "@@@\n@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.\n"
+    assert classify_ssh_failure(255, changed) == .HostKeyChanged
+    assert classify_ssh_failure(255, "Host key for box has changed and you have requested strict checking.") == .HostKeyChanged
+    assert classify_ssh_failure(255, "No ED25519 host key is known for box and you have requested strict checking.\r\nHost key verification failed.\r\n") == .HostKeyUnknown
+}
+
+test "ssh failures are told apart" {
+    assert classify_ssh_failure(255, "me@box: Permission denied (publickey).") == .Authentication
+    assert classify_ssh_failure(255, "ssh: connect to host box port 22: Connection timed out") == .TimedOut
+    assert classify_ssh_failure(255, "ssh: connect to host box port 22: Connection refused") == .Connection
+    assert classify_ssh_failure(1, "cp: cannot create: Permission denied") == .RemoteCommand
+    assert ssh_failure_message("box", 1, "") == "Remote command on box failed (exit code 1)"
+    assert ssh_failure_message("box", 255, "me@box: Permission denied (publickey).\n") ==
+        "SSH key authentication to box failed: me@box: Permission denied (publickey)."
+}

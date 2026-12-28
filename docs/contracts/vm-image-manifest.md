@@ -1,15 +1,16 @@
 # VM image manifest and disk contract
 
 This contract is the stable boundary between the Windows client / Hyper-V
-backend and the Omarchy guest image. It is implemented in
-`crates/omsubsys-vm-contract` and is intended for reuse by image delivery
-(OMS-22), the Hyper-V backend (OMS-23) and first-boot seeding (OMS-24).
+backend and the Omarchy guest image. Parsing, validation and signature
+verification are implemented in `src/vmcontract` for image delivery (OMS-22),
+the Hyper-V backend (OMS-23) and first-boot seeding (OMS-24). Nothing in the
+repository signs a manifest or downloads an image.
 
 Related documents:
 
 * [First-boot seed contract](first-boot-seed.md)
 * [Credential handling and security review](../security-review-vm-contract.md)
-* [Crate README](../../crates/omsubsys-vm-contract/README.md)
+* [Test fixtures](../../src/vmcontract/fixtures/README.md)
 
 ## Signed manifest envelope
 
@@ -50,14 +51,13 @@ Each entry under `architectures` has these fields:
 | Field | Type | Rules |
 | --- | --- | --- |
 | `download_url` | string | `https://` only, ASCII printable, no userinfo, no fragment, no whitespace/backslash, valid DNS/IPv4/bracketed-IPv6 host and optional port (1–65535), non-root path without empty/`.`/`..` segments, optional non-empty query, at most 2048 bytes. |
-| `size_bytes` | integer | Positive and at most 512 GiB (`MAX_IMAGE_SIZE_BYTES = 549755813888`). JSON numbers larger than `u64` are rejected during parsing. |
+| `size_bytes` | integer | Positive and at most 512 GiB (`MAX_IMAGE_SIZE_BYTES = 549755813888`). JSON numbers that do not fit an unsigned 64-bit integer are rejected during parsing. |
 | `sha256` | string | Exactly 64 lowercase hexadecimal characters. SHA-256 of the downloaded VHDX bytes. |
 | `compatibility` | object | Host/guest requirements below. |
 
 `x86_64` and `aarch64` carry independent URLs, sizes and hashes so one signed
 manifest covers both Windows host architectures. Callers select the entry with
-`manifest.image_for(Architecture::X86_64 | Architecture::Aarch64)` or
-`manifest.image_for_host()`; requesting an architecture not present in the
+`manifest.image_for(.X86_64)` or `manifest.image_for(.Aarch64)`; requesting an architecture not present in the
 manifest returns `MissingArchitecture`.
 
 ### Compatibility requirements
@@ -83,33 +83,33 @@ firmware and integration services enabled.
 ## Canonical serialization and signature
 
 Signing and verification never depend on whitespace or JSON key order in the
-file. `canonical_manifest_bytes(&manifest)` serializes the typed `manifest`
-value to JSON and applies the canonical encoder
-(`crates/omsubsys-vm-contract/src/canonical.rs`):
+file. `canonical_manifest(manifest)` in `src/vmcontract/manifest.blood` writes
+the typed `manifest` value as canonical JSON:
 
 1. UTF-8, compact JSON with no insignificant whitespace.
-2. Object keys sorted by Unicode code point (Rust `BTreeMap<String, _>`
-   ordering); nested objects are sorted recursively.
+2. Object keys sorted by Unicode code point; nested objects are sorted
+   recursively.
 3. Arrays keep their order.
-4. Strings use standard JSON escaping as emitted by `serde_json`.
+4. Strings escape `"`, `\\` and controls below U+0020, with the short forms
+   `\b \t \n \f \r` and `\u00xx` otherwise; everything else is written raw.
 5. Numbers use their canonical decimal representation; only integer
    manifest fields exist in schema version 1.
 
 The `signature` envelope is excluded from the payload. Verification:
 
 1. Parse the envelope rejecting unknown fields, duplicate architecture keys and
-   out-of-range numbers (`SignedManifest::parse`).
-2. Validate every manifest field and compatibility rule (`Manifest::validate`).
+   out-of-range numbers (`parse_signed_manifest`).
+2. Validate every manifest field and compatibility rule (`Manifest.validate`).
 3. Validate `key_id` and that `signature_hex` is 128 lowercase hex characters.
 4. Look up `key_id` in `TrustedKeys`; an unknown key id fails closed with
    `UnknownSigningKey`.
-5. Verify the Ed25519 signature with `verify_strict` over the exact canonical
+5. Verify the Ed25519 signature strictly (`verify_strict`) over the exact canonical
    manifest bytes; any byte change fails with
    `SignatureVerificationFailed`.
 
 `parse_and_verify_manifest(bytes, &trusted_keys)` performs all steps and
-returns the verified `Manifest`. `sign_manifest(&manifest, key_id, &signing_key)`
-validates the manifest first and produces the envelope for release tooling.
+returns the verified `Manifest`. Release tooling that produces the envelope must
+validate the manifest first and sign the canonical bytes.
 
 ### Trusted keys
 
@@ -129,18 +129,18 @@ validates the manifest first and produces the envelope for release tooling.
 ```
 
 The store rejects schema versions other than 1, duplicate key ids, malformed
-hex/public keys and weak small-order points. `TrustedKeys::from_json` parses
-this file; `TrustedKeys::insert` builds a store programmatically.
+hex/public keys and weak small-order points. `parse_trusted_keys` parses this
+file; `TrustedKeys.insert` builds a store programmatically.
 
 > **Fixture keys are not production trust anchors.** `fixtures/manifest/trusted-keys.json`
 > contains only the public fixture key `fixture-test-only-manifest-key`.
 > Production trust stores are shipped/configured by the app release process and
 > must never include the fixture key. See
-> [fixtures/README.md](../../crates/omsubsys-vm-contract/fixtures/README.md).
+> [fixtures/README.md](../../src/vmcontract/fixtures/README.md).
 
 ## Sample signed manifest
 
-`crates/omsubsys-vm-contract/fixtures/manifest/signed.json` (signed with the
+`src/vmcontract/fixtures/manifest/signed.json` (signed with the
 fixture-only test key; pretty-printed here, canonical bytes are compact):
 
 ```json
@@ -217,7 +217,7 @@ under a content-addressed immutable name:
 `base_image_file_name(sha256)` returns `<sha256>.vhdx`; `BaseImageRef` pins
 the base identity (`image_version`, `architecture`, `download_url`,
 `size_bytes`, `sha256`) and is built with
-`BaseImageRef::from_manifest(&manifest, architecture)`. The base file is
+`base_image_from_manifest(manifest, architecture)`. The base file is
 read-only input: it must never be modified, mounted read-write, truncated,
 renamed in place or used directly as a VM disk. Re-verify size and SHA-256
 before creating a differencing disk.
@@ -232,19 +232,19 @@ Each VM gets its own differencing VHDX described by `DifferencingDiskSpec`:
 | `parent_sha256` | Must equal the pinned base `sha256`. |
 | `parent_size_bytes` | Must equal the pinned base `size_bytes`. |
 
-`spec.validate_against(&base)` enforces all of the above, including rejecting
+`spec.validate_against(base)` enforces all of the above, including rejecting
 a child path equal to the parent (case/separator-insensitive lexical compare)
 and rejecting any mismatch with the verified base identity. The Hyper-V
 backend creates the child with the base as parent, opens the parent read-only
 where the platform allows it, and never writes to the base.
 
-Sample fixture `crates/omsubsys-vm-contract/fixtures/disk/differencing-disk.json`:
+Sample fixture `src/vmcontract/fixtures/disk/differencing-disk.json`:
 
 ```json
 {
   "vm_id": "workspace-001",
-  "child_path": "C:\\Users\\scott\\AppData\\Local\\omsubsys\\vms\\workspace-001\\disk.vhdx",
-  "parent_path": "C:\\Users\\scott\\AppData\\Local\\omsubsys\\base\\afeb1c1c4ddae889d9c0636a165f82ad333a991ca9872aa7963c8d14add22597.vhdx",
+  "child_path": "C:\\Users\\dev\\AppData\\Local\\omsubsys\\vms\\workspace-001\\disk.vhdx",
+  "parent_path": "C:\\Users\\dev\\AppData\\Local\\omsubsys\\base\\afeb1c1c4ddae889d9c0636a165f82ad333a991ca9872aa7963c8d14add22597.vhdx",
   "parent_sha256": "afeb1c1c4ddae889d9c0636a165f82ad333a991ca9872aa7963c8d14add22597",
   "parent_size_bytes": 4294967296
 }
@@ -252,12 +252,10 @@ Sample fixture `crates/omsubsys-vm-contract/fixtures/disk/differencing-disk.json
 
 ## Validation test coverage
 
-`cargo test -p omsubsys-vm-contract` runs fixture tests for:
+`cd src && blood test vmcontract` runs fixture tests for:
 
 * valid signed manifest verification and both architecture entries with
   architecture-specific URL/size/SHA-256;
-* deterministic fixture signature reproduction with the documented fixture
-  key;
 * canonical bytes (sorted keys, compact, independent of input formatting);
 * tampered release notes / tampered SHA-256, unknown key id, duplicate
   architecture key, missing/wrong architecture, bad URL, bad SHA-256,

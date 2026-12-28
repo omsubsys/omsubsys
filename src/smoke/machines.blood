@@ -1,4 +1,4 @@
-/// The Rust client's Manage Machines and VM connect
+/// Manage Machines and VM connect
 /// scenarios, plus a refused host key and the application's remove path. The
 /// window runs against stub SSH and runtime scripts, and real SSH only to the
 /// disposable guest on 127.0.0.1. No alert can be reached.
@@ -196,7 +196,7 @@ priv fn saved_addresses(b: Bench) -> str needs { std.sys.Fs } {
     out
 }
 
-/// The runtime's own script, as the Rust test writes it, except that it takes
+/// A stand-in for the runtime's own script; it takes
 /// until the file `off` exists to shut down and leaves `gone` when it has.
 priv const STUB_QEMU: str = "#!/bin/bash\nscript_dir=$$(cd \"$$(dirname \"$$0\")\" && pwd -P)\nargs=(\n  -device \"virtio-gpu-gl-pci,id=omarchy-gpu\"\n  -display \"cocoa,gl=on,show-cursor=on,zoom-to-fit=on,full-screen=$$full_screen,full-grab=on,immersive=$$immersive,swap-opt-cmd=off\"\n)\ntrap 'for i in {1..400}; do [ -e \"$$script_dir/off\" ] && break; sleep 0.05; done; : > \"$$script_dir/gone\"; exit 0' TERM\necho '[qemu-gpu] Ready. fixture' >&2\nfor i in {1..1200}; do sleep 0.1; done\n"
 
@@ -286,7 +286,7 @@ priv fn manage(base: str) -> u64 needs { client.Client, Probe } {
         machines_expect(mut b, shows(c.vm_status, "VM status: Starting"), "starting status")
         machines_expect(mut b, shows(c.operation_title, "Starting your VM"), "starting phase")
         machines_expect(mut b, !client.enabled(c.open_vm) && client.hidden(c.connect), "no second start")
-        // No overlap check here, as in the Rust test: the two-line status's
+        // No overlap check here: the two-line status's
         // frame reaches under the button's, though their text does not meet.
         put("$root/release", "")
         machines_expect(mut b, wait_text(mut b, c.feedback, "Waiting for the Omarchy desktop…"), "a running runtime is not a ready guest")

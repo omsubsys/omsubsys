@@ -1,0 +1,143 @@
+namespace wininput
+
+// US, UK, German and French layouts, standing in for ToUnicodeEx. A level
+// written "dead:x" is a dead key.
+
+priv struct Fixture {
+    vkey: u16
+    scancode: u16
+    base: str
+    shift: str
+    altgr: str = ""
+}
+
+priv fn f(vkey: u16, scancode: u16, base: str, shift: str) -> Fixture {
+    Fixture { vkey: vkey, scancode: scancode, base: base.clone(), shift: shift.clone() }
+}
+
+priv fn a(vkey: u16, scancode: u16, base: str, shift: str, altgr: str) -> Fixture {
+    Fixture { vkey: vkey, scancode: scancode, base: base.clone(), shift: shift.clone(), altgr: altgr.clone() }
+}
+
+priv fn us() -> Vec<Fixture> {
+    let keys = Vec.new<Fixture>()
+    let letters = "abcdefghijklmnopqrstuvwxyz"
+    let upper = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    let codes: [u16; 26] = [0x1e, 0x30, 0x2e, 0x20, 0x12, 0x21, 0x22, 0x23, 0x17, 0x24, 0x25, 0x26, 0x32,
+        0x31, 0x18, 0x19, 0x10, 0x13, 0x1f, 0x14, 0x16, 0x2f, 0x11, 0x2d, 0x15, 0x2c]
+    for i in 0..26u64 {
+        keys.push(f(0x41 + i.to_u16(), codes[i], letters[i..i + 1].clone(), upper[i..i + 1].clone()))
+    }
+    for key in [
+        f(0x20, 0x39, " ", " "), f(0x31, 0x02, "1", "!"), f(0x32, 0x03, "2", "@"), f(0x33, 0x04, "3", "#"),
+        f(0x34, 0x05, "4", r#"$"#), f(0x35, 0x06, "5", "%"), f(0x36, 0x07, "6", "^"), f(0x37, 0x08, "7", "&"),
+        f(0x38, 0x09, "8", "*"), f(0x39, 0x0a, "9", "("), f(0x30, 0x0b, "0", ")"), f(0xbd, 0x0c, "-", "_"),
+        f(0xbb, 0x0d, "=", "+"), f(0xdb, 0x1a, "[", "{"), f(0xdd, 0x1b, "]", "}"), f(0xdc, 0x2b, r#"\"#, "|"),
+        f(0xba, 0x27, ";", ":"), f(0xde, 0x28, "'", r#"""#), f(0xc0, 0x29, "`", "~"), f(0xbc, 0x33, ",", "<"),
+        f(0xbe, 0x34, ".", ">"), f(0xbf, 0x35, "/", "?"),
+    ] {
+        keys.push(key.clone())
+    }
+    keys
+}
+
+priv fn overrides(layout: str) -> Vec<Fixture> {
+    let keys = Vec.new<Fixture>()
+    if layout == "uk" {
+        for key in [
+            f(0x32, 0x03, "2", r#"""#), f(0x33, 0x04, "3", "£"), f(0xde, 0x28, "'", "@"),
+            f(0xc0, 0x29, "`", "¬"), f(0xdc, 0x2b, "#", "~"), f(0xe2, 0x56, r#"\"#, "|"),
+        ] {
+            keys.push(key.clone())
+        }
+    } else if layout == "german" {
+        for key in [
+            f(0x59, 0x2c, "y", "Y"), f(0x5a, 0x15, "z", "Z"), f(0x32, 0x03, "2", r#"""#), f(0x33, 0x04, "3", "§"),
+            f(0x36, 0x07, "6", "&"), a(0x37, 0x08, "7", "/", "{"), a(0x38, 0x09, "8", "(", "["),
+            a(0x39, 0x0a, "9", ")", "]"), a(0x30, 0x0b, "0", "=", "}"), a(0xdb, 0x1a, "ß", "?", r#"\"#),
+            f(0xc0, 0x29, "dead:^", "°"), f(0xdd, 0x1b, "dead:´", "dead:`"),
+        ] {
+            keys.push(key.clone())
+        }
+    } else if layout == "french" {
+        for key in [
+            f(0x41, 0x10, "a", "A"), f(0x5a, 0x11, "z", "Z"), f(0x51, 0x1e, "q", "Q"), f(0x4d, 0x27, "m", "M"),
+            f(0x57, 0x2c, "w", "W"), f(0x31, 0x02, "&", "1"), f(0x32, 0x03, "é", "2"), f(0x33, 0x04, r#"""#, "3"),
+            f(0x34, 0x05, "'", "4"), f(0x35, 0x06, "(", "5"), f(0x36, 0x07, "-", "6"), f(0x37, 0x08, "è", "7"),
+            f(0x38, 0x09, "_", "8"), f(0x39, 0x0a, "ç", "9"), f(0x30, 0x0b, "à", "0"), f(0xdd, 0x1b, "dead:^", "dead:¨"),
+        ] {
+            keys.push(key.clone())
+        }
+    }
+    keys
+}
+
+fn fixture(layout: str, scancode: u16, vkey: u16, m: Modifiers) -> Translation {
+    let keys = overrides(layout)
+    for key in us() { keys.push(key.clone()) }
+    for key in keys {
+        if key.vkey != vkey { continue }
+        if key.scancode != scancode { return .Nothing }
+        let letter = key.base.len() == 1 && key.base >= "a" && key.base <= "z"
+        let shift = m.shift != (!m.alt_gr && m.caps_lock && letter)
+        let output = if m.alt_gr { if shift { "" } else { key.altgr.clone() } } else if shift { key.shift.clone() } else { key.base.clone() }
+        if output.is_empty() { return .Nothing }
+        if output.starts_with("dead:") {
+            let accent: u32 = 0
+            for ch in output[5..].chars() { accent = ch + 0 }
+            return .Dead(accent)
+        }
+        return .Text(output)
+    }
+    .Nothing
+}
+
+/// An engine with the layout and modifier snapshot a viewer would hold.
+struct Rig {
+    engine: Engine
+    layout: str
+    mods: Modifiers
+}
+
+fn rig_sized(layout: str, capacity: u64, width: u32, height: u32) -> Rig {
+    let engine = Engine.new(capacity)
+    engine.set_view((width, height), (width, height))
+    engine.focus_gained()
+    Rig { engine: engine, layout: layout.clone(), mods: Modifiers {} }
+}
+
+fn rig(layout: str) -> Rig { rig_sized(layout, 128, 320, 200) }
+
+fn Rig.set(mut r: Rig, m: Modifiers) -> Option<Refused> {
+    r.mods = m
+    r.engine.set_modifiers(m)
+}
+
+fn Rig.down(mut r: Rig, vkey: u16, scancode: u16, extended: bool) -> Option<Refused> {
+    let translation = fixture(r.layout, scancode, vkey, translation_modifiers(r.mods))
+    r.engine.key_down(KeyEvent { vkey: vkey, scancode: scancode, extended: extended }, translation)
+}
+
+fn Rig.up(mut r: Rig, vkey: u16, scancode: u16, extended: bool) -> Option<Refused> {
+    r.engine.key_up(KeyEvent { vkey: vkey, scancode: scancode, extended: extended })
+}
+
+fn Rig.tap(mut r: Rig, vkey: u16, scancode: u16) {
+    assert r.down(vkey, scancode, false).is_none()
+    assert r.up(vkey, scancode, false).is_none()
+}
+
+fn Rig.drain(mut r: Rig) -> Vec<protocol.Input> { r.engine.drain() }
+
+fn press(keysym: u32) -> protocol.Input { .Key { keysym: keysym, pressed: true } }
+fn release(keysym: u32) -> protocol.Input { .Key { keysym: keysym, pressed: false } }
+fn click(button: protocol.Button, pressed: bool) -> protocol.Input { .Button { button: button, pressed: pressed } }
+fn at(x: u32, y: u32) -> protocol.Input { .Motion { x: x, y: y } }
+
+/// What a press and release of one keysym queues.
+fn tapped(keysym: u32) -> Vec<protocol.Input> {
+    let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
+    events.push(press(keysym))
+    events.push(release(keysym))
+    events
+}

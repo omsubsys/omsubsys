@@ -1,0 +1,419 @@
+/// One remote window: its stream, its Win32 window once a frame has arrived,
+/// its input and its clipboard.
+namespace winviewer
+
+priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
+
+bundle Desktop = { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard }
+
+/// One SSH stream and the queues to it.
+priv linear struct Link {
+    updates: std.sync.Channel<omcore.StreamUpdate>
+    delivery: omcore.Delivery
+    thread: std.sys.Thread<u8>
+}
+
+pub linear struct Remote {
+    pub window: u64
+    priv block: u64
+    priv link: Link
+    priv argv: Vec<str>
+    priv host: str
+    /// When to connect again, in ns; 0 while connected.
+    priv retry_at: u64
+    priv retries: u32
+    priv adopted: bool
+    priv write_failed: bool
+    /// The first half of a character outside the BMP.
+    priv high: u32
+    /// A character was refused and the user not yet told.
+    priv unsent: bool
+    /// The new connection has not drawn yet.
+    priv stale: bool
+    priv engine: wininput.Engine
+    priv clipboard: omcore.ClipboardState
+    priv frame: Option<omcore.Picture>
+    priv title: str
+    /// The title of a window that has none.
+    priv name: str
+    priv focused: bool
+    /// The user closed the window.
+    priv closed: bool
+    priv has_icon: bool
+}
+
+priv fn stream_thread(move args: omcore.StreamArgs) -> u8 needs { std.sys.Process, std.sys.Clock } {
+    omcore.run_stream(move args)
+}
+
+priv fn connect(move argv: Vec<str>) -> Option<Link> needs { std.sys.Process, std.sys.Threads, std.sys.Clock } {
+    let updates = std.sync.Channel.new<omcore.StreamUpdate>(1)
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    let sink = controls.sink()
+    let args = omcore.StreamArgs { argv: argv, updates: updates.sink(), controls: controls }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, stream_thread) {
+        .Ok(thread) => .Some(Link { updates: updates, delivery: omcore.new_delivery(move sink), thread: thread })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let omcore.StreamArgs { updates: sender, controls: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            .None
+        }
+    }
+}
+
+priv fn Link.close(move l: Link) needs { std.sys.Threads } {
+    let Link { updates, delivery, thread } = l
+    delivery.close()
+    let _ = std.sys.Thread.join(move thread)
+    loop {
+        let .Ok(_) = updates.try_recv() else { break }
+    }
+    std.sync.Channel.release(move updates)
+}
+
+pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64) -> Option<Remote>
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, win.Kernel, std.Unsafe }
+{
+    let .Some(link) = connect(argv.clone()) else { return .None }
+    let block = win.alloc(win.SURFACE_SLOTS * 8u64)
+    std.ffi.MutPtr.from_raw<u64>(block).write_at(win.SURFACE_FACTORY, factory)
+    std.ffi.MutPtr.from_raw<u64>(block).write_at(win.SURFACE_OWNER, owner)
+    .Some(Remote {
+        window: 0
+        block: block
+        link: link
+        argv: argv
+        host: host.clone()
+        retry_at: 0
+        retries: 0
+        adopted: false
+        write_failed: false
+        high: 0
+        unsent: false
+        stale: false
+        engine: wininput.Engine.new(wininput.DEFAULT_QUEUE_CAPACITY)
+        clipboard: omcore.ClipboardState {}
+        frame: .None
+        title: app_name(app)
+        name: app_name(app)
+        focused: false
+        closed: false
+        has_icon: false
+    })
+}
+
+/// Stops using this connection and tries another shortly. The window stays,
+/// saying so; the agent refuses a window that has gone, which then closes.
+pub fn Remote.lose(mut r: Remote) needs { Desktop, std.Unsafe } {
+    if lost(r.window != 0, "", r.retries) is .Retry(seconds) { r.lose_for(seconds) }
+}
+
+priv fn Remote.lose_for(mut r: Remote, seconds: u64) needs { Desktop, std.Unsafe } {
+    if r.retry_at != 0 { return }
+    r.retry_at = win.Kernel.tick_count() * 1000000u64 + seconds * 1000000000u64
+    r.retries += 1
+    win.title_window(r.window, "Reconnecting to ${r.host}… ${r.title}")
+}
+
+/// Starts the new connection once it is due.
+pub fn Remote.reconnect(move r: Remote) -> Remote
+    needs { win.Kernel, std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    if r.retry_at == 0 || win.Kernel.tick_count() * 1000000u64 < r.retry_at { return r }
+    let .Some(fresh) = connect(r.argv.clone()) else { return r }
+    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
+    link.close()
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
+}
+
+/// Once there is a window: lets a second launch find it.
+pub fn Remote.adopt(mut r: Remote, id: str, command: str) needs { win.Instance, win.Relaunch, win.Kernel, std.Unsafe } {
+    if r.adopted || r.window == 0 { return }
+    win.adopt_window(r.window, id)
+    win.set_relaunch(r.window, id, command, r.name)
+    r.adopted = true
+}
+
+priv fn Remote.send_input(mut r: Remote) {
+    let events = r.engine.drain()
+    if events.len() > 0 && input_open(r.retry_at, r.stale) { r.link.delivery.input(move events) }
+}
+
+priv fn Remote.upload(mut r: Remote) needs { Desktop, std.Unsafe } {
+    if r.window == 0 { return }
+    if r.frame is .Some(picture) {
+        let _ = win.surface_upload(r.block, r.window, win.client_size(r.window), picture.width, picture.height, picture.pixels.view_of())
+    }
+    let _ = win.User.invalidate(r.window, 0u64, 0)
+}
+
+/// Applies what the stream reported. False once the window is finished; then
+/// call `close`. `errors` receives what the user should see.
+pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop, std.Unsafe } {
+    if r.closed { return false }
+    if r.unsent {
+        r.unsent = false
+        errors.push(UNSENT_NOTICE.clone())
+    }
+    let alive = true
+    let fresh = false
+    loop {
+        let .Ok(update) = r.link.updates.try_recv() else { break }
+        r.link.delivery.apply(update)
+        if update.title is .Some(title) {
+            r.title = if title.is_empty() { r.name.clone() } else { title.clone() }
+            if r.window != 0 { win.title_window(r.window, r.title) }
+        }
+        if update.hidden {
+            r.frame = .None
+            fresh = false
+            r.engine.hidden()
+            if r.window != 0 { let _ = win.User.show_window(r.window, 0) }
+        }
+        if update.frame is .Some(picture) {
+            r.frame = .Some(omcore.Picture { width: picture.width, height: picture.height, pixels: picture.pixels.clone() })
+            fresh = true
+        }
+        if update.clipboard is .Some(text) { r.clipboard.receive(text.clone(), win.clipboard_sequence()) }
+        if !update.failed.is_empty() {
+            match lost(r.window != 0, update.failed, r.retries) {
+                .Retry(seconds) => r.lose_for(seconds)
+                .Close(report) => {
+                    if report { errors.push(omcore.alert_text(update.failed)) }
+                    alive = false
+                }
+            }
+        }
+        if update.destroyed { alive = false }
+    }
+    let state = std.ffi.MutPtr.from_raw<u64>(r.block)
+    if fresh {
+        if r.retries > 0 && r.window != 0 { win.title_window(r.window, r.title) }
+        r.retries = 0
+        if r.stale {
+            // Anything recorded while down never reached this connection.
+            restart_input(mut r.engine, r.focused)
+            r.stale = false
+            if r.focused { r.offer_clipboard() }
+        }
+        let shown = r.window == 0
+        if shown {
+            r.window = win.open_window(r.title, r.block)
+            if r.window == 0 {
+                errors.push("Cannot create a window.")
+                return false
+            }
+        } else if r.engine_hidden() {
+            // SW_SHOWNOACTIVATE
+            let _ = win.User.show_window(r.window, 4)
+        }
+        r.engine.shown()
+    }
+    if fresh || state.read_at(win.SURFACE_LOST) != 0u64 {
+        state.write_at(win.SURFACE_LOST, 0u64)
+        r.upload()
+    }
+    if r.link.delivery.overloaded {
+        errors.push(OVERLOADED.clone())
+        return false
+    }
+    if r.window != 0 && r.frame is .Some(picture) {
+        let client = win.client_size(r.window)
+        r.engine.set_view((picture.width, picture.height), client)
+        r.link.delivery.sync_viewport((client.0.to_f64(), client.1.to_f64()), state.read_at(win.SURFACE_SIZING) != 0u64, win.Kernel.tick_count() * 1000000u64)
+    }
+    r.send_input()
+    r.link.delivery.flush_motion()
+    if r.write_failed && !r.focused { r.write_clipboard() }
+    alive
+}
+
+priv fn Remote.engine_hidden(r: Remote) -> bool needs { win.User } { win.User.is_visible(r.window) == 0 }
+
+priv fn down(key: i32) -> bool needs { win.User } { win.User.key_state(key) < 0i16 }
+
+priv fn modifiers() -> wininput.Modifiers needs { win.User } {
+    let control = down(0x11)
+    wininput.Modifiers {
+        shift: down(0x10)
+        control: control
+        alt: down(0x12)
+        alt_gr: control && down(0xA5)
+        meta: down(0x5B) || down(0x5C)
+        caps_lock: (win.User.key_state(0x14) & 1i16) != 0i16
+        num_lock: (win.User.key_state(0x90) & 1i16) != 0i16
+    }
+}
+
+priv fn Remote.key(mut r: Remote, message: win.Message, pressed: bool) needs { Desktop } {
+    let event = key_event(message.wparam, message.lparam)
+    let vkey = event.vkey
+    let held = modifiers()
+    let _ = r.engine.set_modifiers(held)
+    // An input method's key, or a character sent as one (VK_PACKET): Windows
+    // turns these into WM_CHAR.
+    if pressed && (vkey == 0xE5u16 || vkey == 0xE7u16) {
+        let _ = win.User.translate(message)
+        return
+    }
+    if pressed {
+        let found = win.key_text(vkey.to_u32(), event.scancode.to_u32(), wininput.is_shortcut(held))
+        let translation: wininput.Translation = if found.dead != 0u32 {
+            .Dead(found.dead)
+        } else if found.text.is_empty() {
+            .Nothing
+        } else {
+            .Text(found.text.clone())
+        }
+        if r.engine.key_down(event, translation) is .Some(.Character(_)) { r.unsent = true }
+    } else {
+        let _ = r.engine.key_up(event)
+    }
+}
+
+/// Committed text: one UTF-16 unit of it.
+priv fn Remote.character(mut r: Remote, unit: u32) {
+    if unit >= 0xD800u32 && unit < 0xDC00u32 {
+        r.high = unit
+        return
+    }
+    let units = Vec.new<u16>()
+    if r.high != 0u32 { units.push(r.high.to_u16()) }
+    units.push(unit.to_u16())
+    units.push(0u16)
+    r.high = 0u32
+    // The result arrives before the end of composition is heard of.
+    r.engine.set_composing(false)
+    // Keys with their own WM_CHAR were already sent as keys.
+    if unit >= 0x20u32 && unit != 0x7Fu32 {
+        if r.engine.text(win.narrow(units.view_of())) is .Some(.Character(_)) { r.unsent = true }
+    }
+}
+
+priv fn point_of(lparam: i64) -> (i32, i32) {
+    let bits = lparam.to_u64()
+    (signed16(bits), signed16(bits >> 16u64))
+}
+
+priv fn signed16(bits: u64) -> i32 {
+    let v = (bits & 0xFFFFu64).to_i32()
+    if v >= 32768 { v - 65536 } else { v }
+}
+
+priv fn Remote.button(mut r: Remote, message: win.Message, button: wininput.PointerButton, pressed: bool) needs { Desktop } {
+    let at = point_of(message.lparam)
+    let _ = r.engine.set_modifiers(modifiers())
+    let _ = r.engine.button(button, pressed, at.0, at.1)
+    if r.engine.dragging() {
+        let _ = win.User.set_capture(r.window)
+    } else {
+        let _ = win.User.release_capture()
+    }
+}
+
+priv fn Remote.focus(mut r: Remote, on: bool) needs { Desktop, std.Unsafe } {
+    r.focused = on
+    if on {
+        r.engine.focus_gained()
+        r.offer_clipboard()
+    } else {
+        r.engine.focus_lost()
+        r.write_clipboard()
+    }
+    r.send_input()
+}
+
+/// Sends the Windows clipboard if it changed. Only while focused.
+priv fn Remote.offer_clipboard(mut r: Remote) needs { Desktop, std.Unsafe } {
+    // Not marked as seen until there is a connection to take it.
+    if !input_open(r.retry_at, r.stale) { return }
+    if r.clipboard.focus(win.clipboard_sequence()) {
+        if win.clipboard_read(r.window) is .Some(text) { r.link.delivery.clipboard(text.clone()) }
+    }
+}
+
+/// Guest text copied while focused goes to the Windows clipboard.
+priv fn Remote.write_clipboard(mut r: Remote) needs { Desktop, std.Unsafe } {
+    if r.clipboard.remote.is_none() { return }
+    let count = win.clipboard_sequence()
+    if r.clipboard.take_remote(count, win.clipboard_read(r.window)) is .Some(text) {
+        r.write_failed = !win.clipboard_write(r.window, text.clone())
+        if r.write_failed {
+            r.clipboard.receive(text.clone(), win.clipboard_sequence())
+        } else {
+            r.clipboard.written(win.clipboard_sequence())
+        }
+    }
+}
+
+/// A queued message for this window. False when Windows should still have it.
+pub fn Remote.handle(mut r: Remote, message: win.Message) -> bool needs { Desktop, std.Unsafe } {
+    let kind = message.message
+    if kind == win.EVENT_CLOSE {
+        r.closed = true
+    } else if kind == win.WM_CLIPBOARDUPDATE {
+        if r.focused { r.offer_clipboard() }
+    } else if kind == win.WM_CHAR {
+        r.character((message.wparam & 0xFFFFu64).to_u32())
+    } else if kind == win.EVENT_COMPOSING {
+        r.engine.set_composing(message.wparam != 0u64)
+    } else if kind == win.EVENT_FOCUS {
+        r.focus(message.wparam != 0u64)
+    } else if kind == win.WM_KEYDOWN || kind == win.WM_SYSKEYDOWN {
+        // Alt+F4 stays with Windows.
+        if kind == win.WM_SYSKEYDOWN && message.wparam == 0x73u64 { return false }
+        r.key(message, true)
+    } else if kind == win.WM_KEYUP || kind == win.WM_SYSKEYUP {
+        r.key(message, false)
+    } else if kind == win.WM_MOUSEMOVE {
+        let at = point_of(message.lparam)
+        let _ = r.engine.motion(at.0, at.1)
+    } else if kind == win.WM_LBUTTONDOWN || kind == win.WM_LBUTTONUP {
+        r.button(message, .Left, kind == win.WM_LBUTTONDOWN)
+    } else if kind == win.WM_RBUTTONDOWN || kind == win.WM_RBUTTONUP {
+        r.button(message, .Right, kind == win.WM_RBUTTONDOWN)
+    } else if kind == win.WM_MBUTTONDOWN || kind == win.WM_MBUTTONUP {
+        r.button(message, .Middle, kind == win.WM_MBUTTONDOWN)
+    } else if kind == win.WM_MOUSEWHEEL {
+        // Screen coordinates, unlike the others.
+        let screen = point_of(message.lparam)
+        let at = win.Point { x: screen.0, y: screen.1 }
+        let _ = win.User.screen_to_client(r.window, mut at)
+        let _ = r.engine.wheel(signed16(message.wparam >> 16u64), at.x, at.y)
+    } else {
+        return false
+    }
+    r.send_input()
+    true
+}
+
+/// Releases held input, ends the SSH connection and destroys the window.
+pub fn Remote.close(move r: Remote) needs { Desktop, std.sys.Threads, std.Unsafe } {
+    r.engine.detach()
+    r.send_input()
+    if r.focused { r.write_clipboard() }
+    let Remote { window, block, link, .. } = r
+    link.close()
+    if window != 0 {
+        // The procedure must not draw from a freed block.
+        let _ = win.User.set_data(window, -21, 0u64)
+        let _ = win.User.destroy_window(window)
+    }
+    win.surface_discard(block)
+    win.free(block)
+}
+
+/// A turn that could not end the window, so that the next one does.
+pub fn Remote.turn(mut r: Remote, mut errors: Vec<str>) needs { Desktop, std.Unsafe } {
+    if !r.tick(mut errors) { r.closed = true }
+}
+
+pub fn Remote.set_icon(mut r: Remote, small: u64, big: u64) needs { win.Icons } {
+    if r.has_icon || r.window == 0 || (small == 0 && big == 0) { return }
+    win.set_app_icon(r.window, small, big)
+    r.has_icon = true
+}

@@ -1,0 +1,138 @@
+/// A scripted HTTP server on loopback, and the fixtures the tests share.
+namespace winvm
+
+priv layer CancelsOnSleep(cancel: std.sync.Shared<std.sync.Atomic<bool>>): std.sys.Clock needs { std.sys.Clock } {
+    fn sleep(d: std.time.Duration) { set(cancel) }
+    ..
+}
+
+/// Answers one connection per response, then returns the request heads.
+priv fn serve(listener: std.os.Fd, responses: Vec<str>) -> Vec<str> needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let requests = Vec.new<str>()
+    for response in responses {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Fs.close_quiet(move conn)
+        let head = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Net.recv_upto(conn, mut head, 4096)? == 0 { break }
+            // A TLS hello never ends like a request head.
+            if head.view_of()[0u64] == 0x16u8 { break }
+            if (std.text.from_utf8_lossy(head.view_of())).contains("\r\n\r\n") { break }
+        }
+        requests.push(std.text.from_utf8_lossy(head.view_of()))
+        // The client may hang up first, as when it refuses the headers.
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(response).view_of())
+    }
+    requests
+}
+
+priv fn response(status: str, headers: str, body: str, declared: u64) -> str {
+    "HTTP/1.1 $status\r\nContent-Length: $declared\r\n${headers}Connection: close\r\n\r\n$body"
+}
+
+priv fn ok(body: str) -> str { response("200 OK", "", body, body.len()) }
+
+priv fn partial(body: str, from: u64) -> str {
+    let rest = body[from..body.len()].clone()
+    response("206 Partial Content", "Content-Range: bytes $from-${body.len() - 1}/${body.len()}\r\n", rest, rest.len())
+}
+
+/// The full length declared, only `sent` bytes delivered.
+priv fn truncated(body: str, sent: u64) -> str { response("200 OK", "", body[0..sent].clone(), body.len()) }
+
+priv fn status(line: str) -> str { response(line, "", "", 0) }
+
+priv fn image() -> str { "0123456789abcdef".repeat(8192) }
+
+priv fn base_for(body: str, port: u64) -> vmcontract.BaseImageRef {
+    vmcontract.BaseImageRef {
+        image_version: "2026.12.0"
+        architecture: .X86_64
+        download_url: "https://127.0.0.1:$port/omarchy.vhdx"
+        size_bytes: body.len()
+        sha256: vmcontract.encode_lower_hex(std.crypto.sha256(std.bytes.of_str(body).view_of()))
+    }
+}
+
+priv fn options() -> DownloadOptions {
+    DownloadOptions {
+        retry: RetryPolicy { max_attempts: 2, initial_backoff_ms: 1, max_backoff_ms: 2 }
+        disk_headroom_bytes: 0
+        require_host_architecture: false
+        loopback_http: true
+    }
+}
+
+priv fn listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.parse("127.0.0.1") ?? std.sys.Ipv4Addr.from_bits(0), 0), std.sys.ListenOptions {})?
+}
+
+priv fn flag() -> std.sync.Shared<std.sync.Atomic<bool>> { std.sync.Shared.new(std.sync.Atomic.new(false)) }
+
+priv fn set(cancel: std.sync.Shared<std.sync.Atomic<bool>>) {
+    cancel.with({ f => std.sync.Atomic.store(f, true, .SeqCst) })
+}
+
+priv fn install(cache: BaseImageCache, base: vmcontract.BaseImageRef, opts: DownloadOptions) -> Result<InstallOutcome, ImageError>
+    needs { win.Secure, win.HttpApi, DiskApi, std.sys.Fs, std.sys.Clock, std.sys.Env }
+{
+    let cancel = flag()
+    let result = try cache.install(base, opts, cancel, { _ => }, { _ => Option<u64>.None })
+    std.sync.Shared.release_atomic(move cancel)
+    result
+}
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write(path, std.bytes.of_str(text))?
+}
+
+/// Answers `count` connections with whichever body the request path names.
+priv fn serve_by_path(listener: std.os.Fd, count: u64, a: str, b: str) needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let first = ok(a)
+    let second = ok(b)
+    for _ in 0..count {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Fs.close_quiet(move conn)
+        let head = std.bytes.Bytes.new()
+        loop {
+            if std.sys.Net.recv_upto(conn, mut head, 4096)? == 0 { break }
+            if (std.text.from_utf8_lossy(head.view_of())).contains("\r\n\r\n") { break }
+        }
+        if (std.text.from_utf8_lossy(head.view_of())).starts_with("GET /a.") {
+            std.sys.Net.send(conn, std.bytes.of_str(first).view_of())?
+        } else {
+            std.sys.Net.send(conn, std.bytes.of_str(second).view_of())?
+        }
+    }
+}
+
+/// Sets `cancel` as soon as someone holds the lock at `path`: the lock is taken
+/// before an image is hashed, so this lands during verification.
+priv fn cancel_once_locked(path: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) needs { std.sys.Fs } fails { ImageError } {
+    loop {
+        match try_lock(path)? {
+            .Some(fd) => std.sys.Fs.close_quiet(move fd)
+            .None => break
+        }
+    }
+    set(cancel)
+}
+
+/// Answers every connection with a fatal TLS alert, counting those that opened
+/// with a handshake record and those that did not.
+priv fn refuse_tls(listener: std.os.Fd, hellos: std.sync.Atomic<u64>, others: std.sync.Atomic<u64>)
+    needs { std.sys.Net, std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    // Alert record, TLS 1.2, fatal, handshake_failure.
+    let alert: Vec<u8> = [0x15, 3, 3, 0, 2, 2, 40]
+    // Until the test cancels the task.
+    for _ in 0..1000u64 {
+        let conn = std.sys.Net.accept(listener)?
+        defer std.sys.Fs.close_quiet(move conn)
+        let head = std.bytes.Bytes.new()
+        if std.sys.Net.recv_upto(conn, mut head, 4096)? == 0 { continue }
+        let _ = if head.view_of()[0] == 0x16 { hellos.fetch_add(1, .SeqCst) } else { others.fetch_add(1, .SeqCst) }
+        let _ = try std.sys.Net.send(conn, alert.view_of())
+    }
+}

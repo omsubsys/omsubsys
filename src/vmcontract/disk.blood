@@ -1,0 +1,128 @@
+/// The immutable base VHDX (`<sha256>.vhdx`) and each VM's differencing disk.
+/// Nothing may write to the base.
+namespace vmcontract
+
+pub struct BaseImageRef {
+    pub image_version: str
+    pub architecture: Architecture
+    pub download_url: str
+    pub size_bytes: u64
+    pub sha256: str
+}
+
+pub struct DifferencingDiskSpec {
+    pub vm_id: str
+    pub child_path: str
+    pub parent_path: str
+    pub parent_sha256: str
+    pub parent_size_bytes: u64
+}
+
+pub fn base_image_file_name(sha256: str) -> str fails { ContractError } {
+    validate_sha256(sha256)?
+    "$sha256.vhdx"
+}
+
+/// Pins the base image a validated manifest names for `arch`.
+pub fn base_image_from_manifest(m: Manifest, arch: Architecture) -> BaseImageRef fails { ContractError } {
+    m.validate()?
+    let image = m.image_for(arch)?
+    BaseImageRef {
+        image_version: m.image_version.clone()
+        architecture: arch
+        download_url: image.download_url.clone()
+        size_bytes: image.size_bytes
+        sha256: image.sha256.clone()
+    }
+}
+
+priv fn bad_disk(reason: str) -> ContractError { .InvalidDiskSpec(reason.clone()) }
+
+pub fn BaseImageRef.validate(b: BaseImageRef) fails { ContractError } {
+    if !is_image_version(b.image_version) { fail bad_disk("base image_version is invalid") }
+    validate_download_url(b.download_url)?
+    validate_image_size(b.size_bytes)?
+    validate_sha256(b.sha256)?
+}
+
+pub fn parse_disk_spec(json: [u8]) -> DifferencingDiskSpec fails { ContractError } {
+    let doc = parse_json(json)?
+    let root = doc.root()
+    exact_object(root, ["vm_id", "child_path", "parent_path", "parent_sha256", "parent_size_bytes"])?
+    DifferencingDiskSpec {
+        vm_id: text_field(root, "vm_id")?
+        child_path: text_field(root, "child_path")?
+        parent_path: text_field(root, "parent_path")?
+        parent_sha256: text_field(root, "parent_sha256")?
+        parent_size_bytes: u64_field(root, "parent_size_bytes")?
+    }
+}
+
+priv fn file_of(path: str) -> str {
+    let start: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' || path.byte(i) == '\\' { start = i + 1 }
+    }
+    path[start..path.len()].clone()
+}
+
+/// Lowercased (ASCII), with `/` separators and no trailing one.
+priv fn normalized(path: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b == '\\' { out.push_byte('/') }
+        else if b >= 'A' && b <= 'Z' { out.push_byte(b + 32) }
+        else { out.push_byte(b) }
+    }
+    let text = out.to_str() ?? ""
+    let end = text.len()
+    while end > 0 && text.byte(end - 1) == '/' { end -= 1 }
+    text[0..end].clone()
+}
+
+/// An absolute POSIX, UNC or drive path with no `.`, `..` or device namespace.
+priv fn validate_absolute_path(field: str, path: str) fails { ContractError } {
+    if path.is_empty() || path.len() > 4096 { fail bad_disk("$field: must be 1-4096 bytes") }
+    if has_control(path) { fail bad_disk("$field: must not contain control characters") }
+    let slashed = path.replace("\\", "/")
+    if slashed.starts_with("//?/") || slashed.starts_with("//./") {
+        fail bad_disk("$field: must not use a Windows device namespace")
+    }
+    let drive = path.len() >= 3 && is_alnum(path.byte(0)) && !is_digit(path.byte(0)) && path.byte(1) == ':'
+        && (path.byte(2) == '/' || path.byte(2) == '\\')
+    if !(path.starts_with("/") || path.starts_with("\\\\") || drive) { fail bad_disk("$field: must be an absolute path") }
+    let segments = slashed.split("/")
+    if segments.contains(".") || segments.contains("..") { fail bad_disk("$field: must not contain `.` or `..` segments") }
+}
+
+pub fn DifferencingDiskSpec.validate(s: DifferencingDiskSpec) fails { ContractError } {
+    if !is_name(s.vm_id, 64, "._-") {
+        fail bad_disk("vm_id must be 1-64 ASCII characters from [A-Za-z0-9._-], starting alphanumeric")
+    }
+    validate_absolute_path("parent_path", s.parent_path)?
+    validate_absolute_path("child_path", s.child_path)?
+    validate_sha256(s.parent_sha256)?
+    validate_image_size(s.parent_size_bytes)?
+    let parent = base_image_file_name(s.parent_sha256)?
+    let found = file_of(s.parent_path)
+    if found != parent { fail bad_disk("parent_path file name must be `$parent`, got `$found`") }
+    let child = file_of(s.child_path)
+    if child.is_empty() { fail bad_disk("child_path must name a VHDX file") }
+    if normalized(s.child_path) == normalized(s.parent_path) {
+        fail bad_disk("child_path must not be the immutable base parent_path")
+    }
+    if normalized(child) == parent { fail bad_disk("child_path must use a per-VM file name, not the immutable base file name") }
+    if !normalized(child).ends_with(".vhdx") { fail bad_disk("child_path must end in .vhdx") }
+}
+
+pub fn DifferencingDiskSpec.validate_against(s: DifferencingDiskSpec, base: BaseImageRef) fails { ContractError } {
+    base.validate()?
+    s.validate()?
+    if s.parent_sha256 != base.sha256 {
+        fail bad_disk("parent_sha256 does not match the pinned base (expected `${base.sha256}`)")
+    }
+    if s.parent_size_bytes != base.size_bytes {
+        fail bad_disk("parent_size_bytes does not match the pinned base (expected ${base.size_bytes})")
+    }
+}

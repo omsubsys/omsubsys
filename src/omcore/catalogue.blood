@@ -1,5 +1,4 @@
-/// The application catalogue and the guest commands of the direct agent. Port
-/// of `crates/omsubsys-core/src/remote.rs`.
+/// The application catalogue and the guest commands of the direct agent.
 namespace omcore
 
 @derive(Eq)
@@ -50,7 +49,6 @@ pub fn desktop_entry(id: str, name: str) -> App fails { Invalid } {
 
 /// Whether a failed command means a VM that is still starting, so it is worth
 /// trying again. `code` is SSH's exit status; `.None` when it was stopped.
-/// Port of `TaskFailure::vm_is_starting` in `transport.rs`.
 pub fn vm_is_starting(code: Option<u8>, message: str) -> bool {
     match code {
         .Some(75) => true // The guest's Xwayland probe is still failing.

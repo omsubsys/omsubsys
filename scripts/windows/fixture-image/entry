@@ -1,0 +1,20 @@
+#!/bin/sh
+# Starts the display, its window manager and a session bus as bridge, then sshd.
+set -eu
+install -d -o bridge -g bridge -m700 /home/bridge/.ssh
+install -d /run/sshd
+chown bridge:bridge /home/bridge/.local /home/bridge/.local/bin
+ssh-keygen -q -t ed25519 -N '' -f /etc/ssh/ssh_host_ed25519_key
+cookie=$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')
+su bridge -c "touch ~/.Xauthority && chmod 600 ~/.Xauthority && xauth add :9 . $cookie"
+su bridge -c 'Xvfb :9 -auth "$HOME/.Xauthority" -nolisten tcp -screen 0 1280x800x24' >/tmp/xvfb.log 2>&1 &
+i=0
+until su bridge -c 'DISPLAY=:9 xdpyinfo >/dev/null 2>&1'; do
+    i=$((i + 1)); [ "$i" -lt 50 ] || { echo 'Xvfb did not start' >&2; exit 1; }
+    sleep 0.2
+done
+su bridge -c 'dbus-daemon --session --fork --address=unix:path=/tmp/session-bus'
+su bridge -c 'DISPLAY=:9 DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/session-bus openbox' >/tmp/openbox.log 2>&1 &
+exec /usr/sbin/sshd -D -e -o UsePAM=no -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no \
+    -o AuthenticationMethods=publickey -o AllowUsers=bridge -o PermitRootLogin=no -o DisableForwarding=yes \
+    -o 'SetEnv=DISPLAY=:9 DBUS_SESSION_BUS_ADDRESS=unix:path=/tmp/session-bus'

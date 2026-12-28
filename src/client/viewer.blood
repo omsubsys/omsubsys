@@ -354,7 +354,7 @@ pub fn Viewer.release_inputs(mut v: Viewer) {
     v.send([.ReleaseAll])
 }
 
-/// A Command shortcut arrives as the plain key, as from the Rust viewer. It is
+/// A Command shortcut arrives as the plain key. It is
 /// released at once: its release would never be reported.
 priv fn Viewer.key(mut v: Viewer, keysym: u32, pressed: bool, command: bool) {
     let others = Vec.new<u32>()

@@ -1,0 +1,52 @@
+namespace winvm
+
+/// Why delivery stopped. Nothing unverified is ever activated.
+@derive(Show)
+pub enum ImageError {
+    InvalidManifest { reason: str }
+    InvalidSignature
+    UnknownKey { key_id: str }
+    WrongArchitecture { requested: str, host: str }
+    UnsupportedArchitecture
+    ManifestPolicyViolation { reason: str }
+    InvalidBaseImage { reason: str }
+    /// `status` is 0 when no response arrived.
+    Http { status: u64, message: str }
+    Io { message: str }
+    ChecksumMismatch { expected: str, actual: str }
+    SizeMismatch { expected: u64, actual: u64 }
+    ExceedsMaximumSize { size_bytes: u64, max_bytes: u64 }
+    InsufficientDiskSpace { required: u64, available: u64 }
+    Cancelled
+    RetryExhausted { attempts: u64, last: str }
+    AlreadyActivated { path: str }
+    NotActivated { path: str }
+    CachedImageCorrupt { path: str, reason: str }
+    InvalidRegistry { reason: str }
+}
+
+pub fn ImageError.message(e: ImageError) -> str {
+    match e {
+        .InvalidManifest(reason) => "invalid image manifest: $reason"
+        .InvalidSignature => "image manifest signature verification failed"
+        .UnknownKey(key_id) => "image manifest signing key `$key_id` is not trusted"
+        .WrongArchitecture { requested, host } => "image architecture `$requested` does not match host architecture `$host`"
+        .UnsupportedArchitecture => "host architecture is not supported"
+        .ManifestPolicyViolation(reason) => "image manifest rejected by policy: $reason"
+        .InvalidBaseImage(reason) => "invalid base image reference: $reason"
+        .Http { status, message } => if status == 0 { "HTTP transport error: $message" } else { "HTTP error $status: $message" }
+        .Io(message) => "I/O error: $message"
+        .ChecksumMismatch { expected, actual } => "image SHA-256 mismatch: expected $expected, got $actual"
+        .SizeMismatch { expected, actual } => "image size mismatch: expected $expected bytes, got $actual bytes"
+        .ExceedsMaximumSize { size_bytes, max_bytes } => "image size $size_bytes bytes exceeds maximum download size $max_bytes bytes"
+        .InsufficientDiskSpace { required, available } => "insufficient disk space: need $required bytes, $available available"
+        .Cancelled => "image download cancelled"
+        .RetryExhausted { attempts, last } => "download failed after $attempts attempts: $last"
+        .AlreadyActivated(path) => "base image is already activated at $path"
+        .NotActivated(path) => "base image is not activated at $path"
+        .CachedImageCorrupt { path, reason } => "activated base image $path failed verification: $reason"
+        .InvalidRegistry(reason) => "invalid installed image registry: $reason"
+    }
+}
+
+priv fn io_error(what: str, kind: std.sys.IoKind) -> ImageError { .Io("$what: $kind") }

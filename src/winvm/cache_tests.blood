@@ -1,0 +1,308 @@
+/// Download, cache and cancellation against a loopback server, on real Windows
+/// files and WinHTTP.
+namespace winvm
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "a cut download resumes with Range and activates an owner-only base once" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_u64()
+        let body = image()
+        let base = base_for(body, port)
+        let script: Vec<str> = [truncated(body, 40000), partial(body, 40000)]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let first = install(cache, base, options())
+            if first is .Err(e) { let _ = dbg(e.message()) }
+            assert first is .Ok(_)
+            if first is .Ok(done) { assert !done.reused }
+            let requests = server.join()?
+            assert requests[0].starts_with("GET /omarchy.vhdx ")
+            assert !requests[0].contains("Range:") && requests[1].contains("Range: bytes=40000-")
+        }
+        let path = cache.base_path(base.sha256)?
+        assert std.sys.Fs.read_text(path)? == body
+        assert win.path_has_owner_only_acl(path)?
+        assert std.sys.Fs.list("${cache.root}\\staging")?.len() == 0
+        // No server now: the verified base is reused.
+        let second = install(cache, base, options())
+        assert second is .Ok(_)
+        if second is .Ok(done) { assert done.reused }
+        assert cache.registry()?.images.len() == 1
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        assert cache.verify_base(base, cancel)? == path
+        assert (try cache.activate_verified(base, .RejectExisting, cancel)).err() is .Some(.AlreadyActivated(_))
+        // A corrupt base is reported and never replaced.
+        put(path, "x".repeat(body.len()))?
+        assert (try cache.verify_base(base, cancel)).err() is .Some(.CachedImageCorrupt { .. })
+        put(cache.staging_path(base.sha256)?, body)?
+        assert install(cache, base, options()).err() is .Some(.CachedImageCorrupt { .. })
+        assert std.sys.Fs.read_text(path)? == "x".repeat(body.len())
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "restarts, bad partials, 416 and transient statuses" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_u64()
+        let body = image()
+        let base = base_for(body, port)
+        // (cache name, partial left behind, script, requests with a Range)
+        let cases: Vec<(str, str, Vec<str>, u64)> = [
+            ("ignored-range", body[0..100].clone(), [ok(body)], 1),
+            ("oversized-partial", "${body}junk", [ok(body)], 0),
+            ("not-satisfiable", body[0..100].clone(), [status("416 Range Not Satisfiable"), ok(body)], 1),
+            ("busy", "", [status("503 Service Unavailable"), ok(body)], 0),
+            ("full-partial", body.clone(), [], 0),
+        ]
+        for case in cases {
+            let cache = BaseImageCache.open("${temp.path()}/${case.0}")?
+            if !case.1.is_empty() { put(cache.staging_path(base.sha256)?, case.1)? }
+            let script = case.2.clone()
+            scope {
+                let server = fork { serve(listener, script)? }
+                assert install(cache, base, options()) is .Ok(_)
+                let ranged: u64 = 0
+                for request in server.join()? {
+                    if request.contains("Range:") { ranged += 1 }
+                }
+                assert ranged == case.3
+            }
+            assert std.sys.Fs.read_text(cache.base_path(base.sha256)?)? == body
+        }
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "bad responses activate nothing" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_u64()
+        let body = image()
+        let base = base_for(body, port)
+        let wrong = "z".repeat(body.len())
+        let tail = body[100..body.len()].clone()
+        // (name, partial, script, expected message, partial bytes left)
+        let cases: Vec<(str, str, Vec<str>, str, u64)> = [
+            ("checksum", "", [ok(wrong)], "SHA-256 mismatch", 0),
+            ("length", "", [ok("short")], "size mismatch", 0),
+            ("longer", "", ["HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n${body}more"], "size mismatch", 0),
+            ("not-found", "", [status("404 Not Found")], "HTTP error 404", 0),
+            ("cut", "", [truncated(body, 10),
+                response("206 Partial Content", "Content-Range: bytes 10-${body.len() - 1}/${body.len()}\r\n", "", body.len() - 10),
+                status("503 Busy")], "after 2 attempts", 10),
+            ("no-content-range", body[0..100].clone(), [response("206 Partial Content", "", tail, tail.len())], "missing Content-Range", 100),
+            ("bad-content-range", body[0..100].clone(),
+                [response("206 Partial Content", "Content-Range: bytes oops\r\n", tail, tail.len())], "malformed Content-Range", 100),
+            ("wrong-start", body[0..100].clone(),
+                [response("206 Partial Content", "Content-Range: bytes 0-99/${body.len()}\r\n", tail, tail.len())], "starts at 0", 100),
+            ("wrong-total", body[0..100].clone(),
+                [response("206 Partial Content", "Content-Range: bytes 100-${body.len() - 1}/${body.len() + 1}\r\n", tail, tail.len())],
+                "size mismatch", 100),
+            ("unasked-206", "", [partial(body, 0)], "without a range request", 0),
+            ("downgrade", "", [response("302 Found", "Location: http://example.invalid/x\r\n", "", 0)], "only https", 0),
+            ("scheme", "", [response("301 Moved", "Location: ftp://127.0.0.1/x\r\n", "", 0)], "only https", 0),
+        ]
+        for case in cases {
+            let cache = BaseImageCache.open("${temp.path()}/${case.0}")?
+            let staging = cache.staging_path(base.sha256)?
+            if !case.1.is_empty() { put(staging, case.1)? }
+            let script = case.2.clone()
+            scope {
+                let server = fork { serve(listener, script)? }
+                let result = install(cache, base, options())
+                assert result is .Err(_)
+                if result is .Err(e) { assert dbg(e.message()).contains(case.3) }
+                let _ = server.join()?
+            }
+            assert !std.sys.Fs.exists(cache.base_path(base.sha256)?)?
+            let left = if std.sys.Fs.exists(staging)? { std.sys.Fs.stat(staging)?.len } else { 0 }
+            assert left == case.4
+        }
+        // Refused before any connection.
+        let cache = BaseImageCache.open("${temp.path()}/limits")?
+        let small = options()
+        small.max_download_bytes = 1
+        assert install(cache, base, small).err() is .Some(.ExceedsMaximumSize { .. })
+        let other = base_for(body, port)
+        other.architecture = .Aarch64
+        let strict = options()
+        strict.require_host_architecture = true
+        assert install(cache, other, strict).err() is .Some(.WrongArchitecture { .. })
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        set(cancel)
+        assert (try cache.install(base, options(), cancel, { _ => }, { _ => Option<u64>.None })).err() is .Some(.Cancelled)
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "disk space is checked before and during a download" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        assert free_bytes(cache.root)? > 0
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_u64()
+        let body = image()
+        let base = base_for(body, port)
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        let before = try cache.install(base, options(), cancel, { _ => }, { _ => Option<u64>.Some(10) })
+        assert before.err() is .Some(.InsufficientDiskSpace { .. })
+        // A huge headroom saturates rather than overflowing.
+        let huge = options()
+        huge.disk_headroom_bytes = 0xffff_ffff_ffff_ffffu64
+        let refused = try cache.install(base, huge, cancel, { _ => }, { _ => Option<u64>.Some(10) })
+        assert refused.err() is .Some(.InsufficientDiskSpace { .. })
+        // Enough at the start, gone after the first chunk is written.
+        let full = std.sync.Atomic.new(false)
+        let opts = options()
+        opts.space_check_interval_bytes = 0
+        let script: Vec<str> = [ok(body)]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let during = try cache.install(base, opts, cancel,
+                { p => if p.downloaded > 0 { std.sync.Atomic.store(full, true, .SeqCst) } },
+                { _ => Option<u64>.Some(if std.sync.Atomic.load(full, .SeqCst) { 0 } else { 1000000000 }) })
+            assert during.err() is .Some(.InsufficientDiskSpace { .. })
+            let _ = server.join()?
+        }
+        assert std.sys.Fs.stat(cache.staging_path(base.sha256)?)?.len > 0
+        assert !std.sys.Fs.exists(cache.base_path(base.sha256)?)?
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "cancellation keeps the partial and never activates" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks,
+        win.Kernel, win.AclApi, win.FileApi, win.CryptApi, win.LockApi, win.PipeApi, win.ProcApi, win.HttpApi, DiskApi } {
+        let temp = std.r#test.TempDir.with_prefix("winvm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let cache = BaseImageCache.open("${temp.path()}/images")?
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?.to_u64()
+        let body = image()
+        let base = base_for(body, port)
+        // Cancelled once the last byte has arrived, before verification.
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        let script: Vec<str> = [ok(body)]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let result = try cache.install(base, options(), cancel,
+                { p => if p.downloaded == p.total { set(cancel) } }, { _ => Option<u64>.None })
+            assert result.err() is .Some(.Cancelled)
+            let _ = server.join()?
+        }
+        assert std.sys.Fs.stat(cache.staging_path(base.sha256)?)?.len == body.len()
+        assert !std.sys.Fs.exists(cache.base_path(base.sha256)?)?
+        assert (try cache.activate_verified(base, .ReuseExisting, cancel)).err() is .Some(.Cancelled)
+        assert !std.sys.Fs.exists(cache.base_path(base.sha256)?)?
+
+        // Waiting for another installer's lock.
+        let waiting = flag()
+        defer std.sync.Shared.release_atomic(move waiting)
+        let free = flag()
+        defer std.sync.Shared.release_atomic(move free)
+        // Waiting for another installer's lock, which also keeps cleanup off.
+        {
+            let held = cache.digest_lock(base.sha256, free)?
+            defer std.sys.Fs.close_quiet(move held)
+            // The wait's first sleep cancels it: no timing involved.
+            provide { CancelsOnSleep(waiting) } {
+                assert (try cache.install(base, options(), waiting, { _ => }, { _ => Option<u64>.None })).err() is .Some(.Cancelled)
+            }
+            assert cache.cleanup_stale_partials(0)?.removed.len() == 0
+        }
+        assert cache.cleanup_stale_partials(3600)?.kept == 1
+        let report = cache.cleanup_stale_partials(0)?
+        assert report.removed.len() == 1 && report.bytes_reclaimed == body.len()
+
+        // A corrupt staging file is removed rather than activated.
+        put(cache.staging_path(base.sha256)?, "z".repeat(body.len()))?
+        assert (try cache.activate_verified(base, .ReuseExisting, free)).err() is .Some(.ChecksumMismatch { .. })
+        assert !std.sys.Fs.exists(cache.staging_path(base.sha256)?)?
+        assert (try cache.activate_verified(base, .ReuseExisting, free)).err() is .Some(.NotActivated(_))
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "the manifest is fetched with retries, a size limit and https only" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, win.Kernel, win.HttpApi } {
+        let keys = vmcontract.parse_trusted_keys(fixture_json("trusted-keys.json")?.view_of())?
+        let signed = std.sys.Fs.read_text("vmcontract/fixtures/manifest/signed.json")?
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let url = "http://127.0.0.1:$port/manifest.json?token=top-secret"
+        let cancel = flag()
+        defer std.sync.Shared.release_atomic(move cancel)
+        let retry = options().retry
+        let script: Vec<str> = [status("503 Busy"), ok(signed), truncated(signed, 100), ok(signed), ok("x".repeat(300000))]
+        scope {
+            let server = fork { serve(listener, script)? }
+            let got = try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, true)
+            assert got is .Ok(_)
+            if got is .Ok(found) { assert found.manifest.image_version == "2026.12.0" }
+            // A cut body is fetched again, not judged as a manifest.
+            assert (try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, true)).is_ok()
+            let big = try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, true)
+            assert big.err() is .Some(.InvalidManifest(_))
+            let _ = server.join()?
+        }
+        // Plain http is refused outright without the test switch.
+        let plain = try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, false)
+        assert plain.err() is .Some(.Http { .. })
+        set(cancel)
+        assert (try fetch_verified_manifest(url, keys, ManifestPolicy {}, retry, cancel, true)).err() is .Some(.Cancelled)
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 90000)
+test "https speaks TLS, and a failed handshake is permanent" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks, win.Kernel, win.HttpApi } {
+        let listener = listen()?
+        defer std.sys.Fs.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let hellos = std.sync.Atomic.new(0u64)
+        let others = std.sync.Atomic.new(0u64)
+        scope {
+            let server = fork { refuse_tls(listener, hellos, others)? }
+            let got = try win.http_get("https://127.0.0.1:$port/m?token=top-secret", .None, false)
+            assert got is .Err(_)
+            if got is .Err(e) {
+                let message = dbg(e.message.clone())
+                assert !e.transient && message.contains("TLS") && !message.contains("top-secret")
+            }
+            std.tasks.Task.cancel(move server)
+        }
+        assert std.sync.Atomic.load(hellos, .SeqCst) > 0 && std.sync.Atomic.load(others, .SeqCst) == 0
+    } }
+}

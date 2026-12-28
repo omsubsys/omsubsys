@@ -1,7 +1,7 @@
 namespace omcore
 
 // Bytes printed by `minicbor::to_vec` over `gliff-proto` at
-// 9d93732ae3fd4319e071feeecf38ab2cfc19edfc, the revision the Rust client pins.
+// 9d93732ae3fd4319e071feeecf38ab2cfc19edfc, the revision whose messages these tests replay.
 
 priv fn nibble(c: u8) -> u8 {
     if c <= '9' { c - '0' } else { c - 'a' + 10 }
@@ -86,7 +86,6 @@ test "encodes client messages as gliff-proto does" {
     assert got.len() == 8
 }
 
-// Port of `focuses_and_clears_remote_field_before_entering_password`.
 test "focuses and clears remote field before entering password" {
     for byte in 32u8..=126u8 { assert us_key(byte).is_some() }
     assert us_key('A') == .Some((30, true))
@@ -167,7 +166,6 @@ priv fn receive(wire: [u8], step: u64) -> Seen {
     Seen { geometry: latest, replies: bodies(replies.view_of()), error: error, held: held }
 }
 
-// Port of `acknowledges_video_without_decoding_or_retaining_pixels`.
 test "acknowledges video without decoding or retaining pixels" {
     let wire = std.bytes.Bytes.new()
     frame(mut wire, HELLO_ACK, 0)

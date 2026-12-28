@@ -1,0 +1,79 @@
+namespace omcore
+
+test "failures are told apart" {
+    assert launcher_problem(255, "Host key verification failed.") == .UnknownHost
+    assert launcher_problem(255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.") == .ChangedHostKey
+    assert launcher_problem(255, "a@b: Permission denied (publickey).") == .KeyRefused
+    assert launcher_problem(1, "Install the current x11-bridge-agent in ~/.local/bin on Linux.") == .AgentMissing
+    assert launcher_problem(255, "ssh: connect to host x port 22: Connection refused") == .Unreachable
+    assert launcher_problem(-1, "") == .Unreachable
+}
+
+test "the selection stays in the list and on screen" {
+    assert move_cursor(0, 3, false) == 0u64
+    assert move_cursor(2, 3, true) == 2u64
+    assert move_cursor(0, 0, true) == 0u64
+    assert scroll_top(0, 7, 20, 5) == 3u64
+    assert scroll_top(10, 2, 20, 5) == 2u64
+    assert scroll_top(10, 0, 3, 5) == 0u64
+}
+
+test "known_hosts entries" {
+    assert ssh_setting("user a\nhostname 10.0.0.2\nport 22\n", "hostname") == "10.0.0.2"
+    assert append_known("a b c", "d e f\n") == "a b c\nd e f\n"
+}
+
+
+test "only the scanned key lines are kept, unchanged" {
+    assert host_key_lines("# box SSH-2.0\n[box]:22 ssh-ed25519 AAAA\r\n\n@cert-authority x y z\n") == "[box]:22 ssh-ed25519 AAAA\n"
+}
+
+test "a changed or revoked key is never offered" {
+    let new = "box ssh-ed25519 BBBB\n"
+    assert host_key_conflicts("box ssh-ed25519 AAAA\n", new)
+    assert host_key_conflicts("other,box ssh-ed25519 AAAA\n", new)
+    assert host_key_conflicts("@revoked * ssh-ed25519 BBBB\n", new)
+    assert !host_key_conflicts("box ssh-ed25519 BBBB\nbox ssh-rsa AAAA\nbox2 ssh-ed25519 AAAA\n", new)
+}
+
+test "the wheel scrolls within the list and tiles have a letter" {
+    assert wheel_top(0, 20, 8, 120.0) == 3u64
+    assert wheel_top(11, 20, 8, 120.0) == 12u64
+    assert wheel_top(2, 20, 8, -120.0) == 0u64
+    assert wheel_top(0, 3, 8, 120.0) == 0u64
+    assert tile_letter(" mousepad") == "M"
+    assert tile_letter("") == "?"
+}
+
+test "the name looked up is the alias, else the host with its port" {
+    assert lookup_names("hostname Box.Example\nport 22\n") == ["box.example"]
+    assert lookup_names("hostname box\nport 2222\n") == ["[box]:2222", "box"]
+    assert lookup_names("hostname box\nport 2222\nhostkeyalias vm\n") == ["vm"]
+    assert lookup_names("port 22\n").is_empty()
+}
+
+test "every listed known_hosts file is checked, or none is trusted" {
+    let config = "userknownhostsfile ~/.ssh/known_hosts NUL\nglobalknownhostsfile __PROGRAMDATA__\\ssh/ssh_known_hosts\n"
+    assert known_files(config, "C:\\Users\\me", "C:\\ProgramData") == .Some(["C:\\Users\\me/.ssh/known_hosts", "C:\\ProgramData\\ssh/ssh_known_hosts"])
+    assert known_files("userknownhostsfile C:\\Users\\John Smith/kh\n", "C:\\Users\\John Smith", "p") == .Some(["C:\\Users\\John Smith/kh"])
+    assert known_files("userknownhostsfile C:/Keys Folder/kh\n", "C:/h", "p").is_none()
+    assert known_files("userknownhostsfile ~/%h\n", "C:/h", "p").is_none()
+    assert known_files("userknownhostsfile ~/a\nknownhostscommand x\n", "C:/h", "p").is_none()
+    assert known_files("", "C:/h", "p").is_none()
+}
+
+test "only a clean miss counts as not listed" {
+    assert lookup_verdict(0, "# Host box found: line 1\n") == .Some(true)
+    assert lookup_verdict(1, "") == .Some(false)
+    assert lookup_verdict(255, "").is_none()
+    assert lookup_verdict(-1, "").is_none()
+}
+
+test "pills keep their names on one line and wrap whole" {
+    assert short_name("good", 18) == "good"
+    assert short_name("a-very-long-machine-name", 10) == "a-very-lo…"
+    assert short_name("機械機械機械", 7) == "機械機…"
+    assert pill_rows(["aaaaa", "bbbbb", "ccccc"], 150.0, 400.0) == [2u64, 1u64]
+    assert pill_rows(["aaaaa"], 10.0, 400.0) == [1u64]
+    assert pill_rows([], 300.0, 400.0) == [0u64]
+}

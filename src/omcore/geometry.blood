@@ -1,0 +1,82 @@
+/// Aspect-fit geometry for drawing a frame and mapping the pointer back.
+namespace omcore
+
+@derive(Copy, Eq)
+pub struct PixelSize {
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq)
+pub struct PixelRect {
+    pub x: u32
+    pub y: u32
+    pub width: u32
+    pub height: u32
+}
+
+@derive(Copy, Eq)
+pub struct PixelPoint {
+    pub x: u32
+    pub y: u32
+}
+
+priv fn saturate(value: u64) -> u32 {
+    std.num.min(value, 4294967295u64).to_u32()
+}
+
+priv fn round_div(numerator: u64, denominator: u64) -> u64 {
+    let rest = numerator % denominator
+    numerator / denominator + (if rest >= denominator - rest { 1 } else { 0 })
+}
+
+/// Device-independent units (96 per inch) as physical pixels at `dpi`, and back.
+pub fn logical_to_physical(value: u32, dpi: u32) -> u32 {
+    saturate(round_div(value.to_u64() * dpi.to_u64(), 96))
+}
+
+pub fn physical_to_logical(value: u32, dpi: u32) -> u32 {
+    if dpi == 0 { return value }
+    saturate(round_div(value.to_u64() * 96, dpi.to_u64()))
+}
+
+/// Where `frame` is drawn in `viewport`: as large as fits, centred, an odd
+/// leftover pixel going right or down. `.None` when either is empty.
+pub fn aspect_fit(frame: PixelSize, viewport: PixelSize) -> Option<PixelRect> {
+    if frame.width == 0 || frame.height == 0 || viewport.width == 0 || viewport.height == 0 { return .None }
+    let fw = frame.width.to_u64()
+    let fh = frame.height.to_u64()
+    let vw = viewport.width.to_u64()
+    let vh = viewport.height.to_u64()
+    let width: u32 = viewport.width
+    let height: u32 = viewport.height
+    if fw * vh <= vw * fh {
+        width = saturate(std.num.clamp(round_div(vh * fw, fh), 1, vw))
+    } else {
+        height = saturate(std.num.clamp(round_div(vw * fh, fw), 1, vh))
+    }
+    .Some(PixelRect { x: (viewport.width - width) / 2, y: (viewport.height - height) / 2, width: width, height: height })
+}
+
+/// The source pixel under the centre of destination pixel `offset`:
+/// floor((offset + 1/2) * from / to), which stays in 64 bits.
+priv fn source(offset: u32, from: u32, to: u32) -> u32 {
+    saturate((offset.to_u64() * from.to_u64() + from.to_u64() / 2) / to.to_u64())
+}
+
+/// The frame pixel nearest the centre of pixel `at` of `dest`; `.None` outside it.
+pub fn map_dest_to_source(frame: PixelSize, dest: PixelRect, at: PixelPoint) -> Option<PixelPoint> {
+    if frame.width == 0 || frame.height == 0 || at.x < dest.x || at.y < dest.y { return .None }
+    let x = at.x - dest.x
+    let y = at.y - dest.y
+    if x >= dest.width || y >= dest.height { return .None }
+    .Some(PixelPoint {
+        x: std.num.min(source(x, frame.width, dest.width), frame.width - 1)
+        y: std.num.min(source(y, frame.height, dest.height), frame.height - 1)
+    })
+}
+
+/// The frame pixel shown at a client pixel; `.None` in the letterbox.
+pub fn pointer_to_frame(frame: PixelSize, viewport: PixelSize, at: PixelPoint) -> Option<PixelPoint> {
+    map_dest_to_source(frame, aspect_fit(frame, viewport)?, at)
+}

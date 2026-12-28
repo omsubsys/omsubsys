@@ -1,0 +1,270 @@
+/// The Windows launcher.
+namespace winclient
+
+priv fn on(mut s: State, move event: Event) needs { std.sys.Fs } { s.update(move event) }
+
+/// The id of the field `State.focus` names, as `draw` declares it.
+priv fn field_id(name: str) -> ui.Id {
+    if name == "search" { ui.key("root").child("search") } else { ui.key("root").child("form").child(name) }
+}
+
+priv fn start() -> State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure } {
+    let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+    // `OMSUBSYS_CONFIG` names another target file, for a trial.
+    let paths = omcore.paths()
+    let s = State { paths: paths, tools: "$system\\System32\\OpenSSH", here: win.exe_dir(), home: std.sys.Env.var("USERPROFILE") ?? "", program_data: std.sys.Env.var("ProgramData") ?? "C:\\ProgramData" }
+    match try win.create_private_directory(s.paths.directory) {
+        .Ok(_) => {}
+        .Err(_) => s.locked = "Could not make the settings folder private."
+    }
+    let problem = s.locked.clone()
+    match try omcore.load_machines(machines_path(s)) {
+        // VM profiles have no place here yet, but are kept when saving.
+        .Ok(machines) => s.machines = machines.clone()
+        .Err(e) => problem = e.message.clone()
+    }
+    if (try omcore.load_host(s.paths.target)) is .Ok(host) {
+        for i in 0u64..s.machines.len() {
+            if s.machines[i].matches(host) { s.selected = i }
+        }
+    }
+    s.connect()
+    // After connecting, which starts with a clean footer.
+    s.notice = problem.clone()
+    s
+}
+
+priv struct Pending { process: win.Launched, name: str }
+
+priv fn app_name(s: State, id: str) -> str {
+    for app in s.shown {
+        if app.id == id { return app.name.clone() }
+    }
+    id.clone()
+}
+
+/// One launcher per user and trial target, so a trial never meets the real one.
+@overflow(wrap)
+priv fn instance_suffix(config: str) -> str {
+    if config.is_empty() { return "" }
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..config.len() { hash = (hash ^ config.byte(i).to_u64()) * 0x100000001b3 }
+    "-$hash"
+}
+
+priv fn show_icons(mut s: State, reply: Reply, window: u64) needs { ui.WindowHost } {
+    if reply.code != 0 { return }
+    // Icons are decoration: a malformed reply leaves the letter tiles.
+    let parsed = try omcore.parse_icons(reply.out.view_of())
+    let .Ok(icons) = move parsed else { return }
+    for old in s.icons { let _ = ui.WindowHost.release_image(window, 0u64) }
+    s.icons.clear()
+    for icon in icons {
+        if omcore.decode_png(icon.png.view_of()) is .Some(p) {
+            let raw = ui.WindowHost.image(window, 0u64, p.rgba.view_of(), p.w, p.h)
+            let image = ui.ImageId { raw: raw.to_u32() }
+            s.icons.push(IconImage { id: icon.id.clone(), image: image })
+        }
+    }
+}
+
+priv fn serve(class: str) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, win.Shell, win.Kernel, win.Tray, win.TraySymbols, win.Secure, std.Unsafe }
+{
+    let s = start()
+    let script = std.sys.Fs.read_text("${s.here}\\icons.py") ?? ""
+    let installer = std.sys.Fs.read_text("${s.here}\\install-linux.sh") ?? ""
+    s.can_install = !installer.is_empty() && (try std.sys.Fs.lstat("${s.here}\\linux-agents.tar")).is_ok()
+    let launched = Vec.new<Pending>()
+    let jobs = Vec.new_linear<std.sys.Thread<Done>>()
+    let tray = win.tray_open("Omarchy Subsystem", class)
+    let r = ui.app.Runner.open<ui.app.Main, Event>()
+    let opened = false
+    let quit = false
+    let showing = true
+    let was_active = false
+    let install_started = false
+    while !quit && !r.should_exit() {
+        r.sh.clear()
+        let height = if opened { (r.window(ui.app.MAIN)).map({ move i => i.h }) ?? 640.0 } else { 640.0 }
+        let (_, pill_lines) = pills(s)
+        let chrome = CHROME + (pill_lines.len() - 1u64).to_f32() * PILL_ROW
+        s.rows = std.num.max((height - chrome) / ROW, 1.0).to_u64()
+        let spec = ui.app.WindowSpec.standard(460.0, 640.0)
+        r.sh.window_with(ui.app.MAIN, "Omarchy Subsystem", spec)
+        r.sh.on_close(.Plain(.Close))
+        r.sh.every("poll", std.time.millis(100), .Plain(.Tick))
+        r.reconcile_windows()
+        if !opened {
+            if !r.is_open(ui.app.MAIN) { break }
+            opened = true
+            win.set_window_icon(win.own_window("Omarchy Subsystem"))
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { quit = true; break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        draw(s, mut lw.session.scene.draft)
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    on(mut s, move msg)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => pump = .Done
+            }
+        }
+        let changed = false
+        // The search has the keyboard by default: on start, on activation and
+        // after a click. Focus moved by Tab stays where it is.
+        let active = (r.window(ui.app.MAIN)).map({ move w => w.focused }) ?? false
+        if active && !was_active && !s.form { s.focus = "search" }
+        was_active = active
+        if r.find_slot(ui.app.MAIN) is .Some(at) {
+            if r.take_slot(at) is .Some(lw) {
+                let held = lw.session.scene.focused()
+                let by_keyboard = lw.session.scene.focus_visible()
+                r.restore_slot(at, move lw)
+                if !s.form && held != field_id("search") && (held.is_none() || !by_keyboard) { s.focus = "search" }
+                // Asked for again until the field has it: it may not be drawn yet.
+                if !s.focus.is_empty() && (s.form || s.load != .NoMachine) {
+                    if held == field_id(s.focus) {
+                        s.focus = ""
+                    } else if r.begin_send(ui.app.MAIN) is .Some((slot, floor)) {
+                        let cmds = r.take_slot_cmds(slot)
+                        cmds.focus(field_id(s.focus))
+                        let _ = r.advance_slot_send(slot, floor, move cmds)
+                        changed = true
+                    }
+                }
+            }
+        }
+        let asked = win.tray_take(tray)
+        if asked == win.TRAY_QUIT { quit = true }
+        if asked == win.TRAY_SHOW {
+            s.visible = true
+            s.focus = "search"
+            win.set_window_visible("Omarchy Subsystem", true)
+            changed = true
+        }
+        if s.visible != showing {
+            showing = s.visible
+            win.set_window_visible("Omarchy Subsystem", showing)
+        }
+        if !s.launch.is_empty() {
+            let program = "${s.here}\\omsubsys-viewer.exe"
+            let name = app_name(s, s.launch)
+            match win.launch([program, "--host", target_of(s), "--app", s.launch.clone()]) {
+                .Some(process) => {
+                    s.opening.push(name.clone())
+                    launched.push(Pending { process: process, name: name })
+                }
+                .None => s.failure = "Could not start omsubsys-viewer.exe."
+            }
+            s.launch = ""
+            changed = true
+        }
+        let i = 0u64
+        while i < launched.len() {
+            let pending = launched[i].process
+            let done = match win.launch_state(pending) {
+                .Starting => false
+                .Up => true
+                .Failed(why) => {
+                    s.failure = "${launched[i].name}: ${if why.is_empty() { "the viewer could not open it." } else { why.clone() }}"
+                    true
+                }
+            }
+            if !done {
+                i += 1u64
+                continue
+            }
+            win.forget(pending)
+            let rest = Vec.new<Pending>()
+            let names = Vec.new<str>()
+            for k in 0u64..launched.len() {
+                if k != i {
+                    rest.push(Pending { process: launched[k].process, name: launched[k].name.clone() })
+                    names.push(launched[k].name.clone())
+                }
+            }
+            launched = move rest
+            s.opening = move names
+            changed = true
+        }
+        if s.installing && !install_started {
+            install_started = true
+            s.install(installer)
+            changed = true
+        }
+        if !s.installing { install_started = false }
+        while !s.wanted.is_empty() {
+            if (try s.wanted.pop()) is .Ok(request) {
+                match std.sys.Thread.spawn(move request, std.sys.Thread.Options {}, perform) {
+                    .Ok(thread) => jobs.push_linear(thread)
+                    .Err(_) => s.notice = "Could not start a worker thread."
+                }
+            }
+        }
+        let running = Vec.new_linear<std.sys.Thread<Done>>()
+        while jobs.len() > 0 {
+            let job = jobs.pop_linear() catch { std.NotFound { .. } => break }
+            if !job.is_finished() {
+                running.push_linear(job)
+                continue
+            }
+            let Done { gen, answer } = std.sys.Thread.join(move job)
+            if gen != s.gen { continue }
+            changed = true
+            match move answer {
+                .Listed(reply) => s.listed(reply, script)
+                .Icons(reply) => show_icons(mut s, reply, r.window_handle(ui.app.MAIN))
+                .Installed(reply) => {
+                    s.installing = false
+                    if reply.code == 0 {
+                        s.connect()
+                    } else {
+                        s.notice = omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
+                    }
+                }
+                .Scanned { prints, lines, file, error, on_record } => s.scanned(prints, lines, file, error, on_record)
+                .Trusted(outcome) => s.saved(outcome)
+            }
+        }
+        running.drain_with({ move job => jobs.push_linear(job) })
+        if changed { r.invalidate_all() }
+    }
+    jobs.drain_with({ move job => let _ = std.sys.Thread.join(move job) })
+    r.close()
+    win.tray_close(tray)
+    if opened { 0u8 } else { 2u8 }
+}
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    provide { ui.WindowHost, win.Shell, win.Tray, win.TraySymbols, win.Secure, std.Unsafe } {
+        let suffix = instance_suffix(std.sys.Env.var("OMSUBSYS_CONFIG") ?? "")
+        let class = "omsubsys.tray$suffix"
+        if !win.first_instance("Local\\omsubsys-launcher$suffix") {
+            win.show_running(class)
+            return 0u8
+        }
+        serve(class)
+    }
+}

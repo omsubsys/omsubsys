@@ -1,6 +1,7 @@
 name: Windows hardware
 
-# Requires Windows 11 Pro with Hyper-V, a logged-in desktop, Rust and the Windows SDK.
+# Requires Windows 11 Pro with Hyper-V, a logged-in desktop and the Visual Studio
+# C++ build tools.
 # See docs/windows-testing.md for which tests run here.
 
 on:
@@ -65,21 +66,10 @@ jobs:
           clean: true
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          components: clippy,rustfmt
-
-      - name: Check formatting
+      - name: Test the Blood packages
         shell: pwsh
-        run: cargo fmt --all -- --check
-
-      # Hardware runs intentionally skip rust-cache: this self-hosted runner can
-      # check out different maintainer-selected refs, and build artifacts must not
-      # bleed between refs.
-      - name: Run remaining workspace crate tests
-        shell: pwsh
-        run: cargo test --locked --workspace --exclude omsubsys-hyperv-setup --exclude omsubsys-viewer -- --test-threads=1
-
-      - name: Run interactive desktop and Hyper-V tests (including ignored)
-        shell: pwsh
-        run: cargo test --locked -p omsubsys-hyperv-setup -p omsubsys-viewer -- --include-ignored --test-threads=1
+        run: |
+          # A cache per job, so build output cannot bleed between selected refs.
+          $env:BLOOD_CACHE_DIR = "$env:RUNNER_TEMP\blood-cache"
+          .\scripts\windows\provision-tools.ps1
+          .\scripts\windows\test.ps1

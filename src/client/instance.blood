@@ -41,8 +41,8 @@ priv fn make_private(directory: str) needs { StatusWidgets } {
     }
 }
 
-/// The notification a second launcher posts. The real profile uses the Rust
-/// client's name, so either client wakes the other; any other directory, as in
+/// The notification a second launcher posts. The real profile keeps the name
+/// earlier releases used, so either wakes the other; any other directory, as in
 /// a test, gets its own, so it never reaches a running client.
 pub fn show_notification(directory: str, home: str) -> str {
     if directory == "$home/$SUPPORT" { SHOW_MANAGER } else { "$SHOW_MANAGER:$directory" }

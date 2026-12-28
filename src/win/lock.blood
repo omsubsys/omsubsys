@@ -1,0 +1,50 @@
+/// Current-user named mutexes. Windows releases one when its thread exits.
+namespace win
+
+pub shareable extern service LockApi {
+    fn create_mutex(security: SecurityAttributes, owned: i32, @ptr name: [u16]) -> u64 = "CreateMutexW";
+    fn wait_one(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    fn release_mutex(handle: u64) -> i32 = "ReleaseMutex";
+}
+
+/// An owned mutex; `release` it on the thread that acquired it.
+pub linear struct NamedMutex { priv handle: u64 }
+
+/// `Local\` then 1-200 ASCII letters, digits, `-`, `_` or `.`.
+pub fn validate_mutex_name(name: str) fails { WinError } {
+    if !name.starts_with("Local\\") || !plain_name(name[6u64..name.len()].clone()) || name.len() > 206u64 {
+        fail .Invalid { why: "mutex name must be Local\\ followed by letters, digits, '-', '_' or '.'" }
+    }
+}
+
+fn plain_name(text: str) -> bool {
+    let good = !text.is_empty()
+    for c in text.chars() {
+        let alnum = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !(alnum || c == '-' || c == '_' || c == '.') { good = false }
+    }
+    good
+}
+
+pub fn NamedMutex.acquire(name: str, timeout_ms: u32) -> NamedMutex needs { Secure } fails { WinError } {
+    validate_mutex_name(name)?
+    let sd = descriptor(pipe_sddl(current_user_sid()?))?
+    let wide_name = wide(name)
+    let handle = LockApi.create_mutex(SecurityAttributes { length: 24u32, descriptor: sd, inherit: 0 }, 0, wide_name.view_of())
+    let created = Kernel.get_last_error()
+    let _ = AclApi.local_free(sd)
+    if handle == 0u64 { fail .Os { op: "CreateMutexW", code: created } }
+    // INFINITE is never passed.
+    let waited = LockApi.wait_one(handle, std.num.min(timeout_ms, 0xFFFF_FFFEu32))
+    // WAIT_OBJECT_0 or WAIT_ABANDONED: this thread owns it.
+    if waited == 0u32 || waited == 0x80u32 { return NamedMutex { handle: handle } }
+    let error: WinError = if waited == 258u32 { .TimedOut } else { os_error("WaitForSingleObject") }
+    let _ = Kernel.close_handle(handle)
+    fail error
+}
+
+pub fn NamedMutex.release(move mutex: NamedMutex) needs { Secure } {
+    let NamedMutex { handle } = mutex
+    let _ = LockApi.release_mutex(handle)
+    let _ = Kernel.close_handle(handle)
+}

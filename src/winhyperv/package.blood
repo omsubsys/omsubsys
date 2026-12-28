@@ -1,0 +1,13 @@
+/// Hyper-V capability checks, saved setup state, the UAC launch and the elevated
+/// helper's operations. The logic is portable; only the probe and helper call Windows.
+Package {
+    name: "winhyperv"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "win", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["*", "@indirect"]
+        windows: Link { libs: ["kernel32", "advapi32", "netapi32", "wtsapi32", "shell32"] }
+    }
+}

@@ -1,13 +1,15 @@
-/// The files under `machine_fixtures` come from the Rust client's own code;
-/// `machine_fixtures/check` regenerates and compares them. Tests run from
-/// `src/` and only write under temporary directories.
+/// The files under `machine_fixtures` are golden copies of the saved-machine
+/// format, as released clients wrote it: `machines.json` and `empty.json`,
+/// `written_by_blood.json` for unknown fields, and in `cases.tsv` hand-written
+/// inputs with what is accepted and read. Change them only if the format does.
+/// Tests run from `src/` and only write under temporary directories.
 namespace omcore
 
 priv const FIXTURES: str = "omcore/machine_fixtures"
 priv const W1: str = "0123456789abcdef0123456789abcdef"
 priv const W2: str = "fedcba9876543210fedcba9876543210"
 
-/// The same list `machine_fixtures/main.rs` builds with the Rust types.
+/// What `machines.json` holds.
 priv fn fixture_machines() -> Vec<Machine> fails { Invalid } {
     [
         Machine.from_host(parse_host("studio")?)
@@ -24,7 +26,7 @@ priv fn read(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std
 
 /// A new empty directory; a failed test leaves it behind for inspection.
 priv fn scratch() -> str needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { std.sys.IoError, Invalid } {
-    let base = std.sys.Env.var("TMPDIR") ?? "/tmp"
+    let base = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
     let dir = "$base/omsubsys-test-${token()?}"
     std.sys.Fs.create_dir_mode(dir, 0o700)?
     std.sys.Fs.resolve(dir)?
@@ -35,6 +37,8 @@ priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError }
 }
 
 priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.IoError, std.sys.Nonzero } {
+    // Windows has no modes.
+    if on_windows() { return }
     let command = std.sys.command("/bin/chmod")
     std.sys.arg(mut command, mode)
     std.sys.arg(mut command, path)
@@ -43,6 +47,10 @@ priv fn chmod(mode: str, path: str) needs { std.sys.Process } fails { std.sys.Io
 
 priv fn mode_of(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.lstat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn has_mode(path: str, mode: u32) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    on_windows() || mode_of(path)? == mode
 }
 
 priv fn encoded(machines: [Machine]) -> str {
@@ -71,7 +79,7 @@ priv fn names(dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
     std.sys.Fs.list(dir)?.len()
 }
 
-test "reads the rust file and writes it back byte for byte" {
+test "reads the golden file and writes it back byte for byte" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
         let written = read("$FIXTURES/machines.json")?
         let loaded = load_machines("$FIXTURES/machines.json")?
@@ -83,7 +91,7 @@ test "reads the rust file and writes it back byte for byte" {
     }
 }
 
-test "accepts and rejects the same inputs as the rust client" {
+test "accepts and rejects the golden inputs" {
     provide { std.sys.SystemFs } {
         let cases = read("$FIXTURES/cases.tsv")?
         let count: u64 = 0
@@ -96,19 +104,19 @@ test "accepts and rejects the same inputs as the rust client" {
             let input = std.json.decode<str>(fields.get_cloned(2) ?? "")?
             count += 1
             let ours = try parse_machines(input)
-            // Rust keeps an empty workspace id and a port of 0, which no client
-            // writes; refusing the file leaves it as it is.
+            // The table keeps an empty workspace id and a port of 0, which no
+            // client writes; refusing the file leaves it as it is.
             let expected_reject = verdict == "reject" || name == "empty_workspace" || name == "port_zero"
             match move ours {
                 .Ok(machines) => {
                     if expected_reject {
                         wrong.push("$name accepted")
                     } else {
-                        // What Rust read, without the fields it dropped.
-                        let theirs = parse_machines(verdict[7..verdict.len()])?
+                        // The table's result, without unknown fields.
+                        let expected = parse_machines(verdict[7..verdict.len()])?
                         let mine = Vec.new<Machine>()
                         for m in machines { mine.push(Machine { name: m.name.clone(), connection: m.connection.clone() }) }
-                        if mine != theirs { wrong.push("$name differs") }
+                        if mine != expected { wrong.push("$name differs") }
                     }
                 }
                 .Err(_) => if !expected_reject { wrong.push("$name rejected") }
@@ -119,7 +127,7 @@ test "accepts and rejects the same inputs as the rust client" {
     }
 }
 
-test "keeps unknown fields, in a form the rust client reads" {
+test "keeps unknown fields" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
         let dir = scratch()?
         let path = "$dir/machines.json"
@@ -127,7 +135,6 @@ test "keeps unknown fields, in a form the rust client reads" {
         let loaded = load_machines(path)?
         save_machines(path, loaded.view_of())?
         let first = read(path)?
-        // `machine_fixtures/check` has the Rust client read this same file.
         assert first == read("$FIXTURES/written_by_blood.json")?
         assert first.contains("\"colour\": \"red\"")
         assert first.contains("\"nested\": {\"x\":[1,2.50,null]}")
@@ -171,7 +178,7 @@ test "new files are private, existing permissions and links are kept" {
         let path = "$dir/nested/machines.json"
         assert load_machines(path)?.len() == 0
         save_machines(path, fixture_machines()?.view_of())?
-        assert mode_of(path)? == 0o600
+        assert has_mode(path, 0o600)?
         assert read(path)? == read("$FIXTURES/machines.json")?
         // Only the store itself is left behind.
         assert names("$dir/nested")? == 1
@@ -181,23 +188,26 @@ test "new files are private, existing permissions and links are kept" {
         std.sys.Fs.write(readable, std.bytes.of_str("[]"))?
         chmod("640", readable)?
         let before = mode_of(readable)?
-        assert before == 0o640
+        assert on_windows() || before == 0o640
         save_machines(readable, fixture_machines()?.view_of())?
-        assert mode_of(readable)? == before
+        assert on_windows() || mode_of(readable)? == before
 
-        let link = "$dir/link.json"
-        std.sys.Fs.symlink(path, link)?
-        save_machines(link, Vec.new<Machine>().view_of())?
-        assert std.sys.Fs.lstat(link)?.kind is .Symlink
-        assert read(path)? == "[]"
-        assert mode_of(path)? == 0o600
+        // Blood 0.0.23 cannot make links on Windows.
+        if !on_windows() {
+            let link = "$dir/link.json"
+            std.sys.Fs.symlink(path, link)?
+            save_machines(link, Vec.new<Machine>().view_of())?
+            assert std.sys.Fs.lstat(link)?.kind is .Symlink
+            assert read(path)? == "[]"
+            assert has_mode(path, 0o600)?
 
-        let dangling = "$dir/dangling.json"
-        std.sys.Fs.symlink("$dir/missing", dangling)?
-        let lost = "Could not read saved machines. The file is a link to a file that does not exist."
-        assert load_error(dangling) == lost
-        assert save_error(dangling, Vec.new<Machine>().view_of()) == lost
-        assert std.sys.Fs.lstat(dangling)?.kind is .Symlink
+            let dangling = "$dir/dangling.json"
+            std.sys.Fs.symlink("$dir/missing", dangling)?
+            let lost = "Could not read saved machines. The file is a link to a file that does not exist."
+            assert load_error(dangling) == lost
+            assert save_error(dangling, Vec.new<Machine>().view_of()) == lost
+            assert std.sys.Fs.lstat(dangling)?.kind is .Symlink
+        }
         remove_quietly(dir)
     }
 }
@@ -272,9 +282,9 @@ test "multiple machines keep their addresses and independent vm workspaces" {
             let port = port_of(saved[i])
             let workspace = saved[i].vm_storage(vm_root)?
             let settings = "$workspace/settings.json"
-            assert mode_of(settings)? == 0o600
-            assert mode_of("$workspace/.omarchy-qemu-storage")? == 0o600
-            assert mode_of(workspace)? == 0o700
+            assert has_mode(settings, 0o600)?
+            assert has_mode("$workspace/.omarchy-qemu-storage", 0o600)?
+            assert has_mode(workspace, 0o700)?
             let initial = read(settings)?
             assert initial.contains("\"mappings\":[{\"guestPort\":22,\"hostPort\":$port,\"protocol\":\"tcp\"}]")
             put(settings, "{\"userPreference\":true}")?
@@ -285,7 +295,10 @@ test "multiple machines keep their addresses and independent vm workspaces" {
         // The shared factory cache survives the removal of a VM that links to it.
         std.sys.Fs.create_dir("$dir/VMs/shell-factory")?
         put("$dir/VMs/shell-factory/image", "image")?
-        std.sys.Fs.symlink("../shell-factory", "$first_storage/shell-factory")?
+        // Blood 0.0.23 cannot make links on Windows.
+        if !on_windows() {
+            std.sys.Fs.symlink("../shell-factory", "$first_storage/shell-factory")?
+        }
         saved[2].remove_vm_storage(vm_root)?
         assert !std.sys.Fs.exists(first_storage)?
         assert read("$dir/VMs/shell-factory/image")? == "image"
@@ -314,23 +327,26 @@ test "workspace operations distinguish remote legacy and invalid profiles" {
         assert removal_error(bad, root) == "Invalid VM workspace ID."
         assert !std.sys.Fs.exists(root)?
 
-        // A link where the workspace should be is refused, and so is its target.
         let managed = Machine { name: "m", connection: .Vm { workspace: W1, user: "g", port: 2222, unattended: true, specs: VmSpecs {} } }
-        std.sys.Fs.make_dir_all("$dir/elsewhere")?
-        std.sys.Fs.make_dir_all(root)?
-        std.sys.Fs.symlink("$dir/elsewhere", "$root/$W1")?
-        assert storage_error(managed, root) == "Could not prepare the VM workspace. VM workspace is not a directory"
-        assert removal_error(managed, root) == "Could not remove the VM disk. Workspace is not a directory."
-        assert std.sys.Fs.exists("$dir/elsewhere")?
-
+        // Blood 0.0.23 cannot make links on Windows.
+        if !on_windows() {
+            // A link where the workspace should be is refused, and so is its target.
+            std.sys.Fs.make_dir_all("$dir/elsewhere")?
+            std.sys.Fs.make_dir_all(root)?
+            std.sys.Fs.symlink("$dir/elsewhere", "$root/$W1")?
+            assert storage_error(managed, root) == "Could not prepare the VM workspace. VM workspace is not a directory"
+            assert removal_error(managed, root) == "Could not remove the VM disk. Workspace is not a directory."
+            assert std.sys.Fs.exists("$dir/elsewhere")?
+            std.sys.Fs.remove("$root/$W1")?
+        }
         // Only an owner-only password file is offered.
-        std.sys.Fs.remove("$root/$W1")?
         let workspace = managed.vm_storage(root)?
         std.sys.Fs.create_dir("$workspace/shell")?
         let password = "$workspace/shell/guest-password"
         std.sys.Fs.write(password, std.bytes.of_str("x\n"))?
         chmod("644", password)?
-        assert managed.guest_password_file(root) == .None
+        // Windows relies on the directory's ACL instead.
+        assert on_windows() || managed.guest_password_file(root) == .None
         std.sys.Fs.remove(password)?
         write_private(password, std.bytes.of_str("x\n").view_of())?
         assert managed.guest_password_file(root) == .Some(password)
@@ -439,3 +455,20 @@ priv fn port_of(m: Machine) -> Port {
 }
 
 priv fn one(port: Port) -> Vec<Port> { [port] }
+
+test "a remote entry holding a vm address loads with the others intact" {
+    let loaded = parse_machines("[{\"name\":\"a\",\"kind\":\"remote\",\"destination\":\"vm://u:2222\"},{\"name\":\"b\",\"kind\":\"remote\",\"destination\":\"user@host\"}]")?
+    assert loaded.len() == 2
+    assert loaded[0].connection == .Remote { destination: "vm://u:2222" }
+    assert loaded[1].connection == .Remote { destination: "user@host" }
+}
+
+@target(os: "macos")
+test "a folder whose name ends in a colon is made like any other" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
+        let dir = scratch()?
+        write_private("$dir/odd:/file", std.bytes.of_str("x").view_of())?
+        assert read("$dir/odd:/file")? == "x"
+        remove_quietly(dir)
+    }
+}

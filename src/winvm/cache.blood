@@ -1,0 +1,625 @@
+/// The cache under an owner-only directory:
+///
+///   base/<sha256>.vhdx    verified, immutable
+///   staging/<sha256>.part resumable download
+///   locks/<sha256>.lock   one installer per digest
+///   state/installed.json  the registry
+///
+/// A base appears only by hard-linking a verified staging file, so a partial is
+/// never a base and a base is never overwritten.
+namespace winvm
+
+pub const DEFAULT_DISK_HEADROOM_BYTES: u64 = 67108864
+pub const DEFAULT_SPACE_CHECK_INTERVAL_BYTES: u64 = 16777216
+priv const CHUNK_BYTES: u64 = 65536
+
+pub shareable extern service DiskApi {
+    fn disk_free(@ptr path: [u16], @ptr mut available: [u64], total: u64, free: u64) -> i32 = "GetDiskFreeSpaceExW";
+}
+
+/// Bytes this user may still write on the volume holding `path`.
+pub fn free_bytes(path: str) -> u64 needs { DiskApi } fails { ImageError } {
+    let out: Vec<u64> = [0]
+    if DiskApi.disk_free(win.wide(path).view_of(), mut out, 0, 0) == 0 {
+        fail ImageError.Io("GetDiskFreeSpaceExW($path) failed")
+    }
+    out[0]
+}
+
+@derive(Copy)
+pub struct Progress {
+    /// Bytes now in the staging file.
+    pub downloaded: u64
+    pub total: u64
+    /// Where the current attempt resumed from.
+    pub resumed_from: u64
+    pub rate_bytes_per_sec: u64
+}
+
+@derive(Copy)
+pub struct DownloadOptions {
+    pub retry: RetryPolicy = RetryPolicy {}
+    /// Kept free beyond the bytes still to come.
+    pub disk_headroom_bytes: u64 = DEFAULT_DISK_HEADROOM_BYTES
+    /// 0 checks before every chunk.
+    pub space_check_interval_bytes: u64 = DEFAULT_SPACE_CHECK_INTERVAL_BYTES
+    pub max_download_bytes: u64 = vmcontract.MAX_IMAGE_SIZE_BYTES
+    pub require_host_architecture: bool = true
+    /// Plain http to 127.0.0.1, for tests only.
+    pub loopback_http: bool = false
+}
+
+@derive(Copy)
+pub enum ActivationPolicy {
+    ReuseExisting
+    RejectExisting
+}
+
+pub struct InstallOutcome {
+    pub path: str
+    /// An already activated base was used.
+    pub reused: bool
+}
+
+pub struct CleanupReport {
+    pub removed: Vec<str>
+    pub kept: u64
+    pub bytes_reclaimed: u64
+}
+
+/// A cache rooted at a directory, on Windows below the owner-only AppData root.
+pub struct BaseImageCache {
+    pub root: str
+}
+
+priv fn win_error(what: str, e: win.WinError) -> ImageError { .Io("$what: $e") }
+
+/// Creates the layout, or tightens what is there to its owner.
+pub fn BaseImageCache.open(root: str) -> BaseImageCache needs { win.Secure } fails { ImageError } {
+    let cache = BaseImageCache { root: root.clone() }
+    cache.ensure_layout()?
+    cache
+}
+
+pub fn BaseImageCache.ensure_layout(c: BaseImageCache) needs { win.Secure } fails { ImageError } {
+    for dir in [c.root.clone(), "${c.root}\\base", "${c.root}\\staging", "${c.root}\\locks", "${c.root}\\state"] {
+        try { win.create_private_directory(dir)? } catch {
+            e => fail win_error("creating cache directory $dir", e)
+        }
+    }
+}
+
+priv fn checked_digest(sha256: str) -> str fails { ImageError } {
+    try { vmcontract.base_image_file_name(sha256)? } catch {
+        e => fail ImageError.InvalidBaseImage(e.message())
+    }
+}
+
+pub fn BaseImageCache.base_path(c: BaseImageCache, sha256: str) -> str fails { ImageError } {
+    "${c.root}\\base\\${checked_digest(sha256)?}"
+}
+
+pub fn BaseImageCache.staging_path(c: BaseImageCache, sha256: str) -> str fails { ImageError } {
+    let _ = checked_digest(sha256)?
+    "${c.root}\\staging\\$sha256.part"
+}
+
+pub fn BaseImageCache.registry_path(c: BaseImageCache) -> str { "${c.root}\\state\\$REGISTRY_FILE_NAME" }
+
+priv fn check_base(base: vmcontract.BaseImageRef) fails { ImageError } {
+    try { base.validate()? } catch {
+        e => fail ImageError.InvalidBaseImage(e.message())
+    }
+}
+
+// Files.
+
+priv fn unix_secs(t: std.time.Timestamp) -> u64 { if t.ns < 0 { 0 } else { t.ns.to_u64() / 1000000000 } }
+
+/// `.None` when there is nothing at `path`; links are not followed.
+priv fn stat_of(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { ImageError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => .Some(stat)
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail io_error("reading $path", e.kind) }
+            .None
+        }
+    }
+}
+
+priv fn size_of(path: str) -> u64 needs { std.sys.Fs } fails { ImageError } {
+    match stat_of(path)? {
+        .Some(stat) => stat.len
+        .None => 0
+    }
+}
+
+priv fn remove_if_exists(path: str) needs { std.sys.Fs } fails { ImageError } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {}
+        .Err(e) => if !(e.kind is .NotFound) { fail io_error("removing $path", e.kind) }
+    }
+}
+
+priv fn open_file(path: str, how: std.sys.OpenHow) -> std.os.Fd needs { std.sys.Fs } fails { ImageError } {
+    try { std.sys.Fs.open(path, how)? } catch {
+        std.sys.IoError { kind, .. } => fail io_error("opening $path", kind)
+    }
+}
+
+/// Streaming SHA-256, checking for cancellation between chunks.
+pub fn sha256_file(path: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str needs { std.sys.Fs } fails { ImageError } {
+    check_cancel(cancel)?
+    let fd = open_file(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let chunk = std.bytes.Bytes.with_capacity(CHUNK_BYTES)
+    let at: u64 = 0
+    loop {
+        check_cancel(cancel)?
+        chunk.clear()
+        let n = try { std.sys.Fs.read_at(fd, at, CHUNK_BYTES, mut chunk)? } catch {
+            std.sys.IoError { kind, .. } => fail io_error("reading $path", kind)
+        }
+        if n == 0 { break }
+        hash.update(chunk.view_of())
+        at += n
+    }
+    check_cancel(cancel)?
+    vmcontract.encode_lower_hex(hash.finish())
+}
+
+priv fn verify_existing(path: str, base: vmcontract.BaseImageRef, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    let .Some(stat) = stat_of(path)? else { fail ImageError.NotActivated(path.clone()) }
+    if stat.kind != .File {
+        fail ImageError.CachedImageCorrupt { path: path.clone(), reason: "destination is not a regular file" }
+    }
+    if stat.len != base.size_bytes {
+        fail ImageError.CachedImageCorrupt { path: path.clone(), reason: "size mismatch: expected ${base.size_bytes} bytes, got ${stat.len} bytes" }
+    }
+    let actual = sha256_file(path, cancel)?
+    if actual != base.sha256 {
+        fail ImageError.CachedImageCorrupt { path: path.clone(), reason: "SHA-256 mismatch: expected ${base.sha256}, got $actual" }
+    }
+}
+
+/// Checks size and hash of a finished staging file, removing a bad one.
+priv fn verify_staging(path: str, base: vmcontract.BaseImageRef, cancel: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Fs }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    let size = size_of(path)?
+    if size != base.size_bytes {
+        remove_if_exists(path)?
+        fail ImageError.SizeMismatch { expected: base.size_bytes, actual: size }
+    }
+    let actual = sha256_file(path, cancel)?
+    if actual != base.sha256 {
+        remove_if_exists(path)?
+        fail ImageError.ChecksumMismatch { expected: base.sha256.clone(), actual: actual }
+    }
+}
+
+// Locks. Closing the file releases it.
+
+pub fn BaseImageCache.lock_path(c: BaseImageCache, name: str) -> str { "${c.root}\\locks\\$name.lock" }
+
+priv fn try_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { ImageError } {
+    let fd = open_file(path, .ReadWriteCreate)?
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => .Some(fd)
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if !(e.kind is .WouldBlock) { fail io_error("locking $path", e.kind) }
+            .None
+        }
+    }
+}
+
+/// The exclusive lock for one digest, waited for until `cancel` is set.
+pub fn BaseImageCache.digest_lock(c: BaseImageCache, sha256: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> std.os.Fd
+    needs { win.Secure, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    let _ = checked_digest(sha256)?
+    c.ensure_layout()?
+    loop {
+        check_cancel(cancel)?
+        if try_lock(c.lock_path(sha256))? is .Some(fd) { return fd }
+        std.sys.Clock.sleep(std.time.millis(5))
+    }
+}
+
+// The registry.
+
+priv fn registry_lock(c: BaseImageCache) -> std.os.Fd needs { win.Secure, std.sys.Fs } fails { ImageError } {
+    c.ensure_layout()?
+    let fd = open_file(c.lock_path("registry"), .ReadWriteCreate)?
+    match try std.sys.Fs.lock(fd, .Exclusive) {
+        .Ok(_) => fd
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_error("locking the image registry", e.kind)
+        }
+    }
+}
+
+priv fn load_registry(path: str) -> ImageRegistry needs { std.sys.Fs } fails { ImageError } {
+    match try std.sys.Fs.read(path) {
+        .Ok(bytes) => parse_registry(bytes.view_of())?
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail io_error("reading image registry", e.kind) }
+            ImageRegistry {}
+        }
+    }
+}
+
+pub fn BaseImageCache.registry(c: BaseImageCache) -> ImageRegistry needs { win.Secure, std.sys.Fs } fails { ImageError } {
+    let lock = registry_lock(c)?
+    defer std.sys.Fs.close_quiet(move lock)
+    load_registry(c.registry_path())?
+}
+
+priv fn record_install(c: BaseImageCache, base: vmcontract.BaseImageRef, path: str)
+    needs { win.Secure, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    let lock = registry_lock(c)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let registry = load_registry(c.registry_path())?
+    let now = unix_secs(std.sys.Clock.wall())
+    registry.record(base, path, now)
+    try { win.write_private_file(c.registry_path(), std.bytes.of_str(registry.to_json()).view_of())? } catch {
+        e => fail win_error("saving the image registry", e)
+    }
+}
+
+/// Re-verifies the base before a differencing disk is made from it.
+pub fn BaseImageCache.verify_base(c: BaseImageCache, base: vmcontract.BaseImageRef, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Fs }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    check_base(base)?
+    let path = c.base_path(base.sha256)?
+    verify_existing(path, base, cancel)?
+    check_cancel(cancel)?
+    path
+}
+
+// Activation. The caller holds the digest lock.
+
+priv fn reuse(c: BaseImageCache, base: vmcontract.BaseImageRef, path: str, policy: ActivationPolicy,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> InstallOutcome
+    needs { std.sys.Fs }
+    fails { ImageError }
+{
+    verify_existing(path, base, cancel)?
+    check_cancel(cancel)?
+    if policy is .RejectExisting { fail ImageError.AlreadyActivated(path.clone()) }
+    let _ = try remove_if_exists(c.staging_path(base.sha256)?)
+    InstallOutcome { path: path.clone(), reused: true }
+}
+
+/// Links the verified staging file into place, only if nothing is there.
+priv fn activate_locked(c: BaseImageCache, base: vmcontract.BaseImageRef, policy: ActivationPolicy,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> InstallOutcome
+    needs { std.sys.Fs }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    let path = c.base_path(base.sha256)?
+    let staging = c.staging_path(base.sha256)?
+    if stat_of(path)?.is_some() { return reuse(c, base, path, policy, cancel)? }
+    match try std.sys.Fs.link_os(std.path.OsPath.from_str(staging), std.path.OsPath.from_str(path)) {
+        .Ok(_) => {
+            let _ = try remove_if_exists(staging)
+            InstallOutcome { path: path, reused: false }
+        }
+        .Err(e) => {
+            if !(e.kind is .Exists) { fail io_error("activating base image at $path", e.kind) }
+            reuse(c, base, path, policy, cancel)?
+        }
+    }
+}
+
+/// Verifies the staging file and activates it, taking the digest lock.
+pub fn BaseImageCache.activate_verified(c: BaseImageCache, base: vmcontract.BaseImageRef, policy: ActivationPolicy,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> InstallOutcome
+    needs { win.Secure, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    check_base(base)?
+    let lock = c.digest_lock(base.sha256, cancel)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = c.base_path(base.sha256)?
+    if stat_of(path)?.is_some() { return reuse(c, base, path, policy, cancel)? }
+    let staging = c.staging_path(base.sha256)?
+    if stat_of(staging)?.is_none() { fail ImageError.NotActivated(path) }
+    verify_staging(staging, base, cancel)?
+    activate_locked(c, base, policy, cancel)?
+}
+
+/// Removes `.part` files older than `max_age_secs` whose digest nobody holds.
+pub fn BaseImageCache.cleanup_stale_partials(c: BaseImageCache, max_age_secs: u64) -> CleanupReport
+    needs { win.Secure, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    c.ensure_layout()?
+    let dir = "${c.root}\\staging"
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { kind, .. } => fail io_error("reading $dir", kind)
+    }
+    let report = CleanupReport { removed: [], kept: 0, bytes_reclaimed: 0 }
+    let now = unix_secs(std.sys.Clock.wall())
+    for entry in entries {
+        let name = entry.name.clone()
+        let digest: str = if name.ends_with(".part") { name[0..name.len() - 5].clone() } else { "" }
+        let path = "$dir\\$name"
+        if !omcore_digest(digest) {
+            report.kept += 1
+            continue
+        }
+        let .Some(lock) = try_lock(c.lock_path(digest))? else {
+            report.kept += 1
+            continue
+        }
+        // Looked at under the lock: an installer may just have written it.
+        let removed = try remove_if_stale(path, now, max_age_secs)
+        std.sys.Fs.close_quiet(move lock)
+        let bytes = removed?
+        match bytes {
+            .Some(n) => {
+                report.bytes_reclaimed += n
+                report.removed.push(move path)
+            }
+            .None => report.kept += 1
+        }
+    }
+    report
+}
+
+priv fn omcore_digest(digest: str) -> bool { (try vmcontract.base_image_file_name(digest)).is_ok() }
+
+priv fn remove_if_stale(path: str, now: u64, max_age_secs: u64) -> Option<u64> needs { std.sys.Fs } fails { ImageError } {
+    let .Some(stat) = stat_of(path)? else { return .None }
+    let modified = unix_secs(stat.modified)
+    if stat.kind != .File || now < modified || now - modified < max_age_secs { return .None }
+    remove_if_exists(path)?
+    .Some(stat.len)
+}
+
+// Download.
+
+/// Installs `base`: reuses a verified base, or downloads (resuming), verifies
+/// and activates it. Cancellation and lost networks leave a resumable `.part`.
+/// `space` may stand in for the free-space query; `.None` asks Windows.
+pub fn BaseImageCache.install(c: BaseImageCache, base: vmcontract.BaseImageRef, options: DownloadOptions,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>, progress: Progress -> (), space: str -> Option<u64>) -> InstallOutcome
+    needs { win.Secure, win.HttpApi, DiskApi, std.sys.Fs, std.sys.Clock, std.sys.Env }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    check_base(base)?
+    if options.require_host_architecture {
+        let .Some(host) = native_host_architecture() else { fail ImageError.UnsupportedArchitecture }
+        if base.architecture != host {
+            fail ImageError.WrongArchitecture { requested: base.architecture.name(), host: host.name() }
+        }
+    }
+    if base.size_bytes > options.max_download_bytes {
+        fail ImageError.ExceedsMaximumSize { size_bytes: base.size_bytes, max_bytes: options.max_download_bytes }
+    }
+    let lock = c.digest_lock(base.sha256, cancel)?
+    defer std.sys.Fs.close_quiet(move lock)
+    let path = c.base_path(base.sha256)?
+    if stat_of(path)?.is_some() {
+        let outcome = reuse(c, base, path, .ReuseExisting, cancel)?
+        record_install(c, base, path)?
+        return outcome
+    }
+    let staging = c.staging_path(base.sha256)?
+    if size_of(staging)? > base.size_bytes { remove_if_exists(staging)? }
+    if size_of(staging)? < base.size_bytes { download(c, base, staging, options, cancel, progress, space)? }
+    verify_staging(staging, base, cancel)?
+    let outcome = activate_locked(c, base, .ReuseExisting, cancel)?
+    record_install(c, base, outcome.path)?
+    outcome
+}
+
+priv fn check_space(c: BaseImageCache, needed: u64, headroom: u64, space: str -> Option<u64>) needs { DiskApi } fails { ImageError } {
+    let dir = "${c.root}\\staging"
+    let available = match space(dir) {
+        .Some(n) => n
+        .None => free_bytes(dir)?
+    }
+    let required = needed.saturating_add(headroom)
+    if available < required {
+        fail ImageError.InsufficientDiskSpace { required: required, available: available }
+    }
+}
+
+/// What one attempt came to.
+priv struct Attempt {
+    /// Why to try again; "" when the staging file is complete.
+    pub retry: str
+    pub length: u64
+    /// The partial was discarded, so the failure count starts over, once.
+    pub restarted: bool = false
+}
+
+priv fn download(c: BaseImageCache, base: vmcontract.BaseImageRef, staging: str, options: DownloadOptions,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>, progress: Progress -> (), space: str -> Option<u64>)
+    needs { win.Secure, win.HttpApi, DiskApi, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    let best = size_of(staging)?
+    check_space(c, base.size_bytes - best, options.disk_headroom_bytes, space)?
+    let attempts = options.retry.attempts()
+    let failures: u64 = 0
+    let restarted = false
+    let started = std.sys.Clock.now()
+    let transferred: u64 = 0
+    loop {
+        check_cancel(cancel)?
+        let attempt = run_attempt(c, base, staging, options, cancel, progress, space, started, mut transferred)?
+        if attempt.retry.is_empty() { return }
+        if attempt.length > best {
+            best = attempt.length
+            failures = 0
+        } else if attempt.restarted && !restarted {
+            failures = 0
+        } else {
+            failures += 1
+        }
+        restarted = restarted || attempt.restarted
+        if failures >= attempts {
+            fail ImageError.RetryExhausted { attempts: attempts, last: attempt.retry.clone() }
+        }
+        sleep_cancellable(options.retry.backoff_ms(std.num.max(failures, 1)), cancel)?
+    }
+}
+
+priv fn bad_response(status: u64, message: str) -> ImageError { .Http { status: status, message: message.clone() } }
+
+/// Where this response's body goes, or why it is not usable.
+priv fn start_of(reply: win.HttpReply, requested: u64, expected: u64) -> u64 fails { ImageError } {
+    let status = reply.status.to_u64()
+    let length: Option<u64> = .None
+    if reply.content_length is .Some(text) { length = (try std.num.parse_u64(text.trim().clone())).ok() }
+    if status == 200 {
+        if length is .Some(n) && n != expected { fail ImageError.SizeMismatch { expected: expected, actual: n } }
+        return 0
+    }
+    if status != 206 { fail bad_response(status, "unexpected HTTP status $status") }
+    if requested == 0 { fail bad_response(206, "server returned 206 without a range request") }
+    let .Some(header) = reply.content_range else { fail bad_response(206, "206 response is missing Content-Range") }
+    let .Some(range) = parse_content_range(header) else { fail bad_response(206, "malformed Content-Range `$header`") }
+    if range.total is .Some(total) && total != expected { fail ImageError.SizeMismatch { expected: expected, actual: total } }
+    if range.start != requested { fail bad_response(206, "Content-Range starts at ${range.start} but requested offset $requested") }
+    if range.end >= expected { fail bad_response(206, "Content-Range `$header` exceeds expected image size $expected") }
+    if length is .Some(n) && n != range.end - range.start + 1 {
+        fail bad_response(206, "Content-Length $n does not match Content-Range")
+    }
+    requested
+}
+
+priv fn run_attempt(c: BaseImageCache, base: vmcontract.BaseImageRef, staging: str, options: DownloadOptions,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>, progress: Progress -> (), space: str -> Option<u64>, started: u64,
+    mut transferred: u64) -> Attempt
+    needs { win.Secure, win.HttpApi, DiskApi, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    let expected = base.size_bytes
+    if size_of(staging)? > expected { remove_if_exists(staging)? }
+    let partial = size_of(staging)?
+    if partial == expected { return Attempt { retry: "", length: partial } }
+    let range: Option<u64> = if partial > 0 { .Some(partial) } else { .None }
+    match try win.http_get(base.download_url, range, options.loopback_http) {
+        .Ok(reply) => {
+            let result = try receive(c, reply, base, staging, partial, options, cancel, progress, space, started, mut transferred)
+            win.http_close(reply)
+            result?
+        }
+        .Err(e) => {
+            if !e.transient { fail ImageError.Http { status: 0, message: e.message.clone() } }
+            Attempt { retry: e.message.clone(), length: partial }
+        }
+    }
+}
+
+priv fn receive(c: BaseImageCache, reply: win.HttpReply, base: vmcontract.BaseImageRef, staging: str, partial: u64,
+    options: DownloadOptions, cancel: std.sync.Shared<std.sync.Atomic<bool>>, progress: Progress -> (),
+    space: str -> Option<u64>, started: u64, mut transferred: u64) -> Attempt
+    needs { win.Secure, win.HttpApi, DiskApi, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    let expected = base.size_bytes
+    let status = reply.status.to_u64()
+    if status == 416 && partial > 0 {
+        remove_if_exists(staging)?
+        return Attempt { retry: "HTTP 416 Range Not Satisfiable; restarting from zero", length: 0, restarted: true }
+    }
+    if is_transient_status(status) { return Attempt { retry: "HTTP $status", length: partial } }
+    let from = start_of(reply, partial, expected)?
+    let fd = open_file(staging, if from == 0 { std.sys.OpenHow.Truncate } else { std.sys.OpenHow.ReadWrite })?
+    defer std.sys.Fs.close_quiet(move fd)
+    try { win.protect_owner_only(staging)? } catch {
+        e => fail win_error("protecting the staging file", e)
+    }
+    let result = try copy_body(c, reply, fd, from, expected, options, cancel, progress, space, started, mut transferred)
+    // What arrived stays for the next attempt.
+    let synced = try std.sys.Fs.sync(fd, .Stable)
+    match result {
+        .Ok(attempt) => {
+            if attempt.retry.is_empty() {
+                if synced is .Err(e) { fail io_error("syncing $staging", e.kind) }
+                check_cancel(cancel)?
+            }
+            attempt.clone()
+        }
+        .Err(e) => {
+            // More than the manifest allows: the file is not a prefix of it.
+            if e is .SizeMismatch { let _ = try std.sys.Fs.truncate(fd, 0) }
+            fail e.clone()
+        }
+    }
+}
+
+priv fn copy_body(c: BaseImageCache, reply: win.HttpReply, fd: std.os.Fd, from: u64, expected: u64, options: DownloadOptions,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>, progress: Progress -> (), space: str -> Option<u64>, started: u64,
+    mut transferred: u64) -> Attempt
+    needs { win.HttpApi, win.Kernel, DiskApi, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    let buffer = Vec.filled<u8>(CHUNK_BYTES, 0)
+    let length = from
+    let unchecked: u64 = 0
+    progress(Progress { downloaded: length, total: expected, resumed_from: from, rate_bytes_per_sec: 0 })
+    loop {
+        check_cancel(cancel)?
+        let read = match try win.http_read(reply, mut buffer) {
+            .Ok(n) => n
+            .Err(e) => {
+                check_cancel(cancel)?
+                return Attempt { retry: "download interrupted: ${e.message}", length: length }
+            }
+        }
+        check_cancel(cancel)?
+        if read == 0 {
+            if length == expected { return Attempt { retry: "", length: length } }
+            return Attempt { retry: "connection closed after $length of $expected bytes", length: length }
+        }
+        if length + read > expected { fail ImageError.SizeMismatch { expected: expected, actual: length + read } }
+        unchecked += read
+        if unchecked >= options.space_check_interval_bytes {
+            check_space(c, expected - length, options.disk_headroom_bytes, space)?
+            unchecked = 0
+        }
+        let written: u64 = 0
+        while written < read {
+            let n = try { std.sys.Fs.write_at(fd, length + written, buffer[written..read])? } catch {
+                std.sys.IoError { kind, .. } => {
+                    let _ = try std.sys.Fs.truncate(fd, length)
+                    fail io_error("writing the staging file", kind)
+                }
+            }
+            if n == 0 { fail ImageError.Io("writing the staging file made no progress") }
+            written += n
+        }
+        length += read
+        transferred += read
+        let millis = std.num.max((std.sys.Clock.now() - started) / 1000000, 1)
+        progress(Progress { downloaded: length, total: expected, resumed_from: from, rate_bytes_per_sec: transferred * 1000 / millis })
+    }
+}

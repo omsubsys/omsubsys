@@ -1,0 +1,11 @@
+/// Delivers the signed VM base image: resumable download, verification, the
+/// cache and the installed-image registry.
+Package {
+    name: "winvm"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "vmcontract" }
+        Dep { name: "win", allow_ffi: true }
+    ]
+    ffi: Ffi { symbols: ["GetDiskFreeSpaceExW"] }
+}

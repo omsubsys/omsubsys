@@ -96,7 +96,7 @@ priv fn vm_install_is_pinned(root: str) -> str
     }
     let packed = vm_ran(["/usr/bin/tar", "-cf", "$root/agents.tar", "-C", root.clone(), "x11-bridge-agent-aarch64", "x11-bridge-agent-x86_64"])
     if !packed.ok { return "could not pack the agents: ${packed.error}" }
-    let script_path = client.bundled("install-linux.sh", "crates/omsubsys-core/src/remote/install-linux.sh") ?? ""
+    let script_path = client.bundled("install-linux.sh", "src/remote/install-linux.sh") ?? ""
     let body = std.sys.Fs.read_text(script_path)?
     let script = "\nHOME=$GUEST_HOME\n$body"
     let install = omcore.install_agent_argv(paths, host, "$root/agents.tar", script, "")

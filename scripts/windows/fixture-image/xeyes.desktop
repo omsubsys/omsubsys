@@ -1,0 +1,6 @@
+[Desktop Entry]
+Type=Application
+Name=XEyes
+Exec=/usr/bin/xeyes
+Icon=face-glasses
+StartupWMClass=XEyes

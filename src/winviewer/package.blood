@@ -1,0 +1,23 @@
+/// The window host for one remote app. The launcher starts one process per app.
+Package {
+    name: "winviewer"
+    version: "0.1.0"
+    entry: "winviewer.main"
+    deps: [
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "wininput" }
+        Dep { name: "omcore" }
+        Dep {
+            name: "protocol"
+            source: .Git {
+                url: "https://github.com/omsubsys/x11-bridge.git"
+                rev: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
+                path: "src/protocol"
+            }
+        }
+    ]
+    ffi: Ffi {
+        symbols: ["*"]
+        windows: Link { ld_flags: ["-Wl,/SUBSYSTEM:WINDOWS"] }
+    }
+}

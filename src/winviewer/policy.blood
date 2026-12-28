@@ -1,0 +1,76 @@
+/// The viewer's decisions, apart from Win32 so they can be tested.
+namespace winviewer
+
+pub const WINDOW_LIMIT: u64 = 32
+priv const RETRIES: u32 = 20
+
+pub const POPUP_NOTICE: str = "A menu or popup from this app cannot be shown here. Click OK, then press Escape to close it."
+pub const UNSENT_NOTICE: str = "Some characters cannot be typed into this app."
+pub const LIMIT_NOTICE: str = "Window limit reached for this launch."
+
+/// Whether the process should end: nothing is open and nothing can open.
+pub fn viewer_ended(windows: u64, opened: bool, watching: bool) -> bool { windows == 0 && (opened || !watching) }
+
+@derive(Copy, Eq)
+pub enum Lost {
+    /// Connect again after this many seconds.
+    Retry(u64)
+    /// Close the window, telling the user why or not.
+    Close(bool)
+}
+
+/// What to do with a window whose stream failed with `failed`.
+pub fn lost(shown: bool, failed: str, retries: u32) -> Lost {
+    // The agent says this of a window that has gone: after a drop, a ghost.
+    let gone = failed.contains("no longer belongs")
+    if shown && !gone && retries < RETRIES {
+        let seconds: u64 = if retries < 4 { 1u64 << retries.to_u64() } else { 15 }
+        return .Retry(seconds)
+    }
+    .Close(!(gone && retries > 0))
+}
+
+/// What the user is shown for `errors`, or "". `said` keeps the notices that
+/// are only worth showing once.
+pub fn notice(errors: [str], mut said: Vec<str>) -> str {
+    let shown = Vec.new<str>()
+    for error in errors {
+        let text: str = if error.contains("no longer belongs") { POPUP_NOTICE.clone() } else { error.clone() }
+        if text == POPUP_NOTICE || text == UNSENT_NOTICE || text == LIMIT_NOTICE {
+            let seen = false
+            for old in said {
+                if old == text { seen = true }
+            }
+            if seen { continue }
+            said.push(text.clone())
+        }
+        shown.push(text)
+    }
+    std.text.join(shown, "\n")
+}
+
+/// Whether input may go to the stream: not while it is down, nor before a new
+/// one has drawn.
+pub fn input_open(retry_at: u64, stale: bool) -> bool { retry_at == 0 && !stale }
+
+/// Forgets what the engine thinks the guest holds, for a new connection, which
+/// holds nothing: the next key press sends its modifiers again.
+pub fn restart_input(mut engine: wininput.Engine, focused: bool) {
+    engine.focus_lost()
+    let _ = engine.drain()
+    if focused { engine.focus_gained() }
+}
+
+/// Whether Windows keeps a key while it moves or sizes a window: the arrows,
+/// Enter and Escape drive a move begun from the system menu.
+pub fn loop_keeps(vkey: u64) -> bool { vkey == 0x0D || vkey == 0x1B || (vkey >= 0x25 && vkey <= 0x28) }
+
+/// The fields of a `WM_KEY*` message.
+pub fn key_event(wparam: u64, lparam: i64) -> wininput.KeyEvent {
+    let bits = lparam.to_u64()
+    wininput.KeyEvent {
+        vkey: (wparam & 0xFFFFu64).to_u16()
+        scancode: ((bits >> 16u64) & 0xFFu64).to_u16()
+        extended: (bits & 0x1000000u64) != 0u64
+    }
+}

@@ -1,5 +1,5 @@
-/// Plain-text clipboard focus state, free of any UI toolkit. Port of
-/// `crates/omsubsys-core/src/clipboard.rs`.
+/// Plain-text clipboard focus state, free of any UI toolkit: what to copy in each
+/// direction without echoing it back or writing a stale copy.
 namespace omcore
 
 pub struct ClipboardState {

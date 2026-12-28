@@ -1,0 +1,109 @@
+#!/bin/sh
+# A throwaway Linux host for the Windows client, run from the Mac:
+#   scripts/windows/fixture up|down|status
+# One container on the Windows VM's Linux host, published on that host's
+# loopback only, which the VM reaches as 10.0.2.2. The client key is made in the
+# VM and stays there. Needs WINDEV_HOST and WINDEV_VM; see docs/windows-testing.md.
+set -eu
+cd "$(dirname "$0")/../.."
+HOST=${WINDEV_HOST:?set WINDEV_HOST to the Linux host of the Windows VM, as user@host}
+VM=${WINDEV_VM:?set WINDEV_VM to the script that runs PowerShell in the VM, as: SCRIPT ps CODE}
+NAME=omsubsys-win-fixture
+PORT=12322
+
+host() { ssh -o BatchMode=yes -o ConnectTimeout=8 "$HOST" "$@"; }
+win() { "$VM" ps "$1"; }
+
+# The client's own catalogue command for a remote host, as omcore.agent_command
+# builds it. Base64 keeps its quotes through PowerShell.
+list() {
+    script=$(base64 <<'SCRIPT' | tr -d '\n'
+agent="$HOME/.local/bin/x11-bridge-agent"; [ -x "$agent" ] || agent=$(command -v x11-bridge-agent)
+[ -x "$agent" ] || { echo 'Install the current x11-bridge-agent in ~/.local/bin on Linux.' >&2; exit 1; }
+exec "$agent" --desktop list
+SCRIPT
+    )
+    win "C:\\Windows\\System32\\OpenSSH\\ssh.exe -F C:\\dev\\fixture\\ssh_config -T omsubsys-fixture 'echo $script | base64 -d | sh'"
+}
+
+build() {
+    . scripts/try-pins
+    stage=$(host 'mktemp -d /tmp/omsubsys-win-fixture.XXXXXXXX')
+    trap 'host "rm -rf -- $stage"' EXIT
+    trap 'exit 1' INT TERM
+    COPYFILE_DISABLE=1 tar --no-mac-metadata --no-xattrs -cf - \
+        -C scripts/windows/fixture-image . \
+        -C ../.. Dockerfile.guest-build \
+        -C ../tests/native fixture.c | host "tar -xf - -C $stage"
+    host "sh -eu -s -- $stage $x11_bridge_rev $wayland_bridge_rev" <<'LINUX'
+stage=$1
+# name, repository, commit, package folder. Only the program comes out: no image.
+build() {
+    git init -q "$stage/$1"
+    git -C "$stage/$1" fetch -q --depth 1 "https://github.com/omsubsys/$2.git" "$3"
+    git -C "$stage/$1" checkout -q FETCH_HEAD
+    docker buildx build -q --platform linux/amd64 --build-arg TARGETARCH=amd64 \
+        --build-arg "PACKAGE_DIR=$4" --build-arg ENTRY=agent.main --build-arg CC_WRAPPER=scripts/clang-static \
+        -f "$stage/Dockerfile.guest-build" --output "type=local,dest=$stage/out-$1" "$stage/$1"
+    cp "$stage/out-$1/program" "$stage/$1-agent"
+    rm -rf "$stage/$1" "$stage/out-$1"
+}
+build x11-bridge x11-bridge "$2" src/agent
+build wayland-bridge wayland-bridge "$3" src
+docker buildx build -q --load -t omsubsys-win-fixture "$stage"
+LINUX
+}
+
+up() {
+    if [ "$(host "docker inspect -f '{{.State.Running}}' $NAME 2>/dev/null" || true)" != true ]; then
+        build
+        host "docker rm -f $NAME >/dev/null 2>&1 || true
+docker run -d --name $NAME -p 127.0.0.1:$PORT:22 --memory 2g --memory-swap 2g --cpus 2 --pids-limit 512 \
+    --security-opt no-new-privileges $NAME >/dev/null"
+    fi
+    # The key is made once, in the VM. Only the public half leaves it.
+    public=$(win '$d = "C:\dev\fixture"; New-Item -ItemType Directory -Force $d | Out-Null
+icacls $d /inheritance:r /grant:r "$($env:USERNAME):(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE) { throw "icacls failed" }
+if (-not (Test-Path $d\client)) { C:\Windows\System32\OpenSSH\ssh-keygen.exe -q -t ed25519 -N "`"`"" -C omsubsys-fixture -f $d\client }
+icacls $d\client /reset | Out-Null
+Get-Content $d\client.pub' | tr -d '\r' | grep '^ssh-ed25519 ')
+    printf '%s\n' "$public" |
+        host "docker exec -i $NAME install -o bridge -g bridge -m600 /dev/stdin /home/bridge/.ssh/authorized_keys"
+    # Pinned from inside the container, not from a first connection.
+    hostkey=$(host "docker exec $NAME cat /etc/ssh/ssh_host_ed25519_key.pub" | awk '{ print $1 " " $2 }')
+    case $hostkey in 'ssh-ed25519 '*) ;; *) echo 'No host key in the container.' >&2; exit 1 ;; esac
+    win "\$d = 'C:\\dev\\fixture'
+Set-Content -Encoding ascii \$d\\known_hosts '[10.0.2.2]:$PORT $hostkey'
+Set-Content -Encoding ascii \$d\\ssh_config @'
+Host omsubsys-fixture
+    HostName 10.0.2.2
+    Port $PORT
+    User bridge
+    IdentityFile C:/dev/fixture/client
+    IdentitiesOnly yes
+    IdentityAgent none
+    UserKnownHostsFile C:/dev/fixture/known_hosts
+    GlobalKnownHostsFile NUL
+    StrictHostKeyChecking yes
+'@
+Set-Content -Encoding ascii \$d\\target.local omsubsys-fixture"
+    list
+}
+
+down() {
+    host "docker rm -f $NAME >/dev/null 2>&1 || true; docker rmi $NAME >/dev/null 2>&1 || true"
+    win 'Remove-Item -Recurse -Force C:\dev\fixture -EA SilentlyContinue'
+}
+
+status() {
+    host "docker ps -a --filter name=^/$NAME\$ --format '{{.Names}} {{.Status}} {{.Ports}}'"
+    list
+}
+
+case "$#:${1:-}" in
+    1:up) up ;;
+    1:down) down ;;
+    1:status) status ;;
+    *) echo 'Usage: scripts/windows/fixture up|down|status' >&2; exit 2 ;;
+esac

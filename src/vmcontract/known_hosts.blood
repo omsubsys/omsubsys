@@ -1,0 +1,46 @@
+/// The host's OpenSSH pin for a local VM, installed before the first
+/// `StrictHostKeyChecking=yes` connection.
+namespace vmcontract
+
+pub struct HostKeyPin {
+    /// `[127.0.0.1]:2222`, or `127.0.0.1` for port 22.
+    pub host_pattern: str
+    pub public_key_base64: str
+    pub fingerprint_sha256: str
+}
+
+/// A pin from an `ssh-ed25519` public key line.
+pub fn pin_public_key(host: str, port: u64, line: str) -> HostKeyPin fails { ContractError } {
+    let key = parse_ssh_ed25519_public_key("guest_host_key.public_key", line)?
+    HostKeyPin {
+        host_pattern: known_hosts_host_pattern(host, port)?
+        public_key_base64: key.base64.clone()
+        fingerprint_sha256: key.fingerprint_sha256.clone()
+    }
+}
+
+/// A pin from the seed's Windows-generated guest host key.
+pub fn pin_from_seed(seed: FirstBootSeed, host: str, port: u64) -> HostKeyPin fails { ContractError } {
+    seed.validate()?
+    pin_public_key(host, port, seed.host_public_key)?
+}
+
+/// One `known_hosts` line, without a newline.
+pub fn HostKeyPin.known_hosts_line(p: HostKeyPin) -> str { "${p.host_pattern} ssh-ed25519 ${p.public_key_base64}" }
+
+pub fn HostKeyPin.known_hosts_file(p: HostKeyPin) -> str { "${p.known_hosts_line()}\n" }
+
+/// One concrete endpoint: no wildcards, lists or brackets.
+pub fn known_hosts_host_pattern(host: str, port: u64) -> str fails { ContractError } {
+    if port == 0 || port > 65535 { fail ContractError.InvalidHostPattern("port must be between 1 and 65535") }
+    if host.len() == 0 || host.len() > 253 { fail ContractError.InvalidHostPattern("host must be 1-253 characters") }
+    for c in host.chars() {
+        if is_control_char(c) || is_space(c) || c == ',' || c == '#' || c == '*' || c == '?' || c == '[' || c == ']' {
+            fail ContractError.InvalidHostPattern("host must be a concrete hostname or IP without wildcards, lists or brackets")
+        }
+    }
+    if !is_ipv4(host) && !is_ipv6(host) && !is_dns_name(host) {
+        fail ContractError.InvalidHostPattern("expected an IPv4/IPv6 literal or DNS hostname without wildcards")
+    }
+    if port == 22 { host.clone() } else { "[$host]:$port" }
+}

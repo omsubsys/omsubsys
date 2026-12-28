@@ -1,0 +1,16 @@
+/// Windows keyboard and pointer input as X11 input. No Win32 calls, so its
+/// tests run on every platform.
+Package {
+    name: "wininput"
+    version: "0.1.0"
+    deps: [
+        Dep {
+            name: "protocol"
+            source: .Git {
+                url: "https://github.com/omsubsys/x11-bridge.git"
+                rev: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
+                path: "src/protocol"
+            }
+        }
+    ]
+}

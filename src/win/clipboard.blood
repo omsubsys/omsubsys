@@ -1,0 +1,68 @@
+/// Plain text on the Windows clipboard.
+namespace win
+
+priv const UNICODE_TEXT: u32 = 13
+
+pub shareable extern service Clip {
+    fn open(owner: u64) -> i32 = "OpenClipboard";
+    fn close() -> i32 = "CloseClipboard";
+    fn empty() -> i32 = "EmptyClipboard";
+    fn data(format: u32) -> u64 = "GetClipboardData";
+    fn set_data(format: u32, handle: u64) -> u64 = "SetClipboardData";
+    fn sequence() -> u32 = "GetClipboardSequenceNumber";
+    fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
+    fn global_free(handle: u64) -> u64 = "GlobalFree";
+    fn global_lock(handle: u64) -> u64 = "GlobalLock";
+    fn global_unlock(handle: u64) -> i32 = "GlobalUnlock";
+}
+
+/// Another program, such as the RDP clipboard, often holds it just after a copy.
+priv fn open_patiently(owner: u64) -> bool needs { Clip, Kernel } {
+    for _ in 0..20 {
+        if Clip.open(owner) != 0 { return true }
+        Kernel.sleep(5u32)
+    }
+    false
+}
+
+/// Changes each time anything writes the clipboard.
+pub fn clipboard_sequence() -> i64 needs { Clip } { Clip.sequence().to_i64() }
+
+pub fn clipboard_read(owner: u64) -> Option<str> needs { Clip, Kernel, std.Unsafe } {
+    if !open_patiently(owner) { return .None }
+    let handle = Clip.data(UNICODE_TEXT)
+    let text: Option<str> = .None
+    if handle != 0u64 {
+        let at = Clip.global_lock(handle)
+        if at != 0u64 {
+            text = .Some(wide_at(at))
+            let _ = Clip.global_unlock(handle)
+        }
+    }
+    let _ = Clip.close()
+    text
+}
+
+pub fn clipboard_write(owner: u64, text: str) -> bool needs { Clip, Kernel, std.Unsafe } {
+    let units = wide(text)
+    // GMEM_MOVEABLE
+    let handle = Clip.global_alloc(2u32, units.len() * 2u64)
+    if handle == 0u64 { return false }
+    let at = Clip.global_lock(handle)
+    if at == 0u64 {
+        let _ = Clip.global_free(handle)
+        return false
+    }
+    let p = std.ffi.MutPtr.from_raw<u16>(at)
+    for i in 0u64..units.len() { p.write_at(i, units[i]) }
+    let _ = Clip.global_unlock(handle)
+    let written = false
+    if open_patiently(owner) {
+        let _ = Clip.empty()
+        // The clipboard owns the block once this succeeds.
+        written = Clip.set_data(UNICODE_TEXT, handle) != 0u64
+        let _ = Clip.close()
+    }
+    if !written { let _ = Clip.global_free(handle) }
+    written
+}

@@ -1,0 +1,33 @@
+/// What the keyboard says about a key message.
+namespace win
+
+pub shareable extern service Keyboard {
+    fn state(@ptr mut keys: [u8]) -> i32 = "GetKeyboardState";
+    fn layout(thread: u32) -> u64 = "GetKeyboardLayout";
+    fn to_unicode(vk: u32, scan: u32, @ptr keys: [u8], @ptr mut out: [u16], length: i32, flags: u32, layout: u64) -> i32 = "ToUnicodeEx";
+    fn map(code: u32, kind: u32) -> u32 = "MapVirtualKeyW";
+}
+
+/// The characters a key makes (leaving dead key state alone), or the accent of
+/// a dead key with `dead` true. `plain` translates without Ctrl, Alt, Win and
+/// Caps Lock.
+pub struct KeyText {
+    pub text: str
+    pub dead: u32
+}
+
+pub fn key_text(vk: u32, scan: u32, plain: bool) -> KeyText needs { Keyboard } {
+    let keys = Vec.filled<u8>(256u64, 0u8)
+    let _ = Keyboard.state(mut keys)
+    if plain {
+        for i in [0x11u64, 0x12u64, 0x14u64, 0x5Bu64, 0x5Cu64, 0xA2u64, 0xA3u64, 0xA4u64, 0xA5u64] { keys[i] = 0u8 }
+    }
+    let out = Vec.filled<u16>(8u64, 0u16)
+    let n = Keyboard.to_unicode(vk, scan, keys.view_of(), mut out, 8, 4u32, Keyboard.layout(0u32))
+    if n < 0 {
+        // MAPVK_VK_TO_CHAR
+        let accent = if out[0u64] != 0u16 { out[0u64].to_u32() } else { Keyboard.map(vk, 2u32) & 0x7FFFu32 }
+        return KeyText { text: "", dead: accent }
+    }
+    KeyText { text: narrow(out.view_of()[0u64..n.to_u64()]), dead: 0u32 }
+}

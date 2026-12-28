@@ -1,0 +1,276 @@
+/// The viewer process: `omsubsys-viewer.exe --host TARGET --app DESKTOP_ID`.
+/// Uses the direct agent: `open` names the windows, one SSH stream shows each.
+namespace winviewer
+
+/// The longest a frame or a queued control waits for the loop.
+priv const TURN_MS: u32 = 8
+priv const TITLE: str = "omsubsys"
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Threads } {
+    provide { std.sys.Host } { provide { std.Unsafe } {
+        provide { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols, win.Icons, win.Instance, win.Relaunch } {
+            let failure = run()
+            if failure.is_empty() { return 0u8 }
+            std.sys.Stdio.eprintln(failure)
+            win.error_box(TITLE, failure)
+            1u8
+        }
+    } }
+}
+
+priv fn token() -> str needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(16)).ok() ?? Vec.new<u8>()
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()) & 127u8)
+        out.push_byte(digits.byte((b & 15).to_u64()) & 127u8)
+    }
+    out
+}
+
+priv struct Agent {
+    paths: omcore.Paths
+    host: omcore.Host
+    token: str
+    /// `icons.py`, or "" when it is not beside the program.
+    icons: str
+    /// What a pinned taskbar button runs.
+    relaunch: str
+}
+
+priv fn Agent.argv(a: Agent, args: [str]) -> Vec<str> {
+    let command = omcore.agent_command(false, "", args)
+    omcore.ssh_argv(a.paths, a.host, .Interactive, command)
+}
+
+priv fn Agent.icon_argv(a: Agent) -> Vec<str> {
+    let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
+    omcore.push_shell_arg(mut remote, a.icons)
+    omcore.ssh_argv(a.paths, a.host, .Interactive, remote)
+}
+
+priv fn icon_script() -> str needs { std.sys.Process, std.sys.Fs } {
+    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+    let end: u64 = 0
+    for i in 0..exe.len() {
+        if exe.byte(i) == '\\' { end = i + 1 }
+    }
+    std.sys.Fs.read_text("${exe[0..end]}icons.py") ?? ""
+}
+
+priv fn relaunch_command(host: str, app: str) -> str needs { std.sys.Process } {
+    let exe = (try std.sys.Process.self_path()).ok() ?? ""
+    relaunch_line(exe, host, app)
+}
+
+/// Why the viewer failed, or "".
+priv fn run() -> str
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, win.Taskbar, Symbols, win.Icons, win.Instance, win.Relaunch, std.Unsafe,
+        std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+{
+    win.dpi_aware()
+    let .Some(request) = parse_args(std.os.args().view_of()) else { return USAGE }
+    let parsed = try omcore.parse_host(request.host)
+    let host = match move parsed {
+        .Ok(host) => host.clone()
+        .Err(e) => return e.message.clone()
+    }
+    if host is .LocalVm { .. } { return "Local VMs are not supported on Windows." }
+    if omcore.find_windows_ssh().is_none() { return omcore.SSH_NOT_FOUND.clone() }
+    let agent = Agent {
+        paths: omcore.paths()
+        host: host
+        token: token()
+        icons: icon_script()
+        relaunch: relaunch_command(request.host, request.app)
+    }
+    if agent.token.len() != 32 { return "Cannot read random bytes." }
+    win.app_user_model_id(app_model_id(request.host, request.app))
+    let factory = win.d2d_factory()
+    if factory == 0u64 || !win.register_window_class(Symbols.viewer_proc().raw()) { return "Cannot start Direct2D." }
+    let name = app_model_id(request.host, request.app)
+    // A second open shows the first, as on the Mac.
+    let lock = win.claim_instance(name)
+    if lock == 0u64 {
+        let _ = win.raise_window(name)
+        return ""
+    }
+    view(agent, request.app, factory, name, lock)
+}
+
+priv fn view(agent: Agent, app: str, factory: u64, name: str, lock: u64) -> str
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, win.Icons, win.Instance, win.Relaunch, std.Unsafe,
+        std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+{
+    let found = std.sync.Channel.new<omcore.Watched>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let open: Vec<str> = ["open", agent.token.clone(), app.clone()]
+    let args = omcore.WindowWatch { argv: agent.argv(open.view_of()), host: agent.host.name(), found: found.sink(), stop: stop }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, watch_thread) {
+        .Ok(watch) => {
+            // The icon arrives when it arrives; nothing waits for it.
+            let icons = std.sync.Channel.new<Vec<u8>>(1)
+            let give_up = std.sync.Channel.new<u8>(0)
+            let giver = give_up.sink()
+            let job = IconJob { argv: agent.icon_argv(), app: app.clone(), found: icons.sink(), stop: give_up }
+            let fetching = Vec.new_linear<std.sys.Thread<u8>>()
+            match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, icon_thread) {
+                .Ok(thread) => fetching.push_linear(thread)
+                .Err(error) => {
+                    let std.sys.Thread.SpawnError { arg, .. } = error
+                    let IconJob { found: sender, stop: channel, .. } = arg
+                    std.sync.Sink.release(move sender)
+                    std.sync.Channel.release(move channel)
+                }
+            }
+            let failure = serve(agent, app, factory, found, icons, name, lock)
+            std.sync.Sink.close(giver)
+            std.sync.Sink.release(move giver)
+            fetching.drain_with({ move t => let _ = std.sys.Thread.join(move t) })
+            std.sync.Channel.release(move icons)
+            std.sync.Sink.close(stopper)
+            std.sync.Sink.release(move stopper)
+            let _ = std.sys.Thread.join(move watch)
+            std.sync.Channel.release(move found)
+            failure
+        }
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let omcore.WindowWatch { found: sender, stop: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move stopper)
+            std.sync.Channel.release(move found)
+            "Cannot start SSH."
+        }
+    }
+}
+
+priv fn icon_thread(move job: IconJob) -> u8 needs { std.sys.Process, std.sys.Clock } { run_icon(move job) }
+
+priv fn watch_thread(move args: omcore.WindowWatch) -> u8 needs { std.sys.Process } {
+    omcore.run_window_watch(move args)
+}
+
+/// The message loop. Ends when the app has no window left and none can appear.
+priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omcore.Watched>, icons: std.sync.Channel<Vec<u8>>, name: str, instance: u64) -> str
+    needs { win.User, win.Kernel, win.Direct2D, win.Clip, win.Keyboard, Symbols, win.Icons, win.Instance, win.Relaunch, std.Unsafe,
+        std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+{
+    let owner = new_parking()
+    if owner == 0u64 { return "Cannot start." }
+    let windows = Vec.new_linear<Remote>()
+    let errors = Vec.new<str>()
+    let opened = false
+    let watching = true
+    let failure = ""
+    let lock = instance
+    let boxes = Vec.new<u64>()
+    let said_once = Vec.new<str>()
+    let small: u64 = 0
+    let big: u64 = 0
+    while true {
+        // QS_ALLINPUT, MWMO_INPUTAVAILABLE
+        let _ = win.User.wait_messages(0u32, 0u64, TURN_MS, 0x04FFu32, 4u32)
+        let message = win.empty_message()
+        while win.User.peek_message(mut message, 0u64, 0u32, 0u32, 1u32) != 0 {
+            let taken = false
+            for i in 0u64..windows.len() {
+                if windows[i].window != 0 && windows[i].window == message.window {
+                    taken = windows[i].handle(message)
+                    break
+                }
+            }
+            if !taken {
+                // A drag or resize starts inside this call.
+                park(owner, Open { windows: windows, errors: errors })
+                let _ = win.User.dispatch(message)
+                let Open { windows: back, errors: said } = unpark(owner)
+                windows = back
+                errors = said
+            }
+        }
+        while watching {
+            let .Ok(seen) = found.try_recv() else { break }
+            match move seen {
+                .Line(line) => match line {
+                    .Window(id) => {
+                        if windows.len() >= WINDOW_LIMIT {
+                            errors.push(LIMIT_NOTICE.clone())
+                        } else {
+                            let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
+                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner) is .Some(remote) {
+                                windows.push_linear(remote)
+                                opened = true
+                            } else {
+                                errors.push("Cannot open another window.")
+                            }
+                        }
+                    }
+                    .Choose => errors.push("Choose a default agent on the Linux host, then open this app again.")
+                    _ => {}
+                }
+                .Done(said) => {
+                    watching = false
+                    if !said.is_empty() {
+                        errors.push(said.clone())
+                        if windows.len() > 0 {
+                            errors.push("New windows will not appear until you close these and open the app again.")
+                            // So that opening it again starts a viewer that watches.
+                            let _ = win.Kernel.close_handle(lock)
+                            lock = 0u64
+                            for i in 0u64..windows.len() { windows[i].lose() }
+                        }
+                    } else if !opened && errors.is_empty() {
+                        errors.push("No capturable windows opened for $app.")
+                    }
+                }
+            }
+        }
+        if icons.try_recv() is .Ok(png) {
+            small = win.icon_from_png(png.view_of(), 16)
+            big = win.icon_from_png(png.view_of(), 32)
+        }
+        for i in 0u64..windows.len() {
+            windows[i].set_icon(small, big)
+            if lock != 0u64 { windows[i].adopt(name, agent.relaunch) }
+        }
+        // Popping twice keeps the order.
+        let held = Vec.new_linear<Remote>()
+        while windows.len() > 0 {
+            held.push_linear(windows.pop_linear() catch { std.NotFound { .. } => break })
+        }
+        while held.len() > 0 {
+            let popped = held.pop_linear() catch { std.NotFound { .. } => break }
+            let remote = popped.reconnect()
+            if remote.tick(mut errors) {
+                windows.push_linear(remote)
+            } else {
+                remote.close()
+            }
+        }
+        held.drain_with({ move r => r.close() })
+        let ended = viewer_ended(windows.len(), opened, watching)
+        if !errors.is_empty() {
+            let text = std.text.join(errors, "\n")
+            let shown = if ended { "" } else { notice(errors.view_of(), mut said_once) }
+            errors.clear()
+            // The last word is main's to show. While other windows work, it has
+            // its own box, so that they keep running.
+            if ended {
+                failure = text
+            } else {
+                std.sys.Stdio.eprintln(text)
+                if !shown.is_empty() { boxes.push(win.show_box(shown)) }
+            }
+        }
+        if ended { break }
+    }
+    windows.drain_with({ move r => r.close() })
+    if lock != 0u64 { let _ = win.Kernel.close_handle(lock) }
+    for thread in boxes { if thread != 0u64 { win.wait_box(thread) } }
+    failure
+}
+

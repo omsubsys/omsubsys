@@ -1,0 +1,87 @@
+/// Just enough PNG for the icons `icons.py` sends: 8-bit, not interlaced.
+namespace omcore
+
+pub struct Pixels { pub w: u64, pub h: u64, pub rgba: Vec<u8> }
+
+priv fn paeth(a: u64, b: u64, c: u64) -> u64 {
+    let pa = if b > c { b - c } else { c - b }
+    let pb = if a > c { a - c } else { c - a }
+    let pc = if a + b > 2u64 * c { a + b - 2u64 * c } else { 2u64 * c - a - b }
+    if pa <= pb && pa <= pc { a } else if pb <= pc { b } else { c }
+}
+
+pub fn decode_png(data: [u8]) -> Option<Pixels> {
+    let w = 0u64
+    let h = 0u64
+    let kind: u8 = 0u8
+    let idat = Vec.new<u8>()
+    let palette = Vec.new<u8>()
+    let alphas = Vec.new<u8>()
+    let at = 8u64
+    while at + 12u64 <= data.len() {
+        let length = be32(data, at)
+        if length > data.len() - at - 12u64 { return .None }
+        let body = data[at + 8u64..at + 8u64 + length]
+        let tag = std.text.from_utf8_slice(data[at + 4u64..at + 8u64]) ?? ""
+        if tag == "IHDR" && length == 13u64 {
+            w = be32(body, 0u64)
+            h = be32(body, 4u64)
+            kind = body[9u64]
+            if body[8u64] != 8u8 || body[12u64] != 0u8 { return .None }
+        }
+        if tag == "PLTE" { for b in body { palette.push(b) } }
+        if tag == "tRNS" { for b in body { alphas.push(b) } }
+        if tag == "IDAT" { for b in body { idat.push(b) } }
+        at += 12u64 + length
+    }
+    let bpp = match kind {
+        0u8 => 1u64
+        2u8 => 3u64
+        3u8 => 1u64
+        4u8 => 2u64
+        6u8 => 4u64
+        _ => return .None
+    }
+    if w == 0u64 || h == 0u64 || w > 256u64 || h > 256u64 || idat.len() < 6u64 { return .None }
+    let stride = w * bpp
+    // Past the two zlib header bytes is a raw deflate stream.
+    let raw = std.compress.deflate.inflate_raw(idat.view_of()[2u64..idat.len() - 4u64], (stride + 1u64) * h) catch {
+        std.compress.deflate.Error.Malformed | std.compress.deflate.Error.Truncated | std.compress.deflate.Error.OutputTooLarge
+            | std.compress.deflate.Error.ChecksumMismatch | std.compress.deflate.Error.BlockLimit
+            | std.compress.deflate.Error.UnsupportedDictionary => return .None
+    }
+    if raw.len() != (stride + 1u64) * h { return .None }
+    let plain = Vec.filled<u8>(stride * h, 0u8)
+    for y in 0u64..h {
+        let filter = raw[y * (stride + 1u64)]
+        for x in 0u64..stride {
+            let i = y * stride + x
+            let a = if x >= bpp { plain[i - bpp].to_u64() } else { 0u64 }
+            let b = if y > 0u64 { plain[i - stride].to_u64() } else { 0u64 }
+            let c = if x >= bpp && y > 0u64 { plain[i - stride - bpp].to_u64() } else { 0u64 }
+            let predicted = match filter {
+                1u8 => a
+                2u8 => b
+                3u8 => (a + b) / 2u64
+                4u8 => paeth(a, b, c)
+                _ => 0u64
+            }
+            plain[i] = ((raw[y * (stride + 1u64) + 1u64 + x].to_u64() + predicted) & 255u64).to_u8()
+        }
+    }
+    let rgba = Vec.with_capacity<u8>(w * h * 4u64)
+    for p in 0u64..w * h {
+        let i = p * bpp
+        if kind == 3u8 {
+            let n = plain[i].to_u64()
+            if n * 3u64 + 2u64 >= palette.len() { return .None }
+            for k in 0u64..3u64 { rgba.push(palette[n * 3u64 + k]) }
+            rgba.push(if n < alphas.len() { alphas[n] } else { 255u8 })
+        } else {
+            let grey = kind == 0u8 || kind == 4u8
+            for k in 0u64..3u64 { rgba.push(plain[i + if grey { 0u64 } else { k }]) }
+            rgba.push(if kind == 6u8 { plain[i + 3u64] } else if kind == 4u8 { plain[i + 1u64] } else { 255u8 })
+        }
+    }
+    .Some(Pixels { w: w, h: h, rgba: rgba })
+}

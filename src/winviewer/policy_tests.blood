@@ -1,0 +1,75 @@
+namespace winviewer
+
+test "the viewer exits when idle and siblings keep it running" {
+    assert viewer_ended(0, true, true)
+    assert viewer_ended(0, false, false)
+    assert !viewer_ended(0, false, true)
+    assert !viewer_ended(1, true, false)
+    assert WINDOW_LIMIT == 32
+}
+
+test "a shown window is retried, a ghost is closed quietly" {
+    assert lost(true, "SSH failed", 0) == .Retry(1)
+    assert lost(true, "SSH failed", 3) == .Retry(8)
+    assert lost(true, "SSH failed", 9) == .Retry(15)
+    assert lost(true, "SSH failed", 20) == .Close(true)
+    assert lost(false, "SSH failed", 0) == .Close(true)
+    assert lost(true, "Window no longer belongs to this launch.", 1) == .Close(false)
+}
+
+test "popup, character and window limit notices are shown once" {
+    let said = Vec.new<str>()
+    assert notice(["x11-bridge-agent: Window no longer belongs to this launch."], mut said) == POPUP_NOTICE
+    assert notice(["Window no longer belongs to this launch."], mut said) == ""
+    assert notice([UNSENT_NOTICE.clone()], mut said) == UNSENT_NOTICE
+    assert notice([LIMIT_NOTICE.clone(), LIMIT_NOTICE.clone()], mut said) == LIMIT_NOTICE
+    assert notice([LIMIT_NOTICE.clone(), "other"], mut said) == "other"
+    assert notice(["other"], mut said) == "other"
+}
+
+test "a new connection is sent the held Control again" {
+    let engine = wininput.Engine.new(64)
+    engine.focus_gained()
+    let control = wininput.Modifiers { control: true }
+    let w = wininput.KeyEvent { vkey: 0x57, scancode: 0x11, extended: false }
+    let _ = engine.set_modifiers(control)
+    let _ = engine.key_down(w, .Text("w"))
+    let _ = engine.drain()
+    // Held across a drop; what is recorded meanwhile is thrown away.
+    let _ = engine.set_modifiers(control)
+    restart_input(mut engine, true)
+    // The old press is not released on the new connection.
+    let _ = engine.key_up(w)
+    assert engine.drain().len() == 0
+    let _ = engine.set_modifiers(control)
+    let _ = engine.key_down(w, .Text("w"))
+    let want: Vec<protocol.Input> = [.Key { keysym: wininput.CONTROL_L, pressed: true }, .Key { keysym: 0x77, pressed: true }]
+    assert engine.drain() == want
+}
+
+test "input waits for the new connection to draw" {
+    assert input_open(0, false)
+    assert !input_open(5, false)
+    assert !input_open(0, true)
+}
+
+test "a move loop keeps the keys that drive it" {
+    assert loop_keeps(0x0D) && loop_keeps(0x1B) && loop_keeps(0x25) && loop_keeps(0x28)
+    assert !loop_keeps(0x41)
+}
+
+test "key parameters carry the scan code and the extended flag" {
+    let key = key_event(0x25u64, 0x014B0001i64)
+    assert key.vkey == 0x25 && key.scancode == 0x4B && key.extended
+    let up = key_event(0x41u64, 0xC01E0001i64)
+    assert up.scancode == 0x1E && !up.extended
+}
+
+test "a failed clipboard write is tried again" {
+    let clipboard = omcore.ClipboardState {}
+    let _ = clipboard.focus(1)
+    clipboard.receive("guest", 1)
+    let .Some(text) = clipboard.take_remote(1, .Some("local")) else { assert false; return }
+    clipboard.receive(text.clone(), 1)
+    assert clipboard.take_remote(1, .Some("local")) == .Some("guest")
+}

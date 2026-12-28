@@ -1,0 +1,365 @@
+/// Reads the host through APIs whose answers do not depend on the display
+/// language. Changes nothing.
+namespace winhyperv
+
+pub shareable extern service HostApi {
+    fn reg_open_key(root: u64, @ptr subkey: [u16], options: u32, access: u32, @ptr mut key: [u64]) -> u32 = "RegOpenKeyExW";
+    fn reg_query_value(key: u64, @ptr value: [u16], reserved: u64, @ptr mut kind: [u32], @ptr mut data: [u8], @ptr mut size: [u32]) -> u32 = "RegQueryValueExW";
+    fn reg_close_key(key: u64) -> u32 = "RegCloseKey";
+    fn native_system_info(@ptr mut info: [u16]) = "GetNativeSystemInfo";
+    fn memory_status(@ptr mut status: [u64]) -> i32 = "GlobalMemoryStatusEx";
+    fn disk_free(@ptr directory: [u16], @ptr mut available: [u64], @ptr mut total: [u64], @ptr mut free: [u64]) -> i32 = "GetDiskFreeSpaceExW";
+    fn feature_present(feature: u32) -> i32 = "IsProcessorFeaturePresent";
+    fn open_manager(machine: u64, database: u64, access: u32) -> u64 = "OpenSCManagerW";
+    fn open_service(manager: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
+    fn service_status(service: u64, level: u32, @ptr mut buffer: [u32], size: u32, @ptr mut needed: [u32]) -> i32 = "QueryServiceStatusEx";
+    fn close_service(handle: u64) -> i32 = "CloseServiceHandle";
+    fn sid_from_text(@ptr text: [u16], @ptr mut sid: [u64]) -> i32 = "ConvertStringSidToSidW";
+    fn duplicate_token(token: u64, level: u32, @ptr mut out: [u64]) -> i32 = "DuplicateToken";
+    fn token_membership(token: u64, sid: u64, @ptr mut member: [i32]) -> i32 = "CheckTokenMembership";
+    fn equal_sid(left: u64, right: u64) -> i32 = "EqualSid";
+    fn account_of_sid(system: u64, sid: u64, @ptr mut name: [u16], @ptr mut name_length: [u32], @ptr mut domain: [u16], @ptr mut domain_length: [u32], @ptr mut use_: [u32]) -> i32 = "LookupAccountSidW";
+    fn group_members(server: u64, @ptr group: [u16], level: u32, @ptr mut buffer: [u64], preferred: u32, @ptr mut read: [u32], @ptr mut total: [u32], @ptr mut resume: [u64]) -> u32 = "NetLocalGroupGetMembers";
+    fn net_free(buffer: u64) -> u32 = "NetApiBufferFree";
+}
+
+/// Everything the probe calls.
+pub bundle Probing = { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, HostApi }
+
+@derive(Eq, Show)
+pub struct ProbeError { pub message: str }
+
+const HKLM: u64 = 0xFFFF_FFFF_8000_0002
+const CURRENT_VERSION_KEY: str = "SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"
+const SERVICING_KEY: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Component Based Servicing"
+const UPDATE_REBOOT_KEY: str = "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired"
+const SESSION_MANAGER_KEY: str = "SYSTEM\\CurrentControlSet\\Control\\Session Manager"
+const HYPERV_POLICY_KEY: str = "SOFTWARE\\Policies\\Microsoft\\Windows\\Hyper-V"
+const OMSUBSYS_POLICY_KEY: str = "SOFTWARE\\Policies\\Omsubsys"
+
+priv fn win32(op: str, code: u32) -> ProbeError { ProbeError { message: "$op: Windows error $code" } }
+
+priv fn last(op: str) -> ProbeError needs { win.Kernel } { win32(op, win.Kernel.get_last_error()) }
+
+/// An HKLM key, or `.None` when it does not exist.
+priv fn reg_open(subkey: str) -> Option<u64> needs { HostApi } fails { ProbeError } {
+    let name = win.wide(subkey)
+    let key = Vec.filled<u64>(1u64, 0u64)
+    // KEY_QUERY_VALUE
+    let status = HostApi.reg_open_key(HKLM, name.view_of(), 0u32, 1u32, mut key)
+    if status == 0u32 { return .Some(key[0u64]) }
+    // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND
+    if status == 2u32 || status == 3u32 { return .None }
+    fail win32("RegOpenKeyExW($subkey)", status)
+}
+
+priv struct RegValue { kind: u32, data: Vec<u8> }
+
+priv fn reg_read(key: u64, value: str) -> Option<RegValue> needs { HostApi } fails { ProbeError } {
+    let name = win.wide(value)
+    let capacity = 4096u64
+    for _ in 0u64..4u64 {
+        let data = Vec.filled<u8>(capacity, 0u8)
+        let kind = Vec.filled<u32>(1u64, 0u32)
+        let size = Vec.filled<u32>(1u64, capacity.to_u32())
+        let status = HostApi.reg_query_value(key, name.view_of(), 0u64, mut kind, mut data, mut size)
+        if status == 0u32 {
+            data.truncate(size[0u64].to_u64())
+            return .Some(RegValue { kind: kind[0u64], data: data })
+        }
+        if status == 2u32 { return .None }
+        // ERROR_MORE_DATA
+        if status != 234u32 { fail win32("RegQueryValueExW($value)", status) }
+        capacity = size[0u64].to_u64()
+        if capacity > 1_048_576u64 { fail ProbeError { message: "$value: registry value exceeds 1 MiB" } }
+    }
+    fail ProbeError { message: "$value: registry value changed while reading" }
+}
+
+priv fn reg_value(subkey: str, value: str) -> Option<RegValue> needs { HostApi } fails { ProbeError } {
+    let .Some(key) = reg_open(subkey)? else { return .None }
+    defer HostApi.reg_close_key(key)
+    reg_read(key, value)?
+}
+
+priv fn units_of(data: [u8]) -> Vec<u16> {
+    let out = Vec.new<u16>()
+    for i in 0u64..data.len() / 2u64 { out.push(data[i * 2u64].to_u16() | (data[i * 2u64 + 1u64].to_u16() << 8u16)) }
+    out
+}
+
+fn reg_string(subkey: str, value: str) -> Option<str> needs { HostApi } fails { ProbeError } {
+    let .Some(found) = reg_value(subkey, value)? else { return .None }
+    // REG_SZ, REG_EXPAND_SZ
+    if (found.kind != 1u32 && found.kind != 2u32) || found.data.len() % 2u64 != 0u64 {
+        fail ProbeError { message: "$value: invalid registry string value" }
+    }
+    .Some(win.narrow(units_of(found.data.view_of()).view_of()))
+}
+
+priv fn reg_dword(subkey: str, value: str) -> Option<u32> needs { HostApi } fails { ProbeError } {
+    let .Some(found) = reg_value(subkey, value)? else { return .None }
+    // REG_DWORD
+    if found.kind != 4u32 || found.data.len() != 4u64 { fail ProbeError { message: "$value: expected a registry DWORD" } }
+    let out = 0u32
+    for i in 0u64..4u64 { out = out | (found.data[i].to_u32() << (i.to_u32() * 8u32)) }
+    .Some(out)
+}
+
+priv fn key_exists(subkey: str) -> bool needs { HostApi } fails { ProbeError } {
+    let .Some(key) = reg_open(subkey)? else { return false }
+    let _ = HostApi.reg_close_key(key)
+    true
+}
+
+priv fn pending_reboot() -> bool needs { HostApi } fails { ProbeError } {
+    if key_exists("$SERVICING_KEY\\RebootPending")? { return true }
+    if key_exists("$SERVICING_KEY\\RebootInProgress")? { return true }
+    if key_exists(UPDATE_REBOOT_KEY)? { return true }
+    let .Some(renames) = reg_value(SESSION_MANAGER_KEY, "PendingFileRenameOperations")? else { return false }
+    // REG_MULTI_SZ
+    if renames.kind != 7u32 || renames.data.len() % 2u64 != 0u64 {
+        fail ProbeError { message: "PendingFileRenameOperations: expected a registry multi-string" }
+    }
+    renames.data.len() >= 2u64 && (renames.data[0u64] != 0u8 || renames.data[1u64] != 0u8)
+}
+
+priv fn policy() -> PolicyStatus needs { HostApi } fails { ProbeError } {
+    let denied = (reg_dword(HYPERV_POLICY_KEY, "DenyVmCreation")? ?? 0u32) != 0u32
+        || (reg_dword(HYPERV_POLICY_KEY, "DisableHyperV")? ?? 0u32) != 0u32
+        || (reg_dword(HYPERV_POLICY_KEY, "HypervisorEnabled")? ?? 1u32) == 0u32
+        || (reg_dword(OMSUBSYS_POLICY_KEY, "DisableLocalVms")? ?? 0u32) != 0u32
+    // AppLocker/WDAC rules are not guessed from registry keys.
+    PolicyStatus { local_vm_creation_denied: denied }
+}
+
+priv fn architecture() -> HostArchitecture needs { HostApi } {
+    let info = Vec.filled<u16>(24u64, 0u16)
+    HostApi.native_system_info(mut info)
+    let kind = info[0u64]
+    if kind == 9u16 { .X86_64 }
+    else if kind == 12u16 { .Aarch64 }
+    else if kind == 0u16 { .Other { raw: "x86" } }
+    else { .Other { raw: "unknown($kind)" } }
+}
+
+priv fn memory() -> MemoryStatus needs { HostApi, win.Kernel } fails { ProbeError } {
+    // MEMORYSTATUSEX: 64 bytes, its own length in the first four.
+    let status = Vec.filled<u64>(8u64, 0u64)
+    status[0u64] = 64u64
+    if HostApi.memory_status(mut status) == 0 { fail last("GlobalMemoryStatusEx") }
+    MemoryStatus { total_bytes: status[1u64], available_bytes: status[2u64] }
+}
+
+/// The volume holding the calling account's LocalAppData.
+priv fn disk() -> DiskStatus needs { Probing } fails { ProbeError } {
+    let directory = try {
+        win.local_app_data_dir()?
+    } catch {
+        e => fail ProbeError { message: "local_app_data_dir: $e" }
+    }
+    let path = win.wide(directory)
+    let available = Vec.filled<u64>(1u64, 0u64)
+    let total = Vec.filled<u64>(1u64, 0u64)
+    let free = Vec.filled<u64>(1u64, 0u64)
+    if HostApi.disk_free(path.view_of(), mut available, mut total, mut free) == 0 { fail last("GetDiskFreeSpaceExW") }
+    DiskStatus { total_bytes: total[0u64], available_bytes: available[0u64] }
+}
+
+priv fn service_state(manager: u64, name: str) -> ServiceState needs { HostApi, win.Kernel } {
+    let wide = win.wide(name)
+    // SERVICE_QUERY_STATUS
+    let service = HostApi.open_service(manager, wide.view_of(), 4u32)
+    if service == 0u64 {
+        // ERROR_SERVICE_DOES_NOT_EXIST
+        return if win.Kernel.get_last_error() == 1060u32 { .NotInstalled } else { .Unknown }
+    }
+    defer HostApi.close_service(service)
+    // SERVICE_STATUS_PROCESS: the state is the second field.
+    let buffer = Vec.filled<u32>(9u64, 0u32)
+    let needed = Vec.filled<u32>(1u64, 0u32)
+    if HostApi.service_status(service, 0u32, mut buffer, 36u32, mut needed) == 0 { return .Unknown }
+    let state = buffer[1u64]
+    if state == 1u32 { .Stopped }
+    else if state == 2u32 { .StartPending }
+    else if state == 3u32 { .StopPending }
+    else if state == 4u32 { .Running }
+    else if state == 7u32 { .Paused }
+    else { .Unknown }
+}
+
+priv fn services() -> Vec<ServiceStatus> needs { HostApi, win.Kernel } fails { ProbeError } {
+    // SC_MANAGER_CONNECT
+    let manager = HostApi.open_manager(0u64, 0u64, 1u32)
+    if manager == 0u64 { fail last("OpenSCManagerW") }
+    defer HostApi.close_service(manager)
+    let out = Vec.new<ServiceStatus>()
+    for name in required_services() {
+        out.push(ServiceStatus { name: name.clone(), state: service_state(manager, name) })
+    }
+    out
+}
+
+priv fn features() -> Vec<FeatureStatus> needs { Probing } fails { ProbeError } {
+    let filter = Vec.new<str>()
+    for name in required_features() { filter.push("Name = '$name'") }
+    let wql = "SELECT Name, InstallState FROM Win32_OptionalFeature WHERE ${std.text.join(filter, " OR ")}"
+    let properties: Vec<str> = ["Name", "InstallState"]
+    let rows = try {
+        win.wmi_query("ROOT\\CIMV2", wql, properties.view_of())?
+    } catch {
+        e => fail ProbeError { message: "Win32_OptionalFeature: $e" }
+    }
+    let out = Vec.new<FeatureStatus>()
+    for required in required_features() {
+        // A missing row is Unknown, not Disabled, so it fails closed.
+        let state: FeatureState = .Unknown
+        for row in rows {
+            let name: str = match row[0u64] { .Text { text } => text.clone(), _ => "" }
+            if std.text.eq_ignore_ascii_case(name, required) {
+                state = match row[1u64] {
+                    .Int { number } => if number == 1 { .Enabled } else if number == 2 || number == 3 { .Disabled } else { .Unknown },
+                    _ => .Unknown,
+                }
+            }
+        }
+        out.push(FeatureStatus { name: required.clone(), state: state })
+    }
+    out
+}
+
+/// A SID from its text; release it with `win.AclApi.local_free`.
+priv fn sid_of_text(text: str) -> u64 needs { HostApi, win.Kernel } fails { ProbeError } {
+    let wide = win.wide(text)
+    let sid = Vec.filled<u64>(1u64, 0u64)
+    if HostApi.sid_from_text(wide.view_of(), mut sid) == 0 || sid[0u64] == 0u64 { fail last("ConvertStringSidToSidW") }
+    sid[0u64]
+}
+
+/// The localized name of a well-known group, NUL-terminated.
+pub fn group_name_of(sid_text: str) -> Vec<u16> needs { HostApi, win.Kernel, win.AclApi } fails { ProbeError } {
+    let sid = sid_of_text(sid_text)?
+    defer win.AclApi.local_free(sid)
+    let name = Vec.filled<u16>(257u64, 0u16)
+    let domain = Vec.filled<u16>(257u64, 0u16)
+    let name_length = Vec.filled<u32>(1u64, 257u32)
+    let domain_length = Vec.filled<u32>(1u64, 257u32)
+    let kind = Vec.filled<u32>(1u64, 0u32)
+    if HostApi.account_of_sid(0u64, sid, mut name, mut name_length, mut domain, mut domain_length, mut kind) == 0 {
+        fail last("LookupAccountSidW")
+    }
+    name.truncate(name_length[0u64].to_u64() + 1u64)
+    name
+}
+
+priv fn token_member(token: u64, sid_text: str) -> bool needs { HostApi, win.Kernel, win.AclApi } fails { ProbeError } {
+    let sid = sid_of_text(sid_text)?
+    defer win.AclApi.local_free(sid)
+    // CheckTokenMembership wants an impersonation token (SecurityIdentification).
+    let copy = Vec.filled<u64>(1u64, 0u64)
+    if HostApi.duplicate_token(token, 1u32, mut copy) == 0 { fail last("DuplicateToken") }
+    defer win.Kernel.close_handle(copy[0u64])
+    let member = Vec.filled<i32>(1u64, 0)
+    if HostApi.token_membership(copy[0u64], sid, mut member) == 0 { fail last("CheckTokenMembership") }
+    member[0u64] != 0
+}
+
+/// Direct membership of the local group. The member SIDs point into the NetAPI
+/// buffer, so they are compared before it is freed.
+priv fn group_contains(group: [u16], user_sid: u64) -> bool needs { HostApi, win.AclApi } fails { ProbeError } {
+    let buffer = Vec.filled<u64>(1u64, 0u64)
+    let read = Vec.filled<u32>(1u64, 0u32)
+    let total = Vec.filled<u32>(1u64, 0u32)
+    let resume = Vec.filled<u64>(1u64, 0u64)
+    let status = HostApi.group_members(0u64, group, 0u32, mut buffer, 0xFFFF_FFFFu32, mut read, mut total, mut resume)
+    defer if buffer[0u64] != 0u64 { let _ = HostApi.net_free(buffer[0u64]) }
+    // ERROR_NO_SUCH_ALIAS, NERR_GroupNotFound
+    if status == 1376u32 || status == 2220u32 { return false }
+    if status != 0u32 { fail win32("NetLocalGroupGetMembers", status) }
+    if buffer[0u64] != 0u64 {
+        for i in 0u64..read[0u64].to_u64() {
+            if HostApi.equal_sid(win.word_at(buffer[0u64] + i * 8u64), user_sid) != 0 { return true }
+        }
+    }
+    if read[0u64] < total[0u64] { fail ProbeError { message: "NetLocalGroupGetMembers: incomplete local group membership list" } }
+    false
+}
+
+priv fn open_token() -> u64 needs { win.AclApi, win.Kernel } fails { ProbeError } {
+    let token = Vec.filled<u64>(1u64, 0u64)
+    // TOKEN_QUERY | TOKEN_DUPLICATE
+    if win.AclApi.process_token(win.AclApi.current_process(), 10u32, mut token) == 0 { fail last("OpenProcessToken") }
+    token[0u64]
+}
+
+priv fn token_elevated(token: u64) -> bool needs { win.AclApi, win.Kernel } fails { ProbeError } {
+    let elevation = Vec.filled<u64>(1u64, 0u64)
+    let needed = Vec.filled<u32>(1u64, 0u32)
+    // TokenElevation
+    if win.AclApi.token_information(token, 20u32, mut elevation, 4u32, mut needed) == 0 { fail last("GetTokenInformation(TokenElevation)") }
+    elevation[0u64] != 0u64
+}
+
+/// False when the token cannot be read, so the helper fails closed.
+pub fn process_is_elevated() -> bool needs { win.AclApi, win.Kernel } {
+    try {
+        let token = open_token()?
+        defer win.Kernel.close_handle(token)
+        token_elevated(token)?
+    } catch {
+        ProbeError { .. } => false
+    }
+}
+
+priv fn keep_words(_words: Vec<u64>) {}
+
+priv fn user_status() -> UserStatus needs { HostApi, win.AclApi, win.Kernel } fails { ProbeError } {
+    let token = open_token()?
+    defer win.Kernel.close_handle(token)
+    let elevated = token_elevated(token)?
+    let admin = token_member(token, ADMINISTRATORS_SID)?
+    let hyperv = token_member(token, HYPERV_ADMIN_GROUP_SID)?
+    // TOKEN_USER: a pointer to the SID, which lies later in the same buffer.
+    let buffer = Vec.filled<u64>(32u64, 0u64)
+    defer keep_words(buffer)
+    let needed = Vec.filled<u32>(1u64, 0u32)
+    if win.AclApi.token_information(token, 1u32, mut buffer, 256u32, mut needed) == 0 { fail last("GetTokenInformation(TokenUser)") }
+    let group = group_name_of(HYPERV_ADMIN_GROUP_SID)?
+    UserStatus {
+        is_elevated: elevated,
+        is_admin: admin,
+        has_hyperv_admin_token: hyperv,
+        in_hyperv_administrators_group: group_contains(group.view_of(), buffer[0u64])?,
+    }
+}
+
+pub fn probe_host() -> HostSnapshot needs { Probing } fails { ProbeError } {
+    let edition_id = reg_string(CURRENT_VERSION_KEY, "EditionID")? ?? ""
+    let product_name = reg_string(CURRENT_VERSION_KEY, "ProductName")?
+    let product: str = if product_name is .Some(name) { name.clone() } else { "" }
+    let edition = classify_edition(edition_id, product)
+    let build_text: str = if reg_string(CURRENT_VERSION_KEY, "CurrentBuildNumber")? is .Some(b) { b.clone() }
+        else { reg_string(CURRENT_VERSION_KEY, "CurrentBuild")? ?? "" }
+    let build = try {
+        std.num.parse_u32(std.text.trim(build_text))?
+    } catch {
+        _ => fail ProbeError { message: "CurrentBuildNumber: missing or invalid Windows build number" }
+    }
+    HostSnapshot {
+        edition: edition,
+        edition_id: edition_id,
+        product_name: product_name,
+        build: build,
+        ubr: reg_dword(CURRENT_VERSION_KEY, "UBR")? ?? 0u32,
+        architecture: architecture(),
+        // PF_VIRT_FIRMWARE_ENABLED
+        firmware_virtualization_enabled: HostApi.feature_present(21u32) != 0,
+        hyperv_features: features()?,
+        services: services()?,
+        memory: memory()?,
+        disk: disk()?,
+        pending_reboot: pending_reboot()?,
+        policy: policy()?,
+        user: user_status()?,
+    }
+}

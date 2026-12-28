@@ -1,0 +1,111 @@
+/// The pure rules, on every OS.
+namespace winvm
+
+test "versions compare by numeric and text segments" {
+    assert compare_versions("2026.12.0", "2026.9.0") == 1 && compare_versions("2026.12.0", "2026.12.0") == 0
+    assert compare_versions("2026.12.0", "2026.12.1") == -1 && compare_versions("2026.12.0", "2026.12") == 1
+    assert compare_versions("2026-12-0", "2026.12.0") == 0 && compare_versions("2026.12.0+2", "2026.12.0+10") == -1
+    assert compare_versions("0001.02", "1.2") == 0 && compare_versions("1.0", "1.0-rc") == -1 && compare_versions("1.0", "1.a") == 1
+}
+
+test "Content-Range parsing is strict" {
+    let range = parse_content_range("bytes 10-19/100")
+    assert range is .Some(_)
+    if range is .Some(r) { assert r.start == 10 && r.end == 19 && r.total == (.Some(100)) }
+    assert parse_content_range("bytes 0-4/*") is .Some(_)
+    for bad in ["", "items 0-1/10", "bytes 5-4/10", "bytes 0-10/10", "bytes -1-2/10", "bytes 0-1/x", "bytes 0-1"] {
+        assert parse_content_range(bad).is_none()
+    }
+}
+
+test "retry backoff doubles up to its cap" {
+    let p = RetryPolicy { max_attempts: 0 }
+    assert p.attempts() == 1
+    assert p.backoff_ms(1) == 200 && p.backoff_ms(2) == 400 && p.backoff_ms(10) == 5000 && p.backoff_ms(1000) == 5000
+    assert is_transient_status(503) && is_transient_status(429) && !is_transient_status(404)
+}
+
+test "the registry round trips, keeps old bases and refuses other shapes" {
+    let r = ImageRegistry {}
+    let base = base_for("abc", 1)
+    r.record(base, "C:\\x\\a.vhdx", 10)
+    r.record(base, "C:\\x\\a.vhdx", 20)
+    let newer = base_for("abcd", 1)
+    newer.image_version = "2026.12.1"
+    r.record(newer, "C:\\x\\b.vhdx", 30)
+    let again = parse_registry(std.bytes.of_str(r.to_json()).view_of())?
+    assert again.images.len() == 2 && again.to_json() == r.to_json()
+    let current = again.current_for(.X86_64)
+    assert current is .Some(_)
+    if current is .Some(c) { assert c.image_version == "2026.12.1" }
+    assert again.images[0].installed_at_unix_secs == 10
+    assert again.current_for(.Aarch64).is_none()
+    for bad in ["{}", "{\"schema_version\":2,\"images\":[]}", "{\"schema_version\":1,\"images\":[],\"x\":1}", "nope"] {
+        assert (try parse_registry(std.bytes.of_str(bad).view_of())).err() is .Some(.InvalidRegistry(_))
+    }
+}
+
+priv fn fixture_json(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.read("vmcontract/fixtures/manifest/$name")?
+}
+
+test "the signed manifest is verified, held to policy and compared with what is installed" {
+    provide { std.sys.SystemFs } {
+        let keys = vmcontract.parse_trusted_keys(fixture_json("trusted-keys.json")?.view_of())?
+        let json = fixture_json("signed.json")?
+        let verified = parse_verified_manifest(json.view_of(), keys, ManifestPolicy {})?
+        assert verified.key_id == "fixture-test-only-manifest-key" && verified.manifest.image_version == "2026.12.0"
+        let tampered = fixture_json("tampered-release-notes.json")?
+        assert (try parse_verified_manifest(tampered.view_of(), keys, ManifestPolicy {})).err() is .Some(.InvalidSignature)
+        let unknown = fixture_json("unknown-key.json")?
+        assert (try parse_verified_manifest(unknown.view_of(), keys, ManifestPolicy {})).err() is .Some(.UnknownKey(_))
+        let malformed = fixture_json("bad-url.json")?
+        assert (try parse_verified_manifest(malformed.view_of(), keys, ManifestPolicy {})).err() is .Some(.InvalidManifest(_))
+
+        let x86 = select_image(verified.manifest, .X86_64)?
+        for policy in [
+            ManifestPolicy { minimum_image_version: "2027.1" },
+            ManifestPolicy { revoked_image_versions: ["2026.12.0"] },
+            ManifestPolicy { revoked_sha256: [x86.sha256.clone()] },
+            ManifestPolicy { max_image_bytes: 1 },
+        ] {
+            assert (try parse_verified_manifest(json.view_of(), keys, policy)).err() is .Some(.ManifestPolicyViolation(_))
+        }
+
+        let installed = ImageRegistry {}
+        assert installed.update_state(verified.manifest, .X86_64)? is .NotInstalled
+        installed.record(x86, "x", 1)
+        assert installed.update_state(verified.manifest, .X86_64)? is .UpToDate(_)
+        x86.image_version = "2026.11.0"
+        x86.sha256 = "a".repeat(64)
+        installed.images = []
+        installed.record(x86, "x", 1)
+        assert installed.update_state(verified.manifest, .X86_64)? is .UpdateAvailable { .. }
+        x86.image_version = "2027.1.0"
+        installed.record(x86, "x", 2)
+        assert installed.update_state(verified.manifest, .X86_64)? is .InstalledNewer { .. }
+    }
+}
+
+test "a redirect stays on https, whatever the host" {
+    let from = "https://images.example/dir/file.vhdx?sig=1"
+    assert win.redirect_url(from, "https://cdn.other.example/x?k=2", false)? == "https://cdn.other.example/x?k=2"
+    assert win.redirect_url(from, "//cdn.example/x", false)? == "https://cdn.example/x"
+    assert win.redirect_url(from, "/x", false)? == "https://images.example/x"
+    assert win.redirect_url(from, "next.vhdx", false)? == "https://images.example/dir/next.vhdx"
+    for to in ["http://images.example/x", "http://127.0.0.1/x", "ftp://images.example/x", "file:///c:/x",
+        "https://user@images.example/x", "https://", "https://a b/x"] {
+        let refused = try win.redirect_url(from, to, false)
+        assert refused is .Err(_)
+        if refused is .Err(e) { assert !e.transient }
+    }
+    // Not even the test switch lets https fall back to plain http.
+    assert (try win.redirect_url(from, "http://127.0.0.1/x", true)).is_err()
+}
+
+test "certificate and redirect errors are never retried" {
+    for code in [12175u32, 12157u32, 12044u32, 12037u32, 12038u32, 12045u32, 12057u32, 12169u32, 12170u32, 12179u32, 12156u32] {
+        assert !win.winhttp_error(code).transient
+    }
+    for code in [12002u32, 12029u32, 12030u32, 12152u32] { assert win.winhttp_error(code).transient }
+}

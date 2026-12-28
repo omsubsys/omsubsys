@@ -1,0 +1,540 @@
+/// The input engine a viewer window drives. It makes no Win32 calls: the
+/// caller passes what Windows reported and sends what `drain` returns.
+namespace wininput
+
+/// The fields of a `WM_KEY*` or `WM_SYSKEY*` message: `wParam`, and from
+/// `lParam` the scan code (bits 16..23) and extended flag (bit 24).
+@derive(Copy, Eq)
+pub struct KeyEvent {
+    pub vkey: u16
+    pub scancode: u16
+    pub extended: bool
+}
+
+/// What `ToUnicodeEx` returned for a key press. Pass flag 4 (leave the
+/// keyboard state alone): the engine composes dead keys itself.
+@derive(Eq)
+pub enum Translation {
+    /// It returned 0.
+    Nothing
+    /// The characters it wrote.
+    Text(str)
+    /// It returned a negative value: the accent it wrote, or
+    /// `MapVirtualKeyW(vk, MAPVK_VK_TO_CHAR) & 0x7FFF`.
+    Dead(u32)
+}
+
+/// Why input was not sent.
+@derive(Copy, Eq)
+pub enum Refused {
+    /// Keys are suppressed while an IME is composing.
+    Composing
+    /// A character the guest cannot be given.
+    Character(u32)
+    UnknownKey
+    /// A side button.
+    Button
+    HorizontalWheel
+    NoFrame
+    OutsideFrame
+    NotFocused
+    Hidden
+    Detached
+    Faulted
+    /// The queue filled; releases were queued. Drain before sending more.
+    Overflow
+}
+
+/// A host key being held.
+@derive(Copy)
+priv struct Held {
+    key: KeyEvent
+    keysym: u32
+    /// The guest was sent a press and is owed a release.
+    emitted: bool
+    /// What Shift this key's character needs; `.None` follows the host.
+    shift: Option<bool>
+    /// A named key, under the host's Shift.
+    named: bool
+}
+
+/// The modifier keys held in the guest.
+@derive(Copy)
+priv struct Guest {
+    shift: bool = false
+    control: bool = false
+    alt: bool = false
+    meta: bool = false
+}
+
+pub struct Engine {
+    priv queue: Queue
+    priv focused: bool = false
+    priv visible: bool = true
+    priv detached: bool = false
+    priv faulted: bool = false
+    priv composing: bool = false
+    priv modifiers: Modifiers = Modifiers {}
+    priv guest: Guest = Guest {}
+    priv dead: Option<u32> = .None
+    /// Control is down on the host but not yet sent: AltGr begins with a fake
+    /// left Control, which only the next event tells apart.
+    priv control_waiting: bool = false
+    /// AltGr's Control has gone up before its right Alt.
+    priv altgr_ending: bool = false
+    priv keys: Vec<Held>
+    priv buttons: Vec<u8>
+    priv frame: (u32, u32)
+    priv client: (u32, u32)
+    priv last: Option<(u32, u32)> = .None
+    priv wheel_rest: i64 = 0
+}
+
+/// A new engine is unfocused and has no frame.
+pub fn Engine.new(capacity: u64) -> Engine {
+    Engine { queue: Queue.new(capacity), keys: Vec.new<Held>(), buttons: Vec.new<u8>(), frame: (0, 0), client: (0, 0) }
+}
+
+/// Fresh for a new connection. The frame and focus must be given again.
+pub fn Engine.reset(mut e: Engine) {
+    let capacity = e.queue.capacity
+    e = Engine.new(capacity)
+}
+
+/// The frame's size and the client area's, both in physical pixels. Calling it
+/// again with the same sizes does nothing.
+pub fn Engine.set_view(mut e: Engine, frame: (u32, u32), client: (u32, u32)) {
+    if e.frame.0 == frame.0 && e.frame.1 == frame.1 && e.client.0 == client.0 && e.client.1 == client.1 { return }
+    e.frame = frame
+    e.client = client
+    e.last = .None
+    e.wheel_rest = 0
+    e.queue.clear_pending_motion()
+}
+
+/// Takes the queued input in sending order.
+pub fn Engine.drain(mut e: Engine) -> Vec<protocol.Input> { e.queue.drain() }
+
+pub fn Engine.queued(e: Engine) -> u64 { e.queue.len() }
+
+pub fn Engine.is_overflowed(e: Engine) -> bool { e.queue.is_overflowed() }
+
+/// Whether anything is held in the guest.
+pub fn Engine.has_held_input(e: Engine) -> bool {
+    e.keys.len() > 0 || e.buttons.len() > 0 || e.guest.shift || e.guest.control || e.guest.alt || e.guest.meta
+}
+
+/// A button is down: the viewer keeps mouse capture while true.
+pub fn Engine.dragging(e: Engine) -> bool { e.buttons.len() > 0 }
+
+priv fn Engine.refusal(e: Engine) -> Option<Refused> {
+    if e.detached { return .Some(.Detached) }
+    if e.faulted { return .Some(.Faulted) }
+    if e.queue.is_overflowed() { return .Some(.Overflow) }
+    if !e.visible { return .Some(.Hidden) }
+    if !e.focused { return .Some(.NotFocused) }
+    .None
+}
+
+/// Queues releases for everything held, then `ReleaseAll`.
+priv fn Engine.release_all(mut e: Engine) {
+    e.queue.clear_pending_motion()
+    e.wheel_rest = 0
+    e.last = .None
+    e.dead = .None
+    e.control_waiting = false
+    e.altgr_ending = false
+    for i in 0..e.buttons.len() {
+        e.queue.push_priority(.Button { button: button_value(e.buttons[e.buttons.len() - 1 - i]), pressed: false })
+    }
+    for i in 0..e.keys.len() {
+        let held = e.keys[e.keys.len() - 1 - i]
+        if held.emitted { e.queue.push_priority(.Key { keysym: held.keysym, pressed: false }) }
+    }
+    if e.guest.meta { e.queue.push_priority(.Key { keysym: SUPER_L, pressed: false }) }
+    if e.guest.alt { e.queue.push_priority(.Key { keysym: ALT_L, pressed: false }) }
+    if e.guest.control { e.queue.push_priority(.Key { keysym: CONTROL_L, pressed: false }) }
+    if e.guest.shift { e.queue.push_priority(.Key { keysym: SHIFT_L, pressed: false }) }
+    e.queue.push_priority(.ReleaseAll)
+    e.keys.clear()
+    e.buttons.clear()
+    e.guest = Guest {}
+    e.modifiers = Modifiers {}
+}
+
+/// Only 1 to 5 are ever stored or asked for.
+priv fn button_value(n: u8) -> protocol.Button {
+    match protocol.Button.check(n) {
+        .Some(button) => button
+        .None => 1
+    }
+}
+
+priv fn Engine.overflow(mut e: Engine) -> Option<Refused> {
+    e.release_all()
+    e.queue.mark_overflowed()
+    .Some(.Overflow)
+}
+
+priv fn Engine.commit(mut e: Engine, events: Vec<protocol.Input>) -> Option<Refused> {
+    if e.queue.push_batch(events.view_of()) { .None } else { e.overflow() }
+}
+
+/// The Shift the latest held key needs, so a rollover release restores it.
+priv fn Engine.wanted_shift(e: Engine, host: bool) -> bool {
+    for i in 0..e.keys.len() {
+        let held = e.keys[e.keys.len() - 1 - i]
+        if held.shift is .Some(needed) { return needed }
+        if held.named { return host }
+    }
+    host
+}
+
+priv fn Engine.shift_to(mut e: Engine, mut events: Vec<protocol.Input>, target: bool) {
+    if e.guest.shift == target { return }
+    events.push(.Key { keysym: SHIFT_L, pressed: target })
+    e.guest.shift = target
+}
+
+priv fn Engine.restore_shift(mut e: Engine, mut events: Vec<protocol.Input>) {
+    let target = e.wanted_shift(e.modifiers.shift)
+    e.shift_to(mut events, target)
+}
+
+/// Sends the Control held back, ahead of what it modifies.
+priv fn Engine.send_control(mut e: Engine) -> Option<Refused> {
+    if !e.control_waiting { return .None }
+    let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
+    events.push(.Key { keysym: CONTROL_L, pressed: true })
+    if e.commit(events) is .Some(why) { return .Some(why) }
+    e.control_waiting = false
+    e.guest.control = true
+    .None
+}
+
+/// The modifier snapshot, before each key event and on changes. Lock keys are
+/// not forwarded, nor AltGr's Ctrl and Alt. Control alone waits for the next
+/// key, pointer event or modifier; released first, it is sent as a tap.
+pub fn Engine.set_modifiers(mut e: Engine, m: Modifiers) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    let ending = m.alt && !m.control && !m.alt_gr && (e.modifiers.alt_gr || e.altgr_ending)
+    let next = Guest {
+        shift: e.wanted_shift(m.shift)
+        control: m.control && !m.alt_gr
+        alt: m.alt && !m.alt_gr && !ending
+        meta: m.meta
+    }
+    let now = e.guest
+    let others = now.shift != next.shift || now.alt != next.alt || now.meta != next.meta
+    let waiting = next.control && !now.control && !others
+    let tapped = e.control_waiting && !next.control && !m.alt_gr
+    let events = Vec.new<protocol.Input>()
+    if now.shift != next.shift { events.push(.Key { keysym: SHIFT_L, pressed: next.shift }) }
+    if tapped {
+        events.push(.Key { keysym: CONTROL_L, pressed: true })
+        events.push(.Key { keysym: CONTROL_L, pressed: false })
+    } else if !waiting && now.control != next.control {
+        events.push(.Key { keysym: CONTROL_L, pressed: next.control })
+    }
+    if now.alt != next.alt { events.push(.Key { keysym: ALT_L, pressed: next.alt }) }
+    if now.meta != next.meta { events.push(.Key { keysym: SUPER_L, pressed: next.meta }) }
+    if e.commit(events) is .Some(why) { return .Some(why) }
+    e.modifiers = m
+    e.altgr_ending = ending
+    e.control_waiting = waiting
+    e.guest = next
+    if waiting { e.guest.control = false }
+    .None
+}
+
+/// The same physical key, whatever Num Lock made of its virtual key meanwhile.
+priv fn Engine.find(e: Engine, key: KeyEvent) -> Option<u64> {
+    for i in 0..e.keys.len() {
+        let held = e.keys[i].key
+        let same = if key.scancode == 0 { held.vkey == key.vkey } else { held.scancode == key.scancode }
+        if same && held.extended == key.extended { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Engine.active(e: Engine, keysym: u32) -> bool {
+    for held in e.keys {
+        if held.emitted && held.keysym == keysym { return true }
+    }
+    false
+}
+
+/// A key held but not down in the guest.
+priv fn Engine.hold_silently(mut e: Engine, key: KeyEvent) {
+    e.keys.push(Held { key: key, keysym: 0, emitted: false, shift: .None, named: false })
+}
+
+/// A key press or host auto-repeat. A repeat presses the held keysym again, as
+/// the Mac client does. Modifiers go through `set_modifiers` only.
+pub fn Engine.key_down(mut e: Engine, key: KeyEvent, translation: Translation) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    // VK_PROCESSKEY is the IME's; VK_PACKET's character arrives in WM_CHAR.
+    if e.composing || key.vkey == 0xE5 { return .Some(.Composing) }
+    if key.vkey == 0xE7 { return .None }
+    if e.find(key) is .Some(at) {
+        if e.send_control() is .Some(why) { return .Some(why) }
+        let held = e.keys[at]
+        if !held.emitted { return .None }
+        let events = Vec.new<protocol.Input>()
+        let target = if held.shift is .Some(needed) { needed } else { e.modifiers.shift }
+        e.shift_to(mut events, target)
+        events.push(.Key { keysym: held.keysym, pressed: true })
+        return e.commit(events)
+    }
+    // Modifiers leave a dead key pending, as Windows does: AltGr may type the
+    // accent or the letter. A shortcut cancels it below.
+    if is_modifier_vkey(key.vkey) { return .None }
+    if e.send_control() is .Some(why) { return .Some(why) }
+    // The keypad's decimal key is a comma on some layouts.
+    let decimal = key.vkey == 0x6E && translation is .Text(_)
+    if !decimal && named_keysym(key.vkey) is .Some(keysym) {
+        e.dead = .None
+        return e.press_named(key, keysym)
+    }
+    if is_shortcut(e.modifiers) { e.dead = .None }
+    match translation {
+        .Nothing => {
+            e.dead = .None
+            e.hold_silently(key)
+            .Some(.UnknownKey)
+        }
+        .Dead(accent) => {
+            e.dead = if accent == 0 { .None } else { .Some(normalize_dead(accent)) }
+            e.hold_silently(key)
+            .None
+        }
+        .Text(text) => e.press_text(key, text)
+    }
+}
+
+pub fn Engine.key_up(mut e: Engine, key: KeyEvent) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    if key.vkey == 0xE5 || key.vkey == 0xE7 { return .None }
+    if is_modifier_vkey(key.vkey) { return .None }
+    let .Some(at) = e.find(key) else { return .None }
+    let held = e.keys[at]
+    let _ = e.keys.remove(at) catch { std.NotFound { .. } => return .None }
+    if !held.emitted { return .None }
+    let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
+    events.push(.Key { keysym: held.keysym, pressed: false })
+    e.restore_shift(mut events)
+    e.commit(events)
+}
+
+priv fn Engine.press_named(mut e: Engine, key: KeyEvent, keysym: u32) -> Option<Refused> {
+    if e.active(keysym) {
+        e.hold_silently(key)
+        return .None
+    }
+    let events = Vec.new<protocol.Input>()
+    e.shift_to(mut events, e.modifiers.shift)
+    events.push(.Key { keysym: keysym, pressed: true })
+    if e.commit(events) is .Some(why) { return .Some(why) }
+    e.keys.push(Held { key: key, keysym: keysym, emitted: true, shift: .None, named: true })
+    .None
+}
+
+priv fn Engine.press_text(mut e: Engine, key: KeyEvent, text: str) -> Option<Refused> {
+    let chars = Vec.new<u32>()
+    for ch in text.chars() { chars.push(ch + 0) }
+    if std.mem.replace(mut e.dead, .None) is .Some(accent) {
+        if chars.len() == 0 {
+            chars.push(accent)
+        } else if compose_dead(accent, chars[0]) is .Some(made) {
+            chars[0] = made
+        } else {
+            let first = chars[0]
+            chars[0] = accent
+            let rest = Vec.new<u32>()
+            rest.push(accent)
+            rest.push(first)
+            for i in 1..chars.len() { rest.push(chars[i]) }
+            chars = rest
+        }
+    }
+    if chars.len() == 0 {
+        e.hold_silently(key)
+        return .None
+    }
+    let strokes = Vec.new<Stroke>()
+    for c in chars {
+        let .Some(s) = stroke(c) else {
+            e.hold_silently(key)
+            return .Some(.Character(c))
+        }
+        strokes.push(s)
+    }
+    if strokes.len() > 1 {
+        e.hold_silently(key)
+        return e.tap(strokes)
+    }
+    let only = strokes[0]
+    if e.active(only.keysym) {
+        e.keys.push(Held { key: key, keysym: only.keysym, emitted: false, shift: .None, named: false })
+        return .None
+    }
+    let events = Vec.new<protocol.Input>()
+    e.shift_to(mut events, only.shift)
+    events.push(.Key { keysym: only.keysym, pressed: true })
+    if e.commit(events) is .Some(why) { return .Some(why) }
+    e.keys.push(Held { key: key, keysym: only.keysym, emitted: true, shift: .Some(only.shift), named: false })
+    .None
+}
+
+priv fn Engine.tap(mut e: Engine, strokes: Vec<Stroke>) -> Option<Refused> {
+    let events = Vec.new<protocol.Input>()
+    for s in strokes {
+        e.shift_to(mut events, s.shift)
+        events.push(.Key { keysym: s.keysym, pressed: true })
+        events.push(.Key { keysym: s.keysym, pressed: false })
+    }
+    e.restore_shift(mut events)
+    e.commit(events)
+}
+
+/// Types committed text, such as an IME result. All of it or none.
+pub fn Engine.text(mut e: Engine, text: str) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    if e.composing { return .Some(.Composing) }
+    e.dead = .None
+    let strokes = Vec.new<Stroke>()
+    for ch in text.chars() {
+        let c: u32 = ch + 0
+        let .Some(s) = stroke(c) else { return .Some(.Character(c)) }
+        strokes.push(s)
+    }
+    if strokes.len() == 0 { return .None }
+    if e.send_control() is .Some(why) { return .Some(why) }
+    e.tap(strokes)
+}
+
+/// True from `WM_IME_STARTCOMPOSITION` to `WM_IME_ENDCOMPOSITION`.
+pub fn Engine.set_composing(mut e: Engine, composing: bool) {
+    e.composing = composing
+    if composing { e.dead = .None }
+}
+
+/// On `WM_INPUTLANGCHANGE`.
+pub fn Engine.layout_changed(mut e: Engine) { e.dead = .None }
+
+priv fn Engine.queue_motion(mut e: Engine, at: (u32, u32)) -> Option<Refused> {
+    if e.last is .Some(old) && old.0 == at.0 && old.1 == at.1 { return .None }
+    if e.send_control() is .Some(why) { return .Some(why) }
+    e.last = .Some(at)
+    e.queue.push_motion(at.0, at.1)
+    .None
+}
+
+/// Motion over the margins is dropped, unless a drag clamps it to the edge.
+pub fn Engine.motion(mut e: Engine, x: i32, y: i32) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    if fit(e.frame.0, e.frame.1, e.client.0, e.client.1).is_none() { return .Some(.NoFrame) }
+    let .Some(at) = map_point(e.frame, e.client, x, y, e.dragging()) else { return .None }
+    e.queue_motion(at)
+}
+
+/// A press must be on the picture; a release is clamped to it.
+pub fn Engine.button(mut e: Engine, button: PointerButton, pressed: bool, x: i32, y: i32) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    let .Some(number) = x11_button(button) else { return .Some(.Button) }
+    if fit(e.frame.0, e.frame.1, e.client.0, e.client.1).is_none() { return .Some(.NoFrame) }
+    let found: Option<u64> = .None
+    for i in 0..e.buttons.len() {
+        if e.buttons[i] == number { found = .Some(i) }
+    }
+    if pressed {
+        if found is .Some(_) { return .None }
+        let .Some(at) = map_point(e.frame, e.client, x, y, false) else { return .Some(.OutsideFrame) }
+        if e.send_control() is .Some(why) { return .Some(why) }
+        if e.queue_motion(at) is .Some(why) { return .Some(why) }
+        let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
+        events.push(.Button { button: button_value(number), pressed: true })
+        if e.commit(events) is .Some(why) { return .Some(why) }
+        e.buttons.push(number)
+        return .None
+    }
+    let .Some(i) = found else { return .None }
+    // Forgotten first, so an overflow does not release it twice.
+    let _ = e.buttons.remove(i) catch { std.NotFound { .. } => return .None }
+    if e.send_control() is .Some(why) { return .Some(why) }
+    if map_point(e.frame, e.client, x, y, true) is .Some(at) {
+        if e.queue_motion(at) is .Some(why) { return .Some(why) }
+    }
+    let events: Vec<protocol.Input> = Vec.new<protocol.Input>()
+    events.push(.Button { button: button_value(number), pressed: false })
+    e.commit(events)
+}
+
+/// `WM_MOUSEWHEEL`'s delta, at client coordinates (the message gives screen
+/// ones). Parts of a notch add up; notches past the cap wait for the next.
+pub fn Engine.wheel(mut e: Engine, delta: i32, x: i32, y: i32) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    if delta == 0 { return .None }
+    if fit(e.frame.0, e.frame.1, e.client.0, e.client.1).is_none() { return .Some(.NoFrame) }
+    let .Some(at) = map_point(e.frame, e.client, x, y, false) else { return .Some(.OutsideFrame) }
+    let total = e.wheel_rest + delta.to_i64()
+    let notches = std.num.clamp(total / WHEEL_DELTA, 0 - MAX_WHEEL_NOTCHES, MAX_WHEEL_NOTCHES)
+    e.wheel_rest = total - notches * WHEEL_DELTA
+    if notches == 0 { return .None }
+    let button: protocol.Button = if notches > 0 { 4 } else { 5 }
+    let count = if notches > 0 { notches } else { 0 - notches }
+    let events = Vec.new<protocol.Input>()
+    for _ in 0..count.to_u64() {
+        events.push(.Button { button: button, pressed: true })
+        events.push(.Button { button: button, pressed: false })
+    }
+    if e.send_control() is .Some(why) { return .Some(why) }
+    if e.queue_motion(at) is .Some(why) { return .Some(why) }
+    e.commit(events)
+}
+
+/// `WM_MOUSEHWHEEL`: the agent has no buttons 6 and 7.
+pub fn Engine.horizontal_wheel(e: Engine) -> Option<Refused> {
+    if e.refusal() is .Some(why) { return .Some(why) }
+    .Some(.HorizontalWheel)
+}
+
+/// `WM_SETFOCUS`.
+pub fn Engine.focus_gained(mut e: Engine) {
+    if !e.detached && !e.faulted { e.focused = true }
+}
+
+/// `WM_KILLFOCUS`: releases everything.
+pub fn Engine.focus_lost(mut e: Engine) {
+    if !e.focused { return }
+    e.focused = false
+    e.release_all()
+}
+
+pub fn Engine.shown(mut e: Engine) {
+    if !e.detached && !e.faulted { e.visible = true }
+}
+
+/// Minimised, or the guest hid the window.
+pub fn Engine.hidden(mut e: Engine) {
+    if !e.visible { return }
+    e.visible = false
+    e.release_all()
+}
+
+/// The window is closing: releases everything, and takes nothing more.
+pub fn Engine.detach(mut e: Engine) {
+    if e.detached { return }
+    e.detached = true
+    e.focused = false
+    e.visible = false
+    e.release_all()
+}
+
+/// The stream failed or ended. `reset` for the next one.
+pub fn Engine.disconnected(mut e: Engine) {
+    if e.faulted { return }
+    e.faulted = true
+    e.focused = false
+    e.release_all()
+}

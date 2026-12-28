@@ -1,5 +1,6 @@
 name: Windows
 
+# Tests the Blood client on x64 and builds it for x64 and ARM64.
 # See docs/windows-testing.md for tests that require hardware or a desktop session.
 # Keep credentials, VM images, seed files and signed artifacts out of the cache.
 
@@ -29,8 +30,8 @@ jobs:
         env:
           REPOSITORY_VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
-          x64='{"name":"x64","runner":"windows-2025","target":"x86_64-pc-windows-msvc"}'
-          arm64='{"name":"arm64","runner":"windows-11-arm","target":"aarch64-pc-windows-msvc"}'
+          x64='{"name":"x64","runner":"windows-2025"}'
+          arm64='{"name":"arm64","runner":"windows-11-arm"}'
           if [ "$REPOSITORY_VISIBILITY" = "public" ]; then
             echo "include=[$x64,$arm64]" >> "$GITHUB_OUTPUT"
           else
@@ -38,11 +39,62 @@ jobs:
             echo "include=[$x64]" >> "$GITHUB_OUTPUT"
           fi
 
-  windows:
-    name: Windows ${{ matrix.name }}
-    needs: plan
+  # The launcher installs these on a Linux machine. scripts/build-guest-binaries
+  # builds all three from pinned commits, so this does not share release.yml's job.
+  linux-agents:
+    name: Linux agents ${{ matrix.arch }}
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    timeout-minutes: 45
+    strategy:
+      matrix:
+        include:
+          - { arch: x86_64, docker: amd64, runner: ubuntu-24.04 }
+          - { arch: aarch64, docker: arm64, runner: ubuntu-24.04-arm }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Name them by their pinned revisions and build recipe
+        id: pins
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          name=$(scripts/windows/linux-agents name "$ARCH")
+          echo "name=$name" >> "$GITHUB_OUTPUT"
+
+      - name: Cache by that name
+        id: cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: dist/linux-agents
+          key: ${{ steps.pins.outputs.name }}
+
+      - name: Build and checksum
+        if: steps.cache.outputs.cache-hit != 'true'
+        env:
+          ARCH: ${{ matrix.arch }}
+          DOCKER_ARCH: ${{ matrix.docker }}
+        run: |
+          scripts/build-guest-binaries "$RUNNER_TEMP/built" "$DOCKER_ARCH"
+          mkdir -p dist/linux-agents
+          for program in x11-bridge-agent wayland-bridge-agent omsubsys-server; do
+            cp "$RUNNER_TEMP/built/$program" "dist/linux-agents/$program-$ARCH"
+            (cd dist/linux-agents && sha256sum "$program-$ARCH" > "$program-$ARCH.sha256")
+          done
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ${{ steps.pins.outputs.name }}
+          path: dist/linux-agents
+          if-no-files-found: error
+          retention-days: 30
+
+  blood:
+    name: Blood ${{ matrix.name }}
+    needs: [plan, linux-agents]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -52,29 +104,59 @@ jobs:
         with:
           persist-credentials: false
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - name: Cache the pinned tools
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
-          components: clippy,rustfmt
-          targets: ${{ matrix.target }}
+          path: C:\dev\tools
+          key: windows-tools-${{ runner.arch }}-${{ hashFiles('scripts/windows/provision-tools.ps1') }}
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Fetch Blood, Clang and Git (checksums pinned)
+        shell: pwsh
+        run: |
+          .\scripts\windows\provision-tools.ps1
+          # Blood refuses a cache inside the checkout.
+          "BLOOD_CACHE_DIR=$env:RUNNER_TEMP\blood-cache" >> $env:GITHUB_ENV
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          workspaces: .
-          key: ${{ matrix.target }}
-          cache-on-failure: false
+          pattern: linux-agents-*
+          path: ${{ runner.temp }}\agents
+          merge-multiple: true
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
+      # build.ps1 checks every .sha256 before packing them.
+      - name: Have the builds pack the Linux agents
+        shell: pwsh
+        run: '"OMSUBSYS_LINUX_AGENTS=$env:RUNNER_TEMP\agents" >> $env:GITHUB_ENV'
 
-      - name: Check workspace crates
-        run: cargo check --workspace --all-targets --locked --target ${{ matrix.target }}
+      # `blood test` takes no --target, and the ARM64 runner only has the x64
+      # Blood, so tests run on x64 and ARM64 is build-only.
+      - name: Test the Blood packages
+        if: matrix.name == 'x64'
+        shell: pwsh
+        run: .\scripts\windows\test.ps1
 
-      - name: Lint workspace crates
-        run: cargo clippy --workspace --all-targets --locked --target ${{ matrix.target }} -- -D warnings
+      - name: Build the viewer and Hyper-V helper
+        shell: pwsh
+        run: >
+          .\scripts\windows\build.ps1 -Out "$env:RUNNER_TEMP\out"
+          -Program winviewer.main=omsubsys-viewer.exe,winhyperv_helper.main=omsubsys-hyperv-helper.exe
+          ${{ matrix.name == 'arm64' && '-Target windows-arm64' || '' }}
 
-      - name: Build workspace crates
-        run: cargo build --workspace --locked --target ${{ matrix.target }}
+      # Blood 0.0.23 compiles `ui`'s C with -fno-gnu-inline-asm, which the ARM64
+      # Windows headers in Clang 22 refuse, so the ARM64 launcher does not build
+      # yet. Allowed to fail on ARM64 only.
+      - name: Build the launcher
+        continue-on-error: ${{ matrix.name == 'arm64' }}
+        shell: pwsh
+        run: >
+          .\scripts\windows\build.ps1 -Out "$env:RUNNER_TEMP\out"
+          -Program winclient.main=omsubsys.exe
+          ${{ matrix.name == 'arm64' && '-Target windows-arm64' || '' }}
 
-      - name: Test workspace crates (non-interactive)
-        run: cargo test --workspace --locked --target ${{ matrix.target }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: omsubsys-blood-windows-${{ matrix.name }}
+          # The whole folder: it runs as it is.
+          path: ${{ runner.temp }}\out
+          if-no-files-found: error
+          retention-days: 7

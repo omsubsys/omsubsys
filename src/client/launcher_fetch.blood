@@ -1,6 +1,5 @@
 /// One SSH command with a binary reply that can be cancelled, and the catalogue
-/// retry. Port of `Task` as `Catalogue` and `icons` in
-/// `crates/omsubsys-core/src/remote.rs` use it. The direct agent's catalogue is
+/// retry, which the catalogue and the icons use. The direct agent's catalogue is
 /// a `Fetch`, the guest server's a `GuestRequest`; both can be stopped.
 namespace client
 

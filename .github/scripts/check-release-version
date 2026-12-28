@@ -12,24 +12,16 @@ if ! printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-
     exit 1
 fi
 
-manifest_version=$(awk -F ' *= *' '
-    /^\[workspace\.package\]$/ { found = 1; next }
-    /^\[/ { found = 0 }
-    found && $1 == "version" {
-        gsub(/^"|"$/, "", $2)
-        print $2
-        exit
-    }
-' Cargo.toml)
+version=$(cat VERSION)
 
-if [ -z "$manifest_version" ]; then
-    echo "could not read workspace.package.version from Cargo.toml" >&2
+if [ -z "$version" ]; then
+    echo "VERSION is empty" >&2
     exit 1
 fi
 
-if [ "v$manifest_version" != "$tag" ]; then
-    echo "tag $tag does not match Cargo.toml workspace version $manifest_version" >&2
+if [ "v$version" != "$tag" ]; then
+    echo "tag $tag does not match the version in VERSION, $version" >&2
     exit 1
 fi
 
-echo "release version $manifest_version matches $tag"
+echo "release version $version matches $tag"

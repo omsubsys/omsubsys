@@ -1,0 +1,17 @@
+namespace omcore
+
+test "frames become premultiplied BGRA" {
+    let rgba: Vec<u8> = [10u8, 20u8, 30u8, 255u8, 200u8, 100u8, 50u8, 128u8, 9u8, 9u8, 9u8, 0u8]
+    let out = premultiply(rgba.view_of())
+    let want: Vec<u8> = [30u8, 20u8, 10u8, 255u8, 25u8, 50u8, 100u8, 128u8, 0u8, 0u8, 0u8, 0u8]
+    assert out == want
+}
+
+test "motion is held until the pacing interval passes" {
+    let pacer = Pacer {}
+    let ready = Vec.new<StreamControl>()
+    pacer.admit(.Input([.Motion { x: 1, y: 2 }]), mut ready)
+    assert ready.len() == 0
+    pacer.due(1_000_000_000, mut ready)
+    assert ready.len() == 1
+}

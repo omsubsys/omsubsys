@@ -1,0 +1,117 @@
+/// One viewer per app, and what a running one needs from Windows.
+namespace win
+
+pub const WM_CLIPBOARDUPDATE: u32 = 0x031D
+
+pub shareable extern service Instance {
+    fn split_command(line: u64, @ptr mut count: [i32]) -> u64 = "CommandLineToArgvW";
+    fn local_free(block: u64) -> u64 = "LocalFree";
+    fn create_mutex(security: u64, owned: i32, name: u64) -> u64 = "CreateMutexW";
+    fn find_next(parent: u64, after: u64, class: u64, title: u64) -> u64 = "FindWindowExW";
+    fn set_prop(window: u64, name: u64, value: u64) -> i32 = "SetPropW";
+    fn get_prop(window: u64, name: u64) -> u64 = "GetPropW";
+    fn is_visible(window: u64) -> i32 = "IsWindowVisible";
+    fn is_iconic(window: u64) -> i32 = "IsIconic";
+    fn show_window(window: u64, command: i32) -> i32 = "ShowWindow";
+    fn set_foreground(window: u64) -> i32 = "SetForegroundWindow";
+    fn listen_clipboard(window: u64) -> i32 = "AddClipboardFormatListener";
+    fn set_hook(kind: i32, procedure: u64, module: u64, thread: u32) -> u64 = "SetWindowsHookExW";
+    fn unhook(hook: u64) -> i32 = "UnhookWindowsHookEx";
+    fn next_hook(hook: u64, code: i32, wparam: u64, lparam: i64) -> i64 = "CallNextHookEx";
+    fn thread_id() -> u32 = "GetCurrentThreadId";
+    fn create_thread(security: u64, stack: u64, start: u64, parameter: u64, flags: u32, id: u64) -> u64 = "CreateThread";
+    fn wait(handle: u64, ms: u32) -> u32 = "WaitForSingleObject";
+    @c_symbol("omsubsys_viewer_box")
+    fn box_entry() -> std.ffi.CFn<fn(u64) -> u32>;
+}
+
+/// The lock for `name` in this session, or 0 when another process holds it.
+/// Close the handle to give it up.
+pub fn claim_instance(name: str) -> u64 needs { Instance, Kernel, std.Unsafe } {
+    let wide_name = wide_alloc("Local\\$name")
+    let lock = Instance.create_mutex(0u64, 0, wide_name)
+    // ERROR_ALREADY_EXISTS
+    let existed = Kernel.get_last_error() == 183u32
+    free(wide_name)
+    if existed && lock != 0u64 {
+        let _ = Kernel.close_handle(lock)
+        return 0u64
+    }
+    lock
+}
+
+/// Marks a window and hears of clipboard changes through it.
+pub fn adopt_window(window: u64, name: str) needs { Instance, Kernel, std.Unsafe } {
+    let wide_name = wide_alloc(name)
+    let _ = Instance.set_prop(window, wide_name, 1u64)
+    free(wide_name)
+    let _ = Instance.listen_clipboard(window)
+}
+
+/// Brings the front window marked `name` forward: a shown one before a
+/// minimised one, as the Mac does. False when there is none.
+pub fn raise_window(name: str) -> bool needs { Instance, Kernel, std.Unsafe } {
+    let wide_name = wide_alloc(name)
+    let window = 0u64
+    let shown = 0u64
+    let minimised = 0u64
+    loop {
+        window = Instance.find_next(0u64, window, 0u64, 0u64)
+        if window == 0u64 { break }
+        if Instance.get_prop(window, wide_name) == 0u64 || Instance.is_visible(window) == 0 { continue }
+        if Instance.is_iconic(window) != 0 {
+            if minimised == 0u64 { minimised = window }
+        } else if shown == 0u64 {
+            shown = window
+        }
+    }
+    free(wide_name)
+    let target = if shown != 0u64 { shown } else { minimised }
+    if target == 0u64 { return false }
+    // SW_RESTORE
+    if shown == 0u64 { let _ = Instance.show_window(target, 9) }
+    let _ = Instance.set_foreground(target)
+    true
+}
+
+/// An error box on a thread of its own, so the windows keep working under it.
+/// Returns the thread for `wait_box`.
+pub fn show_box(text: str) -> u64 needs { Instance, Kernel, std.Unsafe } {
+    let body = wide_alloc(text)
+    let thread = Instance.create_thread(0u64, 0u64, Instance.box_entry().raw(), body, 0u32, 0u64)
+    if thread == 0u64 { free(body) }
+    thread
+}
+
+/// Until the user has dismissed it.
+pub fn wait_box(thread: u64) needs { Instance, Kernel } {
+    let _ = Instance.wait(thread, 0xFFFF_FFFFu32)
+    let _ = Kernel.close_handle(thread)
+}
+
+@c_fn("omsubsys_viewer_box")
+pub fn viewer_box_imp(body: u64) -> u32 {
+    provide { std.Unsafe } { provide { User, Kernel } {
+        let heading = wide_alloc("omsubsys")
+        // MB_ICONERROR | MB_SETFOREGROUND
+        let _ = User.message_box(0u64, body, heading, 0x10010u32)
+        free(heading)
+        free(body)
+    } }
+    0u32
+}
+
+/// `line` as Windows splits it.
+pub fn split_command_line(line: str) -> Vec<str> needs { Instance, Kernel, std.Unsafe } {
+    let wide_line = wide_alloc(line)
+    let count = [0i32]
+    let list = Instance.split_command(wide_line, mut count)
+    let out = Vec.new<str>()
+    if list != 0u64 {
+        let items = std.ffi.Ptr.from_raw<u64>(list)
+        for i in 0u64..count[0].to_u64() { out.push(wide_at(items.read_at(i))) }
+        let _ = Instance.local_free(list)
+    }
+    free(wide_line)
+    out
+}

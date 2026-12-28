@@ -1,0 +1,296 @@
+/// Child processes in a kill-on-close Job Object, with an explicit environment
+/// and only their own stdio handles inherited.
+namespace win
+
+/// STARTUPINFOEXW.
+@repr(C) @derive(Copy)
+struct StartupInfo { size: u32, reserved: u64, desktop: u64, title: u64, x: u32, y: u32, width: u32, height: u32, columns: u32, rows: u32, fill: u32, flags: u32, show: u16, reserved_size: u16, reserved_data: u64, stdin: u64, stdout: u64, stderr: u64, attributes: u64 }
+
+@repr(C) @derive(Copy)
+struct ProcessInfo { process: u64, thread: u64, pid: u32, tid: u32 }
+
+@repr(C) @derive(Copy)
+struct JobBasicLimits { process_time: i64, job_time: i64, flags: u32, min_set: u64, max_set: u64, active: u32, affinity: u64, priority: u32, scheduling: u32 }
+
+/// JOBOBJECT_EXTENDED_LIMIT_INFORMATION.
+@repr(C) @derive(Copy)
+struct JobLimits { basic: JobBasicLimits, io: [u64; 6], process_memory: u64, job_memory: u64, peak_process: u64, peak_job: u64 }
+
+pub shareable extern service ProcApi {
+    fn create_job(security: u64, name: u64) -> u64 = "CreateJobObjectW";
+    fn set_job(job: u64, class: u32, info: JobLimits, size: u32) -> i32 = "SetInformationJobObject";
+    fn terminate_job(job: u64, code: u32) -> i32 = "TerminateJobObject";
+    fn create_anonymous(@ptr mut read: [u64], @ptr mut write: [u64], security: u64, size: u32) -> i32 = "CreatePipe";
+    fn set_handle_information(handle: u64, mask: u32, flags: u32) -> i32 = "SetHandleInformation";
+    fn initialize_attributes(list: u64, count: u32, flags: u32, @ptr mut size: [u64]) -> i32 = "InitializeProcThreadAttributeList";
+    fn update_attribute(list: u64, flags: u32, attribute: u64, @ptr value: [u64], size: u64, previous: u64, returned: u64) -> i32 = "UpdateProcThreadAttribute";
+    fn delete_attributes(list: u64) = "DeleteProcThreadAttributeList";
+    fn create_process(@ptr application: [u16], @ptr mut command: [u16], process_security: u64, thread_security: u64, inherit: i32, flags: u32, @ptr environment: [u16], @ptr directory: Option<[u16]>, mut startup: StartupInfo, mut info: ProcessInfo) -> i32 = "CreateProcessW";
+    fn exit_code(process: u64, @ptr mut code: [u32]) -> i32 = "GetExitCodeProcess";
+}
+
+/// What a child may copy from this process. Everything else, credentials
+/// included, is left behind.
+pub fn sanitized_from(lookup: str -> Option<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in ["SystemRoot", "SystemDrive", "windir", "TEMP", "TMP", "USERPROFILE", "LOCALAPPDATA",
+        "APPDATA", "ProgramData", "ProgramFiles", "ProgramFiles(x86)", "CommonProgramFiles",
+        "CommonProgramFiles(x86)", "OS", "NUMBER_OF_PROCESSORS", "PROCESSOR_ARCHITECTURE",
+        "PROCESSOR_IDENTIFIER", "COMSPEC", "PATHEXT", "PATH"] {
+        if lookup(name) is .Some(value) { out.push("$name=$value") }
+    }
+    out
+}
+
+pub fn sanitized_environment() -> Vec<str> needs { std.sys.Env } {
+    sanitized_from() { (name: str) -> Option<str> => std.sys.Env.var(name) }
+}
+
+/// Arguments are visible to other processes: never put a secret in one.
+pub struct ProcessSpec {
+    pub program: str
+    pub args: Vec<str>
+    /// `KEY=VALUE`; the child gets exactly these.
+    pub env: Vec<str>
+    /// "" keeps this process's directory.
+    pub directory: str
+    /// Pipes for stdin, stdout and stderr.
+    pub piped: bool
+}
+
+pub fn ProcessSpec.new(program: str) -> ProcessSpec needs { std.sys.Env } {
+    ProcessSpec { program: program.clone(), args: Vec.new<str>(), env: sanitized_environment(), directory: "", piped: false }
+}
+
+priv fn append_quoted(mut out: std.bytes.Bytes, value: str) fails { WinError } {
+    let quote = value.is_empty()
+    for c in value.chars() {
+        if c == 0u32 { fail .Invalid { why: "argument contains NUL" } }
+        if c == ' ' || c == '\t' || c == '"' { quote = true }
+    }
+    if !quote {
+        out.push_str(value)
+        return
+    }
+    out.push_byte(34u8)
+    let slashes = 0u64
+    let start = 0u64
+    for i in 0u64..value.len() {
+        let b = value.byte(i)
+        if b == 92u8 {
+            slashes += 1u64
+        } else {
+            if b == 34u8 {
+                // Backslashes before a quote are doubled, and the quote escaped.
+                out.push_str(value[start..i])
+                for _ in 0u64..slashes + 1u64 { out.push_byte(92u8) }
+                start = i
+            }
+            slashes = 0u64
+        }
+    }
+    out.push_str(value[start..value.len()])
+    for _ in 0u64..slashes { out.push_byte(92u8) }
+    out.push_byte(34u8)
+}
+
+/// The `CreateProcessW` command line, quoted as the C runtime reads it.
+pub fn command_line(program: str, args: [str]) -> str fails { WinError } {
+    let out = std.bytes.Bytes.new()
+    append_quoted(mut out, program)?
+    for arg in args {
+        out.push_byte(32u8)
+        append_quoted(mut out, arg)?
+    }
+    (try out.to_str()).ok() ?? ""
+}
+
+priv fn key_of(entry: str) -> str fails { WinError } {
+    for c in entry.chars() {
+        if c == 0u32 { fail .Invalid { why: "environment entry contains NUL" } }
+    }
+    let at = try { entry.find("=")? } catch { NotFound => 0u64 }
+    if at == 0u64 { fail .Invalid { why: "environment entry needs a name and '='" } }
+    let key = std.bytes.Bytes.new()
+    for i in 0u64..at {
+        let b = entry.byte(i)
+        key.push_byte(if b >= 97u8 && b <= 122u8 { b - 32u8 } else { b })
+    }
+    (try key.to_str()).ok() ?? ""
+}
+
+/// The Unicode environment block: sorted by name, the last duplicate wins.
+pub fn environment_block(env: [str]) -> Vec<u16> fails { WinError } {
+    let entries = Map.new<str, str>()
+    for entry in env { entries.insert(key_of(entry)?, entry.clone()) }
+    let keys = Vec.new<str>()
+    for key in entries.keys_view() { keys.push(key.clone()) }
+    keys.sort()
+    let block = Vec.new<u16>()
+    for key in keys {
+        if entries.get_view(key) is .Some(entry) {
+            for unit in wide(entry) { block.push(unit) }
+        }
+    }
+    if block.is_empty() { block.push(0u16) }
+    block.push(0u16)
+    block
+}
+
+/// A running child. Closing it kills the child and everything it started, and
+/// so does the death of this process. Linear: every path must `close` it,
+/// usually by `defer Child.close(move child)`.
+pub linear struct Child {
+    pub pid: u32
+    priv process: u64
+    priv job: u64
+    priv stdin: u64
+    priv stdout: u64
+    priv stderr: u64
+}
+
+/// A pipe as (read, write) with only the child's end inheritable.
+priv fn stdio_pipe(child_reads: bool) -> (u64, u64) needs { Secure } fails { WinError } {
+    let read = Vec.filled<u64>(1u64, 0u64)
+    let write = Vec.filled<u64>(1u64, 0u64)
+    if ProcApi.create_anonymous(mut read, mut write, 0u64, 0u32) == 0 { fail os_error("CreatePipe") }
+    let theirs = if child_reads { read[0u64] } else { write[0u64] }
+    // HANDLE_FLAG_INHERIT
+    if ProcApi.set_handle_information(theirs, 1u32, 1u32) == 0 {
+        let error = os_error("SetHandleInformation")
+        close_quiet(read[0u64])
+        close_quiet(write[0u64])
+        fail error
+    }
+    (read[0u64], write[0u64])
+}
+
+priv fn kill_on_close_job() -> u64 needs { Secure } fails { WinError } {
+    let job = ProcApi.create_job(0u64, 0u64)
+    if job == 0u64 { fail os_error("CreateJobObjectW") }
+    let zero = JobBasicLimits { process_time: 0, job_time: 0, flags: 0u32, min_set: 0u64, max_set: 0u64, active: 0u32, affinity: 0u64, priority: 0u32, scheduling: 0u32 }
+    // JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation
+    let limits = JobLimits { basic: JobBasicLimits { flags: 0x2000u32, ..zero }, io: [0u64; 6], process_memory: 0u64, job_memory: 0u64, peak_process: 0u64, peak_job: 0u64 }
+    if ProcApi.set_job(job, 9u32, limits, 144u32) == 0 {
+        let error = os_error("SetInformationJobObject")
+        close_quiet(job)
+        fail error
+    }
+    job
+}
+
+/// CreateProcessW with the job and the inherited handles as attributes, so the
+/// child is in the job before it can run. `ends` is empty or stdin, out, err.
+priv fn create(spec: ProcessSpec, job: u64, ends: [u64]) -> ProcessInfo needs { Secure } fails { WinError } {
+    let application = wide_checked(spec.program)?
+    let command = wide_checked(command_line(spec.program, spec.args.view_of())?)?
+    let environment = environment_block(spec.env.view_of())?
+    let directory = wide_checked(spec.directory)?
+    let count: u32 = if ends.is_empty() { 1u32 } else { 2u32 }
+    let size = Vec.filled<u64>(1u64, 0u64)
+    let _ = ProcApi.initialize_attributes(0u64, count, 0u32, mut size)
+    let list = alloc(size[0u64])
+    defer free(list)
+    if ProcApi.initialize_attributes(list, count, 0u32, mut size) == 0 { fail os_error("InitializeProcThreadAttributeList") }
+    defer ProcApi.delete_attributes(list)
+    let jobs = Vec.filled<u64>(1u64, job)
+    defer keep(jobs)
+    // PROC_THREAD_ATTRIBUTE_JOB_LIST
+    if ProcApi.update_attribute(list, 0u32, 0x0002_000Du64, jobs.view_of(), 8u64, 0u64, 0u64) == 0 {
+        fail os_error("UpdateProcThreadAttribute(job)")
+    }
+    let inherited = Vec.new<u64>()
+    for handle in ends { inherited.push(handle) }
+    defer keep(inherited)
+    // PROC_THREAD_ATTRIBUTE_HANDLE_LIST
+    if !ends.is_empty() && ProcApi.update_attribute(list, 0u32, 0x0002_0002u64, inherited.view_of(), inherited.len() * 8u64, 0u64, 0u64) == 0 {
+        fail os_error("UpdateProcThreadAttribute(handles)")
+    }
+    let startup = StartupInfo {
+        size: 112u32, reserved: 0u64, desktop: 0u64, title: 0u64, x: 0u32, y: 0u32, width: 0u32, height: 0u32,
+        columns: 0u32, rows: 0u32, fill: 0u32,
+        // STARTF_USESTDHANDLES
+        flags: if ends.is_empty() { 0u32 } else { 0x100u32 },
+        show: 0u16, reserved_size: 0u16, reserved_data: 0u64,
+        stdin: if ends.is_empty() { 0u64 } else { ends[0u64] },
+        stdout: if ends.is_empty() { 0u64 } else { ends[1u64] },
+        stderr: if ends.is_empty() { 0u64 } else { ends[2u64] },
+        attributes: list,
+    }
+    let info = ProcessInfo { process: 0u64, thread: 0u64, pid: 0u32, tid: 0u32 }
+    let cwd: Option<[u16]> = if spec.directory.is_empty() { .None } else { .Some(directory.view_of()) }
+    // CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT
+    let made = ProcApi.create_process(application.view_of(), mut command, 0u64, 0u64, if ends.is_empty() { 0 } else { 1 }, 0x0808_0400u32, environment.view_of(), cwd, mut startup, mut info)
+    if made == 0 { fail os_error("CreateProcessW") }
+    close_quiet(info.thread)
+    info
+}
+
+pub fn spawn(spec: ProcessSpec) -> Child needs { Secure } fails { WinError } {
+    let job = kill_on_close_job()?
+    errdefer close_quiet(job)
+    if !spec.piped {
+        let none = Vec.new<u64>()
+        let info = create(spec, job, none.view_of())?
+        return Child { pid: info.pid, process: info.process, job: job, stdin: 0u64, stdout: 0u64, stderr: 0u64 }
+    }
+    let (in_read, in_write) = stdio_pipe(true)?
+    defer close_quiet(in_read)
+    errdefer close_quiet(in_write)
+    let (out_read, out_write) = stdio_pipe(false)?
+    defer close_quiet(out_write)
+    errdefer close_quiet(out_read)
+    let (err_read, err_write) = stdio_pipe(false)?
+    defer close_quiet(err_write)
+    errdefer close_quiet(err_read)
+    let ends: Vec<u64> = [in_read, out_write, err_write]
+    let info = create(spec, job, ends.view_of())?
+    Child { pid: info.pid, process: info.process, job: job, stdin: in_write, stdout: out_read, stderr: err_read }
+}
+
+/// The exit code, or `.None` if it is still running after `ms`.
+pub fn Child.wait(child: Child, ms: u32) -> Option<u32> needs { Secure } fails { WinError } {
+    let waited = LockApi.wait_one(child.process, ms)
+    // WAIT_TIMEOUT
+    if waited == 258u32 { return .None }
+    if waited != 0u32 { fail os_error("WaitForSingleObject") }
+    let code = Vec.filled<u32>(1u64, 0u32)
+    if ProcApi.exit_code(child.process, mut code) == 0 { fail os_error("GetExitCodeProcess") }
+    .Some(code[0u64])
+}
+
+/// Kills the child and everything in its job.
+pub fn Child.terminate(child: Child) needs { Secure } fails { WinError } {
+    if ProcApi.terminate_job(child.job, 1u32) == 0 { fail os_error("TerminateJobObject") }
+}
+
+pub fn Child.write_stdin(child: Child, data: [u8]) needs { Secure } fails { WinError } {
+    write_handle(child.stdin, data)?
+}
+
+pub fn Child.close_stdin(mut child: Child) needs { Secure } {
+    close_quiet(child.stdin)
+    child.stdin = 0u64
+}
+
+/// The pipe handles, for `read_handle` and `write_handle` on other threads.
+/// They stay owned by the child.
+pub fn Child.handles(child: Child) -> (u64, u64, u64) { (child.stdin, child.stdout, child.stderr) }
+
+/// 0 is end of output.
+pub fn Child.read_stdout(child: Child, mut buffer: [u8]) -> u64 needs { Secure } fails { WinError } {
+    read_handle(child.stdout, mut buffer)?
+}
+
+pub fn Child.read_stderr(child: Child, mut buffer: [u8]) -> u64 needs { Secure } fails { WinError } {
+    read_handle(child.stderr, mut buffer)?
+}
+
+pub fn Child.close(move child: Child) needs { Secure } {
+    let Child { process, job, stdin, stdout, stderr, .. } = child
+    close_quiet(job)
+    close_quiet(stdin)
+    close_quiet(stdout)
+    close_quiet(stderr)
+    close_quiet(process)
+}

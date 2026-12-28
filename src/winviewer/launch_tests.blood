@@ -1,0 +1,53 @@
+namespace winviewer
+
+test "both options are required, in either order" {
+    let .Some(r) = parse_args(["--app", "a.desktop", "--host", "me@box"]) else { assert false; return }
+    assert r.host == "me@box" && r.app == "a.desktop"
+    assert parse_args(["--host", "box"]).is_none()
+    assert parse_args(["--host", "box", "--app"]).is_none()
+    assert parse_args(["--host", "box", "--app", "a", "--x", "y"]).is_none()
+}
+
+test "each app of each host has its own short identity" {
+    let a = app_model_id("box", "org.gnome.Text Editor.desktop")
+    assert a.starts_with("Omsubsys.Viewer.") && !a.contains(" ")
+    assert a == app_model_id("box", "org.gnome.Text Editor.desktop")
+    assert a != app_model_id("other", "org.gnome.Text Editor.desktop")
+}
+
+test "an untitled window is called by the app" {
+    assert app_name("org.xfce.mousepad.desktop") == "mousepad"
+    assert app_name("xeyes.desktop") == "xeyes"
+    assert app_name("netsurf-gtk.desktop") == "netsurf-gtk"
+}
+
+test "mouse parameters are two signed halves" {
+    let at = point_of(0xFFFE_0005i64)
+    assert at.0 == 5 && at.1 == -2
+    assert signed16(0x0078u64) == 120 && signed16(0xFF88u64) == -120
+}
+
+test "a repeated option is refused" {
+    assert parse_args(["--host", "a", "--app", "b", "--host", "c"]).is_none()
+    assert parse_args(["--app", "b", "--host", "a", "--app", "c"]).is_none()
+}
+
+test "a display name never starts with an at sign" {
+    assert app_name("x.@shell32.dll,-1.desktop") == "dll,-1"
+    assert app_name("@evil.desktop") == "evil"
+}
+
+@target(os: "windows")
+test "a hostile app id stays one argument of the relaunch command" {
+    provide { std.Unsafe } { provide { win.Instance, win.Kernel } {
+        let exe = "C:\\Program Files\\omsubsys\\omsubsys-viewer.exe"
+        let back = "\\"
+        for app in ["a\" --host \"other", "say \"hi\"", "two words", "-leading", "ends\\", "q\\\"", "--host"] {
+            for host in ["box", "me@box$back"] {
+                let line = relaunch_line(exe, host, app)
+                let got = win.split_command_line(line)
+                assert got.len() == 5 && got[0] == exe && got[2] == host && got[4] == app
+            }
+        }
+    } }
+}

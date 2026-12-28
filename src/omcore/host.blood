@@ -110,6 +110,25 @@ pub struct Paths {
     /// `OMSUBSYS_HOST_DIR`: the folder of the remote home that a trial's agent
     /// and server run from. See `trial_host.blood`.
     pub host_dir: Option<str>
+    /// The system `ssh.exe` found on Windows; "" elsewhere.
+    pub ssh: str = ""
+}
+
+fn on_windows() -> bool { std.os.target() is .Windows }
+
+/// Windows paths also separate with `\`, which is an ordinary name byte elsewhere.
+fn is_separator(b: u8) -> bool { b == '/' || (on_windows() && b == '\\') }
+
+/// `target` with its extension replaced by `extension`: where the client keeps
+/// the files that belong to a target file.
+pub fn beside_target(target: str, extension: str) -> str {
+    let end = target.len()
+    for i in 0..target.len() {
+        if is_separator(target.byte(i)) { end = target.len() }
+        // A leading dot names a hidden file, not an extension.
+        if target.byte(i) == '.' && i > 0 && !is_separator(target.byte(i - 1)) { end = i }
+    }
+    "${target[0..end]}.$extension"
 }
 
 priv const TRANSPORT: str = "transport:"
@@ -131,20 +150,35 @@ pub fn lab_transport(paths: Paths) -> Option<str> {
 }
 
 /// Reads `HOME`, `OMSUBSYS_CONFIG` (or the older `OMARCHY_LAUNCHPAD_CONFIG`)
-/// and `OMSUBSYS_FIXTURE_SSH_CONFIG`.
-pub fn paths() -> Paths needs { std.sys.Env } {
-    let home = std.sys.Env.var("HOME") ?? "/var/empty"
-    let directory = "$home/Library/Application Support/omarchy-launchpad"
+/// and `OMSUBSYS_FIXTURE_SSH_CONFIG`. On Windows the home is `USERPROFILE` and
+/// the state is in `%LOCALAPPDATA%\omsubsys`, where earlier releases put it.
+pub fn paths() -> Paths needs { std.sys.Env, std.sys.Fs } {
+    let windows = on_windows()
+    // The fallbacks name nothing, so that no file is written relative to the
+    // current directory.
+    let home: str = if windows {
+        std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\nonexistent"
+    } else {
+        std.sys.Env.var("HOME") ?? "/var/empty"
+    }
+    let directory: str = if windows {
+        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "$home\\AppData\\Local"
+        "$local\\omsubsys"
+    } else {
+        "$home/Library/Application Support/omarchy-launchpad"
+    }
     let chosen = std.sys.Env.var("OMSUBSYS_CONFIG") ?? (std.sys.Env.var("OMARCHY_LAUNCHPAD_CONFIG") ?? "")
     // Only beside a scratch target file: the released profile never runs a trial.
     let host_dir: Option<str> = if chosen.is_empty() { .None } else { std.sys.Env.var_non_empty("OMSUBSYS_HOST_DIR") }
+    let default_target: str = if windows { "$directory\\$TARGET_FILE" } else { "$directory/$TARGET_FILE" }
     Paths {
         host_dir: host_dir
-        target: if chosen.is_empty() { "$directory/$TARGET_FILE" } else { chosen.clone() }
+        target: if chosen.is_empty() { default_target } else { chosen.clone() }
+        vm_ssh: if windows { "$directory\\ssh\\vm" } else { "$home/.ssh/seams-vm" }
         directory: directory
-        vm_ssh: "$home/.ssh/seams-vm"
         fixture_ssh_config: fixture(chosen, std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_TRANSPORT"),
             std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_SSH_CONFIG"))
+        ssh: if windows { find_windows_ssh() ?? "" } else { "" }
     }
 }
 

@@ -1,0 +1,64 @@
+/// Bounded ordered input queue with motion coalescing and priority releases.
+namespace wininput
+
+pub const DEFAULT_QUEUE_CAPACITY: u64 = 512
+
+pub struct Queue {
+    priv capacity: u64
+    priv events: Vec<protocol.Input>
+    /// The latest position, held while the queue is full.
+    priv pending: Option<(u32, u32)> = .None
+    priv full: bool = false
+}
+
+pub fn Queue.new(capacity: u64) -> Queue {
+    Queue { capacity: std.num.max(capacity, 1), events: Vec.new<protocol.Input>() }
+}
+
+pub fn Queue.len(q: Queue) -> u64 { q.events.len() }
+
+pub fn Queue.is_overflowed(q: Queue) -> bool { q.full }
+
+pub fn Queue.mark_overflowed(mut q: Queue) { q.full = true }
+
+priv fn Queue.tail_is_motion(q: Queue) -> bool {
+    q.events.len() > 0 && q.events[q.events.len() - 1] is .Motion { .. }
+}
+
+/// Consecutive motion replaces the queued tail.
+pub fn Queue.push_motion(mut q: Queue, x: u32, y: u32) {
+    if q.tail_is_motion() {
+        let last = q.events.len() - 1
+        q.events[last] = .Motion { x: x, y: y }
+        q.pending = .None
+    } else if q.events.len() < q.capacity {
+        q.events.push(.Motion { x: x, y: y })
+    } else {
+        q.pending = .Some((x, y))
+    }
+}
+
+/// Appends a whole batch, or nothing and false when it would not fit.
+pub fn Queue.push_batch(mut q: Queue, batch: [protocol.Input]) -> bool {
+    if batch.len() == 0 { return true }
+    let slot: u64 = if q.pending.is_some() && !q.tail_is_motion() { 1 } else { 0 }
+    if q.events.len() + slot + batch.len() > q.capacity { return false }
+    if std.mem.replace(mut q.pending, .None) is .Some(at) { q.push_motion(at.0, at.1) }
+    for event in batch { q.events.push(event) }
+    true
+}
+
+/// Appends a release even past capacity.
+pub fn Queue.push_priority(mut q: Queue, event: protocol.Input) {
+    q.events.push(event)
+}
+
+pub fn Queue.clear_pending_motion(mut q: Queue) { q.pending = .None }
+
+/// Takes everything in sending order and clears the overflow latch.
+pub fn Queue.drain(mut q: Queue) -> Vec<protocol.Input> {
+    let events = std.mem.replace(mut q.events, Vec.new<protocol.Input>())
+    if std.mem.replace(mut q.pending, .None) is .Some(at) { events.push(.Motion { x: at.0, y: at.1 }) }
+    q.full = false
+    events
+}
