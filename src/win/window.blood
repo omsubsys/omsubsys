@@ -21,7 +21,7 @@ pub const EVENT_CLOSE: u32 = 0x8001
 /// wparam 1 on gaining the keyboard, 0 on losing it.
 pub const EVENT_FOCUS: u32 = 0x8002
 
-priv const CLASS: str = "OmsubsysViewerWindow"
+priv const VIEWER_CLASS: str = "OmsubsysViewerWindow"
 // WS_OVERLAPPEDWINDOW
 priv const STYLE: u32 = 0x00CF0000
 
@@ -94,7 +94,7 @@ pub fn register_window_class() -> bool needs { User, Kernel, WindowSymbols, std.
         cursor: User.load_cursor(0u64, 32512u64)
         background: 0u64
         menu: 0u64
-        name: wide_alloc(CLASS)
+        name: wide_alloc(VIEWER_CLASS)
         small_icon: 0u64
     }
     User.register_class(info) != 0u16
@@ -111,7 +111,7 @@ pub fn open_window(title: str, block: u64) -> u64 needs { User, Kernel, std.Unsa
     let _ = User.adjust_for_dpi(mut outer, STYLE, 0, 0u32, dpi.to_u32())
     let width = std.num.min(outer.right - outer.left, area.right - area.left)
     let height = std.num.min(outer.bottom - outer.top, area.bottom - area.top)
-    let name = wide_alloc(CLASS)
+    let name = wide_alloc(VIEWER_CLASS)
     let text = wide_alloc(title)
     // CW_USEDEFAULT for the position, so windows cascade.
     let window = User.create_window(0u32, name, text, STYLE, -2147483648, -2147483648, width, height, 0u64, 0u64, Kernel.module_handle(0u64), block)
