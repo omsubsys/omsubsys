@@ -128,3 +128,30 @@ test "a connect result applies only to the machine it was started for" {
         assert s.selected == 1u64 && s.manage.message == "Connected to b. Found 1 desktop apps."
     }
 }
+
+test "a probe that finds nothing new asks for no redraw" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = in_folder("quiet")
+        s.machines.push(omcore.Machine { name: "box", connection: .Remote { destination: "box" } })
+        s.connect()
+        s.load = .Ready
+        assert s.probed(true)
+        assert !s.probed(true)
+        assert s.probed(false)
+        assert !s.probed(false)
+    }
+}
+
+test "the progress bar asks for a redraw only when the clock has moved it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = five("bar")
+        s.open_machines()
+        assert !s.tick(1_000_000_000u64)
+        s.update(.Plain(.Connect))
+        assert s.tick(1_100_000_000u64) && s.bar == 11u64
+        assert !s.tick(1_116_000_000u64) && !s.tick(1_199_000_000u64)
+        assert s.tick(1_200_000_000u64)
+        s.update(.Plain(.CloseMachines))
+        assert !s.tick(1_300_000_000u64)
+    }
+}

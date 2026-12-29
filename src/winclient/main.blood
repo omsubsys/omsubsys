@@ -124,11 +124,16 @@ priv fn serve(class: str) -> u8
     let jobs = Vec.new_linear<std.sys.Thread<Done>>()
     let tray = win.tray_open("Omarchy", class)
     let r = ui.app.Runner.open<panels.Pane, panels.Event>()
+    // Wake to look for job results and the tray. A timer message would redraw
+    // every window each time, which costs a fifth of a core without a GPU.
+    r.set_idle_wait_ms(100u64)
     let opened = false
     let quit = false
     let was_active = false
     let manager = 0u64
     let manager_height = 0
+    let shown = false
+    let manager_shown = false
     while !quit && !r.should_exit() {
         r.sh.clear()
         // A window is made a panel while still hidden, so it never flashes.
@@ -140,8 +145,13 @@ priv fn serve(class: str) -> u8
             r.sh.window_with(.Machines, MACHINES_TITLE, window_spec(panels.MANAGE_WIDTH, height, managing))
             r.sh.on_close(.Plain(.CloseMachines))
         }
-        r.sh.every("poll", std.time.millis(100), .Plain(.Tick))
         r.reconcile_windows()
+        // A window just shown still holds what it showed when it was hidden.
+        if (opened && s.visible) != shown || managing != manager_shown {
+            shown = opened && s.visible
+            manager_shown = managing
+            r.invalidate_all()
+        }
         if opened && s.raise {
             s.raise = false
             if s.visible { win.set_window_visible(TITLE, true) }
@@ -219,8 +229,8 @@ priv fn serve(class: str) -> u8
             }
             changed = true
         }
-        s.tick(std.sys.Clock.now())
-        if s.manage.connecting is .Some(_) { changed = true }
+        // Only the window with the progress bar, and only when the bar moves.
+        if s.tick(std.sys.Clock.now()) { r.invalidate(.Machines) }
         while !s.wanted.is_empty() {
             let .Ok(command) = try s.wanted.pop() else { break }
             if command is .Launch { target, id, name } {
@@ -236,7 +246,10 @@ priv fn serve(class: str) -> u8
             } else if request(s, host, move command) is .Some(wanted) {
                 match std.sys.Thread.spawn(move wanted, std.sys.Thread.Options {}, perform) {
                     .Ok(thread) => jobs.push_linear(thread)
-                    .Err(_) => s.notice = "Could not start a worker thread."
+                    .Err(_) => {
+                        s.notice = "Could not start a worker thread."
+                        changed = true
+                    }
                 }
             }
         }
@@ -269,13 +282,14 @@ priv fn serve(class: str) -> u8
             }
             let Done { gen, answer } = std.sys.Thread.join(move job)
             if gen != s.gen { continue }
+            let other = changed
             changed = true
             match move answer {
                 .Listed(reply) => s.listed(reply)
                 .Icons(reply) => s.show_icons(reply, r.window_handle(.Launcher))
                 .Installed(reply) => s.installed(reply)
                 .Locked(reply) => s.lock_done(reply)
-                .Probed(online) => s.probed(online)
+                .Probed(online) => changed = s.probed(online) || other
                 .Scanned { prints, lines, file, error, on_record } => s.scanned(prints, lines, file, error, on_record)
                 .Trusted(outcome) => s.saved(outcome)
             }
