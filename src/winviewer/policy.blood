@@ -85,6 +85,9 @@ pub fn dismissal(mut engine: wininput.Engine) -> Vec<protocol.Input> {
 /// Auto-repeat (`lparam` bit 30) of a key this engine never pressed, such as
 /// one held while a menu appeared. It must not arrive as a new press.
 pub fn ignored_repeat(engine: wininput.Engine, key: wininput.KeyEvent, lparam: i64) -> bool {
+    // VK_PROCESSKEY and VK_PACKET are the input method's: the engine never
+    // holds them, and Windows needs every repeat.
+    if key.vkey == 0xE5u16 || key.vkey == 0xE7u16 { return false }
     lparam.to_u64() & 0x40000000u64 != 0u64 && !engine.holds(key)
 }
 

@@ -236,8 +236,10 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
     let state = std.ffi.MutPtr.from_raw<u64>(r.block)
     // A popup's window waits until its owner is known.
     let popup = is_popup(r.place)
-    let waiting = popup && !r.decided && (r.window == 0 || !r.parent.is_empty())
-    let unshown = popup && r.frame.is_some() && (r.window == 0 || (!r.parent.is_empty() && r.engine_hidden()))
+    let owned = !r.parent.is_empty()
+    let minimised = popup && owned && win.minimised(r.owner)
+    let waiting = (popup && !r.decided && (r.window == 0 || owned)) || minimised
+    let unshown = popup && r.frame.is_some() && popup_to_show(r.window, owned, r.engine_hidden(), minimised)
     if !waiting && (fresh || unshown) {
         fresh = true
         if r.retries > 0 && r.window != 0 { win.title_window(r.window, r.title) }

@@ -114,3 +114,12 @@ test "closing a window does not take a menu hidden over it" {
     slots[1].parent = slot_parent(decided, "1")
     assert !belongs_to(slots.view_of(), 1, 0)
 }
+
+test "a popup is not shown while its owner is minimised, and is on restore" {
+    assert !popup_to_show(5, true, true, true)
+    assert !popup_to_show(0, true, true, true)
+    // Restored: shown if it is still hidden, and left alone if Windows did it.
+    assert popup_to_show(5, true, true, false)
+    assert popup_to_show(0, true, true, false)
+    assert !popup_to_show(5, true, false, false)
+}

@@ -85,6 +85,13 @@ pub fn step(id: str, place: Option<omcore.Place>, window: u64, parent: str, has_
     if window == 0 { .Ordinary } else { .Stay }
 }
 
+/// Whether a popup with a frame is to be shown this turn: it has no window yet,
+/// or its window is hidden. Windows hides an owned window while its owner is
+/// minimised, and that one is left alone.
+pub fn popup_to_show(window: u64, has_parent: bool, hidden: bool, owner_minimised: bool) -> bool {
+    !(has_parent && owner_minimised) && (window == 0 || (has_parent && hidden))
+}
+
 /// The parent the other rules see: none while a popup waits to be shown again.
 pub fn slot_parent(decided: bool, parent: str) -> str {
     if decided { parent.clone() } else { "" }

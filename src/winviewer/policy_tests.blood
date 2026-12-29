@@ -126,3 +126,13 @@ test "a key held in a document still repeats" {
     let want: Vec<protocol.Input> = [.Key { keysym: 0x77, pressed: true }]
     assert document.drain() == want
 }
+
+test "a held input method key keeps reaching the input method" {
+    let engine = wininput.Engine.new(64)
+    engine.focus_gained()
+    // VK_PROCESSKEY and VK_PACKET are never held by the engine.
+    for vkey in [0xE5u16, 0xE7u16] {
+        let key = wininput.KeyEvent { vkey: vkey, scancode: 0x1E, extended: false }
+        assert !ignored_repeat(engine, key, 0x401E0001i64)
+    }
+}

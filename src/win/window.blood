@@ -69,6 +69,7 @@ pub shareable extern service User {
     fn monitor_of(window: u64, flags: u32) -> u64 = "MonitorFromWindow";
     fn monitor_info(monitor: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW";
     fn is_iconic(window: u64) -> i32 = "IsIconic";
+    fn get_ancestor(window: u64, flags: u32) -> u64 = "GetAncestor";
     fn is_zoomed(window: u64) -> i32 = "IsZoomed";
     fn client_to_screen(window: u64, mut point: Point) -> i32 = "ClientToScreen";
     fn cursor_position(mut at: Point) -> i32 = "GetCursorPos";
@@ -201,10 +202,18 @@ pub fn move_popup(window: u64, rect: (i32, i32, i32, i32)) needs { User } {
     let _ = User.set_window_pos(window, 0u64, rect.0, rect.1, rect.2, rect.3, 0x14u32)
 }
 
+/// Whether the window, or the one that owns it through any number of popups,
+/// is minimised.
+pub fn minimised(window: u64) -> bool needs { User } {
+    // GA_ROOTOWNER
+    window != 0u64 && User.is_iconic(User.get_ancestor(window, 3u32)) != 0
+}
+
 /// Puts a popup above the other windows without giving it the keyboard.
 pub fn raise_popup(window: u64) needs { User } {
-    // HWND_TOP; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
-    let _ = User.set_window_pos(window, 0u64, 0, 0, 0, 0, 0x13u32)
+    // HWND_TOP; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER:
+    // the owner stays where it is, and an owned window is always above it.
+    let _ = User.set_window_pos(window, 0u64, 0, 0, 0, 0, 0x213u32)
 }
 
 /// Moves and shrinks the window to fit its monitor's work area.
