@@ -61,6 +61,35 @@ pub fn attach(place: Option<omcore.Place>, anchors: [(str, u64, (u32, u32))], ol
     .None
 }
 
+/// What a loop turn does about where one window hangs.
+pub enum Step {
+    Stay
+    /// Nothing to hang from: a new popup opens as an ordinary window.
+    Ordinary
+    Hang(Attach)
+}
+
+/// The decision `Remote.adopt_owner` applies. `window` is the Win32 window or 0,
+/// `parent` what it last hung from, and `old` the whole of that while it still
+/// stands for this showing.
+pub fn step(id: str, place: Option<omcore.Place>, window: u64, parent: str, has_frame: bool, old: Option<Attach>, anchors: [(str, u64, (u32, u32))], pointer: (i32, i32)) -> Step {
+    // A window already open as an ordinary one stays one.
+    if !is_popup(place) || (window != 0 && parent.is_empty()) { return .Stay }
+    // Hidden: a window with no frame waits for its next showing, unowned.
+    if window != 0 && !has_frame { return .Stay }
+    let others = Vec.new<(str, u64, (u32, u32))>()
+    for anchor in anchors {
+        if anchor.0 != id { others.push((anchor.0.clone(), anchor.1, anchor.2)) }
+    }
+    if attach(place, others.view_of(), old, pointer) is .Some(found) { return .Hang(found) }
+    if window == 0 { .Ordinary } else { .Stay }
+}
+
+/// The parent the other rules see: none while a popup waits to be shown again.
+pub fn slot_parent(decided: bool, parent: str) -> str {
+    if decided { parent.clone() } else { "" }
+}
+
 /// The owner of a window the agent calls a popup, from `ids`, the ordinary
 /// windows the viewer has. `.None` for an ordinary window. The agent is not
 /// trusted: a parent the viewer does not have counts as none.

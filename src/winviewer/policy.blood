@@ -82,6 +82,12 @@ pub fn dismissal(mut engine: wininput.Engine) -> Vec<protocol.Input> {
     events
 }
 
+/// Auto-repeat (`lparam` bit 30) of a key this engine never pressed, such as
+/// one held while a menu appeared. It must not arrive as a new press.
+pub fn ignored_repeat(engine: wininput.Engine, key: wininput.KeyEvent, lparam: i64) -> bool {
+    lparam.to_u64() & 0x40000000u64 != 0u64 && !engine.holds(key)
+}
+
 /// Whether Windows keeps a key while it moves or sizes a window: the arrows,
 /// Enter and Escape drive a move begun from the system menu.
 pub fn loop_keeps(vkey: u64) -> bool { vkey == 0x0D || vkey == 0x1B || (vkey >= 0x25 && vkey <= 0x28) }

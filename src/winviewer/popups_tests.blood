@@ -94,3 +94,23 @@ test "a popup placed by the pointer takes it afresh each showing and keeps it me
     let .Some(shown_again) = attach(menu_of(0), anchors.view_of(), .None, (9, 9)) else { assert false; return }
     assert shown_again.by_pointer == .Some((9, 9))
 }
+
+/// One loop turn for a reused menu with a window, last hung from document "1".
+priv fn turn(has_frame: bool, parent: u32) -> Step {
+    let anchors: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600)), ("2", 200, (640, 480))]
+    step("9", menu_of(parent), 5, "1", has_frame, .None, anchors.view_of(), (0, 0))
+}
+
+test "a hidden menu waits for a new frame, then hangs from where it is opened" {
+    assert turn(false, 1) is .Stay
+    let .Hang(found) = turn(true, 2) else { assert false; return }
+    assert found.parent == "2" && found.owner == 200
+}
+
+test "closing a window does not take a menu hidden over it" {
+    // The turn after hiding leaves it undecided, so it belongs to no window.
+    let decided = turn(false, 1) is .Hang(_)
+    let slots: Vec<Slot> = [slot("1", ""), slot("9", "")]
+    slots[1].parent = slot_parent(decided, "1")
+    assert !belongs_to(slots.view_of(), 1, 0)
+}

@@ -264,6 +264,7 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
         } else if r.engine_hidden() {
             // SW_SHOWNOACTIVATE
             let _ = win.User.show_window(r.window, 4)
+            if !r.parent.is_empty() { win.raise_popup(r.window) }
         }
         r.engine.shown()
         if !r.parent.is_empty() {
@@ -320,6 +321,7 @@ priv fn Remote.key(mut r: Remote, message: win.Message, pressed: bool) needs { D
     let vkey = event.vkey
     let held = modifiers()
     let _ = r.engine.set_modifiers(held)
+    if pressed && ignored_repeat(r.engine, event, message.lparam) { return }
     // An input method's key, or a character sent as one (VK_PACKET): Windows
     // turns these into WM_CHAR.
     if pressed && (vkey == 0xE5u16 || vkey == 0xE7u16) {
@@ -485,7 +487,7 @@ pub fn Remote.set_icon(mut r: Remote, small: u64, big: u64) needs { win.Icons } 
 }
 
 pub fn Remote.slot(r: Remote) -> Slot needs { win.User } {
-    Slot { id: r.id.clone(), parent: if r.decided { r.parent.clone() } else { "" }, shown: r.window != 0 && r.frame.is_some() && win.User.is_visible(r.window) != 0, menu: r.is_popup() && is_menu(r.place) && input_open(r.retry_at, r.stale) }
+    Slot { id: r.id.clone(), parent: slot_parent(r.decided, r.parent), shown: r.window != 0 && r.frame.is_some() && win.User.is_visible(r.window) != 0, menu: r.is_popup() && is_menu(r.place) && input_open(r.retry_at, r.stale) }
 }
 
 pub fn Remote.is_popup(r: Remote) -> bool { !r.parent.is_empty() }
@@ -509,32 +511,29 @@ pub fn Remote.anchor(r: Remote) -> (str, u64, (u32, u32)) {
 /// ordinary ones first: on each showing, and again when the agent names another
 /// parent or the owner changes size.
 pub fn Remote.adopt_owner(mut r: Remote, anchors: [(str, u64, (u32, u32))]) needs { win.User } {
-    // A window already open as an ordinary one stays one.
-    if !is_popup(r.place) || (r.window != 0 && r.parent.is_empty()) { return }
-    let others = Vec.new<(str, u64, (u32, u32))>()
-    for anchor in anchors {
-        if anchor.0 != r.id { others.push((anchor.0.clone(), anchor.1, anchor.2)) }
-    }
     let old: Option<Attach> = if r.decided {
         .Some(Attach { parent: r.parent.clone(), owner: r.owner, guest: r.owner_guest, by_pointer: r.by_pointer })
     } else {
         .None
     }
-    let .Some(found) = attach(r.place, others.view_of(), old, win.pointer_position()) else {
-        // With nothing to hang from, a new one opens as an ordinary window.
-        if r.window == 0 { r.decided = true }
-        return
-    }
-    let changed = !r.decided || found.parent != r.parent || found.owner != r.owner ||
-        found.guest.0 != r.owner_guest.0 || found.guest.1 != r.owner_guest.1
-    r.decided = true
-    r.parent = found.parent.clone()
-    r.owner = found.owner
-    r.owner_guest = found.guest
-    r.by_pointer = found.by_pointer
-    if changed && r.window != 0 {
-        win.set_popup_owner(r.window, r.owner)
-        win.move_popup(r.window, r.popup_at())
+    match step(r.id, r.place, r.window, r.parent, r.frame.is_some(), old, anchors, win.pointer_position()) {
+        .Stay => ()
+        .Ordinary => r.decided = true
+        .Hang(found) => {
+            let changed = !r.decided || found.parent != r.parent || found.owner != r.owner ||
+                found.guest.0 != r.owner_guest.0 || found.guest.1 != r.owner_guest.1
+            r.decided = true
+            r.parent = found.parent.clone()
+            r.owner = found.owner
+            r.owner_guest = found.guest
+            r.by_pointer = found.by_pointer
+            if changed && r.window != 0 {
+                win.set_popup_owner(r.window, r.owner)
+                win.move_popup(r.window, r.popup_at())
+                // A new owner does not reorder by itself.
+                win.raise_popup(r.window)
+            }
+        }
     }
 }
 

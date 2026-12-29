@@ -1,0 +1,45 @@
+/// Popup z-order against real Windows; session 0 has windows but no screen.
+namespace win
+
+shareable extern service PopupApi {
+    fn get_window(window: u64, command: u32) -> u64 = "GetWindow";
+}
+
+/// Whether `upper` is above `lower` in the z-order.
+priv fn above(upper: u64, lower: u64) -> bool needs { PopupApi } {
+    // GW_HWNDPREV
+    let at = PopupApi.get_window(lower, 3u32)
+    for _ in 0..10000 {
+        if at == 0u64 { return false }
+        if at == upper { return true }
+        at = PopupApi.get_window(at, 3u32)
+    }
+    false
+}
+
+priv fn plain(owner: u64, style: u32) -> u64 needs { User, Kernel, std.Unsafe } {
+    let name = wide_alloc("STATIC")
+    let window = User.create_window(0u32, name, 0u64, style, 0, 0, 80, 60, owner, 0u64, Kernel.module_handle(0u64), 0u64)
+    free(name)
+    window
+}
+
+@target(os: "windows")
+test "a popup given a new owner is raised above it" {
+    provide { User, Kernel, PopupApi, std.Unsafe } {
+        // WS_OVERLAPPEDWINDOW | WS_VISIBLE, WS_POPUP | WS_VISIBLE
+        let first = plain(0u64, 0x10CF0000u32)
+        let popup = plain(first, 0x90000000u32)
+        let second = plain(0u64, 0x10CF0000u32)
+        // HWND_TOP; SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE
+        let _ = User.set_window_pos(second, 0u64, 0, 0, 0, 0, 0x13u32)
+        assert above(second, popup)
+        set_popup_owner(popup, second)
+        move_popup(popup, (10, 10, 80, 60))
+        raise_popup(popup)
+        assert above(popup, second)
+        let _ = User.destroy_window(popup)
+        let _ = User.destroy_window(second)
+        let _ = User.destroy_window(first)
+    }
+}

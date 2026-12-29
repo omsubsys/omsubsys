@@ -201,6 +201,12 @@ pub fn move_popup(window: u64, rect: (i32, i32, i32, i32)) needs { User } {
     let _ = User.set_window_pos(window, 0u64, rect.0, rect.1, rect.2, rect.3, 0x14u32)
 }
 
+/// Puts a popup above the other windows without giving it the keyboard.
+pub fn raise_popup(window: u64) needs { User } {
+    // HWND_TOP; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE
+    let _ = User.set_window_pos(window, 0u64, 0, 0, 0, 0, 0x13u32)
+}
+
 /// Moves and shrinks the window to fit its monitor's work area.
 pub fn keep_on_screen(window: u64) needs { User } {
     if User.is_iconic(window) != 0 || User.is_zoomed(window) != 0 { return }
