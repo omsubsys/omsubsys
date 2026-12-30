@@ -6,7 +6,7 @@ Everything is written in Blood and lives in the workspace under `src/`
 
 | Package | Owns | Used by |
 | --- | --- | --- |
-| `omcore` | Platform-neutral logic, without UI or FFI: host destinations, saved machines, the system SSH command line, the application catalogue, icons, the window stream, the guest server protocol, clipboard and geometry rules | macOS and Windows |
+| `omcore` | Platform-neutral logic, without UI or FFI: host destinations, saved machines, the system SSH command line, the application catalogue, icons, the window stream, the guest server protocol, clipboard and geometry rules | macOS, Windows and Linux |
 | `appkit` | AppKit bindings | macOS |
 | `client` | The macOS app: launcher, viewer, Manage Machines, local VM and agent installation | macOS |
 | `win` | Win32 bindings: windows, Direct2D, clipboard, tray and taskbar, and the security primitives (owner-only files, DPAPI, named pipes, Job Objects) | Windows |
@@ -15,6 +15,10 @@ Everything is written in Blood and lives in the workspace under `src/`
 | `winviewer` | `omsubsys-viewer.exe`, one process per remote app | Windows |
 | `winhyperv` | Probes the host and, elevated, sets up Hyper-V | Windows |
 | `winhyperv_helper` | `omsubsys-hyperv-helper.exe`, the elevated program around `winhyperv` | Windows |
+| `linwindow` | The viewer's window interface, naming no display system, a fake of it for tests, and the real backend (not yet written) | Linux |
+| `lininput` | Pure key and pointer rules | Linux |
+| `linclient` | `omsubsys`, the launcher (not yet ready) | Linux |
+| `linviewer` | `omsubsys-viewer`, one process per remote app (not yet ready) | Linux |
 | `winvm` | Delivers the signed VM base image: resumable download, verification, cache and registry | No program yet |
 | `vmcontract` | The signed VM image manifest, disk, first-boot seed, host key pin and guest signal contracts | No program yet; see [contracts](contracts/) |
 | `smoke`, `proof` | End-to-end scenarios and AppKit checks, never packaged | macOS tests |
@@ -23,8 +27,10 @@ Everything is written in Blood and lives in the workspace under `src/`
 `vm_apps.py` and `install-linux.sh`. Blood cannot embed files, so the build
 scripts ship them beside the programs.
 
-`omcore`, `vmcontract` and the pure parts of the Windows packages have headless
-tests. Tests that need Windows are marked `@target(os: "windows")`; see
+`scripts/build-linux` builds the Linux programs into `dist/linux`.
+
+`omcore`, `vmcontract`, the Linux packages and the pure parts of the Windows
+packages have headless tests. Tests that need Windows are marked `@target(os: "windows")`; see
 [Windows testing](windows-testing.md).
 
 ## Adding shared behaviour
