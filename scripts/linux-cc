@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# The C compiler for Linux builds of anything that uses Blood's `ui` package:
+# name it in BLOOD_CC. Blood 0.0.23 passes -fno-gnu-inline-asm to the C
+# compiler, and `ui`'s Linux sources name their libraries with inline assembly,
+# so they do not compile. This turns that one argument around and runs clang.
+# A stopgap until OMS-64 settles the lasting fix.
+exec clang "${@/#-fno-gnu-inline-asm/-fgnu-inline-asm}"
