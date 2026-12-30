@@ -1,0 +1,9 @@
+/// The Linux window layer: what `win` is to the Windows viewer. The interface
+/// names no display system, so another backend changes only this package.
+Package {
+    name: "linwindow"
+    version: "0.1.0"
+    deps: [Dep { name: "omcore" }]
+    // For the backend, so that adding it does not change the packages above.
+    ffi: Ffi { symbols: ["*"] }
+}
