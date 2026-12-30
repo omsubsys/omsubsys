@@ -1,0 +1,107 @@
+/// One remote window: applies what its stream reports to the window, and hands
+/// the window's events to the parts that send to the guest.
+namespace linviewer
+
+linear struct View {
+    /// Made when the first frame arrives.
+    window: Option<linwindow.WindowId>
+    delivery: omcore.Delivery
+    input: Input
+    clipboard: Clipboard
+    sizing: Sizing
+    look: Look
+    priv title: str
+    priv hidden: bool
+    /// Why there is nothing more to show; "" while it has not failed.
+    failed: str
+    /// The caller is to `close` the view.
+    ended: bool
+}
+
+fn View.new(move delivery: omcore.Delivery) -> View {
+    View {
+        window: .None
+        delivery: delivery
+        input: Input {}
+        clipboard: Clipboard {}
+        sizing: Sizing {}
+        look: Look {}
+        title: "omsubsys"
+        hidden: false
+        failed: ""
+        ended: false
+    }
+}
+
+fn View.update(mut v: View, update: omcore.StreamUpdate) needs { linwindow.Desktop } {
+    v.delivery.apply(update)
+    if update.title is .Some(title) {
+        v.title = title.clone()
+        if v.window is .Some(window) { linwindow.Desktop.set_title(window, v.title) }
+    }
+    if update.hidden {
+        v.hidden = true
+        v.input.release(mut v.delivery)
+        if v.window is .Some(window) { linwindow.Desktop.hide(window) }
+    }
+    if update.frame is .Some(picture) { v.draw(picture) }
+    if update.clipboard is .Some(text) { v.clipboard.receive(text.clone()) }
+    if !update.failed.is_empty() { v.failed = update.failed.clone() }
+    if update.destroyed || !update.failed.is_empty() { v.ended = true }
+}
+
+priv fn View.draw(mut v: View, picture: omcore.Picture) needs { linwindow.Desktop } {
+    if v.window.is_none() {
+        let size = linwindow.Size { width: picture.width, height: picture.height }
+        match try linwindow.Desktop.open(v.title, size) {
+            .Ok(window) => {
+                v.window = .Some(window)
+                v.look.apply(window)
+                v.hidden = true
+            }
+            .Err(e) => {
+                v.failed = e.why.clone()
+                v.ended = true
+            }
+        }
+    }
+    let .Some(window) = v.window else { return }
+    linwindow.Desktop.draw(window, picture)
+    if v.hidden {
+        v.hidden = false
+        linwindow.Desktop.show(window)
+    }
+}
+
+/// An event for another window is ignored.
+fn View.event(mut v: View, event: linwindow.Event) needs { linwindow.Desktop } {
+    let .Some(window) = v.window else { return }
+    if (event.window() ?? window) != window { return }
+    v.input.event(window, event, mut v.delivery)
+    v.clipboard.event(window, event, mut v.delivery)
+    match event {
+        .CloseRequested { .. } => v.ended = true
+        .DisplayLost { why } => {
+            v.failed = why.clone()
+            v.ended = true
+        }
+        _ => {}
+    }
+}
+
+/// What is due after a round of events. `now` is in nanoseconds.
+fn View.turn(mut v: View, now: u64) needs { linwindow.Desktop } {
+    if v.window is .Some(window) { v.sizing.turn(window, mut v.delivery, now) }
+    v.delivery.flush_motion()
+}
+
+/// Detaches from the guest's window, which stays open there.
+fn View.close(move v: View) needs { linwindow.Desktop } {
+    v.input.release(mut v.delivery)
+    if v.window is .Some(window) {
+        v.clipboard.close(window)
+        linwindow.Desktop.close(window)
+    }
+    let View { delivery, .. } = v
+    delivery.close()
+}

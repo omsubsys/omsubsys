@@ -1,0 +1,11 @@
+namespace lininput
+
+/// 0 for a button that is not sent.
+priv fn number(button: linwindow.Button) -> u8 {
+    if button_number(button) is .Some(n) { n } else { 0 }
+}
+
+test "only the three core buttons are sent" {
+    assert number(.Left) == 1 && number(.Middle) == 2 && number(.Right) == 3
+    assert number(.Back) == 0 && number(.Forward) == 0 && number(.Other(9)) == 0
+}

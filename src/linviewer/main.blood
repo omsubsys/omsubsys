@@ -1,0 +1,28 @@
+/// The viewer process: `omsubsys-viewer --host TARGET --app DESKTOP_ID`.
+/// The command line and the stream are not connected yet (OMS-68).
+namespace linviewer
+
+/// The longest a frame or a queued control waits for the loop.
+priv const TURN_MS: u32 = 8
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    let failed = provide { linwindow.Desktop.Native } { run(controls.sink()) }
+    std.sync.Channel.release(move controls)
+    std.sys.Stdio.eprintln("omsubsys-viewer: $failed")
+    1u8
+}
+
+/// Why the viewer ended.
+priv fn run(move sink: std.sync.Sink<omcore.StreamControl>) -> str needs { linwindow.Desktop, std.sys.Clock } {
+    let view = View.new(omcore.new_delivery(move sink))
+    // In place of the stream's first frame.
+    view.update(omcore.StreamUpdate { frame: .Some(omcore.Picture { width: 1, height: 1, pixels: Vec.filled<u8>(4, 0u8) }) })
+    while !view.ended {
+        for event in linwindow.Desktop.wait(TURN_MS) { view.event(event) }
+        view.turn(std.sys.Clock.now())
+    }
+    let failed = view.failed.clone()
+    view.close()
+    failed
+}

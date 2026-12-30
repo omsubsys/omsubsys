@@ -1,0 +1,11 @@
+/// Keeping the guest window the size of the viewer's (OMS-70).
+namespace linviewer
+
+struct Sizing {}
+
+fn Sizing.turn(mut sizing: Sizing, window: linwindow.WindowId, mut delivery: omcore.Delivery, now: u64)
+    needs { linwindow.Desktop }
+{
+    let size = linwindow.Desktop.size(window)
+    delivery.sync_viewport((size.width.to_f64(), size.height.to_f64()), false, now)
+}

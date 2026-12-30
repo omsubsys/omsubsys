@@ -1,0 +1,11 @@
+/// How a remote app looks to the desktop (OMS-71).
+namespace linviewer
+
+struct Look {
+    icon: Option<omcore.Picture> = .None
+}
+
+/// Once a window exists.
+fn Look.apply(look: Look, window: linwindow.WindowId) needs { linwindow.Desktop } {
+    if look.icon is .Some(icon) { linwindow.Desktop.set_icon(window, icon) }
+}

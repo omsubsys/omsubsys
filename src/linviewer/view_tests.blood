@@ -1,0 +1,68 @@
+namespace linviewer
+
+priv fn picture(width: u32, height: u32) -> omcore.Picture {
+    omcore.Picture { width: width, height: height, pixels: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 7u8) }
+}
+
+/// Drives a view through the fake window as the viewer's loop will.
+priv fn pump(mut view: View, now: u64) needs { linwindow.Desktop } {
+    for event in linwindow.Desktop.wait(0) { view.event(event) }
+    view.turn(now)
+}
+
+test "a stream and its window through the fake" {
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    provide { linwindow.Desktop.Fake } {
+        let view = View.new(omcore.new_delivery(controls.sink()))
+        view.update(omcore.StreamUpdate { title: .Some("Files") })
+        assert linwindow.FakeControl.take_calls().is_empty()
+
+        view.update(omcore.StreamUpdate { frame: .Some(picture(4, 2)) })
+        let .Some(window) = view.window else { assert false; return }
+        let size = linwindow.Size { width: 4, height: 2 }
+        let opened: Vec<linwindow.Call> = [
+            .Open { window: window, title: "Files", size: size },
+            .Draw { window: window, width: 4, height: 2, pixels: picture(4, 2).pixels.clone() },
+            .Show(window),
+        ]
+        assert linwindow.FakeControl.take_calls() == opened
+
+        // A resize reaches the guest once it has settled.
+        linwindow.FakeControl.play(.Resized { window: window, size: linwindow.Size { width: 640, height: 480 } })
+        pump(mut view, 1_000_000_000)
+        assert controls.try_recv().is_err()
+        pump(mut view, 2_000_000_000)
+        let .Ok(sent) = controls.try_recv() else { assert false; return }
+        let .Some(width) = protocol.Side.check(640) else { assert false; return }
+        let .Some(height) = protocol.Side.check(480) else { assert false; return }
+        assert sent == .Resize { width: width, height: height }
+
+        view.update(omcore.StreamUpdate { hidden: true })
+        view.update(omcore.StreamUpdate { frame: .Some(picture(4, 2)) })
+        let calls = linwindow.FakeControl.take_calls()
+        assert calls.len() == 3 && calls[0] == .Hide(window) && calls[2] == .Show(window)
+
+        linwindow.FakeControl.play(.CloseRequested { window: linwindow.WindowId { raw: window.raw + 1 } })
+        pump(mut view, 2_000_000_000)
+        assert !view.ended
+        linwindow.FakeControl.play(.CloseRequested { window: window })
+        pump(mut view, 2_000_000_000)
+        assert view.ended
+        view.close()
+        let closed: Vec<linwindow.Call> = [.Close(window)]
+        assert linwindow.FakeControl.take_calls() == closed
+    }
+    std.sync.Channel.release(move controls)
+}
+
+test "a window that cannot be made ends the view with the reason" {
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    provide { linwindow.Desktop.Fake } {
+        linwindow.FakeControl.refuse_windows("no display")
+        let view = View.new(omcore.new_delivery(controls.sink()))
+        view.update(omcore.StreamUpdate { frame: .Some(picture(4, 2)) })
+        assert view.ended && view.failed == "no display"
+        view.close()
+    }
+    std.sync.Channel.release(move controls)
+}

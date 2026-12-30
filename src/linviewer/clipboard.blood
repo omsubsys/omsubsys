@@ -1,0 +1,15 @@
+/// The clipboard between one window and its stream (OMS-70), by the rules in
+/// `omcore.ClipboardState`. Nothing is copied yet.
+namespace linviewer
+
+struct Clipboard {}
+
+fn Clipboard.event(mut clipboard: Clipboard, window: linwindow.WindowId, event: linwindow.Event, mut delivery: omcore.Delivery)
+    needs { linwindow.Desktop }
+{}
+
+/// Text the guest app copied.
+fn Clipboard.receive(mut clipboard: Clipboard, move text: str) needs { linwindow.Desktop } {}
+
+/// The window is about to close.
+fn Clipboard.close(mut clipboard: Clipboard, window: linwindow.WindowId) needs { linwindow.Desktop } {}

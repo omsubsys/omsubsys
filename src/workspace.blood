@@ -1,4 +1,4 @@
 Workspace {
-    members: ["appkit", "omcore", "panels", "client", "smoke", "proof", "win", "wininput", "winviewer", "winclient", "winhyperv", "winhyperv_helper", "vmcontract", "winvm", "linwindow"]
+    members: ["appkit", "omcore", "panels", "client", "smoke", "proof", "win", "wininput", "winviewer", "winclient", "winhyperv", "winhyperv_helper", "vmcontract", "winvm", "linwindow", "lininput", "linviewer"]
     toolchain: "0.0.23"
 }

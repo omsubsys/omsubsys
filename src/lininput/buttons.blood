@@ -1,0 +1,13 @@
+/// Host pointer buttons as the guest numbers them.
+namespace lininput
+
+/// `.None` for the buttons the agent has none for.
+pub fn button_number(button: linwindow.Button) -> Option<protocol.Button> {
+    let number: u8 = match button {
+        .Left => 1
+        .Middle => 2
+        .Right => 3
+        .Back | .Forward | .Other(_) => return .None
+    }
+    protocol.Button.check(number)
+}

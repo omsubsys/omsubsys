@@ -1,0 +1,12 @@
+/// Keys, buttons and the wheel from one window to its stream (OMS-69). The
+/// rules belong in `lininput`; nothing is sent yet.
+namespace linviewer
+
+struct Input {}
+
+fn Input.event(mut input: Input, window: linwindow.WindowId, event: linwindow.Event, mut delivery: omcore.Delivery)
+    needs { linwindow.Desktop }
+{}
+
+/// Releases whatever is held in the guest: before hiding or closing.
+fn Input.release(mut input: Input, mut delivery: omcore.Delivery) {}

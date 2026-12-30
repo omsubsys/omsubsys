@@ -1,0 +1,19 @@
+/// The Linux window host for one remote app: `omsubsys-viewer`.
+Package {
+    name: "linviewer"
+    version: "0.1.0"
+    entry: "linviewer.main"
+    deps: [
+        Dep { name: "linwindow", allow_ffi: true }
+        Dep { name: "lininput" }
+        Dep { name: "omcore" }
+        Dep {
+            name: "protocol"
+            source: .Git {
+                url: "https://github.com/omsubsys/x11-bridge.git"
+                rev: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
+                path: "src/protocol"
+            }
+        }
+    ]
+}
