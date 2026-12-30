@@ -1,6 +1,9 @@
 /// VM setup against stub runtimes in temporary directories: no image is
 /// downloaded from a server, no disk is configured and no VM starts. `shasum`
 /// and `ssh-keygen` are the real ones.
+///
+/// Those still marked for macOS test the VM runtime, which is Try Omarchy's
+/// helper and macOS tools (`/usr/bin/shasum`, `lockf`). Linux has no VM runtime.
 namespace omcore
 
 priv const LEGACY_WORKSPACE: str = "11111111111111111111111111111111"
@@ -440,6 +443,8 @@ priv fn entries(dir: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } 
     std.text.join(names, " ")
 }
 
+// SSH: makes the client key and pins the host key, but only as part of the
+// macOS runtime's first boot. Pinning alone is tested on Linux, below.
 @target(os: "macos")
 test "seeds a fresh disk, saves the password and pins the key it read" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Random.Live, std.tasks.PoolTasks } {
@@ -705,7 +710,7 @@ test "cancelling stops joining the parts" {
     }
 }
 
-@target(os: "macos")
+@target(os: "macos", os: "linux")
 test "pinning refuses anything but one ed25519 key and never loses the file" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Random.Live, std.tasks.PoolTasks } {
         let root = temp()?

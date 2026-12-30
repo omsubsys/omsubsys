@@ -1,5 +1,7 @@
 namespace omcore
 
+// SSH: looks for `ssh.exe` in the Windows folders. `paths_tests.blood` covers
+// Linux's `ssh`.
 @target(os: "windows")
 test "windows state is where earlier releases kept it and ssh is the system's" {
     provide { std.sys.SystemEnv, std.sys.SystemFs } {
