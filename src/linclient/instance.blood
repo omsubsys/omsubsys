@@ -64,14 +64,33 @@ fn claim(folder: str, target: str) -> Claim needs { std.sys.Fs, std.sys.Unix, st
     }
 }
 
-/// Whether another launcher has asked this one to come forward.
-fn Instance.asked(i: Instance) -> bool needs { std.sys.Unix, std.sys.Net } {
-    let asked = false
+/// The token a later launch sent, or "" when it sent none that can be used. It
+/// is waited for briefly.
+priv fn sent_token(connection: std.os.Fd) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    let _ = try std.sys.Net.set_nonblocking(connection, true)
+    let request = std.bytes.Bytes.new()
+    for _ in 0u64..10u64 {
+        match try std.sys.Fs.read_some(connection, mut request) {
+            .Ok(0u64) => break
+            .Ok(_) => {}
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(5))
+        }
+        if linviewer.parse_request(request.view_of()) is .Some(token) { return token.clone() }
+        if request.len() > linviewer.TOKEN_LIMIT + 8u64 { break }
+    }
+    ""
+}
+
+/// Whether other launchers have asked this one to come forward: the activation
+/// token of the last to send one, or "".
+fn Instance.asked(i: Instance) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let asked: Option<str> = .None
     // Bounded, so a flood cannot hold the window up.
-    for _ in 0u64..16u64 {
+    for _ in 0u64..4u64 {
         let .Ok(connection) = move (try std.sys.Unix.accept(i.listener)) else { break }
+        let token = sent_token(connection)
         std.sys.Net.close_quiet(move connection)
-        asked = true
+        if !token.is_empty() || asked is .None { asked = .Some(token) }
     }
     asked
 }
@@ -83,11 +102,12 @@ fn Instance.release(move i: Instance) needs { std.sys.Fs, std.sys.Net } {
     std.sys.Fs.Lock.release(move lock)
 }
 
-/// Asks the running launcher to come forward. It may still be starting, so this
-/// tries for two seconds.
-fn notify(socket: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+/// Asks the running launcher to come forward, handing it this launch's
+/// activation `token`. It may still be starting, so this tries for two seconds.
+fn notify(socket: str, token: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Fs } {
     for _ in 0u64..40u64 {
         if move (try std.sys.Unix.connect(socket)) is .Ok(connection) {
+            let _ = try std.sys.Fs.write_all(connection, std.bytes.of_str("raise $token\n").view_of())
             std.sys.Net.close_quiet(move connection)
             return true
         }
