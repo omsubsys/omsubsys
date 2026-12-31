@@ -161,8 +161,9 @@ pub struct Entry {
 pub fn render_entry(e: Entry, icon: str) -> Option<str> {
     if !e.program.starts_with("/") || e.app.is_empty() || e.host.is_empty() { return .None }
     for c in e.app.chars() {
-        // The catalogue never lists one; do not make a shortcut of it.
-        if c < 32 || c == 127 { return .None }
+        // The catalogue never lists a control character. U+FFFD stands for
+        // bytes that were not UTF-8, so the shortcut would not open the app.
+        if c < 32 || c == 127 || c == 0xFFFD { return .None }
     }
     let argv: Vec<str> = [e.program.clone(), "--host", e.host.clone(), "--app", e.app.clone()]
     let exec = exec_value(argv.view_of())?

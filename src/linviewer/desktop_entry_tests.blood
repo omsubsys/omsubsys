@@ -109,6 +109,7 @@ test "what cannot be written is refused" {
     assert exec_value(fine.view_of()).is_some()
     assert render_entry(sample("host", "a\nb"), "x").is_none()
     assert render_entry(sample("host", ""), "x").is_none()
+    assert render_entry(sample("host", "bad\u{FFFD}.desktop"), "x").is_none()
 }
 
 priv fn sample(host: str, app: str) -> Entry {
