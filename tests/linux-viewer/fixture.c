@@ -12,15 +12,28 @@
 #include <unistd.h>
 
 static Display *d;
-static Window root, first, second, menu, submenu, tooltip, listed[2];
+static Window root, first, second, third, fourth, menu, submenu, tooltip, listed[4];
 
+/* Oldest mapping first, as a window manager lists them. */
 static void publish(void) {
-    int count = 0;
-    Window clients[2];
-    for (int i = 0; i < 2; i++)
-        if (listed[i]) clients[count++] = listed[i];
+    static Window order[4];
+    static int count;
+    int kept = 0;
+    for (int i = 0; i < count; i++)
+        for (int j = 0; j < 4; j++)
+            if (listed[j] == order[i]) {
+                order[kept++] = order[i];
+                break;
+            }
+    count = kept;
+    for (int j = 0; j < 4; j++) {
+        int known = !listed[j];
+        for (int i = 0; i < count; i++)
+            if (order[i] == listed[j]) known = 1;
+        if (!known) order[count++] = listed[j];
+    }
     XChangeProperty(d, root, XInternAtom(d, "_NET_CLIENT_LIST", False), XA_WINDOW, 32,
-                    PropModeReplace, (unsigned char *)clients, count);
+                    PropModeReplace, (unsigned char *)order, count);
 }
 
 static Window ordinary(const char *title, int x, int w, int h, unsigned long colour) {
@@ -59,6 +72,35 @@ static void menus_off(void) {
     gone(&tooltip);
 }
 
+static void appear(Window *win, int slot, const char *title, int x) {
+    *win = ordinary(title, x, 160, 120, 0x00ffff);
+    listed[slot] = *win;
+    publish();
+    XMapWindow(d, *win);
+}
+
+/* What is on screen goes, without being destroyed, and comes back. */
+static void veil(int hide) {
+    static Window veiled[4];
+    for (int i = 0; i < 4; i++) {
+        if (hide) {
+            veiled[i] = listed[i];
+            listed[i] = 0;
+            if (veiled[i]) XUnmapWindow(d, veiled[i]);
+        } else if (veiled[i]) {
+            listed[i] = veiled[i];
+            XMapWindow(d, veiled[i]);
+        }
+    }
+    publish();
+}
+
+/* A second before the next window, as a program that swaps them might take. */
+static void pause_between(void) {
+    XSync(d, False);
+    sleep(1);
+}
+
 static void run(const char *line) {
     static int shade;
     if (!strcmp(line, "second")) {
@@ -91,6 +133,29 @@ static void run(const char *line) {
             XSetWindowBackground(d, second, colour);
             XClearWindow(d, second);
         }
+    } else if (!strcmp(line, "swap")) {
+        gone(&second);
+        gone(&first);
+        listed[0] = listed[1] = 0;
+        publish();
+        pause_between();
+        appear(&first, 0, "oms68 swapped", 0);
+    } else if (!strcmp(line, "splash")) {
+        XUnmapWindow(d, first);
+        listed[0] = 0;
+        publish();
+        pause_between();
+        appear(&fourth, 3, "oms68 after splash", 200);
+    } else if (!strcmp(line, "dialog")) {
+        appear(&third, 2, "oms68 dialog", 600);
+    } else if (!strcmp(line, "dialog-off")) {
+        gone(&third);
+        listed[2] = 0;
+        publish();
+    } else if (!strcmp(line, "veil")) {
+        veil(1);
+    } else if (!strcmp(line, "unveil")) {
+        veil(0);
     } else if (!strcmp(line, "quit")) {
         _exit(0);
     }

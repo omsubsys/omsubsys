@@ -13,6 +13,22 @@ priv const IDLE_MS: u32 = 16
 priv const QUIET_NS: u64 = 500_000_000
 /// How long an Escape to a menu has to get there before its stream ends.
 priv const LEAVE_NS: u64 = 300_000_000
+/// How long the viewer waits for another window once the guest has closed or
+/// hidden the last one. The agent's own watch gives up after three.
+pub const LINGER_NS: u64 = 5_000_000_000
+/// How long a resumed `watch` has to name a window before the app is taken to
+/// have been open already, which only `open` can watch.
+pub const PROBE_NS: u64 = 10_000_000_000
+
+priv const UNWATCHED: str = "New windows will not appear. Reopen the app."
+
+@derive(Copy, Eq)
+pub enum Watch {
+    /// `open`: starts the app, or finds it already open.
+    Open
+    /// `watch`: the windows of this launch. It never starts anything.
+    Resume
+}
 
 pub const LIMIT_NOTICE: str = "Window limit reached for this launch."
 priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
@@ -25,14 +41,13 @@ pub enum Lost {
     Close(bool)
 }
 
+priv fn backoff(tries: u32) -> u64 { if tries < 4 { 1u64 << tries.to_u64() } else { 15 } }
+
 /// What to do with a window whose stream failed with `failed`.
 pub fn lost(drew: bool, failed: str, retries: u32) -> Lost {
     // The agent says this of a window that has gone: after a drop, a ghost.
     let gone = failed.contains("no longer belongs")
-    if drew && !gone && retries < RETRIES {
-        let seconds: u64 = if retries < 4 { 1u64 << retries.to_u64() } else { 15 }
-        return .Retry(seconds)
-    }
+    if drew && !gone && retries < RETRIES { return .Retry(backoff(retries)) }
     .Close(!(gone && retries > 0))
 }
 
@@ -128,15 +143,35 @@ linear struct Server {
     errors: Vec<str>
     /// A window has been streamed.
     priv opened: bool
-    /// `open` is still printing windows.
+    /// A watch is printing windows, or one is to be started again.
     priv watching: bool
+    /// The watch the caller is to start now.
+    start: Option<Watch>
+    priv restart_at: u64
+    priv tries: u32
+    /// The watch is a `watch` that has not named a window yet.
+    priv probing: bool
+    priv probe_at: u64
+    /// Only `open` can watch this app: it was open before this viewer.
+    priv reused: bool
+    priv dock_new: bool
+    /// Windows the user closed, which a later watch names again.
+    priv dismissed: Vec<str>
+    /// The user closed the last window.
+    priv quit: bool
+    /// Since when nothing has been on screen, or 0.
+    priv empty_since: u64
+    priv expired: bool
+    /// Opening again for a later launch: the app may take a while.
+    priv launching: bool
+    priv reopened: bool
     /// Why everything ends, or "".
     priv failure: str
     /// The last place the pointer was seen.
     priv pointer: Option<(linwindow.WindowId, linwindow.Point)>
     priv busy_at: u64
     priv limited: bool
-    /// `open` failed with windows up: no new one can appear in this viewer.
+    /// The watch is lost with windows up: no new one can appear in this viewer.
     stranded: bool
 }
 
@@ -147,6 +182,19 @@ fn Server.new(move agent: Agent) -> Server {
         errors: Vec.new<str>()
         opened: false
         watching: true
+        start: .Some(.Open)
+        restart_at: 0
+        tries: 0
+        probing: false
+        probe_at: 0
+        reused: false
+        dock_new: false
+        dismissed: Vec.new<str>()
+        quit: false
+        empty_since: 0
+        expired: false
+        launching: false
+        reopened: false
         failure: ""
         pointer: .None
         busy_at: 0
@@ -155,9 +203,79 @@ fn Server.new(move agent: Agent) -> Server {
     }
 }
 
-/// Nothing is open and nothing can open, or there is nowhere to show it.
+/// The user is done, nothing is open and nothing can open, or there is nowhere
+/// to show it.
 fn Server.ended(s: Server) -> bool {
-    !s.failure.is_empty() || (s.remotes.len() == 0 && (s.opened || !s.watching))
+    !s.failure.is_empty() || s.expired || (s.remotes.len() == 0 && (s.quit || !s.watching))
+}
+
+fn Server.watch_argv(s: Server, watch: Watch) -> Vec<str> {
+    let args: Vec<str> = match watch {
+        .Open => ["open", s.agent.token.clone(), s.agent.app.clone()]
+        .Resume => ["watch", s.agent.token.clone()]
+    }
+    s.agent.argv(args.view_of())
+}
+
+/// The app was launched again and there is nothing to raise: opens it once more
+/// instead of ending. False when the viewer should end after all.
+fn Server.reopen(mut s: Server) -> bool {
+    if !s.failure.is_empty() || s.quit || s.reopened { return false }
+    s.reopened = true
+    s.launching = true
+    s.watching = true
+    s.start = .Some(.Open)
+    s.restart_at = 0
+    s.probing = false
+    s.expired = false
+    s.empty_since = 0
+    true
+}
+
+/// Whether a window with a title bar is up, or on its way.
+fn Server.on_screen(s: Server) -> bool {
+    for i in 0u64..s.remotes.len() {
+        if s.remotes[i].close_at == 0 && !s.remotes[i].view.ended && !s.remotes[i].view.hidden && popup_kind(s.remotes[i].view.place).is_none() {
+            return true
+        }
+    }
+    false
+}
+
+/// Whether a window is streaming now, which shows that the app runs.
+priv fn Server.live(s: Server) -> bool {
+    for i in 0u64..s.remotes.len() {
+        if s.remotes[i].close_at == 0 && s.remotes[i].view.drew && !s.remotes[i].view.stale && !s.remotes[i].view.hidden &&
+            popup_kind(s.remotes[i].view.place).is_none() { return true }
+    }
+    false
+}
+
+/// Says when to start the watch again, and as which.
+priv fn Server.rewatch(mut s: Server, now: u64) {
+    if s.restart_at != 0 && now >= s.restart_at {
+        if !s.reused {
+            s.restart_at = 0
+            s.start = .Some(.Resume)
+            s.probing = true
+            s.probe_at = 0
+        } else if s.live() {
+            // `open` would start an app that has quit: not without proof.
+            s.restart_at = 0
+            s.start = .Some(.Open)
+        }
+    }
+    if !s.probing || s.restart_at != 0 { return }
+    if s.dock_new || !s.live() {
+        s.probe_at = 0
+    } else if s.probe_at == 0 {
+        s.probe_at = now + PROBE_NS
+    } else if now >= s.probe_at {
+        // A window streams and `watch` knows none: the app was open before.
+        s.probing = false
+        s.reused = true
+        s.start = .Some(.Open)
+    }
 }
 
 /// How long the next wait for events may last.
@@ -197,35 +315,48 @@ priv fn Server.slots(s: Server) -> Vec<Slot> {
     slots
 }
 
-/// What the `open` watch reported.
+/// What the watch reported.
 fn Server.seen(mut s: Server, move seen: omcore.Watched, now: u64) needs { std.sys.Process, std.sys.Threads, std.sys.Clock, linwindow.Desktop } {
     s.busy_at = now
     match move seen {
         .Line(line) => match line {
-            .Window(id) => s.attach(id)
+            .Window(id) => {
+                s.probing = false
+                s.launching = false
+                s.tries = 0
+                s.attach(id)
+            }
             .Choose => s.errors.push("Choose a default agent on the Linux host, then open this app again.")
+            .DockNew => s.dock_new = true
             _ => {}
         }
         .Done(said) => {
             s.watching = false
-            if !said.is_empty() {
-                s.errors.push(omcore.printable(said))
-                if s.remotes.len() > 0 {
-                    s.stranded = true
-                    s.errors.push("New windows will not appear until you close these and open the app again.")
-                    for i in 0u64..s.remotes.len() {
-                        if lost(s.remotes[i].view.drew, "", s.remotes[i].retries) is .Retry(seconds) { s.lose(i, seconds, now) }
-                    }
+            s.probing = false
+            s.launching = false
+            if !s.opened {
+                if !said.is_empty() {
+                    s.errors.push(omcore.printable(said))
+                } else if s.errors.is_empty() {
+                    s.errors.push("No capturable windows opened for ${omcore.printable(s.agent.app)}.")
                 }
-            } else if !s.opened && s.errors.is_empty() {
-                s.errors.push("No capturable windows opened for ${omcore.printable(s.agent.app)}.")
+            } else if !said.is_empty() {
+                // The connection, most likely: the streams say so themselves.
+                if s.tries < RETRIES {
+                    s.restart_at = now + backoff(s.tries) * 1_000_000_000
+                    s.tries += 1
+                    s.watching = true
+                } else if s.on_screen() {
+                    s.stranded = true
+                    s.errors.push(UNWATCHED.clone())
+                }
             }
         }
     }
 }
 
 priv fn Server.attach(mut s: Server, id: str) needs { std.sys.Process, std.sys.Threads, std.sys.Clock } {
-    if s.find_id(id).is_some() { return }
+    if s.quit || s.find_id(id).is_some() || s.dismissed.contains(id) { return }
     if s.remotes.len() >= WINDOW_LIMIT {
         if !s.limited {
             s.limited = true
@@ -266,10 +397,13 @@ fn Server.apply(mut s: Server, at: u64, move update: omcore.StreamUpdate, now: u
         match lost(s.remotes[at].view.drew, failed, s.remotes[at].retries) {
             .Retry(seconds) => {
                 // Said once a drop; the title says the rest.
-                if s.remotes[at].retries == 0 { s.errors.push(omcore.alert_text(failed)) }
+                let said = omcore.alert_text(failed)
+                if s.remotes[at].retries == 0 && !s.errors.contains(said) { s.errors.push(said) }
                 s.lose(at, seconds, now)
             }
             .Close(report) => {
+                // The host answers: watch it again now.
+                if s.remotes[at].retries > 0 && s.restart_at != 0 { s.restart_at = now }
                 if report { s.errors.push(omcore.alert_text(failed)) }
                 s.remotes[at].view.ended = true
             }
@@ -277,7 +411,10 @@ fn Server.apply(mut s: Server, at: u64, move update: omcore.StreamUpdate, now: u
     }
     let drawn = update.frame.is_some()
     s.remotes[at].view.update(update)
-    if drawn { s.remotes[at].retries = 0 }
+    if drawn {
+        if s.remotes[at].retries > 0 && s.restart_at != 0 { s.restart_at = now }
+        s.remotes[at].retries = 0
+    }
 }
 
 priv fn Server.unmap_under(mut s: Server, at: u64) needs { linwindow.Desktop } {
@@ -318,11 +455,11 @@ priv fn Server.retire(mut s: Server, at: u64, now: u64) needs { linwindow.Deskto
     }
     if s.remotes[at].view.window is .Some(window) { linwindow.Desktop.hide(window) }
     s.remotes[at].close_at = if menus { now + LEAVE_NS } else { now }
+    s.dismissed.push(s.remotes[at].id.clone())
     // A window the app only hid, such as a closed dialog, would keep the viewer
     // running with nothing on screen, where a later launch has nothing to raise.
-    for j in 0u64..s.remotes.len() {
-        if s.remotes[j].close_at == 0 && !s.remotes[j].view.hidden && popup_kind(s.remotes[j].view.place).is_none() { return }
-    }
+    if s.on_screen() { return }
+    s.quit = true
     let leave = s.remotes[at].close_at
     for j in 0u64..s.remotes.len() {
         if s.remotes[j].close_at == 0 { s.remotes[j].close_at = leave }
@@ -539,6 +676,17 @@ fn Server.turn(mut s: Server, now: u64) needs { std.sys.Process, std.sys.Threads
         let due = s.remotes[i].close_at != 0 && now >= s.remotes[i].close_at
         let idle = !ordinary && popup_kind(s.remotes[i].view.place).is_some() && s.remotes[i].view.window.is_none() && s.remotes[i].view.frame.is_none() && s.remotes[i].view.drew
         if s.remotes[i].view.ended || due || idle { s.drop_at(i, now) }
+    }
+    s.rewatch(now)
+    // An app may swap one window for another: give the next one time to appear.
+    if !s.opened || s.quit || s.launching || s.on_screen() {
+        s.empty_since = 0
+        s.expired = false
+        if s.on_screen() { s.reopened = false }
+    } else if s.empty_since == 0 {
+        s.empty_since = now
+    } else if now - s.empty_since >= LINGER_NS {
+        s.expired = true
     }
 }
 

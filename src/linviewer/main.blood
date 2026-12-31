@@ -137,73 +137,109 @@ priv fn stand_down(mut docks: Vec<DockApp>) needs { std.sys.Fs } {
 }
 
 priv fn view_app(host: omcore.Host, app: str, mut docks: Vec<DockApp>) -> u8 needs { linwindow.Desktop, Services } {
-    let agent = match agent(host.clone(), app) {
-        .Ok(agent) => agent
+    match agent(host.clone(), app) {
+        .Ok(agent) => serve(Server.new(agent), mut docks)
         .Err(why) => {
             tell(why)
-            return 1u8
+            1u8
         }
     }
-    let found = std.sync.Channel.new<omcore.Watched>(0)
-    let stop = std.sync.Channel.new<u8>(0)
-    let stopper = stop.sink()
-    let open: Vec<str> = ["open", agent.token.clone(), app.clone()]
-    let args = omcore.WindowWatch { argv: agent.argv(open.view_of()), host: agent.host.name(), found: found.sink(), stop: stop }
-    let status: u8 = 1
-    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, watch_thread) {
-        .Ok(watch) => {
-            status = serve(Server.new(agent), found, mut docks)
-            std.sync.Sink.close(stopper)
-            std.sync.Sink.release(move stopper)
-            let _ = std.sys.Thread.join(move watch)
-        }
-        .Err(error) => {
-            let std.sys.Thread.SpawnError { arg, .. } = error
-            let omcore.WindowWatch { found: sender, stop: channel, .. } = arg
-            std.sync.Sink.release(move sender)
-            std.sync.Channel.release(move channel)
-            std.sync.Sink.release(move stopper)
-            tell("Cannot start SSH.")
-        }
-    }
-    std.sync.Channel.release(move found)
-    status
+}
+
+/// The thread of one `open` or `watch`.
+linear struct Watcher {
+    found: std.sync.Channel<omcore.Watched>
+    priv stopper: std.sync.Sink<u8>
+    priv thread: std.sys.Thread<u8>
 }
 
 priv fn watch_thread(move args: omcore.WindowWatch) -> u8 needs { std.sys.Process } {
     omcore.run_window_watch(move args)
 }
 
-/// The loop. Ends when the app has no window left and none can appear.
-priv fn serve(move server: Server, found: std.sync.Channel<omcore.Watched>, mut docks: Vec<DockApp>) -> u8 needs { linwindow.Desktop, Services } {
+priv fn start_watch(move argv: Vec<str>, host: str) -> Option<Watcher> needs { std.sys.Process, std.sys.Threads } {
+    let found = std.sync.Channel.new<omcore.Watched>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let args = omcore.WindowWatch { argv: argv, host: host.clone(), found: found.sink(), stop: stop }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, watch_thread) {
+        .Ok(thread) => .Some(Watcher { found: found, stopper: stopper, thread: thread })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let omcore.WindowWatch { found: sender, stop: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move stopper)
+            std.sync.Channel.release(move found)
+            .None
+        }
+    }
+}
+
+fn Watcher.stop(move w: Watcher) {
+    let Watcher { found, stopper, thread } = w
+    std.sync.Sink.close(stopper)
+    std.sync.Sink.release(move stopper)
+    let _ = std.sys.Thread.join(move thread)
+    std.sync.Channel.release(move found)
+}
+
+priv fn stop_watches(mut watches: Vec<Watcher>) {
+    while watches.len() > 0 {
+        let watch = watches.pop_linear() catch { std.NotFound { .. } => break }
+        watch.stop()
+    }
+}
+
+/// The loop. Ends when the app has no window left and none is expected.
+priv fn serve(move server: Server, mut docks: Vec<DockApp>) -> u8 needs { linwindow.Desktop, Services } {
+    let watches = Vec.new_linear<Watcher>()
     let status: u8 = 0
-    while !server.ended() {
-        step(mut server, found, server.wait_ms(std.sys.Clock.now()), mut docks)
+    loop {
+        step(mut server, mut watches, server.wait_ms(std.sys.Clock.now()), mut docks)
+        let over = server.ended() && !reopen(mut server, docks)
         let errors = std.mem.replace(mut server.errors, Vec.new<str>())
         if !errors.is_empty() {
             // The last word of a viewer that has nothing to show is a failure.
-            if server.ended() { status = 1 }
+            if !server.on_screen() { status = 1 }
             tell(std.text.join(errors, "\n"))
         }
+        if server.on_screen() { status = 0 }
+        if over { break }
     }
     server.close()
+    watches.drain_with({ move w => w.stop() })
     status
+}
+
+/// Opens the app again for a launch that found nothing to raise.
+fn reopen(mut server: Server, docks: Vec<DockApp>) -> bool {
+    docks.len() > 0 && docks[0].asked() && server.reopen()
 }
 
 /// One turn: waits for events up to `wait_ms`, then does what is due. `docks`
 /// holds the app's identity while this is its one viewer. Its turn is also what
 /// answers a second launch, so no wait may come near the 4 s that one allows.
-fn step(mut server: Server, found: std.sync.Channel<omcore.Watched>, wait_ms: u32, mut docks: Vec<DockApp>)
+fn step(mut server: Server, mut watches: Vec<Watcher>, wait_ms: u32, mut docks: Vec<DockApp>)
     needs { linwindow.Desktop, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Fs, std.sys.Unix, std.sys.Poll }
 {
     let events = linwindow.Desktop.wait(wait_ms)
     let now = std.sys.Clock.now()
     for event in events { server.event(event, now) }
-    loop {
-        let .Ok(seen) = found.try_recv() else { break }
-        server.seen(seen.clone(), now)
+    if watches.len() > 0 {
+        loop {
+            let .Ok(seen) = watches[0].found.try_recv() else { break }
+            server.seen(seen.clone(), now)
+        }
     }
     server.turn(now)
+    if std.mem.replace(mut server.start, Option.None) is .Some(kind) {
+        stop_watches(mut watches)
+        match start_watch(server.watch_argv(kind), server.agent.host.name()) {
+            .Some(watch) => watches.push_linear(watch)
+            .None => server.seen(.Done("Cannot start SSH."), now)
+        }
+    }
     // Opening the app again must then start a viewer that can watch.
     if server.stranded { stand_down(mut docks) }
     if docks.len() > 0 {

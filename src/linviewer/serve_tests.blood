@@ -117,6 +117,9 @@ test "each stream has its own window, and the last to close ends the viewer" {
         assert !two.is_closed()
         s.apply(0, omcore.StreamUpdate { destroyed: true }, SECOND)
         s.turn(SECOND)
+        // The guest closed it: another may follow.
+        assert !s.ended()
+        s.turn(SECOND + LINGER_NS)
         assert s.ended() && s.errors.is_empty()
         s.close()
         std.sync.Channel.release(move one)
@@ -300,7 +303,7 @@ test "a queue too full for input ends the stream" {
         }
         assert s.remotes[0].view.delivery.overloaded
         s.turn(0)
-        assert s.ended() && s.errors == ["Input queue filled. Open the app again from omsubsys."]
+        assert s.remotes.is_empty() && !s.on_screen() && s.errors == ["Input queue filled. Open the app again from omsubsys."]
         s.close()
         std.sync.Channel.release(move document)
     } }
@@ -462,6 +465,8 @@ test "a dropped stream says so, takes no input and is given up on" {
         s.remotes[0].retry_at = 0
         s.apply(0, omcore.StreamUpdate { failed: "Window 11 no longer belongs to this launch." }, 3 * SECOND)
         s.turn(3 * SECOND)
+        assert s.remotes.is_empty() && !s.ended()
+        s.turn(3 * SECOND + LINGER_NS)
         assert s.ended() && s.errors.is_empty()
         s.close()
         std.sync.Channel.release(move one)
@@ -505,8 +510,9 @@ test "an app with no window, and a watch that fails with some open" {
         let one = add(mut s, "11")
         s.apply(0, shows(40, 30), 0)
         s.reveal()
+        // Watched again instead of said: the streams speak for a lost connection.
         s.seen(.Done("Connection to test closed."), SECOND)
-        assert s.errors.len() == 2 && s.remotes[0].view.stale && s.stranded && !s.ended()
+        assert s.errors.is_empty() && !s.remotes[0].view.stale && !s.stranded && !s.ended()
         s.close()
         std.sync.Channel.release(move one)
     } }
@@ -577,4 +583,154 @@ test "ssh run for a viewer cannot open a password window" {
         let .Some(done) = ran else { assert false; return }
         assert done.stdout.trim() == "unset never"
     }
+}
+
+/// The watch the server asks for after a turn at `now`, taken as `step` does.
+priv fn asked_for(mut s: Server, now: u64) -> Option<Watch> needs { std.sys.Process, std.sys.Threads, std.sys.Clock, linwindow.Desktop } {
+    s.turn(now)
+    std.mem.replace(mut s.start, Option.None)
+}
+
+test "a window that replaces the last one, or follows a hidden one, keeps the viewer" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let prompt = add(mut s, "11")
+        s.apply(0, shows(40, 30), 0)
+        s.reveal()
+        s.apply(0, omcore.StreamUpdate { destroyed: true }, SECOND)
+        s.turn(SECOND)
+        assert s.remotes.is_empty() && !s.ended()
+        let splash = add(mut s, "22")
+        s.apply(0, shows(40, 30), 2 * SECOND)
+        s.reveal()
+        s.turn(2 * SECOND + LINGER_NS)
+        assert !s.ended()
+        // Hidden, not destroyed, and then another.
+        s.apply(0, omcore.StreamUpdate { hidden: true }, 10 * SECOND)
+        s.turn(10 * SECOND)
+        s.turn(10 * SECOND + LINGER_NS - 1)
+        assert !s.ended()
+        let main = add(mut s, "33")
+        s.apply(1, shows(40, 30), 14 * SECOND)
+        s.reveal()
+        s.turn(20 * SECOND)
+        assert !s.ended()
+        // A hidden window alone does not keep it for ever.
+        s.apply(1, omcore.StreamUpdate { hidden: true }, 20 * SECOND)
+        s.turn(20 * SECOND)
+        s.turn(20 * SECOND + LINGER_NS)
+        assert s.ended() && s.errors.is_empty()
+        s.close()
+        std.sync.Channel.release(move prompt)
+        std.sync.Channel.release(move splash)
+        std.sync.Channel.release(move main)
+    } }
+}
+
+test "a clean end of the watch ends a viewer with no window at once" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        s.apply(0, shows(40, 30), 0)
+        s.apply(0, omcore.StreamUpdate { destroyed: true }, SECOND)
+        s.turn(SECOND)
+        s.seen(.Done(""), 2 * SECOND)
+        assert s.ended() && s.errors.is_empty()
+        // Unless the app was launched again meanwhile: once.
+        assert s.reopen() && !s.ended()
+        assert asked_for(mut s, 2 * SECOND) == .Some(.Open)
+        // An app may take longer to start than a window takes to appear.
+        s.turn(30 * SECOND)
+        assert !s.ended()
+        s.seen(.Done(""), 31 * SECOND)
+        assert s.ended() && !s.reopen()
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
+}
+
+test "a lost watch is started again, and a window the user closed stays closed" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        assert asked_for(mut s, 0) == .Some(.Open)
+        let one = add(mut s, "11")
+        let two = add(mut s, "22")
+        s.apply(0, shows(40, 30), 0)
+        s.apply(1, shows(40, 30), 0)
+        s.reveal()
+        s.event(.CloseRequested { window: window_of(s, "22") }, SECOND)
+        s.turn(SECOND)
+        assert s.remotes.len() == 1
+        s.apply(0, omcore.StreamUpdate { failed: "Connection reset" }, SECOND)
+        s.seen(.Done("Connection to test closed."), SECOND)
+        assert asked_for(mut s, SECOND) is .None
+        assert asked_for(mut s, 2 * SECOND) == .Some(.Resume)
+        // Each failure waits longer.
+        s.seen(.Done("No route to host."), 2 * SECOND)
+        assert asked_for(mut s, 3 * SECOND) is .None
+        assert asked_for(mut s, 4 * SECOND) == .Some(.Resume)
+        assert s.errors == ["Connection reset"]
+        // It names what is already here, and what the user closed.
+        s.seen(.Line(.Window("11")), 4 * SECOND)
+        s.seen(.Line(.Window("22")), 4 * SECOND)
+        assert s.remotes.len() == 1 && s.tries == 0
+        s.close()
+        std.sync.Channel.release(move one)
+        std.sync.Channel.release(move two)
+    } }
+}
+
+test "a stream that is back brings the watch with it" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        s.apply(0, shows(40, 30), 0)
+        for _ in 0..5 { s.seen(.Done("Connection to test closed."), 0) }
+        assert s.restart_at == 15 * SECOND || s.restart_at == 16 * SECOND
+        s.apply(0, omcore.StreamUpdate { failed: "Connection reset" }, SECOND)
+        s.remotes[0].retry_at = 0
+        s.apply(0, omcore.StreamUpdate { failed: "Window 11 no longer belongs to this launch." }, 2 * SECOND)
+        assert s.restart_at == 2 * SECOND
+        assert asked_for(mut s, 2 * SECOND) == .Some(.Resume)
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
+}
+
+test "an app that was open already is watched with open, and only while it streams" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        s.apply(0, shows(40, 30), 0)
+        s.seen(.Done("Connection to test closed."), 0)
+        assert asked_for(mut s, SECOND) == .Some(.Resume)
+        // `watch` names nothing though a window streams.
+        assert asked_for(mut s, 2 * SECOND) is .None
+        assert asked_for(mut s, 2 * SECOND + PROBE_NS) == .Some(.Open)
+        assert s.reused
+        // `open` would start an app that has quit, so it waits for a stream.
+        s.apply(0, omcore.StreamUpdate { failed: "Connection reset" }, 10 * SECOND)
+        s.seen(.Done("Connection to test closed."), 10 * SECOND)
+        assert asked_for(mut s, 20 * SECOND) is .None
+        s.remotes[0].retry_at = 0
+        s.apply(0, shows(40, 30), 21 * SECOND)
+        s.remotes[0].view.stale = false
+        assert asked_for(mut s, 21 * SECOND) == .Some(.Open)
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
+}
+
+test "a watch that cannot be started again says so briefly" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        s.apply(0, shows(40, 30), 0)
+        for _ in 0..20 { s.seen(.Done("No route to host."), 0) }
+        assert s.errors.is_empty() && !s.stranded
+        s.seen(.Done("No route to host."), 0)
+        assert s.errors == ["New windows will not appear. Reopen the app."] && s.stranded && !s.ended()
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
 }
