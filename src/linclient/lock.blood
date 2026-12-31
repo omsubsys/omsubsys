@@ -3,17 +3,64 @@ namespace linclient
 
 priv const LOCK_SECONDS: u64 = 30u64
 
-/// Runs `omcore.lock_session_command` on `target`, then ends the shared
-/// connections to it, the launcher's and the viewers'. Blocks; see trust.blood.
+/// The process ids of viewers run from `program` that show `target`.
+priv fn viewers_of(program: str, target: str) -> Vec<str> needs { std.sys.Fs } {
+    let found = Vec.new<str>()
+    let resolved: Option<str> = try std.sys.Fs.resolve(program)
+    let .Some(executable) = resolved else { return found }
+    let listed = try std.sys.Fs.list("/proc")
+    let .Ok(entries) = move listed else { return found }
+    let replaced: str = "$executable (deleted)"
+    for entry in entries.view_of() {
+        // Another user's processes cannot be read, so they are never matched.
+        let link: Option<str> = try std.sys.Fs.read_link("/proc/${entry.name}/exe")
+        let .Some(running) = link else { continue }
+        if running != executable && running != replaced { continue }
+        let line: Option<str> = try std.sys.Fs.read_text("/proc/${entry.name}/cmdline")
+        let .Some(command) = line else { continue }
+        let words = command.split("\0")
+        for i in 1u64..words.len() {
+            if words[i - 1u64] == "--host" && words[i] == target { found.push(entry.name.clone()) }
+        }
+    }
+    found
+}
+
+priv fn signal(name: str, pid: str) needs { std.sys.Process } {
+    let command = std.sys.argv_command(["/bin/sh", "-c", "kill -s \"$$1\" \"$$2\" 2>/dev/null", "signal", name.clone(), pid.clone()])
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let _ = try std.sys.Process.run_status(command)
+}
+
+/// Closes this machine's windows here. A viewer left running would make a new
+/// connection at once and go on showing, and driving, the locked session's
+/// apps. The apps themselves keep running.
+priv fn close_viewers(program: str, target: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    for pid in viewers_of(program, target) { signal("TERM", pid) }
+    let deadline = std.sys.Clock.now() + 2_000_000_000u64
+    while !viewers_of(program, target).is_empty() && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    for pid in viewers_of(program, target) { signal("KILL", pid) }
+}
+
+/// Runs `omcore.lock_session_command` on `target`, then closes the viewers that
+/// show it and ends the shared connections to it, the launcher's and the
+/// viewers'. `here` is the program folder. Blocks; see trust.blood.
 /// `panels.State.lock_done` shows a failed reply's `err` as it is.
-pub fn lock_session(paths: omcore.Paths, folder: str, target: str, stop: str) -> panels.Reply
+pub fn lock_session(paths: omcore.Paths, folder: str, here: str, target: str, stop: str) -> panels.Reply
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     if !panels.usable(target) { return panels.Reply { err: "This SSH address cannot be used." } }
     let argv = launcher_ssh(paths, folder, target, omcore.lock_session_command())
     let ran = run_child(argv.view_of(), [], LOCK_SECONDS, stop)
     // Without an answer the session may be locked all the same.
-    if ran.code == 0 || ran.code == -1 { end_shared(paths, folder, target) }
+    if ran.code == 0 || ran.code == -1 {
+        // Viewers first: one whose connection merely drops makes another.
+        close_viewers("$here/omsubsys-viewer", target)
+        end_shared(paths, folder, target)
+    }
     if ran.code == 0 { return panels.Reply { code: 0 } }
     if ran.code == -1 {
         let why: str = if stopped(stop) { "Locking was stopped before $target confirmed it." } else { "$target did not confirm the lock in time." }

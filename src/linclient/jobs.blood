@@ -79,7 +79,7 @@ priv fn secure(paths: omcore.Paths, places: Places, move command: panels.Command
             .Trusted(saved)
         }
         .Install { target, .. } => .Installed(install_agents(paths, places.folder, target, places.here, stop))
-        .Lock { target, .. } => .Locked(lock_session(paths, places.folder, target, stop))
+        .Lock { target, .. } => .Locked(lock_session(paths, places.folder, places.here, target, stop))
         _ => .Nothing
     }
 }

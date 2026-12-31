@@ -173,6 +173,29 @@ test "commands become SSH work, and the hook is connected" {
     }
 }
 
+priv fn closing() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("linclient")?
+    defer temp.close_quiet()
+    let dir = temp.path().clone()
+    // A shell under the viewer's name, so its command line can be chosen.
+    let viewer = "$dir/omsubsys-viewer"
+    let done = std.sys.Process.run_status(std.sys.argv_command(["/bin/cp", "/bin/sh", viewer.clone()]))?
+    assert done.status == (.Code { code: 0 })
+    let start = std.sys.argv_command(["/bin/sh", "-c",
+        "for host in me@studio me@other; do setsid \"$$1\" -c 'sleep 30; :' v --host $$host >/dev/null 2>&1 & done; sleep 0.3", "start", viewer.clone()])
+    assert std.sys.Process.run_status(start)?.status == (.Code { code: 0 })
+    assert viewers_of(viewer, "me@studio").len() == 1u64 && viewers_of(viewer, "me@other").len() == 1u64
+    assert viewers_of(viewer, "studio").is_empty()
+    close_viewers(viewer, "me@studio")
+    assert viewers_of(viewer, "me@studio").is_empty() && viewers_of(viewer, "me@other").len() == 1u64
+    close_viewers(viewer, "me@other")
+    assert viewers_of(viewer, "me@other").is_empty()
+}
+
+test "a lock closes the viewers of that machine and no other" {
+    provide { std.sys.Host } { assert (try closing()) is .Ok(_) }
+}
+
 test "a lock or a new key ends the viewers' shared connection too" {
     let s = state("/tmp/nowhere")
     let .Some(argv) = viewers_exit_argv(s.paths, "me@studio") else { assert false; return }
