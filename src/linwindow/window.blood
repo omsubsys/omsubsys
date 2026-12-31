@@ -279,8 +279,12 @@ fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.s
             // it as it would any program that has just been started.
             b.send(x11.request(8, 0, [window]))?
         } else if b.launch.is_empty() {
-            // A user time of 0 asks the window manager not to focus it.
-            b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [0])?
+            // Dated by the user's last input here, for the window manager's
+            // focus rules: what a click opens belongs in front. 0 asks for no
+            // focus, when there was none or they have since left: not every
+            // window manager compares the times.
+            let used = if b.away { 0u32 } else { b.input_time }
+            b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [used])?
             b.send(x11.request(8, 0, [window]))?
         } else {
             // The window the launch was for: it says the launch has arrived,
@@ -396,6 +400,7 @@ fn Backend.activate(mut b: Backend, i: u64, token: str) needs { System, std.os.L
 /// and others read to let it take the focus. Returns that time.
 fn Backend.claim(mut b: Backend, window: u32, token: str) -> u32 needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
     // A token without a time is as fresh as the request that carried it.
+    if token_time(token) is .Some(asked) && asked > b.input_time { b.input_time = asked }
     let time = token_time(token) ?? b.server_time()?
     b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [time])?
     if !token.is_empty() && token.len() <= 512 { b.set_text(window, b.atoms.startup_id, b.atoms.utf8, token)? }
