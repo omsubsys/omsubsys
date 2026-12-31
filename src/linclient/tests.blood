@@ -150,7 +150,7 @@ test "commands become SSH work, and the hook is off" {
     provide { std.sys.Host } {
         let s = state("/tmp/nowhere")
         assert !s.caps.lock && !s.caps.trust && !s.caps.agent_install && !s.caps.ssh_missing
-        let viewers = Places { program: "/opt/omsubsys-viewer", folder: "/run/x" }
+        let viewers = Places { here: "/usr/lib/omsubsys", folder: "/run/x" }
         let ids: Vec<str> = ["a", "b"]
         let asked = request(s, "print(1)", viewers, 1u64, "/run/stop", .Icons { gen: 4u64, target: "me@studio", ids: ids.clone() })
         let .Some(wanted) = move asked else { assert false; return }

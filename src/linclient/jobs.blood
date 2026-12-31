@@ -14,7 +14,7 @@ pub enum Work {
     Icons { argv: Vec<str>, input: Vec<u8> }
     Probe { argv: Vec<str> }
     /// Scan, Trust, Install or Lock. See `secure`.
-    Secure { command: panels.Command, paths: omcore.Paths, folder: str }
+    Secure { command: panels.Command, paths: omcore.Paths, places: Places }
     Launch { program: str, target: str, id: str, log: str, ticket: u64 }
 }
 
@@ -50,7 +50,8 @@ fn capabilities(paths: omcore.Paths) -> panels.Caps {
 /// worker thread, and answers with `.Scanned`, `.Trusted`, `.Installed` or
 /// `.Locked`. Run programs with `run_child`, which ends them when `stop`
 /// appears, and take an SSH command line for the machine from `launcher_ssh`.
-priv fn secure(paths: omcore.Paths, folder: str, move command: panels.Command, stop: str) -> Answer
+/// The files that ship with the launcher are in `places.here`.
+priv fn secure(paths: omcore.Paths, places: Places, move command: panels.Command, stop: str) -> Answer
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     .Nothing
@@ -182,10 +183,11 @@ fn exit_argv(paths: omcore.Paths, folder: str, target: str) -> Option<Vec<str>> 
 
 // ---- Commands and answers ---------------------------------------------------
 
-/// Where the viewer is, and the launcher's private folder for SSH sockets and
-/// the viewers' stderr.
+/// Where things are for the launcher.
 pub struct Places {
-    pub program: str
+    /// The folder of the real program file, following the link in `/usr/bin`.
+    pub here: str
+    /// The private folder for SSH sockets and the viewers' stderr.
     pub folder: str
 }
 
@@ -211,8 +213,8 @@ pub fn request(s: panels.State, script: str, places: Places, ticket: u64, stop: 
             gen = asked
             .Probe { argv: omcore.ssh_argv(s.paths, .Ssh(target.clone()), .Probe, "") }
         }
-        .Launch { target, id, name } => .Launch { program: places.program.clone(), target: target.clone(), id: id.clone(), log: "${places.folder}/viewer-${std.sys.Process.pid()}-$ticket.log", ticket: ticket }
-        other => .Secure { command: move other, paths: s.paths.clone(), folder: places.folder.clone() }
+        .Launch { target, id, name } => .Launch { program: "${places.here}/omsubsys-viewer", target: target.clone(), id: id.clone(), log: "${places.folder}/viewer-${std.sys.Process.pid()}-$ticket.log", ticket: ticket }
+        other => .Secure { command: move other, paths: s.paths.clone(), places: places.clone() }
     }
     .Some(Request { gen: gen, stop: stop.clone(), work: work })
 }
@@ -224,7 +226,7 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
         .List { argv } => .Listed(run_child(argv.view_of(), none.view_of(), LIST_SECONDS, stop))
         .Icons { argv, input } => .Icons(run_child(argv.view_of(), input.view_of(), LIST_SECONDS, stop))
         .Probe { argv } => .Probed(run_child(argv.view_of(), none.view_of(), PROBE_SECONDS, stop).code == 0)
-        .Secure { command, paths, folder } => secure(paths, folder, move command, stop)
+        .Secure { command, paths, places } => secure(paths, places, move command, stop)
         .Launch { program, target, id, log, ticket } => .Ended { ticket: ticket, why: run_viewer(program, target, id, log) }
     }
     Done { gen: gen, answer: answer }

@@ -95,7 +95,7 @@ priv fn start(paths: omcore.Paths, move refused: str) -> panels.State needs { st
 priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals }
 {
-    let places = Places { program: "${setup.here}/omsubsys-viewer", folder: setup.folder.clone() }
+    let places = Places { here: setup.here.clone(), folder: setup.folder.clone() }
     let stop = "${setup.folder}/quit-${std.sys.Process.pid()}"
     let _ = try std.sys.Fs.remove(stop)
     // A logout or `kill` quits as closing the window does.
@@ -312,7 +312,8 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
     status
 }
 
-/// The folder holding this program.
+/// The folder holding `program`, which `self_path` takes from `/proc/self/exe`,
+/// so a link such as `/usr/bin/omsubsys` leads to where the other files are.
 priv fn program_folder(program: str) -> str {
     let cut = 0u64
     for i in 0u64..program.len() {
