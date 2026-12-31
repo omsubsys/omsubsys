@@ -1,28 +1,162 @@
 /// The viewer process: `omsubsys-viewer --host TARGET --app DESKTOP_ID`.
-/// The command line and the stream are not connected yet (OMS-68).
+/// Uses the direct agent: `open` names the windows, one SSH stream shows each.
 namespace linviewer
 
-/// The longest a frame or a queued control waits for the loop.
-priv const TURN_MS: u32 = 8
+priv const USAGE: str = "Usage: omsubsys-viewer --host TARGET --app DESKTOP_ID"
+priv const NOTIFIER: str = "/usr/bin/notify-send"
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
-    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
-    let failed = provide { linwindow.Desktop.Native } { run(controls.sink()) }
-    std.sync.Channel.release(move controls)
-    std.sys.Stdio.eprintln("omsubsys-viewer: $failed")
-    1u8
+pub struct Request {
+    pub host: str
+    pub app: str
 }
 
-/// Why the viewer ended.
-priv fn run(move sink: std.sync.Sink<omcore.StreamControl>) -> str needs { linwindow.Desktop, std.sys.Clock } {
-    let view = View.new(omcore.new_delivery(move sink))
-    // In place of the stream's first frame.
-    view.update(omcore.StreamUpdate { frame: .Some(omcore.Picture { width: 1, height: 1, pixels: Vec.filled<u8>(4, 0u8) }) })
-    while !view.ended {
-        for event in linwindow.Desktop.wait(TURN_MS) { view.event(event) }
-        view.turn(std.sys.Clock.now())
+pub fn parse_args(args: [str]) -> Option<Request> {
+    let host = ""
+    let app = ""
+    let i: u64 = 0
+    while i < args.len() {
+        if i + 1 >= args.len() { return .None }
+        if args[i] == "--host" && host.is_empty() {
+            host = args[i + 1].clone()
+        } else if args[i] == "--app" && app.is_empty() {
+            app = args[i + 1].clone()
+        } else {
+            return .None
+        }
+        i += 2
     }
-    let failed = view.failed.clone()
-    view.close()
-    failed
+    if host.is_empty() || app.is_empty() { return .None }
+    .Some(Request { host: host, app: app })
+}
+
+pub fn main() -> u8 needs { std.sys.Threads } {
+    provide { std.sys.Host } {
+        provide { linwindow.Desktop.Native } { run() }
+    }
+}
+
+/// Says `text` to someone at a terminal, and to someone without one.
+priv fn tell(text: str) needs { std.sys.Stdio, std.sys.Process } {
+    std.sys.Stdio.eprintln("omsubsys-viewer: $text")
+    notify(NOTIFIER, text)
+}
+
+/// A desktop notification, the viewer having no window of its own to say it in.
+/// The daemon may read markup, and the text may be the guest's.
+fn notify(program: str, text: str) needs { std.sys.Process } {
+    let body = omcore.printable(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+    let argv: Vec<str> = [program.clone(), "--app-name=omsubsys", "--", "omsubsys", body]
+    let .Ok(child) = try std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) else { return }
+    child.close_stdin()
+    // The windows wait meanwhile, so not for long.
+    if (try child.wait_within(1_000_000_000)) is .Ok(status) && status.is_some() {
+        // Nothing to do about a notification that failed: stderr has the text.
+        if !(try child.close()).is_ok() { return }
+    } else {
+        child.abort()
+    }
+}
+
+priv fn token() -> str needs { std.sys.Random } {
+    let bytes = (try std.sys.Random.bytes(16)).ok() ?? Vec.new<u8>()
+    let digits = "0123456789abcdef"
+    let out: str = ""
+    for b in bytes {
+        out.push_byte(digits.byte((b >> 4).to_u64()) & 127u8)
+        out.push_byte(digits.byte((b & 15).to_u64()) & 127u8)
+    }
+    out
+}
+
+/// The agent to ask, or why there is none.
+priv fn agent(request: Request) -> Result<Agent, str> needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let parsed = try omcore.parse_host(request.host)
+    let host = match move parsed {
+        .Ok(host) => host.clone()
+        .Err(e) => return .Err(e.message.clone())
+    }
+    if host is .LocalVm { .. } { return .Err("Local VMs are not supported on Linux.") }
+    if omcore.find_linux_ssh().is_none() { return .Err(omcore.SSH_NOT_FOUND.clone()) }
+    let token = token()
+    if token.len() != 32 { return .Err("Cannot read random bytes.") }
+    .Ok(Agent { paths: omcore.paths(), host: host, token: token, app: request.app.clone() })
+}
+
+/// Before the first window: who the process is to the desktop. The window class,
+/// the icon and one viewer per app belong here (OMS-71).
+priv fn identify(request: Request) {}
+
+priv fn run() -> u8 needs { linwindow.Desktop, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio } {
+    let .Some(request) = parse_args(std.os.args().view_of()) else {
+        std.sys.Stdio.eprintln(USAGE)
+        return 1u8
+    }
+    let agent = match agent(request) {
+        .Ok(agent) => agent
+        .Err(why) => {
+            tell(why)
+            return 1u8
+        }
+    }
+    identify(request)
+    let found = std.sync.Channel.new<omcore.Watched>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let open: Vec<str> = ["open", agent.token.clone(), request.app.clone()]
+    let args = omcore.WindowWatch { argv: agent.argv(open.view_of()), host: agent.host.name(), found: found.sink(), stop: stop }
+    let status: u8 = 1
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, watch_thread) {
+        .Ok(watch) => {
+            status = serve(Server.new(agent), found)
+            std.sync.Sink.close(stopper)
+            std.sync.Sink.release(move stopper)
+            let _ = std.sys.Thread.join(move watch)
+        }
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let omcore.WindowWatch { found: sender, stop: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move stopper)
+            tell("Cannot start SSH.")
+        }
+    }
+    std.sync.Channel.release(move found)
+    status
+}
+
+priv fn watch_thread(move args: omcore.WindowWatch) -> u8 needs { std.sys.Process } {
+    omcore.run_window_watch(move args)
+}
+
+/// The loop. Ends when the app has no window left and none can appear.
+priv fn serve(move server: Server, found: std.sync.Channel<omcore.Watched>) -> u8
+    needs { linwindow.Desktop, std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio }
+{
+    let status: u8 = 0
+    while !server.ended() {
+        step(mut server, found, server.wait_ms(std.sys.Clock.now()))
+        let errors = std.mem.replace(mut server.errors, Vec.new<str>())
+        if !errors.is_empty() {
+            // The last word of a viewer that has nothing to show is a failure.
+            if server.ended() { status = 1 }
+            tell(std.text.join(errors, "\n"))
+        }
+    }
+    server.close()
+    status
+}
+
+/// One turn: waits for events up to `wait_ms`, then does what is due.
+fn step(mut server: Server, found: std.sync.Channel<omcore.Watched>, wait_ms: u32)
+    needs { linwindow.Desktop, std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let events = linwindow.Desktop.wait(wait_ms)
+    let now = std.sys.Clock.now()
+    for event in events { server.event(event, now) }
+    loop {
+        let .Ok(seen) = found.try_recv() else { break }
+        server.seen(seen.clone(), now)
+    }
+    server.turn(now)
 }

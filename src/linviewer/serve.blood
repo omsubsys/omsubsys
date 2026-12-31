@@ -1,0 +1,542 @@
+/// The set of views: one SSH stream per guest window, events routed to them by
+/// window id, popups hung from their parents, and dropped streams reconnected.
+/// `winviewer/main.blood` and `remote.blood` are the pattern.
+namespace linviewer
+
+pub const WINDOW_LIMIT: u64 = 32
+priv const RETRIES: u32 = 20
+/// The longest a frame or a queued control waits for the loop.
+priv const TURN_MS: u32 = 8
+/// The same once nothing has happened for `QUIET_NS`. Input still wakes the
+/// loop at once; only a change the guest makes unprompted waits this long.
+priv const IDLE_MS: u32 = 32
+priv const QUIET_NS: u64 = 500_000_000
+/// How long an Escape to a menu has to get there before its stream ends.
+priv const LEAVE_NS: u64 = 300_000_000
+
+pub const LIMIT_NOTICE: str = "Window limit reached for this launch."
+priv const OVERLOADED: str = "Input queue filled. Open the app again from omsubsys."
+
+@derive(Copy, Eq)
+pub enum Lost {
+    /// Connect again after this many seconds.
+    Retry(u64)
+    /// Close the window, telling the user why or not.
+    Close(bool)
+}
+
+/// What to do with a window whose stream failed with `failed`.
+pub fn lost(drew: bool, failed: str, retries: u32) -> Lost {
+    // The agent says this of a window that has gone: after a drop, a ghost.
+    let gone = failed.contains("no longer belongs")
+    if drew && !gone && retries < RETRIES {
+        let seconds: u64 = if retries < 4 { 1u64 << retries.to_u64() } else { 15 }
+        return .Retry(seconds)
+    }
+    .Close(!(gone && retries > 0))
+}
+
+/// What to call the app before it names a window: the desktop id's last part.
+pub fn app_name(app: str) -> str {
+    let end = if app.ends_with(".desktop") { app.len() - 8 } else { app.len() }
+    let start: u64 = 0
+    for i in 0..end {
+        if app.byte(i) == '.' { start = i + 1 }
+    }
+    app[start..end].clone()
+}
+
+/// How to reach the agent.
+pub struct Agent {
+    pub paths: omcore.Paths
+    pub host: omcore.Host
+    pub token: str
+    pub app: str
+}
+
+pub fn Agent.argv(a: Agent, args: [str]) -> Vec<str> {
+    let command = omcore.agent_command(false, "", args)
+    omcore.ssh_argv(a.paths, a.host, .Interactive, command)
+}
+
+/// The worker of one SSH stream.
+linear struct Link {
+    updates: std.sync.Channel<omcore.StreamUpdate>
+    thread: std.sys.Thread<u8>
+}
+
+priv fn stream_thread(move args: omcore.StreamArgs) -> u8 needs { std.sys.Process, std.sys.Clock } {
+    omcore.run_stream(move args)
+}
+
+priv linear struct Connection {
+    link: Link
+    delivery: omcore.Delivery
+}
+
+priv fn connect(move argv: Vec<str>) -> Option<Connection> needs { std.sys.Process, std.sys.Threads, std.sys.Clock } {
+    let updates = std.sync.Channel.new<omcore.StreamUpdate>(1)
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    let sink = controls.sink()
+    let args = omcore.StreamArgs { argv: argv, updates: updates.sink(), controls: controls }
+    match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, stream_thread) {
+        .Ok(thread) => .Some(Connection { link: Link { updates: updates, thread: thread }, delivery: omcore.new_delivery(move sink) })
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let omcore.StreamArgs { updates: sender, controls: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+            std.sync.Sink.release(move sink)
+            std.sync.Channel.release(move updates)
+            .None
+        }
+    }
+}
+
+/// Waits for a worker whose delivery has been closed.
+priv fn Link.close(move l: Link) {
+    let Link { updates, thread } = l
+    let _ = std.sys.Thread.join(move thread)
+    loop {
+        let .Ok(_) = updates.try_recv() else { break }
+    }
+    std.sync.Channel.release(move updates)
+}
+
+/// One view and the connection that feeds it.
+linear struct Remote {
+    /// The guest's id for the window, as `open` printed it.
+    id: str
+    view: View
+    priv link: Link
+    priv argv: Vec<str>
+    /// When to connect again, in ns; 0 while connected.
+    retry_at: u64
+    priv retries: u32
+    /// When to drop it, in ns; 0 while it stays.
+    close_at: u64
+}
+
+priv fn Remote.close(move r: Remote) needs { linwindow.Desktop } {
+    let Remote { view, link, .. } = r
+    view.close()
+    link.close()
+}
+
+linear struct Server {
+    agent: Agent
+    remotes: Vec<Remote>
+    /// What the user should be told; the caller takes them.
+    errors: Vec<str>
+    /// A window has been streamed.
+    priv opened: bool
+    /// `open` is still printing windows.
+    priv watching: bool
+    /// Why everything ends, or "".
+    priv failure: str
+    /// The last place the pointer was seen.
+    priv pointer: Option<(linwindow.WindowId, linwindow.Point)>
+    priv busy_at: u64
+    priv limited: bool
+}
+
+fn Server.new(move agent: Agent) -> Server {
+    Server {
+        agent: agent
+        remotes: Vec.new_linear<Remote>()
+        errors: Vec.new<str>()
+        opened: false
+        watching: true
+        failure: ""
+        pointer: .None
+        busy_at: 0
+        limited: false
+    }
+}
+
+/// Nothing is open and nothing can open, or there is nowhere to show it.
+fn Server.ended(s: Server) -> bool {
+    !s.failure.is_empty() || (s.remotes.len() == 0 && (s.opened || !s.watching))
+}
+
+/// How long the next wait for events may last.
+fn Server.wait_ms(s: Server, now: u64) -> u32 {
+    if s.remotes.len() == 0 || now - s.busy_at < QUIET_NS { return TURN_MS }
+    for i in 0u64..s.remotes.len() {
+        if !s.remotes[i].view.drew { return TURN_MS }
+    }
+    IDLE_MS
+}
+
+fn Server.add(mut s: Server, id: str, move view: View, move link: Link, move argv: Vec<str>) {
+    s.opened = true
+    s.remotes.push_linear(Remote { id: id.clone(), view: view, link: link, argv: argv, retry_at: 0, retries: 0, close_at: 0 })
+}
+
+fn Server.find_id(s: Server, id: str) -> Option<u64> {
+    for i in 0u64..s.remotes.len() {
+        if s.remotes[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Server.find_window(s: Server, window: linwindow.WindowId) -> Option<u64> {
+    for i in 0u64..s.remotes.len() {
+        if s.remotes[i].view.window == .Some(window) { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Server.slots(s: Server) -> Vec<Slot> {
+    let slots = Vec.new<Slot>()
+    for i in 0u64..s.remotes.len() {
+        let menu = s.remotes[i].view.popup is .Some(popup) && popup.kind == .Menu && !s.remotes[i].view.stale && s.remotes[i].close_at == 0
+        slots.push(Slot { id: s.remotes[i].id.clone(), parent: s.remotes[i].view.parent.clone(), menu: menu })
+    }
+    slots
+}
+
+/// What the `open` watch reported.
+fn Server.seen(mut s: Server, move seen: omcore.Watched, now: u64) needs { std.sys.Process, std.sys.Threads, std.sys.Clock, linwindow.Desktop } {
+    s.busy_at = now
+    match move seen {
+        .Line(line) => match line {
+            .Window(id) => s.attach(id)
+            .Choose => s.errors.push("Choose a default agent on the Linux host, then open this app again.")
+            _ => {}
+        }
+        .Done(said) => {
+            s.watching = false
+            if !said.is_empty() {
+                s.errors.push(omcore.printable(said))
+                if s.remotes.len() > 0 {
+                    s.errors.push("New windows will not appear until you close these and open the app again.")
+                    for i in 0u64..s.remotes.len() {
+                        if lost(s.remotes[i].view.drew, "", s.remotes[i].retries) is .Retry(seconds) { s.lose(i, seconds, now) }
+                    }
+                }
+            } else if !s.opened && s.errors.is_empty() {
+                s.errors.push("No capturable windows opened for ${omcore.printable(s.agent.app)}.")
+            }
+        }
+    }
+}
+
+priv fn Server.attach(mut s: Server, id: str) needs { std.sys.Process, std.sys.Threads, std.sys.Clock } {
+    if s.find_id(id).is_some() { return }
+    if s.remotes.len() >= WINDOW_LIMIT {
+        if !s.limited {
+            s.limited = true
+            s.errors.push(LIMIT_NOTICE.clone())
+        }
+        return
+    }
+    let args: Vec<str> = ["attach-app", s.agent.token.clone(), id.clone(), s.agent.app.clone()]
+    let argv = s.agent.argv(args.view_of())
+    let .Some(connection) = connect(argv.clone()) else {
+        s.errors.push("Cannot open another window.")
+        return
+    }
+    let Connection { link, delivery } = connection
+    let view = View.new(delivery)
+    view.call_it(app_name(s.agent.app))
+    s.add(id, view, link, argv)
+}
+
+/// Stops using a connection and tries another after `seconds`.
+priv fn Server.lose(mut s: Server, at: u64, seconds: u64, now: u64) needs { linwindow.Desktop } {
+    if s.remotes[at].retry_at != 0 { return }
+    s.remotes[at].retry_at = now + seconds * 1_000_000_000
+    s.remotes[at].retries += 1
+    s.remotes[at].view.lose(s.agent.host.name())
+}
+
+/// What one stream reported.
+fn Server.apply(mut s: Server, at: u64, move update: omcore.StreamUpdate, now: u64) needs { linwindow.Desktop } {
+    s.busy_at = now
+    // A connection that is being replaced has nothing more to say.
+    if s.remotes[at].close_at != 0 || s.remotes[at].retry_at != 0 { return }
+    let failed = update.failed.clone()
+    // A window's popups go before the window is hidden.
+    if update.hidden { s.unmap_under(at) }
+    if !failed.is_empty() {
+        update.failed = ""
+        match lost(s.remotes[at].view.drew, failed, s.remotes[at].retries) {
+            .Retry(seconds) => {
+                // Said once a drop; the title says the rest.
+                if s.remotes[at].retries == 0 { s.errors.push(omcore.alert_text(failed)) }
+                s.lose(at, seconds, now)
+            }
+            .Close(report) => {
+                if report { s.errors.push(omcore.alert_text(failed)) }
+                s.remotes[at].view.ended = true
+            }
+        }
+    }
+    let drawn = update.frame.is_some()
+    s.remotes[at].view.update(update)
+    if drawn { s.remotes[at].retries = 0 }
+}
+
+priv fn Server.unmap_under(mut s: Server, at: u64) needs { linwindow.Desktop } {
+    let slots = s.slots()
+    // Newest first, so that a submenu goes before its menu.
+    let i = s.remotes.len()
+    while i > 0 {
+        i -= 1
+        if belongs_to(slots.view_of(), i, at) { s.remotes[i].view.unmap() }
+    }
+}
+
+/// Sends away the menus of the window at `at`.
+priv fn Server.dismiss_under(mut s: Server, at: u64) {
+    let slots = s.slots()
+    let i = s.remotes.len()
+    while i > 0 {
+        i -= 1
+        if slots[i].menu && belongs_to(slots.view_of(), i, at) { s.remotes[i].view.dismiss() }
+    }
+}
+
+/// The user closed the window at `at`: it and its popups go, once the menus
+/// among them have had time to hear so.
+priv fn Server.retire(mut s: Server, at: u64, now: u64) needs { linwindow.Desktop } {
+    let slots = s.slots()
+    let menus = false
+    let i = s.remotes.len()
+    while i > 0 {
+        i -= 1
+        if !belongs_to(slots.view_of(), i, at) { continue }
+        if slots[i].menu {
+            menus = true
+            s.remotes[i].view.dismiss()
+        }
+        if s.remotes[i].view.window is .Some(window) { linwindow.Desktop.hide(window) }
+        s.remotes[i].close_at = now + LEAVE_NS
+    }
+    if s.remotes[at].view.window is .Some(window) { linwindow.Desktop.hide(window) }
+    s.remotes[at].close_at = if menus { now + LEAVE_NS } else { now }
+}
+
+/// Routes a round of window events.
+fn Server.event(mut s: Server, event: linwindow.Event, now: u64) needs { linwindow.Desktop } {
+    s.busy_at = now
+    if event is .DisplayLost { why } {
+        s.failure = why.clone()
+        s.errors.push(why.clone())
+        return
+    }
+    match event {
+        .Motion { window, at, .. } | .ButtonDown { window, at, .. } => s.pointer = .Some((window, at))
+        _ => {}
+    }
+    let .Some(window) = event.window() else {
+        // Of the process: every ordinary window hears it.
+        for i in 0u64..s.remotes.len() {
+            if s.remotes[i].view.popup.is_none() && s.remotes[i].close_at == 0 { s.remotes[i].view.event(event) }
+        }
+        return
+    }
+    let .Some(at) = s.find_window(window) else { return }
+    if s.remotes[at].close_at != 0 { return }
+    match event {
+        .KeyDown { key, text, repeat, .. } => {
+            let to = key_target(s.slots().view_of(), at)
+            let .Some(target) = s.remotes[to].view.window else { return }
+            if s.remotes[to].view.popup.is_some() {
+                // A key held from before the menu appeared is not a new press.
+                if !repeat {
+                    s.remotes[to].view.pressed.push(key.code)
+                } else if !s.remotes[to].view.pressed.contains(key.code) {
+                    return
+                }
+            }
+            s.remotes[to].view.event(.KeyDown { window: target, key: key, text: text.clone(), repeat: repeat })
+        }
+        .KeyUp { key, .. } => {
+            let to = key_target(s.slots().view_of(), at)
+            let .Some(target) = s.remotes[to].view.window else { return }
+            s.remotes[to].view.event(.KeyUp { window: target, key: key })
+        }
+        .CloseRequested { .. } => {
+            if s.remotes[at].view.popup.is_none() { s.retire(at, now) }
+        }
+        .Focus { focused, .. } => {
+            s.remotes[at].view.event(event)
+            // Popups never take the focus, so losing it means the user left.
+            if !focused { s.dismiss_under(at) }
+        }
+        .Minimized { minimized, .. } => {
+            s.remotes[at].view.event(event)
+            if minimized { s.dismiss_under(at) }
+        }
+        _ => s.remotes[at].view.event(event)
+    }
+}
+
+/// Whether a popup may hang from the view at `at`.
+priv fn Server.holds_popups(s: Server, at: u64) -> bool {
+    s.remotes[at].view.window.is_some() && !s.remotes[at].view.hidden && s.remotes[at].close_at == 0
+}
+
+/// The ordinary window for a popup whose parent is not one of the viewer's: the
+/// one it hangs from already, else under the pointer, else focused, else any.
+priv fn Server.stand_in(s: Server, at: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    let rank: u32 = 0
+    for i in 0u64..s.remotes.len() {
+        if i == at || s.remotes[i].view.popup.is_some() || !s.holds_popups(i) { continue }
+        let here: u32 = if s.remotes[i].id == s.remotes[at].view.parent {
+            4
+        } else if s.pointer is .Some(pointer) && s.remotes[i].view.window == .Some(pointer.0) {
+            3
+        } else if s.remotes[i].view.focused {
+            2
+        } else {
+            1
+        }
+        if here > rank {
+            rank = here
+            best = .Some(i)
+        }
+    }
+    best
+}
+
+/// Puts each popup the guest shows where it belongs now.
+priv fn Server.arrange(mut s: Server) needs { linwindow.Desktop } {
+    for i in 0u64..s.remotes.len() {
+        if s.remotes[i].close_at != 0 || !s.remotes[i].view.is_popup() || s.remotes[i].view.frame.is_none() { continue }
+        let .Some(kind) = popup_kind(s.remotes[i].view.place) else { continue }
+        let named = s.find_id(parent_id(s.remotes[i].view.place))
+        let by_pointer = named.is_none() || named == .Some(i)
+        let chosen: Option<u64> = if by_pointer { s.stand_in(i) } else { named }
+        let .Some(owner) = chosen else {
+            // With no other window to come, it must be shown some other way.
+            let waiting = false
+            for j in 0u64..s.remotes.len() {
+                if j != i && popup_kind(s.remotes[j].view.place).is_none() { waiting = true }
+            }
+            if !waiting { s.remotes[i].view.stand_alone() }
+            continue
+        }
+        if !s.holds_popups(owner) {
+            s.remotes[i].view.unmap()
+            continue
+        }
+        let .Some(parent) = s.remotes[owner].view.window else { continue }
+        if by_pointer && s.remotes[i].view.pointed.is_none() {
+            // Kept for this showing, so that it does not follow the pointer.
+            let point = if s.pointer is .Some(pointer) && pointer.0 == parent { pointer.1 } else { linwindow.Point { x: 0, y: 0 } }
+            s.remotes[i].view.pointed = .Some(point)
+        }
+        let place = s.remotes[i].view.place
+        let offset: (i32, i32) = if place is .Some(p) { (p.x, p.y) } else { (0, 0) }
+        let pointed: Option<linwindow.Point> = if by_pointer { s.remotes[i].view.pointed } else { .None }
+        let geometry = popup_geometry(linwindow.Desktop.size(parent), s.remotes[owner].view.guest, offset, pointed, s.remotes[i].view.guest)
+        let popup = linwindow.Popup { parent: parent, at: geometry.0, size: geometry.1, kind: kind }
+        let owner_id = s.remotes[owner].id.clone()
+        if s.remotes[i].view.hang(popup, owner_id) && kind == .Menu {
+            // It takes the keys: what its windows hold would never be released.
+            let slots = s.slots()
+            for j in 0u64..s.remotes.len() {
+                if belongs_to(slots.view_of(), i, j) { s.remotes[j].view.let_go() }
+            }
+            s.remotes[i].view.take_keys()
+        }
+    }
+}
+
+/// Takes the view at `at` out, its popups first.
+priv fn Server.drop_at(mut s: Server, at: u64, now: u64) needs { linwindow.Desktop, std.sys.Threads } {
+    let slots = s.slots()
+    let owners = Vec.new<u64>()
+    // Its menus are sent away, and their streams stay long enough to say so.
+    s.dismiss_under(at)
+    let i = s.remotes.len()
+    while i > 0 {
+        i -= 1
+        if !belongs_to(slots.view_of(), i, at) { continue }
+        s.remotes[i].view.unmap()
+        if s.remotes[i].close_at == 0 { s.remotes[i].close_at = now + LEAVE_NS }
+    }
+    // The window that had a menu hears that keys are its own again.
+    if s.remotes[at].view.popup.is_some() {
+        for j in 0u64..s.remotes.len() {
+            if belongs_to(slots.view_of(), at, j) && s.remotes[j].view.focused { owners.push(j) }
+        }
+    }
+    for j in owners { s.remotes[j].view.take_keys() }
+    let held = Vec.new_linear<Remote>()
+    while s.remotes.len() > at + 1 {
+        held.push_linear(s.remotes.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    let gone = s.remotes.pop_linear() catch { std.NotFound { .. } => {
+        held.drain_with({ move r => r.close() })
+        return
+    } }
+    gone.close()
+    while held.len() > 0 {
+        s.remotes.push_linear(held.pop_linear() catch { std.NotFound { .. } => break })
+    }
+    held.drain_with({ move r => r.close() })
+}
+
+priv fn Server.reconnect(mut s: Server, at: u64, now: u64) needs { std.sys.Process, std.sys.Threads, std.sys.Clock } {
+    if s.remotes[at].retry_at == 0 || now < s.remotes[at].retry_at { return }
+    let .Some(connection) = connect(s.remotes[at].argv.clone()) else { return }
+    let Connection { link, delivery } = connection
+    let old = s.remotes[at].view.relink(delivery)
+    old.close()
+    let previous = std.mem.replace(mut s.remotes[at].link, link)
+    previous.close()
+    s.remotes[at].retry_at = 0
+    s.busy_at = now
+}
+
+/// What is due after the events: streams, popups, sizes and views that are done.
+fn Server.turn(mut s: Server, now: u64) needs { std.sys.Process, std.sys.Threads, std.sys.Clock, linwindow.Desktop } {
+    for i in 0u64..s.remotes.len() {
+        s.reconnect(i, now)
+        loop {
+            let .Ok(update) = s.remotes[i].link.updates.try_recv() else { break }
+            s.apply(i, update, now)
+        }
+    }
+    s.arrange()
+    // Indexed: a move-only element cannot be taken apart by `for`.
+    for i in 0u64..s.remotes.len() {
+        s.remotes[i].view.turn(now)
+        if s.remotes[i].view.delivery.overloaded && !s.remotes[i].view.ended {
+            s.errors.push(OVERLOADED.clone())
+            s.remotes[i].view.ended = true
+        }
+        // A window that could not be made says why.
+        if s.remotes[i].view.ended && s.remotes[i].view.window.is_none() {
+            let failed = s.remotes[i].view.failed.clone()
+            if !failed.is_empty() && !s.errors.contains(failed) { s.errors.push(failed) }
+        }
+    }
+    // Hidden popups must not hold the viewer once no ordinary window is left.
+    let ordinary = false
+    for i in 0u64..s.remotes.len() {
+        if popup_kind(s.remotes[i].view.place).is_none() && !s.remotes[i].view.ended && (s.remotes[i].close_at == 0 || now < s.remotes[i].close_at) {
+            ordinary = true
+        }
+    }
+    let i = s.remotes.len()
+    while i > 0 {
+        i -= 1
+        if i >= s.remotes.len() { continue }
+        let due = s.remotes[i].close_at != 0 && now >= s.remotes[i].close_at
+        let idle = !ordinary && popup_kind(s.remotes[i].view.place).is_some() && s.remotes[i].view.window.is_none() && s.remotes[i].view.frame.is_none() && s.remotes[i].view.drew
+        if s.remotes[i].view.ended || due || idle { s.drop_at(i, now) }
+    }
+}
+
+/// Detaches from every window, popups first.
+fn Server.close(move s: Server) needs { linwindow.Desktop, std.sys.Threads } {
+    for i in 0u64..s.remotes.len() { s.remotes[i].view.unmap() }
+    let Server { remotes, .. } = s
+    remotes.drain_with({ move r => r.close() })
+}

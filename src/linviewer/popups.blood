@@ -1,0 +1,83 @@
+/// The rules for menus and tooltips, apart from any window. An agent says which
+/// windows are popups; one that cannot leaves every window ordinary. These are
+/// `winviewer/popups.blood` of omsubsys#40, for a window layer that hangs a
+/// popup from its parent's content rather than from a point on the screen.
+namespace linviewer
+
+/// How a popup should be drawn; `.None` for an ordinary window.
+pub fn popup_kind(place: Option<omcore.Place>) -> Option<linwindow.PopupKind> {
+    let .Some(p) = place else { return .None }
+    if p.kind == protocol.PLACE_WINDOW { return .None }
+    // A tooltip takes no keys and is sent no Escape.
+    .Some(if p.kind == protocol.PLACE_MENU { .Menu } else { .Tooltip })
+}
+
+/// The stream id the agent names as a popup's parent.
+pub fn parent_id(place: Option<omcore.Place>) -> str {
+    let .Some(p) = place else { return "" }
+    "${p.parent}"
+}
+
+/// One view, as the routing rules need it.
+pub struct Slot {
+    pub id: str
+    /// The parent's id for a popup on screen, "" otherwise.
+    pub parent: str
+    /// An open menu that can take input.
+    pub menu: bool
+}
+
+/// Whether the popup at `at` belongs to window `of`, directly or through other
+/// popups.
+pub fn belongs_to(slots: [Slot], at: u64, of: u64) -> bool {
+    let id: str = slots[at].parent.clone()
+    for _ in 0..slots.len() {
+        if id.is_empty() { return false }
+        if id == slots[of].id { return true }
+        let above: str = ""
+        for slot in slots {
+            if slot.id == id { above = slot.parent.clone() }
+        }
+        id = above
+    }
+    false
+}
+
+/// The view whose stream takes a key the desktop gave to `focused`: its newest
+/// open menu, else itself. Never another ordinary window.
+pub fn key_target(slots: [Slot], focused: u64) -> u64 {
+    let target = focused
+    for i in 0..slots.len() {
+        if slots[i].menu && belongs_to(slots, i, focused) { target = i }
+    }
+    target
+}
+
+/// Where a popup of `own` guest pixels goes on a parent whose content is
+/// `content` in size and shows a `guest` sized picture: at `offset` guest pixels
+/// from the picture's corner, or at the point `pointed` of the content. The
+/// window layer keeps it on the screen.
+pub fn popup_geometry(content: linwindow.Size, guest: (u32, u32), offset: (i32, i32), pointed: Option<linwindow.Point>, own: (u32, u32)) -> (linwindow.Point, linwindow.Size) {
+    let scale: f64 = 1.0
+    let inset: (i32, i32) = (0, 0)
+    if wininput.fit(guest.0, guest.1, content.width, content.height) is .Some(picture) {
+        scale = picture.width.to_f64() / guest.0.to_f64()
+        inset = (picture.x.to_i32(), picture.y.to_i32())
+    }
+    let size = linwindow.Size { width: std.num.max(length(own.0, scale), 1), height: std.num.max(length(own.1, scale), 1) }
+    let at = if pointed is .Some(point) {
+        point
+    } else {
+        linwindow.Point { x: inset.0 + distance(offset.0, scale), y: inset.1 + distance(offset.1, scale) }
+    }
+    (at, size)
+}
+
+priv fn length(v: u32, scale: f64) -> u32 { (v.to_f64() * scale + 0.5).floor().to_u32() }
+
+priv fn distance(v: i32, scale: f64) -> i32 {
+    // The agent's numbers are not trusted.
+    let near = std.num.clamp(v, -65536, 65536)
+    if near < 0 { return 0 - length((0 - near).to_u32(), scale).to_i32() }
+    length(near.to_u32(), scale).to_i32()
+}
