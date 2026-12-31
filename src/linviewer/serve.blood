@@ -318,6 +318,15 @@ priv fn Server.retire(mut s: Server, at: u64, now: u64) needs { linwindow.Deskto
     }
     if s.remotes[at].view.window is .Some(window) { linwindow.Desktop.hide(window) }
     s.remotes[at].close_at = if menus { now + LEAVE_NS } else { now }
+    // A window the app only hid, such as a closed dialog, would keep the viewer
+    // running with nothing on screen, where a later launch has nothing to raise.
+    for j in 0u64..s.remotes.len() {
+        if s.remotes[j].close_at == 0 && !s.remotes[j].view.hidden && popup_kind(s.remotes[j].view.place).is_none() { return }
+    }
+    let leave = s.remotes[at].close_at
+    for j in 0u64..s.remotes.len() {
+        if s.remotes[j].close_at == 0 { s.remotes[j].close_at = leave }
+    }
 }
 
 /// Routes a round of window events.
