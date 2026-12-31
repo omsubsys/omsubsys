@@ -90,9 +90,9 @@ Lock {
     }
     LockedDep {
       name: "x11"
-      url: "file:///home/scott/Documents/github/omsubsys/x11-bridge"
+      url: "https://github.com/omsubsys/x11-bridge.git"
       version: "0.1.0"
-      commit: "28da7dbff4f8288f3e51e939a58ca5b85fa5ab59"
+      commit: "e9242cb289fed6187ed77ee85af8277a9b28122e"
       hash: "blake3:3b217d0c3b76a70dfdc0d897650c5c2496c8c5f6ba07ed9297e697d6490a1d45"
       path: "src/x11"
       allow_ffi: true
