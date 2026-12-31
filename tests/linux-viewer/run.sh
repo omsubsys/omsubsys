@@ -87,6 +87,8 @@ mkdir "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
 
 cd src
 # The program itself, for a second launch.
+# The cache is a new one, so it has no packages yet.
+"$BLOOD" pkg fetch >/dev/null
 "$BLOOD" build linviewer.main -o "$work/omsubsys-viewer" >/dev/null
 export OMSUBSYS_VIEWER_E2E_BIN="$work/omsubsys-viewer"
 echo '== scenarios'
