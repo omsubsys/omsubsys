@@ -1,0 +1,151 @@
+namespace linviewer
+
+test "an app's id is stable, safe and particular to its machine" {
+    let id = app_id("devbox", "firefox.desktop")
+    assert id == app_id("devbox", "firefox.desktop")
+    assert id != app_id("laptop", "firefox.desktop")
+    assert id != app_id("devbox", "Firefox.desktop")
+    // The pair cannot be split another way.
+    assert app_id("ab", "c") != app_id("a", "bc")
+    // Pinned entries depend on this never changing.
+    assert id == "io.github.omsubsys.app_e04223a9f73273a3f235afff24aac762"
+    for bad in ["../../x", "a b\n", "%$$`\"'\\", "-rf", "x\u{202E}y"] {
+        let made = app_id(bad, bad)
+        assert made.len() == ID_PREFIX.len() + 32 && made.starts_with(ID_PREFIX)
+        assert !made.contains("/") && !made.contains(" ")
+    }
+}
+
+test "names are cleaned, bounded and end with the machine" {
+    assert display_name(clean_label("Files"), "devbox") == "Files (devbox)"
+    assert display_name(clean_label("Files"), "devbox") != display_name(clean_label("Files"), "laptop")
+    assert clean_label("  a\n\tb\u{0}\u{1b}  c  ") == "a b c"
+    assert clean_label("evil\u{202E}txt.\u{2066}exe\u{200F}") == "eviltxt.exe"
+    assert clean_label("\u{200D}\u{200B}\u{FEFF} ") == ""
+    assert display_name("", "devbox") == "App (devbox)"
+    let long: str = ""
+    for _ in 0u32..1000 { long.push("é") }
+    assert std.text.char_count(clean_label(long)) == 80
+    let broken = std.bytes.Bytes.new()
+    broken.push_str("a")
+    broken.push_byte(0xFFu8)
+    let bytes = std.bytes.Bytes.into_vec(move broken)
+    assert clean_label(std.text.from_utf8_lossy(bytes.view_of())) == "a\u{FFFD}"
+    // Right-to-left letters are kept apart from the machine.
+    assert display_name("שלום", "devbox") == "\u{2068}שלום\u{2069} (devbox)"
+}
+
+test "long machine names keep both ends" {
+    let a = display_name("Files", "developer@build-server-number-one.example.internal.lan")
+    let b = display_name("Files", "developer@build-server-number-two.example.internal.lan")
+    assert std.text.char_count(a) <= 50
+    let c = display_name("Files", "developer@build-server.example.internal.one")
+    let d = display_name("Files", "developer@build-server.example.internal.two")
+    assert c != d
+    assert b.ends_with("internal.lan)")
+}
+
+test "an app without a known name is called by its id" {
+    assert app_name("org.gnome.Calculator.desktop") == "Calculator"
+    assert app_name("btop.desktop") == "btop"
+    assert app_name("plain") == "plain"
+}
+
+/// A shell command in place of SSH.
+priv fn shell(script: str) -> Vec<str> {
+    ["/bin/sh", "-c", script.clone()]
+}
+
+priv fn setup(root: str, move list: Vec<str>, move icons: Vec<str>, token: str) -> Setup {
+    Setup {
+        host: "devbox"
+        app: "org.example.Paint.desktop"
+        program: "/usr/bin/omsubsys-viewer"
+        data: .Some("$root/data")
+        folder: .Some(root.clone())
+        token: token.clone()
+        patience_ns: 300_000_000
+        list: list
+        icons: icons
+    }
+}
+
+priv fn open(title: str) -> linwindow.WindowId needs { linwindow.Desktop } {
+    linwindow.Desktop.open(title, linwindow.Size { width: 4, height: 4 }) ?? linwindow.WindowId { raw: 0 }
+}
+
+/// The app of a launch that must show it.
+priv fn running(move start: Start) -> Option<DockApp> {
+    match start {
+        .Run(dock) => .Some(dock)
+        .Exit { .. } => .None
+    }
+}
+
+test "a window gets an entry at once, and the name and icon when they arrive" {
+    provide { std.sys.Host, std.sys.Threads.Live, linwindow.Desktop.Fake } {
+        let root = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        // What `icons.py` sends: a line, then the PNG.
+        let png = encode_png(omcore.Pixels { w: 16, h: 16, rgba: Vec.filled<u8>(16 * 16 * 4, 255u8) }, "x")
+        std.sys.Fs.write("$root/png", png.clone())?
+        let icons = shell("cat >/dev/null; printf 'org.example.Paint.desktop\\t${png.len()}\\n'; cat '$root/png'")
+        let list = shell("printf 'other.desktop\\tOther\\norg.example.Paint.desktop\\tTux Paint\\n'")
+        let .Some(dock) = running(start_with(setup(root, move list, move icons, "tok-1"))) else { assert false; return }
+        assert dock.identity().name == "Paint (devbox)"
+        assert dock.identity().id == app_id("devbox", "org.example.Paint.desktop")
+
+        let first = open("one")
+        dock.window_opened(first)
+        let entry = entry_path("$root/data", dock.identity().id)
+        assert (try std.sys.Fs.exists(entry)) is .Ok(true)
+        let second = open("two")
+        dock.window_opened(second)
+        let windows: Vec<linwindow.WindowId> = [first, second]
+        let tries = 0u32
+        while dock.pixels.is_none() && tries < 500 {
+            std.sys.Clock.sleep(std.time.millis(10))
+            dock.turn(windows.view_of())
+            tries += 1
+        }
+        assert dock.identity().name == "Tux Paint (devbox)"
+        let text: str = (try std.sys.Fs.read_text(entry)).ok() ?? ""
+        assert text.contains("\nName=Tux Paint (devbox)\n")
+        assert text.contains("\nIcon=${dock.identity().id}\n")
+        // The launch's own token goes to the newest window only, once.
+        let calls = linwindow.FakeControl.take_calls()
+        let raised = Vec.new<linwindow.Call>()
+        let icons_set = 0u32
+        for call in calls {
+            if call is .Raise { .. } { raised.push(call.clone()) }
+            if call is .Icon { width: 128, height: 128, .. } { icons_set += 1 }
+        }
+        let expected: Vec<linwindow.Call> = [
+            .Raise { window: first, token: "" },
+            .Raise { window: second, token: "tok-1" },
+        ]
+        assert raised == expected
+        assert icons_set == 2
+        dock.close()
+
+        // The next start has the name before anything is fetched.
+        let .Some(again) = running(start_with(setup(root, Vec.new<str>(), Vec.new<str>(), ""))) else { assert false; return }
+        assert again.identity().name == "Tux Paint (devbox)"
+        again.close()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a slow or broken fetch neither delays the app nor its exit" {
+    provide { std.sys.Host, std.sys.Threads.Live, linwindow.Desktop.Fake } {
+        let root = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        let before = std.sys.Clock.now()
+        let .Some(dock) = running(start_with(setup(root, shell("sleep 20"), shell("exit 3"), ""))) else { assert false; return }
+        let window = open("one")
+        dock.window_opened(window)
+        let windows: Vec<linwindow.WindowId> = [window]
+        dock.turn(windows.view_of())
+        dock.close()
+        assert std.sys.Clock.now() - before < 3_000_000_000
+        std.sys.Fs.remove_tree(root)?
+    }
+}

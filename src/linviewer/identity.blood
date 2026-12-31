@@ -1,5 +1,12 @@
-/// How a remote app looks to the desktop (OMS-71).
+/// How a remote app looks to the desktop: its window class, name, icon and dock
+/// entry, and the one viewer that shows it. The viewer calls `app_start` once,
+/// `DockApp.window_opened` and `DockApp.turn` while it runs, and
+/// `DockApp.close` as it ends.
 namespace linviewer
+
+priv const LABEL_LIMIT: u64 = 80
+priv const MACHINE_LIMIT: u64 = 40
+priv const FETCH_NS: u64 = 30_000_000_000
 
 struct Look {
     icon: Option<omcore.Picture> = .None
@@ -8,4 +15,403 @@ struct Look {
 /// Once a window exists.
 fn Look.apply(look: Look, window: linwindow.WindowId) needs { linwindow.Desktop } {
     if look.icon is .Some(icon) { linwindow.Desktop.set_icon(window, icon) }
+}
+
+/// The window class, desktop entry name and icon name of one app of one
+/// machine: the same at every start, and only `a`-`z`, digits, `.` and `_`.
+pub fn app_id(host: str, app: str) -> str {
+    let both = std.bytes.Bytes.new()
+    both.push_str(host)
+    // Neither can hold a NUL, so the pair cannot be read another way.
+    both.push_byte(0u8)
+    both.push_str(app)
+    let digest = std.crypto.sha256(both.view_of())
+    let digits = "0123456789abcdef"
+    let id: str = ID_PREFIX.clone()
+    for i in 0u64..16 {
+        std.text.push_byte(mut id, digits.byte((digest[i] >> 4).to_u64()) & 127u8)
+        std.text.push_byte(mut id, digits.byte((digest[i] & 15).to_u64()) & 127u8)
+    }
+    id
+}
+
+/// What to call an app before its name is known: the desktop id's last part.
+pub fn app_name(app: str) -> str {
+    let end = if app.ends_with(".desktop") { app.len() - 8 } else { app.len() }
+    let start: u64 = 0
+    for i in 0..end {
+        if app.byte(i) == '.' { start = i + 1 }
+    }
+    std.text.from_utf8_lossy(std.bytes.of_str(app).view_of()[start..end])
+}
+
+priv fn space(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 0x85 || c == 0xA0 || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 ||
+        c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+/// Controls, the characters that reorder text and those that show nothing.
+priv fn unseen(c: u32) -> bool {
+    c < 32 || (c >= 127 && c < 160) || c == 0xAD || c == 0x061C || c == 0x115F || c == 0x1160 || c == 0x180E ||
+        c == 0x200B || c == 0x200E || c == 0x200F || (c >= 0x202A && c <= 0x202E) || (c >= 0x2060 && c <= 0x206F) ||
+        c == 0x3164 || c == 0xFEFF || c == 0xFFA0 || (c >= 0xFFF9 && c <= 0xFFFB) || (c >= 0xE0000 && c <= 0xE007F)
+}
+
+/// The characters of `raw` that are safe to show, on one line, with spaces
+/// collapsed. May be "".
+priv fn clean(raw: str) -> Vec<u32> {
+    let out = Vec.new<u32>()
+    let gap = false
+    let visible = false
+    let text = std.text.from_utf8_lossy(std.bytes.of_str(raw).view_of())
+    for c in text.chars() {
+        if space(c) {
+            gap = !out.is_empty()
+        } else if !unseen(c) {
+            if gap { out.push(32u32) }
+            gap = false
+            // Joiners alone show nothing.
+            if c != 0x200C && c != 0x200D { visible = true }
+            let scalar: u32 = c
+            out.push(scalar)
+        }
+        // A guest's name may be huge; the rest would be cut anyway.
+        if out.len() > 512 { break }
+    }
+    if !visible { out.clear() }
+    out
+}
+
+priv fn joined(chars: [u32]) -> str {
+    let out: str = ""
+    for c in chars { std.text.push_scalar(mut out, c) }
+    out
+}
+
+/// An app's name as it is shown: cleaned and cut short, or "".
+pub fn clean_label(raw: str) -> str {
+    let chars = clean(raw)
+    if chars.len() <= LABEL_LIMIT { return joined(chars.view_of()) }
+    "${joined(chars.view_of()[0..LABEL_LIMIT - 1])}…"
+}
+
+/// A long machine name loses its middle: the start and the end tell machines
+/// apart.
+priv fn machine_label(host: str) -> str {
+    let chars = clean(host)
+    if chars.len() <= MACHINE_LIMIT { return joined(chars.view_of()) }
+    let head = MACHINE_LIMIT / 2
+    "${joined(chars.view_of()[0..head])}…${joined(chars.view_of()[chars.len() - (MACHINE_LIMIT - head - 1)..chars.len()])}"
+}
+
+priv fn right_to_left(label: str) -> bool {
+    for c in label.chars() {
+        if (c >= 0x0590 && c <= 0x08FF) || (c >= 0xFB1D && c <= 0xFDFF) || (c >= 0xFE70 && c <= 0xFEFC) { return true }
+    }
+    false
+}
+
+/// `App (machine)`: the machine comes last, whatever the guest calls the app.
+pub fn display_name(label: str, host: str) -> str {
+    let shown: str = label.clone()
+    if shown.is_empty() { shown = "App" }
+    // Keep right-to-left letters from reordering the machine after them.
+    if right_to_left(shown) {
+        let isolated: str = ""
+        std.text.push_scalar(mut isolated, 0x2068)
+        isolated.push(shown)
+        std.text.push_scalar(mut isolated, 0x2069)
+        shown = isolated
+    }
+    "$shown (${machine_label(host)})"
+}
+
+/// What the background fetch found; "" and empty for what it did not.
+priv struct Fetched {
+    label: str
+    png: Vec<u8>
+}
+
+priv struct FetchJob {
+    /// Lists `id<TAB>name`; empty when the name is not to be asked for.
+    list: Vec<str>
+    /// `icons.py` on the machine, reading ids; empty without the script.
+    icons: Vec<str>
+    app: str
+    found: std.sync.Sink<Fetched>
+    /// Closed by the owner to give up.
+    stop: std.sync.Channel<u8>
+}
+
+/// The name and icon are decoration: every failure leaves them out.
+priv fn run_fetch(move job: FetchJob) -> u8 needs { std.sys.Process, std.sys.Clock } {
+    let FetchJob { list, icons, app, found, stop } = job
+    let label: str = ""
+    let png = Vec.new<u8>()
+    if !list.is_empty() {
+        let reply = command_output(move list, "", omcore.CATALOGUE_LIMIT, stop)
+        let text = std.text.from_utf8_lossy(reply.view_of())
+        for line in text.lines() {
+            let fields = line.split("\t")
+            if fields.len() == 2 && (fields.get_cloned(0) ?? "") == app {
+                label = clean_label(fields.get_cloned(1) ?? "")
+                break
+            }
+        }
+        // Say so at once: the name does not wait for the icon.
+        if !label.is_empty() { let _ = found.send(Fetched { label: label.clone(), png: Vec.new<u8>() }) }
+    }
+    if !icons.is_empty() {
+        let reply = command_output(move icons, app, omcore.ICONS_LIMIT, stop)
+        if (try omcore.parse_icons(reply.view_of())) is .Ok(parsed) {
+            for icon in parsed {
+                if icon.id == app { png = icon.png.clone() }
+            }
+        }
+        if !png.is_empty() { let _ = found.send(Fetched { label: "", png: png }) }
+    }
+    std.sync.Sink.release(move found)
+    std.sync.Channel.release(move stop)
+    0
+}
+
+/// What `argv` printed, given `input`; cut off at `limit`, after `FETCH_NS` or
+/// when `stop` closes. Empty if it cannot start.
+priv fn command_output(move argv: Vec<str>, input: str, limit: u64, stop: std.sync.Channel<u8>) -> std.bytes.Bytes
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let reply = std.bytes.Bytes.new()
+    let options = std.sys.SpawnOptions.piped()
+    options.stderr = .Null
+    if (try std.sys.spawn_io(std.sys.argv_command(argv), options)) is .Ok(child) {
+        if (try std.sys.IoChild.write_all(mut child, std.bytes.of_str(input).view_of())) is .Ok(_) {
+            std.sys.IoChild.close_stdin(mut child)
+            let deadline = std.sys.Clock.now() + FETCH_NS
+            while stop.try_recv() != .Err(.Closed) && std.sys.Clock.now() < deadline && reply.len() <= limit {
+                match try child.read_stdout_within(mut reply, 50_000_000) {
+                    .Ok(n) => { if n == 0 { break } }
+                    .Err(e) => { if !(e.kind is .TimedOut) { break } }
+                }
+            }
+        }
+        child.abort()
+    }
+    reply
+}
+
+/// The one viewer's hold on its app: its identity, the other launches it
+/// answers, and the name and icon still being fetched.
+pub linear struct DockApp {
+    priv instance: Instance
+    priv host: str
+    priv app: str
+    priv id: str
+    priv label: str
+    priv program: str
+    priv data: Option<str>
+    priv pixels: Option<omcore.Pixels>
+    priv icon: Option<omcore.Picture>
+    /// A launch whose windows are still to be raised.
+    priv pending: Option<str>
+    /// Whether a window has opened, and so an entry is due.
+    priv shown: bool
+    priv found: std.sync.Channel<Fetched>
+    priv stop: std.sync.Sink<u8>
+    priv worker: Vec<std.sys.Thread<u8>>
+}
+
+pub linear enum Start {
+    /// Show the app.
+    Run(DockApp)
+    /// Another viewer has it: print `message` unless "", and exit with `code`.
+    Exit { code: u8, message: str }
+}
+
+/// The commands that fetch the name and the icon over SSH.
+priv fn fetch_commands(host: omcore.Host, paths: omcore.Paths, script: str) -> (Vec<str>, Vec<str>) {
+    let vm = host is .LocalVm { .. }
+    let args: Vec<str> = ["list"]
+    let list = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", args.view_of()))
+    let icons = Vec.new<str>()
+    if !script.is_empty() {
+        let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
+        omcore.push_shell_arg(mut remote, script)
+        icons = omcore.ssh_argv(paths, host, .Interactive, remote)
+    }
+    (list, icons)
+}
+
+/// The installed viewer. An upgrade while it runs renames the old file.
+priv fn own_program() -> str needs { std.sys.Process } {
+    let exe: str = (try std.sys.Process.self_path()).ok() ?? ""
+    if exe.ends_with(" (deleted)") { exe[0..exe.len() - 10].clone() } else { exe }
+}
+
+/// Call before connecting and before the first window, then pass
+/// `identity()` to `Desktop.identify`. A second launch of a running app ends
+/// here. Nothing here waits for the machine.
+pub fn app_start(host: omcore.Host, app: str) -> Start
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Unix, std.sys.Poll }
+{
+    let token = activation_token()
+    let program = own_program()
+    let end: u64 = 0
+    for i in 0..program.len() {
+        if program.byte(i) == '/' { end = i + 1 }
+    }
+    let script: str = (try std.sys.Fs.read_text("${program[0..end]}icons.py")).ok() ?? ""
+    let (list, icons) = fetch_commands(host, omcore.paths(), script)
+    start_with(Setup {
+        host: host.name()
+        app: app.clone()
+        program: program
+        data: data_home()
+        folder: runtime_folder()
+        token: token
+        patience_ns: PATIENCE_NS
+        list: list
+        icons: icons
+    })
+}
+
+/// What `app_start` reads from the system, apart so that tests can give it.
+priv struct Setup {
+    host: str
+    app: str
+    program: str
+    data: Option<str>
+    folder: Option<str>
+    token: str
+    patience_ns: u64
+    list: Vec<str>
+    icons: Vec<str>
+}
+
+priv fn start_with(move setup: Setup) -> Start
+    needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Threads, std.sys.Unix, std.sys.Poll }
+{
+    let Setup { host, app, program, data, folder, token, patience_ns, list, icons } = setup
+    let id = app_id(host, app)
+    let instance = match claim(folder, id, token, patience_ns) {
+        .First(instance) => instance
+        .Handed => return .Exit { code: 0, message: "" }
+        .Hung => {
+            let name = display_name(clean_label(app_name(app)), host)
+            return .Exit { code: 1, message: "$name is already running but is not answering. Close it and try again." }
+        }
+    }
+    let label: str = ""
+    if data is .Some(folder) { label = saved_label(folder, id) }
+    if label.is_empty() { label = clean_label(app_name(app)) }
+    let found = std.sync.Channel.new<Fetched>(2)
+    let give_up = std.sync.Channel.new<u8>(0)
+    let stop = give_up.sink()
+    let worker = Vec.new_linear<std.sys.Thread<u8>>()
+    let job = FetchJob { list: list, icons: icons, app: app.clone(), found: found.sink(), stop: give_up }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, fetch_thread) {
+        .Ok(thread) => worker.push_linear(thread)
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let FetchJob { found: sender, stop: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+        }
+    }
+    .Run(DockApp {
+        instance: instance
+        host: host
+        app: app
+        id: id
+        label: label
+        program: program
+        data: data
+        pixels: .None
+        icon: .None
+        pending: if token.is_empty() { .None } else { .Some(token) }
+        shown: false
+        found: found
+        stop: stop
+        worker: worker
+    })
+}
+
+priv fn fetch_thread(move job: FetchJob) -> u8 needs { std.sys.Process, std.sys.Clock } { run_fetch(move job) }
+
+pub fn DockApp.identity(d: DockApp) -> linwindow.Identity {
+    linwindow.Identity { id: d.id.clone(), name: display_name(d.label, d.host) }
+}
+
+/// Writes or updates the desktop entry and icon.
+priv fn DockApp.publish_now(d: DockApp) needs { std.sys.Fs } {
+    let .Some(data) = d.data.clone() else { return }
+    let entry = Entry {
+        id: d.id.clone()
+        name: display_name(d.label, d.host)
+        label: d.label.clone()
+        host: d.host.clone()
+        app: d.app.clone()
+        program: d.program.clone()
+    }
+    let pixels: Option<omcore.Pixels> = match d.pixels {
+        .Some(p) => .Some(omcore.Pixels { w: p.w, h: p.h, rgba: p.rgba.clone() })
+        .None => .None
+    }
+    let _ = publish(data, entry, pixels)
+}
+
+/// Call for each window that has a title bar, after `open` and before `show`:
+/// the entry is in place when the dock first looks for it.
+pub fn DockApp.window_opened(mut d: DockApp, window: linwindow.WindowId) needs { linwindow.Desktop, std.sys.Fs } {
+    if !d.shown {
+        d.shown = true
+        d.publish_now()
+    }
+    if d.icon is .Some(icon) { linwindow.Desktop.set_icon(window, icon) }
+}
+
+/// Call once each turn of the loop with the windows that have a title bar and
+/// are shown, oldest first. Raises them when the app is launched again, and
+/// takes in a name or icon that has arrived.
+pub fn DockApp.turn(mut d: DockApp, windows: [linwindow.WindowId])
+    needs { linwindow.Desktop, std.sys.Fs, std.sys.Unix, std.sys.Poll }
+{
+    if d.instance.poll() is .Some(token) { d.pending = .Some(token.clone()) }
+    if !windows.is_empty() {
+        if d.pending is .Some(token) {
+            // A token works once: the newest window, raised last, gets it.
+            let last = windows.len() - 1
+            for i in 0..last { linwindow.Desktop.raise(windows[i], "") }
+            linwindow.Desktop.raise(windows[last], token)
+            d.pending = .None
+        }
+    }
+    loop {
+        let .Ok(found) = d.found.try_recv() else { break }
+        let Fetched { label, png } = found
+        if !label.is_empty() { d.label = label }
+        if omcore.decode_png(png.view_of()) is .Some(pixels) {
+            let fitted = fit_icon(pixels)
+            d.icon = .Some(omcore.Picture {
+                width: ICON_PIXELS.to_u32()
+                height: ICON_PIXELS.to_u32()
+                pixels: omcore.premultiply(fitted.rgba.view_of())
+            })
+            d.pixels = .Some(fitted)
+            if d.icon is .Some(icon) {
+                for window in windows { linwindow.Desktop.set_icon(window, icon) }
+            }
+        }
+        if d.shown { d.publish_now() }
+    }
+}
+
+/// Gives up the fetch and lets the next launch be the viewer. Call as the last
+/// window closes.
+pub fn DockApp.close(move d: DockApp) needs { std.sys.Fs } {
+    let DockApp { instance, found, stop, worker, .. } = d
+    instance.release()
+    std.sync.Sink.close(stop)
+    std.sync.Sink.release(move stop)
+    worker.drain_with({ move t => let _ = std.sys.Thread.join(move t) })
+    std.sync.Channel.release(move found)
 }

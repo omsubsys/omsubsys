@@ -1,0 +1,246 @@
+namespace linviewer
+
+/// Reads an `Exec` value back as the Desktop Entry specification says to:
+/// string escapes first, then quoting, then `%%`.
+priv fn read_exec(value: str) -> Vec<str> {
+    let line = unescape_string(value)
+    let out = Vec.new<str>()
+    let word: str = ""
+    let started = false
+    let quoted = false
+    let escaped = false
+    let percent = false
+    for c in line.chars() {
+        if escaped {
+            assert c == '"' || c == '`' || c == '$' || c == '\\'
+            std.text.push_scalar(mut word, c)
+            escaped = false
+        } else if percent {
+            // The only field code an entry of ours may hold.
+            assert c == '%'
+            word.push("%")
+            percent = false
+        } else if c == '%' {
+            percent = true
+            started = true
+        } else if quoted && c == '\\' {
+            escaped = true
+        } else if c == '"' {
+            quoted = !quoted
+            started = true
+        } else if !quoted && c == ' ' {
+            if started { out.push(word.clone()) }
+            word = ""
+            started = false
+        } else {
+            // Outside quotes nothing reserved may appear.
+            if !quoted {
+                for r in "\t\n'\\><~|&;$*?#()`".chars() { assert c != r }
+            }
+            std.text.push_scalar(mut word, c)
+            started = true
+        }
+    }
+    assert !quoted && !escaped && !percent
+    if started { out.push(word) }
+    out
+}
+
+priv fn hostile() -> Vec<str> {
+    let long: str = ""
+    for _ in 0u32..300 { long.push("a b$") }
+    [
+        "firefox.desktop",
+        "",
+        "two words",
+        "%f %U %%",
+        "100%",
+        "$$HOME $$(reboot) `reboot`",
+        "say \"hi\"",
+        "it's",
+        "back\\slash\\",
+        "\\n is not a newline",
+        "line\nExec=evil",
+        "tab\there\rreturn",
+        "--help",
+        "-x",
+        "../../etc/passwd",
+        "a;b&c|d>e<f~g*h?i#j(k)",
+        " leading and trailing ",
+        "x\u{202E}gnp.exe",
+        "café 日本",
+        long,
+    ]
+}
+
+test "Exec arguments arrive exactly as given" {
+    for value in hostile() {
+        let argv: Vec<str> = ["/usr/bin/omsubsys-viewer", "--app", value.clone()]
+        let .Some(written) = exec_value(argv.view_of()) else { assert false; return }
+        assert !written.contains("\n") && !written.contains("\r") && !written.contains("\t")
+        assert read_exec(written) == argv
+    }
+}
+
+test "the two layers of escaping are the specification's" {
+    assert exec_argument("plain") == .Some("plain")
+    assert exec_argument("50%") == .Some("50%%")
+    assert exec_argument("a b") == .Some("\"a b\"")
+    assert exec_argument("$$x") == .Some("\"\\$$x\"")
+    // A literal backslash is four in the file, a dollar is \\$.
+    let argv: Vec<str> = ["/v", "\\", "$$"]
+    assert exec_value(argv.view_of()) == .Some("/v \"\\\\\\\\\" \"\\\\$$\"")
+    assert escape_string(" a\nb\\c ") == "\\sa\\nb\\\\c "
+    assert unescape_string("\\sa\\nb\\\\c") == " a\nb\\c"
+}
+
+test "what cannot be written is refused" {
+    assert exec_argument("bell\u{7}").is_none()
+    assert exec_argument("del\u{7f}").is_none()
+    let equals: Vec<str> = ["/opt/a=b/viewer"]
+    assert exec_value(equals.view_of()).is_none()
+    let broken = std.bytes.Bytes.new()
+    broken.push_str("a")
+    broken.push_byte(0xFFu8)
+    let bad = std.bytes.Bytes.into_vec(move broken)
+    // Not UTF-8, so not a desktop entry.
+    let text = std.text.from_utf8_lossy(bad.view_of())
+    let fine: Vec<str> = ["/v", text]
+    assert exec_value(fine.view_of()).is_some()
+    assert render_entry(sample("host", "a\nb"), "x").is_none()
+    assert render_entry(sample("host", ""), "x").is_none()
+}
+
+priv fn sample(host: str, app: str) -> Entry {
+    Entry {
+        id: app_id(host, app)
+        name: display_name(clean_label(app_name(app)), host)
+        label: clean_label(app_name(app))
+        host: host.clone()
+        app: app.clone()
+        program: "/usr/bin/omsubsys-viewer"
+    }
+}
+
+priv fn keys(text: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in text.lines() {
+        out.push(line.split("=").get_cloned(0) ?? "")
+    }
+    out
+}
+
+test "a guest's name or id cannot add a line, a key or a group" {
+    let bad: str = "x\n[Desktop Action evil]\nExec=rm -rf ~\nIcon=/etc/passwd\r\u{2028}Hidden=true.desktop"
+    let e = sample("devbox", "safe.desktop")
+    e.label = clean_label(bad)
+    e.name = display_name(e.label, "devbox")
+    let .Some(text) = render_entry(e, e.id) else { assert false; return }
+    let plain = sample("devbox", "safe.desktop")
+    let .Some(expected) = render_entry(plain, plain.id) else { assert false; return }
+    assert keys(text) == keys(expected)
+}
+
+priv fn square(side: u64, value: u8) -> omcore.Pixels {
+    omcore.Pixels { w: side, h: side, rgba: Vec.filled<u8>(side * side * 4, value) }
+}
+
+test "publish writes an entry and an icon once, and again when they change" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-entry")?.keep()
+        let e = sample("devbox", "org.gnome.Calculator.desktop")
+        let data = "$root/data"
+        assert publish(data, e, .None) == .Written
+        let text = std.sys.Fs.read_text(entry_path(data, e.id))?
+        assert text.contains("\nIcon=application-x-executable\n")
+        assert text.contains("\nName=Calculator (devbox)\n")
+        assert text.contains("\nExec=/usr/bin/omsubsys-viewer --host devbox --app org.gnome.Calculator.desktop\n")
+        assert text.contains("\nStartupWMClass=${e.id}\n")
+        assert publish(data, e, .None) == .Unchanged
+
+        assert publish(data, e, .Some(square(128, 9u8))) == .Written
+        assert std.sys.Fs.read_text(entry_path(data, e.id))?.contains("\nIcon=${e.id}\n")
+        let png = std.sys.Fs.read(icon_path(data, e.id))?
+        let .Some(pixels) = omcore.decode_png(png.view_of()) else { assert false; return }
+        assert pixels.w == 128 && pixels.h == 128 && pixels.rgba == square(128, 9u8).rgba
+        assert png_machine(png.view_of()) == .Some("devbox")
+        assert publish(data, e, .Some(square(128, 9u8))) == .Unchanged
+        // A later start without the icon keeps it.
+        assert publish(data, e, .None) == .Unchanged
+        assert publish(data, e, .Some(square(128, 10u8))) == .Written
+        assert saved_label(data, e.id) == "Calculator"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "a file without the mark is never written over or removed" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-entry")?.keep()
+        let e = sample("devbox", "a.desktop")
+        std.sys.Fs.make_dir_all("$root/applications")?
+        std.sys.Fs.make_dir_all("$root/icons/hicolor/128x128/apps")?
+        let theirs = "[Desktop Entry]\nName=Mine\n[Other]\nX-Omsubsys-Managed=true\nX-Omsubsys-Machine=devbox\n"
+        std.sys.write_text(entry_path(root, e.id), theirs)?
+        let picture = square(4, 1u8)
+        std.sys.write_text(icon_path(root, e.id), "not ours")?
+        assert publish(root, e, .Some(picture)) == .Foreign
+        assert std.sys.Fs.read_text(entry_path(root, e.id))? == theirs
+        assert std.sys.Fs.read_text(icon_path(root, e.id))? == "not ours"
+        assert remove_machine_from(root, "devbox") == 0
+        assert std.sys.Fs.exists(entry_path(root, e.id))?
+        assert std.sys.Fs.exists(icon_path(root, e.id))?
+
+        // Nor is a link followed, even to a file that carries the mark.
+        let f = sample("devbox", "b.desktop")
+        let .Some(marked) = render_entry(f, f.id) else { assert false; return }
+        std.sys.write_text("$root/kept", marked)?
+        std.sys.Fs.symlink("$root/kept", entry_path(root, f.id))?
+        assert publish(root, f, .None) == .Foreign
+        assert remove_machine_from(root, "devbox") == 0
+        assert std.sys.Fs.read_text("$root/kept")? == marked
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "removing a machine removes its entries and icons, and only those" {
+    provide { std.sys.Host } {
+        let root = std.r#test.TempDir.with_prefix("omsubsys-entry")?.keep()
+        let one = sample("devbox", "a.desktop")
+        let two = sample("devbox", "b.desktop")
+        let other = sample("me@devbox", "a.desktop")
+        for e in [one.id.clone()] { assert e != other.id }
+        assert publish(root, one, .Some(square(8, 1u8))) == .Written
+        assert publish(root, two, .Some(square(8, 2u8))) == .Written
+        assert publish(root, other, .Some(square(8, 3u8))) == .Written
+        std.sys.write_text("$root/applications/user.desktop", "[Desktop Entry]\n")?
+        // An entry the user deleted leaves its icon, which still goes.
+        std.sys.Fs.remove(entry_path(root, two.id))?
+        assert remove_machine_from(root, "devbox") == 1
+        assert !std.sys.Fs.exists(entry_path(root, one.id))?
+        assert !std.sys.Fs.exists(icon_path(root, one.id))?
+        assert !std.sys.Fs.exists(icon_path(root, two.id))?
+        assert std.sys.Fs.exists(entry_path(root, other.id))?
+        assert std.sys.Fs.exists(icon_path(root, other.id))?
+        assert std.sys.Fs.exists("$root/applications/user.desktop")?
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "an icon of another shape is centred in the theme's size" {
+    let wide = omcore.Pixels { w: 2, h: 1, rgba: Vec.filled<u8>(8, 200u8) }
+    let fitted = fit_icon(wide)
+    assert fitted.w == 128 && fitted.h == 128
+    assert fitted.rgba[0] == 0u8
+    assert fitted.rgba[(64 * 128) * 4] == 200u8
+}
+
+test "the data folder follows XDG_DATA_HOME, and ignores a relative one" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.TestControl.set("HOME", "/home/u")
+        assert data_home() == .Some("/home/u/.local/share")
+        std.sys.Env.TestControl.set("XDG_DATA_HOME", "relative")
+        assert data_home() == .Some("/home/u/.local/share")
+        std.sys.Env.TestControl.set("XDG_DATA_HOME", "/data")
+        assert data_home() == .Some("/data")
+    }
+}
