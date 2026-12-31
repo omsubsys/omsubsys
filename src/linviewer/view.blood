@@ -252,7 +252,7 @@ fn View.lose(mut v: View, host: str) needs { linwindow.Desktop } {
     v.input.release(mut v.delivery)
     v.stale = true
     // The next agent has not been offered the local clipboard.
-    v.clipboard = Clipboard {}
+    v.clipboard = dropped_clipboard()
     if v.window is .Some(window) { linwindow.Desktop.set_title(window, "Reconnecting to $host… ${v.title}") }
 }
 
