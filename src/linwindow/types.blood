@@ -1,0 +1,126 @@
+/// What the window interface speaks of. Sizes and positions are physical
+/// pixels; a position is from the top left of a window's content.
+namespace linwindow
+
+/// Never reused while the process runs.
+@derive(Copy, Eq, Show)
+pub struct WindowId { pub raw: u32 }
+
+@derive(Copy, Eq, Show)
+pub struct Size { pub width: u32, pub height: u32 }
+
+/// May lie outside the content: a drag is followed past the edge.
+@derive(Copy, Eq, Show)
+pub struct Point { pub x: i32, pub y: i32 }
+
+/// Who the process is to the desktop: its dock entry and window grouping.
+@derive(Eq, Show)
+pub struct Identity {
+    /// Stable across launches; matches the name of the app's desktop entry.
+    pub id: str
+    pub name: str
+}
+
+@derive(Copy, Eq, Show)
+pub enum PopupKind { Menu, Tooltip }
+
+/// A menu or tooltip: no title bar, never takes focus, not in the dock. Keys
+/// meant for it arrive at the focused window, so the caller routes them.
+@derive(Copy, Eq, Show)
+pub struct Popup {
+    pub parent: WindowId
+    /// Its top left, from the parent's. The backend keeps it on the screen.
+    pub at: Point
+    pub size: Size
+    pub kind: PopupKind
+}
+
+/// Lock keys report whether the lock is on. `alt_gr` is the third-level key,
+/// which is not `alt`.
+@derive(Copy, Eq, Show)
+pub struct Modifiers {
+    pub shift: bool = false
+    pub control: bool = false
+    pub alt: bool = false
+    pub alt_gr: bool = false
+    pub meta: bool = false
+    pub caps_lock: bool = false
+    pub num_lock: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub struct Key {
+    /// The physical key: the same for a press and its release, whatever the
+    /// modifiers or layout did in between.
+    pub code: u32
+    /// What the key gives under the current layout and modifiers, numbered as
+    /// the guest agent numbers keys. A dead key gives its dead symbol.
+    pub keysym: u32
+    pub modifiers: Modifiers
+}
+
+@derive(Copy, Eq, Show)
+pub enum Button {
+    Left
+    Middle
+    Right
+    Back
+    Forward
+    /// Any further button, by the system's number.
+    Other(u32)
+}
+
+/// One wheel notch in `Event.Wheel`.
+pub const NOTCH: i32 = 120
+
+@derive(Eq, Show)
+pub enum Event {
+    /// Modifier and lock keys are reported like any other. The backend composes
+    /// nothing: `text` is what this press alone types, "" for a release, a dead
+    /// key, a shortcut or a named key.
+    KeyDown { window: WindowId, key: Key, text: str, repeat: bool }
+    KeyUp { window: WindowId, key: Key }
+    Motion { window: WindowId, at: Point, modifiers: Modifiers }
+    ButtonDown { window: WindowId, button: Button, at: Point, modifiers: Modifiers }
+    ButtonUp { window: WindowId, button: Button, at: Point, modifiers: Modifiers }
+    /// In `NOTCH`es or parts of one; positive is right and up.
+    Wheel { window: WindowId, dx: i32, dy: i32, at: Point, modifiers: Modifiers }
+    Focus { window: WindowId, focused: bool }
+    /// The content has a new size, from the user or the desktop, or in answer
+    /// to `resize`.
+    Resized { window: WindowId, size: Size }
+    /// Minimised, or restored.
+    Minimized { window: WindowId, minimized: bool }
+    /// The user asked to close it. It stays until `close`.
+    CloseRequested { window: WindowId }
+    /// 100 is unscaled.
+    ScaleChanged { window: WindowId, percent: u32 }
+    /// Another program changed the clipboard.
+    ClipboardChanged
+    /// The display is gone. No window works after this, and every operation
+    /// does nothing.
+    DisplayLost { why: str }
+}
+
+/// The window an event is for; `.None` for one that concerns the process.
+pub fn Event.window(e: Event) -> Option<WindowId> {
+    match e {
+        .KeyDown { window, .. } => .Some(window)
+        .KeyUp { window, .. } => .Some(window)
+        .Motion { window, .. } => .Some(window)
+        .ButtonDown { window, .. } => .Some(window)
+        .ButtonUp { window, .. } => .Some(window)
+        .Wheel { window, .. } => .Some(window)
+        .Focus { window, .. } => .Some(window)
+        .Resized { window, .. } => .Some(window)
+        .Minimized { window, .. } => .Some(window)
+        .CloseRequested { window } => .Some(window)
+        .ScaleChanged { window, .. } => .Some(window)
+        .ClipboardChanged => .None
+        .DisplayLost { .. } => .None
+    }
+}
+
+/// A window could not be made, in words for the user.
+@derive(Eq, Show)
+pub struct Failed { pub why: str }

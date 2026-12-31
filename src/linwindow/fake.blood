@@ -1,0 +1,203 @@
+/// A `Desktop` without a display, for tests. It records what was asked and
+/// plays back the events a test gives it.
+///
+///     provide { Desktop.Fake } { ... FakeControl.play(event) ... }
+namespace linwindow
+
+/// One operation that changed something.
+@derive(Eq, Show)
+pub enum Call {
+    Identify(Identity)
+    Open { window: WindowId, title: str, size: Size }
+    OpenPopup { window: WindowId, popup: Popup }
+    PlacePopup { window: WindowId, popup: Popup }
+    Close(WindowId)
+    Show(WindowId)
+    Hide(WindowId)
+    Raise { window: WindowId, token: str }
+    Title { window: WindowId, title: str }
+    Resize { window: WindowId, size: Size }
+    Draw { window: WindowId, width: u32, height: u32, pixels: Vec<u8> }
+    Icon { window: WindowId, width: u32, height: u32 }
+    SetClipboard(str)
+}
+
+pub service FakeControl {
+    /// Queued for the next `wait`.
+    fn play(event: Event);
+    /// The calls since the last `take_calls`.
+    fn take_calls() -> Vec<Call>;
+    /// Another program copies `text`: queues `ClipboardChanged`.
+    fn copy(text: str);
+    /// Makes `open` and `open_popup` fail.
+    fn refuse_windows(why: str);
+}
+
+priv struct FakeWindow {
+    id: WindowId
+    size: Size
+    percent: u32
+}
+
+priv struct FakeState {
+    windows: Vec<FakeWindow>
+    calls: Vec<Call>
+    events: Vec<Event>
+    opened: u32 = 0
+    clipboard: Option<str> = .None
+    changes: i64 = 0
+    refused: str = ""
+}
+
+priv fn FakeState.find(s: FakeState, id: WindowId) -> Option<u64> {
+    for i in 0..s.windows.len() {
+        if s.windows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+priv fn FakeState.add(mut s: FakeState, size: Size) -> WindowId {
+    s.opened += 1
+    let id = WindowId { raw: s.opened }
+    s.windows.push(FakeWindow { id: id, size: size, percent: 100 })
+    id
+}
+
+/// Records `call` if its window is open.
+priv fn FakeState.on(mut s: FakeState, id: WindowId, move call: Call) {
+    if s.find(id).is_some() { s.calls.push(call) }
+}
+
+/// An event changes what `size` and `scale_percent` say once it is delivered.
+priv fn FakeState.deliver(mut s: FakeState) -> Vec<Event> {
+    for event in s.events {
+        if event is .Resized { window, size } {
+            if s.find(window) is .Some(i) { s.windows[i].size = size }
+        }
+        if event is .ScaleChanged { window, percent } {
+            if s.find(window) is .Some(i) { s.windows[i].percent = percent }
+        }
+    }
+    std.mem.replace(mut s.events, Vec.new<Event>())
+}
+
+pub layer Desktop.Fake: Desktop, FakeControl {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> =
+        std.sync.Shared.new_mutex<FakeState>(FakeState { windows: Vec.new<FakeWindow>(), calls: Vec.new<Call>(), events: Vec.new<Event>() })
+
+    fn identify(identity: Identity) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.calls.push(.Identify(identity.clone()))
+        })
+    }
+    fn open(title: str, size: Size) -> WindowId fails { Failed } {
+        let why = std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str => s.refused.clone() })
+        if !why.is_empty() { fail Failed { why: why } }
+        std.sync.Shared.with_mutex<FakeState, WindowId>(state, { (mut s: FakeState) -> WindowId =>
+            let id = s.add(size)
+            s.calls.push(.Open { window: id, title: title.clone(), size: size })
+            id
+        })
+    }
+    fn open_popup(popup: Popup) -> WindowId fails { Failed } {
+        let why = std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str => s.refused.clone() })
+        if !why.is_empty() { fail Failed { why: why } }
+        std.sync.Shared.with_mutex<FakeState, WindowId>(state, { (mut s: FakeState) -> WindowId =>
+            let id = s.add(popup.size)
+            s.calls.push(.OpenPopup { window: id, popup: popup })
+            id
+        })
+    }
+    fn place_popup(window: WindowId, popup: Popup) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            if s.find(window) is .Some(i) {
+                s.windows[i].size = popup.size
+                s.calls.push(.PlacePopup { window: window, popup: popup })
+            }
+        })
+    }
+    fn close(window: WindowId) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            if s.find(window) is .Some(i) {
+                s.windows.retain({ w => w.id != window })
+                s.calls.push(.Close(window))
+            }
+        })
+    }
+    fn show(window: WindowId) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.on(window, .Show(window)) })
+    }
+    fn hide(window: WindowId) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.on(window, .Hide(window)) })
+    }
+    fn raise(window: WindowId, token: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.on(window, .Raise { window: window, token: token.clone() })
+        })
+    }
+    fn set_title(window: WindowId, title: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.on(window, .Title { window: window, title: title.clone() })
+        })
+    }
+    fn resize(window: WindowId, size: Size) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.on(window, .Resize { window: window, size: size })
+        })
+    }
+    fn size(window: WindowId) -> Size {
+        std.sync.Shared.with_mutex<FakeState, Size>(state, { (mut s: FakeState) -> Size =>
+            if s.find(window) is .Some(i) { s.windows[i].size } else { Size { width: 0, height: 0 } }
+        })
+    }
+    fn scale_percent(window: WindowId) -> u32 {
+        std.sync.Shared.with_mutex<FakeState, u32>(state, { (mut s: FakeState) -> u32 =>
+            if s.find(window) is .Some(i) { s.windows[i].percent } else { 100u32 }
+        })
+    }
+    fn draw(window: WindowId, picture: omcore.Picture) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.on(window, .Draw { window: window, width: picture.width, height: picture.height, pixels: picture.pixels.clone() })
+        })
+    }
+    fn set_icon(window: WindowId, icon: omcore.Picture) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.on(window, .Icon { window: window, width: icon.width, height: icon.height })
+        })
+    }
+    fn clipboard() -> Option<str> {
+        std.sync.Shared.with_mutex<FakeState, Option<str>>(state, { (mut s: FakeState) -> Option<str> => s.clipboard.clone() })
+    }
+    fn set_clipboard(text: str) -> bool {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.clipboard = .Some(text.clone())
+            s.changes += 1
+            s.calls.push(.SetClipboard(text.clone()))
+        })
+        true
+    }
+    fn clipboard_change() -> i64 {
+        std.sync.Shared.with_mutex<FakeState, i64>(state, { (mut s: FakeState) -> i64 => s.changes })
+    }
+    fn wait(timeout_ms: u32) -> Vec<Event> {
+        std.sync.Shared.with_mutex<FakeState, Vec<Event>>(state, { (mut s: FakeState) -> Vec<Event> => s.deliver() })
+    }
+    fn play(event: Event) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.events.push(event.clone()) })
+    }
+    fn take_calls() -> Vec<Call> {
+        std.sync.Shared.with_mutex<FakeState, Vec<Call>>(state, { (mut s: FakeState) -> Vec<Call> =>
+            std.mem.replace(mut s.calls, Vec.new<Call>())
+        })
+    }
+    fn copy(text: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.clipboard = .Some(text.clone())
+            s.changes += 1
+            s.events.push(.ClipboardChanged)
+        })
+    }
+    fn refuse_windows(why: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.refused = why.clone() })
+    }
+}

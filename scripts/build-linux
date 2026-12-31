@@ -1,0 +1,16 @@
+#!/bin/sh
+# Builds the Linux programs, omsubsys and omsubsys-viewer, into dist/linux,
+# with the files they read from beside themselves. Needs Blood 0.0.23 (see
+# scripts/blood-env) and clang.
+set -eu
+cd "$(dirname "$0")/.."
+. scripts/blood-env
+export BLOOD_CC="$PWD/scripts/linux-cc"
+out="$PWD/dist/linux"
+mkdir -p "$out"
+cd src
+"$BLOOD" pkg fetch
+"$BLOOD" build linclient.main --release -o "$out/omsubsys"
+"$BLOOD" build linviewer.main --release -o "$out/omsubsys-viewer"
+cp remote/icons.py remote/install-linux.sh ../VERSION "$out/"
+[ "${OMSUBSYS_LINK_WGPU:-}" != 1 ] || cp /usr/local/lib/libwgpu_native.so "$out/"

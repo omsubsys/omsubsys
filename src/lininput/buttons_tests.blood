@@ -1,0 +1,130 @@
+namespace lininput
+
+/// 0 for a button that is not sent.
+priv fn number(button: linwindow.Button) -> u8 {
+    if button_number(button) is .Some(n) { n } else { 0 }
+}
+
+test "only the three core buttons are sent" {
+    assert number(.Left) == 1 && number(.Middle) == 2 && number(.Right) == 3
+    assert number(.Back) == 0 && number(.Forward) == 0 && number(.Other(9)) == 0
+}
+
+/// A 640x360 picture in an 800x600 window: bars of 75 above and below.
+const WIDE: Geometry = Geometry { frame: (640, 360), content: (800, 600) }
+/// A 300x600 picture there: bars of 250 at the sides.
+const TALL: Geometry = Geometry { frame: (300, 600), content: (800, 600) }
+
+fn at(x: i32, y: i32) -> linwindow.Point { linwindow.Point { x: x, y: y } }
+
+fn goes(found: Option<(u32, u32)>, x: u32, y: u32) -> bool {
+    let .Some(p) = found else { return false }
+    p.0 == x && p.1 == y
+}
+
+test "window positions through the centred picture" {
+    let table: [(Geometry, i32, i32, u32, u32); 7] = [
+        (SQUARE, 99, 99, 99, 99), (WIDE, 0, 75, 0, 0), (WIDE, 799, 524, 639, 359),
+        (WIDE, 400, 300, 320, 180), (TALL, 250, 0, 0, 0), (TALL, 549, 599, 299, 599),
+        (Geometry { frame: (640, 360), content: (320, 180) }, 319, 179, 639, 359),
+    ]
+    for i in 0..7u64 {
+        let (geometry, x, y, gx, gy) = table[i]
+        assert goes(guest_point(geometry, at(x, y), false), gx, gy)
+    }
+    assert guest_point(WIDE, at(400, 74), false).is_none() && guest_point(WIDE, at(400, 525), false).is_none()
+    assert guest_point(TALL, at(249, 100), false).is_none() && guest_point(TALL, at(550, 100), false).is_none()
+    assert goes(guest_point(WIDE, at(400, 0 - 100), true), 320, 0)
+    assert goes(guest_point(TALL, at(2000, 100), true), 299, 100)
+    assert guest_point(Geometry { frame: (0, 0), content: (800, 600) }, at(1, 1), true).is_none()
+}
+
+fn down_at(mut e: Engine, button: linwindow.Button, x: i32, y: i32) {
+    e.event(.ButtonDown { window: W, button: button, at: at(x, y), modifiers: NONE }, WIDE)
+}
+
+fn up_at(mut e: Engine, button: linwindow.Button, x: i32, y: i32) {
+    e.event(.ButtonUp { window: W, button: button, at: at(x, y), modifiers: NONE }, WIDE)
+}
+
+fn move_at(mut e: Engine, x: i32, y: i32) -> Option<(u32, u32)> {
+    e.event(.Motion { window: W, at: at(x, y), modifiers: NONE }, WIDE)
+    e.take_motion()
+}
+
+test "clicks in the bars send nothing; a drag leaving the picture is clamped" {
+    let e = Engine.new()
+    down_at(mut e, .Left, 400, 10)
+    up_at(mut e, .Left, 400, 10)
+    assert e.drain().len() == 0
+    assert move_at(mut e, 400, 10).is_none()
+
+    down_at(mut e, .Left, 400, 300)
+    assert e.drain() == [move_to(320, 180), click(1, true)]
+    assert goes(move_at(mut e, 400, 0 - 40), 320, 0)
+    assert move_at(mut e, 400, 0 - 90).is_none()
+    up_at(mut e, .Left, 900, 700)
+    assert e.drain() == [move_to(639, 359), click(1, false)]
+    assert !e.holds()
+    assert move_at(mut e, 400, 10).is_none()
+}
+
+test "three buttons, chorded, and no others" {
+    let e = Engine.new()
+    down_at(mut e, .Middle, 400, 300)
+    down_at(mut e, .Right, 400, 300)
+    down_at(mut e, .Right, 400, 300)
+    down_at(mut e, .Back, 400, 300)
+    up_at(mut e, .Middle, 400, 300)
+    up_at(mut e, .Right, 400, 300)
+    up_at(mut e, .Right, 400, 300)
+    assert e.drain() == [
+        move_to(320, 180), click(2, true), move_to(320, 180), click(3, true),
+        move_to(320, 180), click(2, false), move_to(320, 180), click(3, false),
+    ]
+}
+
+fn turn(mut e: Engine, dy: i32, m: linwindow.Modifiers) -> Vec<protocol.Input> {
+    e.event(.Wheel { window: W, dx: 0, dy: dy, at: at(400, 300), modifiers: m }, WIDE)
+    e.drain()
+}
+
+fn notches(button: u8, count: u64) -> Vec<protocol.Input> {
+    let all: Vec<protocol.Input> = [move_to(320, 180)]
+    for _ in 0..count {
+        all.push(click(button, true))
+        all.push(click(button, false))
+    }
+    all
+}
+
+test "wheel notches and parts of them, both ways" {
+    let e = Engine.new()
+    assert turn(mut e, 120, NONE) == notches(4, 1)
+    assert turn(mut e, 0 - 240, NONE) == notches(5, 2)
+    assert turn(mut e, 50, NONE).len() == 0
+    assert turn(mut e, 50, NONE).len() == 0
+    assert turn(mut e, 50, NONE) == notches(4, 1)
+    // 30 left over, so 90 back is not yet a notch and 180 is one.
+    assert turn(mut e, 0 - 90, NONE).len() == 0
+    assert turn(mut e, 0 - 180, NONE) == notches(5, 2)
+    // Beyond the cap, the rest follows with the next movement.
+    assert turn(mut e, 1440, NONE) == notches(4, 10)
+    assert turn(mut e, 1, NONE) == notches(4, 2)
+    // Sideways has no buttons, and the bars take nothing.
+    e.event(.Wheel { window: W, dx: 240, dy: 0, at: at(400, 300), modifiers: NONE }, WIDE)
+    e.event(.Wheel { window: W, dx: 0, dy: 240, at: at(400, 10), modifiers: NONE }, WIDE)
+    assert e.drain().len() == 0
+}
+
+test "Ctrl with a click or the wheel does not outlast it" {
+    let e = Engine.new()
+    let got = turn(mut e, 120, CTRL)
+    assert got.len() == 5 && got[0] == press(wininput.CONTROL_L) && got[4] == release(wininput.CONTROL_L)
+    assert !e.holds()
+    // A Ctrl seen to go down stays.
+    down(mut e, CTRL_KEY, 0xFFE3, "", NONE)
+    let _ = e.drain()
+    assert turn(mut e, 120, CTRL) == notches(4, 1)
+    assert e.holds()
+}

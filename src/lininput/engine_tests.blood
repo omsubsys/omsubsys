@@ -1,0 +1,242 @@
+namespace lininput
+
+test "US typing, Shift and Caps Lock" {
+    let e = Engine.new()
+    assert typed(mut e, 38, 97, "a", NONE) == tapped(97)
+    down(mut e, SHIFT_KEY, 0xFFE1, "", NONE)
+    assert e.drain() == [press(wininput.SHIFT_L)]
+    assert typed(mut e, 38, 65, "A", SHIFT) == tapped(97)
+    assert typed(mut e, 10, 33, "!", SHIFT) == tapped(49)
+    up(mut e, SHIFT_KEY, 0xFFE1, SHIFT)
+    assert e.drain() == [release(wininput.SHIFT_L)]
+
+    let caps = linwindow.Modifiers { caps_lock: true }
+    assert typed(mut e, 66, 0xFFE5, "", caps) == Vec.new<protocol.Input>()
+    assert typed(mut e, 38, 65, "A", caps) == [press(wininput.SHIFT_L), press(97), release(97), release(wininput.SHIFT_L)]
+    // Shift undoes the lock: the small letter, without the guest's Shift.
+    down(mut e, SHIFT_KEY, 0xFFE1, "", caps)
+    let _ = e.drain()
+    let both = linwindow.Modifiers { shift: true, caps_lock: true }
+    assert typed(mut e, 38, 97, "a", both) == [release(wininput.SHIFT_L), press(97), release(97), press(wininput.SHIFT_L)]
+    up(mut e, SHIFT_KEY, 0xFFE1, caps)
+    assert e.drain() == [release(wininput.SHIFT_L)] && !e.holds()
+}
+
+test "named, function and keypad keys" {
+    let e = Engine.new()
+    let table: [(u32, u32); 12] = [
+        (36, 0xFF0D), (23, 0xFF09), (22, 0xFF08), (9, 0xFF1B), (111, 0xFF52), (113, 0xFF51),
+        (67, 0xFFBE), (96, 0xFFC9), (119, 0xFFFF), (135, 0xFF67), (110, 0xFF50), (78, 0xFF14),
+    ]
+    for i in 0..12u64 {
+        let (code, keysym) = table[i]
+        assert typed(mut e, code, keysym, "", NONE) == tapped(keysym)
+    }
+    assert typed(mut e, 87, 0xFFB1, "1", NONE) == tapped(49)
+    assert typed(mut e, 87, 0xFF9C, "", NONE) == tapped(0xFF57)
+    assert typed(mut e, 91, 0xFFAE, ",", NONE) == tapped(44)
+    assert typed(mut e, 65, 32, " ", NONE) == tapped(32)
+    // Shift+Tab is Shift and Tab.
+    down(mut e, SHIFT_KEY, 0xFFE1, "", NONE)
+    let _ = e.drain()
+    assert typed(mut e, 23, 0xFE20, "", SHIFT) == tapped(0xFF09)
+    assert typed(mut e, 113, 0xFF51, "", SHIFT) == tapped(0xFF51)
+}
+
+test "German: AltGr types characters and never leaks Alt or Ctrl" {
+    let e = Engine.new()
+    assert typed(mut e, 52, 121, "y", NONE) == tapped(121)
+    assert typed(mut e, 29, 122, "z", NONE) == tapped(122)
+    assert typed(mut e, 20, 0xDF, "ß", NONE) == tapped(0xDF)
+    assert typed(mut e, 48, 0xE4, "ä", NONE) == tapped(0xE4)
+    down(mut e, ALTGR_KEY, 0xFE03, "", NONE)
+    assert e.drain().len() == 0
+    assert typed(mut e, 24, 64, "@", ALTGR) == [press(wininput.SHIFT_L), press(50), release(50), release(wininput.SHIFT_L)]
+    assert typed(mut e, 26, 0x20AC, "€", ALTGR) == tapped(uni(0x20AC))
+    assert typed(mut e, 16, 91, "[", ALTGR) == tapped(91)
+    up(mut e, ALTGR_KEY, 0xFE03, ALTGR)
+    assert e.drain().len() == 0 && !e.holds()
+}
+
+test "dead keys" {
+    let e = Engine.new()
+    let acute: u32 = 0xFE51
+    let circumflex: u32 = 0xFE52
+    // Accent and letter; the next letter is plain again.
+    assert typed(mut e, 21, acute, "", NONE).len() == 0
+    assert typed(mut e, 26, 101, "e", NONE) == tapped(0xE9)
+    assert typed(mut e, 26, 101, "e", NONE) == tapped(101)
+    // Accent and space.
+    let _ = typed(mut e, 49, circumflex, "", NONE)
+    assert typed(mut e, 65, 32, " ", NONE) == [press(wininput.SHIFT_L), press(54), release(54), release(wininput.SHIFT_L)]
+    // Accent twice.
+    let _ = typed(mut e, 21, acute, "", NONE)
+    assert typed(mut e, 21, acute, "", NONE) == tapped(0xB4)
+    assert typed(mut e, 26, 101, "e", NONE) == tapped(101)
+    // One accent after another.
+    let _ = typed(mut e, 21, acute, "", NONE)
+    assert typed(mut e, 49, circumflex, "", NONE) == tapped(0xB4)
+    assert typed(mut e, 26, 101, "e", NONE) == tapped(0xEA)
+    // A letter it cannot combine with.
+    let _ = typed(mut e, 21, acute, "", NONE)
+    assert typed(mut e, 56, 98, "b", NONE) == [press(0xB4), release(0xB4), press(98), release(98)]
+    // A capital: Shift pressed between the accent and the letter keeps it.
+    let _ = typed(mut e, 21, acute, "", NONE)
+    down(mut e, SHIFT_KEY, 0xFFE1, "", NONE)
+    let _ = e.drain()
+    assert typed(mut e, 26, 69, "E", SHIFT) == [release(wininput.SHIFT_L), press(0xC9), release(0xC9), press(wininput.SHIFT_L)]
+    up(mut e, SHIFT_KEY, 0xFFE1, SHIFT)
+    let _ = e.drain()
+    // A named key cancels it.
+    let _ = typed(mut e, 21, acute, "", NONE)
+    assert typed(mut e, 9, 0xFF1B, "", NONE) == tapped(0xFF1B)
+    assert typed(mut e, 26, 101, "e", NONE) == tapped(101)
+}
+
+test "focus loss cancels a dead key" {
+    let e = Engine.new()
+    let _ = typed(mut e, 21, 0xFE51, "", NONE)
+    e.event(.Focus { window: W, focused: false }, SQUARE)
+    e.event(.Focus { window: W, focused: true }, SQUARE)
+    assert typed(mut e, 26, 101, "e", NONE) == tapped(101)
+}
+
+test "a release matches its press whatever changed in between" {
+    // Shift released first: the capital stays held until the letter goes.
+    let e = Engine.new()
+    down(mut e, SHIFT_KEY, 0xFFE1, "", NONE)
+    down(mut e, 38, 65, "A", SHIFT)
+    up(mut e, SHIFT_KEY, 0xFFE1, SHIFT)
+    assert e.drain() == [press(wininput.SHIFT_L), press(97)]
+    // The repeat now reports a small letter; the guest repeats what it holds.
+    down(mut e, 38, 97, "a", NONE)
+    assert e.drain() == [press(97)]
+    up(mut e, 38, 97, NONE)
+    assert e.drain() == [release(97), release(wininput.SHIFT_L)]
+    assert !e.holds()
+    // A held key that now gives a modifier's keysym is still that key.
+    down(mut e, 29, 121, "y", NONE)
+    down(mut e, 29, 0xFFE9, "", NONE)
+    up(mut e, 29, 0xFFE9, NONE)
+    assert e.drain() == [press(121), press(121), release(121)]
+    // The layout changed under a held key.
+    down(mut e, 29, 121, "y", NONE)
+    up(mut e, 29, 122, NONE)
+    assert e.drain() == tapped(121)
+    // AltGr released first.
+    down(mut e, ALTGR_KEY, 0xFE03, "", NONE)
+    down(mut e, 16, 91, "[", ALTGR)
+    up(mut e, ALTGR_KEY, 0xFE03, ALTGR)
+    up(mut e, 16, 55, NONE)
+    assert e.drain() == tapped(91)
+}
+
+test "repeats, rollover and two keys with one keysym" {
+    let e = Engine.new()
+    down(mut e, 38, 97, "a", NONE)
+    down(mut e, 38, 97, "a", NONE)
+    down(mut e, 39, 115, "s", NONE)
+    up(mut e, 38, 97, NONE)
+    up(mut e, 39, 115, NONE)
+    assert e.drain() == [press(97), press(97), press(115), release(97), release(115)]
+    up(mut e, 39, 115, NONE)
+    assert e.drain().len() == 0
+    // The main 1 and the keypad's: released when the last of them is.
+    down(mut e, 10, 49, "1", NONE)
+    down(mut e, 87, 0xFFB1, "1", NONE)
+    up(mut e, 10, 49, NONE)
+    assert e.drain() == [press(49)]
+    up(mut e, 87, 0xFFB1, NONE)
+    assert e.drain() == [release(49)]
+    assert !e.holds()
+}
+
+test "shortcuts pass through, from any script" {
+    let e = Engine.new()
+    down(mut e, CTRL_KEY, 0xFFE3, "", NONE)
+    assert e.drain() == [press(wininput.CONTROL_L)]
+    assert typed(mut e, 54, 99, "", CTRL) == tapped(99)
+    // Russian: es is where C is. Greek: semicolon where Q is.
+    assert typed(mut e, 54, 0x6D3, "", CTRL) == tapped(99)
+    assert typed(mut e, 24, 59, "", CTRL) == tapped(113)
+    // Caps Lock does not make Ctrl+A into Ctrl+Shift+A.
+    assert typed(mut e, 38, 65, "", linwindow.Modifiers { control: true, caps_lock: true }) == tapped(97)
+    down(mut e, SHIFT_KEY, 0xFFE1, "", CTRL)
+    let _ = e.drain()
+    let ctrl_shift = linwindow.Modifiers { control: true, shift: true }
+    assert typed(mut e, 52, 90, "", ctrl_shift) == tapped(122)
+    up(mut e, SHIFT_KEY, 0xFFE1, ctrl_shift)
+    let _ = e.drain()
+    up(mut e, CTRL_KEY, 0xFFE3, CTRL)
+    assert e.drain() == [release(wininput.CONTROL_L)]
+
+    // Alt, with Meta as the keysym Shift makes of it.
+    down(mut e, ALT_KEY, 0xFFE9, "", NONE)
+    assert e.drain() == [press(wininput.ALT_L)]
+    assert typed(mut e, 41, 102, "", ALT) == [press(102), release(102)]
+    up(mut e, ALT_KEY, 0xFFE7, ALT)
+    assert e.drain() == [release(wininput.ALT_L)]
+    // Super alone.
+    assert typed(mut e, 133, 0xFFEB, "", NONE) == tapped(wininput.SUPER_L)
+}
+
+test "a modifier already held when this stream takes over" {
+    let e = Engine.new()
+    assert typed(mut e, 54, 99, "", CTRL) == [press(wininput.CONTROL_L), press(99), release(99)]
+    up(mut e, CTRL_KEY, 0xFFE3, CTRL)
+    assert e.drain() == [release(wininput.CONTROL_L)]
+    // A missed release is noticed at the next key.
+    down(mut e, CTRL_KEY, 0xFFE3, "", NONE)
+    let _ = e.drain()
+    assert typed(mut e, 38, 97, "a", NONE) == [release(wininput.CONTROL_L), press(97), release(97)]
+}
+
+test "one stream releases while another takes over" {
+    let parent = Engine.new()
+    let menu = Engine.new()
+    down(mut parent, 116, 0xFF54, "", NONE)
+    assert parent.drain() == [press(0xFF54)]
+    parent.release()
+    assert parent.drain() == [release(0xFF54), .ReleaseAll]
+    // The key still repeats, now into the menu, and its release goes there.
+    down(mut menu, 116, 0xFF54, "", NONE)
+    up(mut menu, 116, 0xFF54, NONE)
+    assert menu.drain() == tapped(0xFF54)
+    up(mut parent, 116, 0xFF54, NONE)
+    assert parent.drain().len() == 0
+}
+
+test "every way of losing the window releases what is held" {
+    let ways: Vec<linwindow.Event> = [
+        .Focus { window: W, focused: false }, .Minimized { window: W, minimized: true },
+        .CloseRequested { window: W }, .DisplayLost { why: "gone" },
+    ]
+    for way in ways {
+        let e = Engine.new()
+        down(mut e, SHIFT_KEY, 0xFFE1, "", NONE)
+        down(mut e, 38, 65, "A", SHIFT)
+        e.event(.ButtonDown { window: W, button: .Left, at: linwindow.Point { x: 5, y: 5 }, modifiers: SHIFT }, SQUARE)
+        let _ = e.drain()
+        e.event(way, SQUARE)
+        assert e.drain() == [click(1, false), release(97), release(wininput.SHIFT_L), .ReleaseAll]
+        assert !e.holds()
+        // Late releases add nothing.
+        up(mut e, 38, 65, SHIFT)
+        up(mut e, SHIFT_KEY, 0xFFE1, SHIFT)
+        e.event(.ButtonUp { window: W, button: .Left, at: linwindow.Point { x: 5, y: 5 }, modifiers: NONE }, SQUARE)
+        assert e.drain().len() == 0
+        e.release()
+        assert e.drain().len() == 0
+    }
+}
+
+test "after a dropped batch the next one releases everything" {
+    let e = Engine.new()
+    down(mut e, 38, 97, "a", NONE)
+    let _ = e.drain()
+    e.dropped()
+    assert !e.holds()
+    up(mut e, 38, 97, NONE)
+    assert e.drain() == [.ReleaseAll]
+    assert typed(mut e, 38, 97, "a", NONE) == tapped(97)
+}

@@ -1,0 +1,69 @@
+/// The clipboard between one window and its stream (OMS-70), by the rules in
+/// `omcore.ClipboardState`. Plain text only, byte for byte: line endings and NUL
+/// are left as they are. Nothing here logs.
+///
+/// Only the focused window moves text, in either direction. Local text goes to
+/// the guest when it has changed. Guest text waits until its window has focus,
+/// and is dropped if the local clipboard is written first. The Mac and Windows
+/// clients write it on losing focus; this one writes it as soon as the window
+/// has focus, because under Xwayland a write made after focus has left may never
+/// reach a native Wayland app, and because the next viewer must be able to read
+/// it when it gains focus.
+namespace linviewer
+
+struct Clipboard {
+    priv state: omcore.ClipboardState = omcore.ClipboardState {}
+    priv focused: bool = false
+}
+
+fn Clipboard.event(mut clipboard: Clipboard, window: linwindow.WindowId, event: linwindow.Event, mut delivery: omcore.Delivery)
+    needs { linwindow.Desktop }
+{
+    match event {
+        .Focus { window: at, focused } => {
+            if at != window { return }
+            clipboard.focused = focused
+            if focused { clipboard.offer(mut delivery) }
+            // On losing focus this retries a write that failed.
+            clipboard.write()
+        }
+        // A press may be a paste, so it goes behind any change not yet heard
+        // of. That needs this hook to run before the input one.
+        .ClipboardChanged | .KeyDown { .. } | .ButtonDown { .. } => {
+            if clipboard.focused { clipboard.offer(mut delivery) }
+        }
+        _ => {}
+    }
+}
+
+/// Text the guest app copied.
+fn Clipboard.receive(mut clipboard: Clipboard, move text: str) needs { linwindow.Desktop } {
+    if text.len() > protocol.MAX_CLIPBOARD { return }
+    clipboard.state.receive(text, linwindow.Desktop.clipboard_change())
+    if clipboard.focused { clipboard.write() }
+}
+
+/// The window is about to close.
+fn Clipboard.close(mut clipboard: Clipboard, window: linwindow.WindowId) needs { linwindow.Desktop } {
+    if clipboard.focused { clipboard.write() }
+}
+
+/// Sends the local text if it has changed since this window last saw it. Text
+/// over the limit, and a clipboard with no text, send nothing.
+priv fn Clipboard.offer(mut clipboard: Clipboard, mut delivery: omcore.Delivery) needs { linwindow.Desktop } {
+    if !clipboard.state.focus(linwindow.Desktop.clipboard_change()) { return }
+    if linwindow.Desktop.clipboard() is .Some(text) { delivery.clipboard(text.clone()) }
+}
+
+/// Writes waiting guest text, unless something newer is on the clipboard.
+priv fn Clipboard.write(mut clipboard: Clipboard) needs { linwindow.Desktop } {
+    if clipboard.state.remote.is_none() { return }
+    let count = linwindow.Desktop.clipboard_change()
+    if clipboard.state.take_remote(count, linwindow.Desktop.clipboard()) is .Some(text) {
+        if linwindow.Desktop.set_clipboard(text) {
+            clipboard.state.written(linwindow.Desktop.clipboard_change())
+        } else {
+            clipboard.state.receive(text.clone(), linwindow.Desktop.clipboard_change())
+        }
+    }
+}

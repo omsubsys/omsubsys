@@ -1,0 +1,379 @@
+/// The serving loop against a real guest, with the fake window. Run by
+/// `tests/linux-viewer/run.sh`; anywhere else these say they did nothing.
+namespace linviewer
+
+priv struct Guest {
+    container: str
+    /// The runner's scratch folder.
+    work: str
+}
+
+priv fn guest() -> Option<Guest> needs { std.sys.Env, std.sys.Stdio } {
+    let container = std.sys.Env.var("OMSUBSYS_VIEWER_E2E") ?? ""
+    let work = std.sys.Env.var("OMSUBSYS_VIEWER_E2E_DIR") ?? ""
+    if container.is_empty() || work.is_empty() {
+        std.sys.Stdio.eprintln("not run: needs tests/linux-viewer/run.sh")
+        return .None
+    }
+    .Some(Guest { container: container, work: work })
+}
+
+priv fn inside(g: Guest, script: str) -> str needs { std.sys.Process } {
+    let command = std.sys.command("docker")
+    for arg in ["exec", "-u", "bridge", g.container.clone(), "sh", "-c", script.clone()] { std.sys.arg(mut command, arg) }
+    let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+    if ran is .Some(output) { output.stdout.clone() } else { "" }
+}
+
+priv fn tell_app(g: Guest, line: str) needs { std.sys.Process } {
+    let _ = inside(g, "echo $line > /tmp/fixture.cmd")
+}
+
+bundle Host = { std.sys.Process, std.sys.Threads, std.sys.Clock, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Unix, std.sys.Poll }
+
+/// A viewer as `run` makes one: the watch on its thread and an empty server.
+priv linear struct Open {
+    server: Server
+    found: std.sync.Channel<omcore.Watched>
+    stopper: std.sync.Sink<u8>
+    /// The watch's thread, unless it could not start.
+    watches: Vec<std.sys.Thread<u8>>
+    /// The app's identity, as the viewer's `run` holds it.
+    docks: Vec<DockApp>
+}
+
+priv fn watching(move args: omcore.WindowWatch) -> u8 needs { std.sys.Process } {
+    omcore.run_window_watch(move args)
+}
+
+priv fn open_app() -> Open needs { linwindow.Desktop, Host } {
+    let agent = Agent { paths: omcore.paths(), host: .Ssh("guest"), token: token(), app: "oms68-fixture.desktop" }
+    let found = std.sync.Channel.new<omcore.Watched>(0)
+    let stop = std.sync.Channel.new<u8>(0)
+    let stopper = stop.sink()
+    let args: Vec<str> = ["open", agent.token.clone(), agent.app.clone()]
+    let watch_args = omcore.WindowWatch { argv: agent.argv(args.view_of()), host: agent.host.name(), found: found.sink(), stop: stop }
+    let started = Vec.new_linear<std.sys.Thread<u8>>()
+    match std.sys.Thread.spawn(move watch_args, std.sys.Thread.Options {}, watching) {
+        .Ok(watch) => started.push_linear(watch)
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let omcore.WindowWatch { found: sender, stop: channel, .. } = arg
+            std.sync.Sink.release(move sender)
+            std.sync.Channel.release(move channel)
+        }
+    }
+    let docks = Vec.new_linear<DockApp>()
+    match app_start(agent.host, agent.app) {
+        .Run(dock) => {
+            linwindow.Desktop.identify(dock.identity())
+            docks.push_linear(dock)
+        }
+        .Exit { message, .. } => {
+            std.sys.Stdio.eprintln("FAILED: not the app's one viewer: $message")
+            assert false
+        }
+    }
+    Open { server: Server.new(agent), found: found, stopper: stopper, watches: started, docks: docks }
+}
+
+priv fn Open.close(move o: Open) needs { linwindow.Desktop, std.sys.Threads, std.sys.Fs } {
+    let Open { server, found, stopper, watches, docks } = o
+    server.close()
+    docks.drain_with({ move d => d.close() })
+    std.sync.Sink.close(stopper)
+    std.sync.Sink.release(move stopper)
+    watches.drain_with({ move t => let _ = std.sys.Thread.join(move t) })
+    std.sync.Channel.release(move found)
+}
+
+/// Turns the loop for `ms`, waiting `fixed` ms a turn, or as the viewer would
+/// for 0. The fake never blocks, so the wait is a sleep.
+priv fn turns(mut o: Open, mut log: Vec<linwindow.Call>, ms: u64, fixed: u32) needs { linwindow.Desktop, linwindow.FakeControl, Host } {
+    let until = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < until {
+        let wait = if fixed != 0 { fixed } else { o.server.wait_ms(std.sys.Clock.now()) }
+        std.sys.Clock.sleep(std.time.nanos(wait.to_u64() * 1_000_000))
+        step(mut o.server, o.found, 0, mut o.docks)
+        for call in linwindow.FakeControl.take_calls() { log.push(call.clone()) }
+        for error in std.mem.replace(mut o.server.errors, Vec.new<str>()) { std.sys.Stdio.eprintln("viewer said: $error") }
+    }
+}
+
+/// Pumps until `done`, or fails the test after 20 seconds.
+priv fn until(mut o: Open, mut log: Vec<linwindow.Call>, what: str, done: ([linwindow.Call]) -> bool)
+    needs { linwindow.Desktop, linwindow.FakeControl, Host }
+{
+    for _ in 0..400 {
+        if done(log.view_of()) {
+            std.sys.Stdio.eprintln("ok: $what")
+            return
+        }
+        turns(mut o, mut log, 50, 0)
+    }
+    std.sys.Stdio.eprintln("FAILED waiting for: $what")
+    for call in log {
+        if !(call is .Draw { .. }) { std.sys.Stdio.eprintln("  ${describe(call)}") }
+    }
+    assert false
+}
+
+priv fn describe(call: linwindow.Call) -> str {
+    match call {
+        .Open { window, title, size } => "open ${window.raw} '$title' ${size.width}x${size.height}"
+        .OpenPopup { window, popup } => "popup ${window.raw} on ${popup.parent.raw} at ${popup.at.x},${popup.at.y} ${popup.size.width}x${popup.size.height}"
+        .PlacePopup { window, popup } => "place ${window.raw} on ${popup.parent.raw} at ${popup.at.x},${popup.at.y}"
+        .Close(window) => "close ${window.raw}"
+        .Show(window) => "show ${window.raw}"
+        .Hide(window) => "hide ${window.raw}"
+        .Title { window, title } => "title ${window.raw} '$title'"
+        _ => "other"
+    }
+}
+
+priv fn titled(log: [linwindow.Call], wanted: str) -> linwindow.WindowId {
+    let found = linwindow.WindowId { raw: 0 }
+    for call in log {
+        if call is .Open { window, title, .. } {
+            if title == wanted { found = window }
+        }
+    }
+    found
+}
+
+/// The first window opened and drawn, with its title.
+priv fn opened(log: [linwindow.Call]) -> Option<(linwindow.WindowId, str)> {
+    for call in log {
+        if call is .Open { window, title, .. } {
+            if drawn(log, window) { return .Some((window, title.clone())) }
+        }
+    }
+    .None
+}
+
+/// The last popup opened on `parent` of `kind`.
+priv fn popup_on(log: [linwindow.Call], parent: linwindow.WindowId, kind: linwindow.PopupKind) -> Option<(linwindow.WindowId, linwindow.Popup)> {
+    let found: Option<(linwindow.WindowId, linwindow.Popup)> = .None
+    for call in log {
+        if call is .OpenPopup { window, popup } {
+            if popup.parent == parent && popup.kind == kind { found = .Some((window, popup)) }
+        }
+    }
+    found
+}
+
+priv fn drawn(log: [linwindow.Call], window: linwindow.WindowId) -> bool {
+    for call in log {
+        if call is .Draw { window: at, .. } {
+            if at == window { return true }
+        }
+    }
+    false
+}
+
+priv fn has(log: [linwindow.Call], wanted: linwindow.Call) -> bool { at_of(log, wanted) < log.len() }
+
+priv fn at_of(log: [linwindow.Call], wanted: linwindow.Call) -> u64 {
+    for i in 0u64..log.len() {
+        if log[i] == wanted { return i }
+    }
+    log.len()
+}
+
+/// CPU time of this thread and of the whole process so far, in ns.
+priv fn cpu() -> (u64, u64) needs { std.sys.Fs } {
+    let thread = (try std.sys.Fs.read_text("/proc/thread-self/schedstat")).ok() ?? ""
+    let stat = (try std.sys.Fs.read_text("/proc/self/stat")).ok() ?? ""
+    let mine = std.num.parse_u64(thread.split(" ")[0]) ?? 0
+    // utime and stime, in hundredths of a second, after the bracketed name.
+    let fields = stat.split(") ")[1].split(" ")
+    let ticks = (std.num.parse_u64(fields[11]) ?? 0) + (std.num.parse_u64(fields[12]) ?? 0)
+    (mine, ticks * 10_000_000)
+}
+
+/// The built viewer, started for the app that is already shown: it hands its
+/// activation token over, the windows are raised, and it ends.
+priv fn launch_again(mut o: Open, mut log: Vec<linwindow.Call>, first: linwindow.WindowId, second: linwindow.WindowId)
+    needs { linwindow.Desktop, linwindow.FakeControl, Host }
+{
+    let program = std.sys.Env.var("OMSUBSYS_VIEWER_E2E_BIN") ?? ""
+    let command = std.sys.command("/usr/bin/env")
+    for arg in ["XDG_ACTIVATION_TOKEN=e2e-token", program.clone(), "--host", "guest", "--app", "oms68-fixture.desktop"] {
+        std.sys.arg(mut command, arg)
+    }
+    log.clear()
+    let start = std.sys.Clock.now()
+    let .Ok(child) = try std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) else { assert false; return }
+    let ended = false
+    while !ended && std.sys.Clock.now() - start < 10_000_000_000 {
+        turns(mut o, mut log, 20, 0)
+        let status = (try child.wait_within(0)).ok() ?? .None
+        ended = status.is_some()
+    }
+    let took = (std.sys.Clock.now() - start) / 1_000_000
+    let closed = try child.close()
+    let .Ok(output) = closed else { assert false; return }
+    assert ended && output.status == (.Code { code: 0 })
+    turns(mut o, mut log, 200, 0)
+    assert has(log.view_of(), .Raise { window: first, token: "" })
+    assert has(log.view_of(), .Raise { window: second, token: "e2e-token" })
+    assert at_of(log.view_of(), .Raise { window: first, token: "" }) < at_of(log.view_of(), .Raise { window: second, token: "e2e-token" })
+    std.sys.Stdio.eprintln("ok: a second launch raised both windows and exited 0 in $took ms")
+}
+
+/// Idle cost and the delay of a change the guest makes unprompted.
+priv fn measure(g: Guest, mut o: Open, first: linwindow.WindowId, fixed: u32, label: str)
+    needs { linwindow.Desktop, linwindow.FakeControl, Host }
+{
+    let log = Vec.new<linwindow.Call>()
+    turns(mut o, mut log, 1000, fixed)
+    let before = cpu()
+    turns(mut o, mut log, 10000, fixed)
+    let after = cpu()
+    let command = std.sys.command("docker")
+    for arg in ["exec", "-i", "-u", "bridge", g.container.clone(), "sh", "-c", "cat > /tmp/fixture.cmd"] { std.sys.arg(mut command, arg) }
+    let .Ok(child) = try std.sys.spawn_io(command, std.sys.SpawnOptions.piped()) else { assert false; return }
+    let delays = Vec.new<u64>()
+    for i in 0u64..40 {
+        // Long enough to be idle again, and not in step with the wait.
+        turns(mut o, mut log, 700 + (i * 7) % 33, fixed)
+        log.clear()
+        let start = std.sys.Clock.now()
+        assert (try child.write_some(std.bytes.of_str("paint\n").view_of())).is_ok()
+        while !drawn(log.view_of(), first) && std.sys.Clock.now() - start < 2_000_000_000 {
+            let wait = if fixed != 0 { fixed } else { o.server.wait_ms(std.sys.Clock.now()) }
+            std.sys.Clock.sleep(std.time.nanos(wait.to_u64() * 1_000_000))
+            step(mut o.server, o.found, 0, mut o.docks)
+            for call in linwindow.FakeControl.take_calls() { log.push(call.clone()) }
+        }
+        delays.push((std.sys.Clock.now() - start) / 1000)
+    }
+    child.abort()
+    delays.sort()
+    std.sys.Stdio.eprintln("measured $label: idle 10 s CPU main thread ${(after.0 - before.0) / 1000} us, process ${(after.1 - before.1) / 1000} us; guest change to draw, median ${delays[20]} us, p90 ${delays[36]} us, max ${delays[39]} us")
+}
+
+@tag("e2e")
+test "end to end: windows, popups, detaching and a dropped connection" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let .Some(g) = guest() else { return }
+        provide { linwindow.Desktop.Fake } {
+            let log = Vec.new<linwindow.Call>()
+            let o = open_app()
+            until(mut o, mut log, "the app's window", { calls => drawn(calls, titled(calls, "oms68 first")) })
+            let first = titled(log.view_of(), "oms68 first")
+
+            tell_app(g, "second")
+            until(mut o, mut log, "a window opened later", { calls => drawn(calls, titled(calls, "oms68 second")) })
+            let second = titled(log.view_of(), "oms68 second")
+            launch_again(mut o, mut log, first, second)
+            tell_app(g, "title")
+            until(mut o, mut log, "its new title", { calls => has(calls, .Title { window: second, title: "oms68 renamed" }) })
+            log.clear()
+            tell_app(g, "hide")
+            until(mut o, mut log, "hidden with the guest's", { calls => has(calls, .Hide(second)) })
+            log.clear()
+            tell_app(g, "show")
+            until(mut o, mut log, "shown again", { calls => has(calls, .Show(second)) })
+
+            tell_app(g, "menu")
+            until(mut o, mut log, "a menu", { calls => popup_on(calls, first, .Menu).is_some() })
+            let .Some(menu) = popup_on(log.view_of(), first, .Menu) else { assert false; return }
+            assert menu.1.at == linwindow.Point { x: 30, y: 40 } && menu.1.size == linwindow.Size { width: 100, height: 80 }
+            tell_app(g, "submenu")
+            until(mut o, mut log, "a submenu on the menu", { calls => popup_on(calls, menu.0, .Menu).is_some() })
+            let .Some(submenu) = popup_on(log.view_of(), menu.0, .Menu) else { assert false; return }
+            assert submenu.1.at == linwindow.Point { x: 100, y: 10 }
+            tell_app(g, "tooltip")
+            until(mut o, mut log, "a tooltip", { calls => popup_on(calls, first, .Tooltip).is_some() })
+            assert !log.contains(.Open { window: menu.0, title: "omsubsys", size: menu.1.size })
+
+            // Typed at the focused window, taken by the submenu's stream.
+            linwindow.FakeControl.play(.Focus { window: first, focused: true })
+            let letter = linwindow.Key { code: 38, keysym: 0x61, modifiers: linwindow.Modifiers {} }
+            linwindow.FakeControl.play(.KeyDown { window: first, key: letter, text: "a", repeat: false })
+            linwindow.FakeControl.play(.KeyUp { window: first, key: letter })
+            turns(mut o, mut log, 500, 0)
+            assert inside(g, "cat /tmp/fixture.log").contains("key 61")
+            std.sys.Stdio.eprintln("ok: the guest took a key on a menu's stream")
+
+            linwindow.FakeControl.play(.Focus { window: first, focused: false })
+            until(mut o, mut log, "focus lost closes the menus", { calls => has(calls, .Close(menu.0)) && has(calls, .Close(submenu.0)) })
+            assert at_of(log.view_of(), .Close(submenu.0)) < at_of(log.view_of(), .Close(menu.0))
+            assert inside(g, "cat /tmp/fixture.log").contains("key ff1b")
+            std.sys.Stdio.eprintln("ok: the guest heard Escape on the menu's stream")
+
+            log.clear()
+            linwindow.FakeControl.play(.CloseRequested { window: second })
+            until(mut o, mut log, "a closed viewer window", { calls => has(calls, .Close(second)) })
+            turns(mut o, mut log, 500, 0)
+            assert !o.server.ended() && o.server.remotes.len() == 1
+            assert !inside(g, "pgrep -x oms68-fixture").is_empty()
+            assert !inside(g, "pgrep -f '[x]11-bridge-agent --desktop attach'").is_empty()
+            linwindow.FakeControl.play(.CloseRequested { window: first })
+            for _ in 0..100 {
+                if !o.server.ended() { turns(mut o, mut log, 50, 0) }
+            }
+            assert o.server.ended()
+            std.sys.Stdio.eprintln("ok: the viewer ends with its last window; the app keeps running")
+            o.close()
+
+            log.clear()
+            let again = open_app()
+            // The agent shows one window of an app that is already running.
+            until(mut again, mut log, "opening again brings a window back", { calls => !opened(calls).is_none() })
+            let .Some((back, name)) = opened(log.view_of()) else { assert false; return }
+            std.sys.Stdio.eprintln("the window that came back: '$name'")
+            turns(mut again, mut log, 1000, 0)
+            assert inside(g, "pgrep -c -x oms68-fixture").trim() == "1"
+
+            measure(g, mut again, back, 8, "8 ms always")
+            measure(g, mut again, back, 0, "longer when quiet")
+
+            log.clear()
+            assert (try std.sys.write_text("${g.work}/offline", "")).is_ok()
+            let _ = inside(g, "pkill -f 'sshd: bridge'")
+            until(mut again, mut log, "a dropped connection says so", { calls =>
+                has(calls, .Title { window: back, title: "Reconnecting to guest… $name" }) })
+            turns(mut again, mut log, 4000, 0)
+            assert !again.server.ended() && !drawn(log.view_of(), back)
+            let remove = std.sys.command("rm")
+            std.sys.arg(mut remove, "${g.work}/offline")
+            let removed: Option<std.sys.Output> = try std.sys.Process.run(remove)
+            assert removed.is_some()
+            log.clear()
+            until(mut again, mut log, "and reconnects when the host is back", { calls =>
+                has(calls, .Title { window: back, title: name.clone() }) && drawn(calls, back) })
+            again.close()
+
+            log.clear()
+            let reopened = open_app()
+            until(mut reopened, mut log, "opening again after a drop", { calls => !opened(calls).is_none() })
+            tell_app(g, "quit")
+            for _ in 0..200 {
+                if !reopened.server.ended() { turns(mut reopened, mut log, 50, 0) }
+            }
+            assert reopened.server.ended()
+            std.sys.Stdio.eprintln("ok: the app quitting ends the viewer")
+            reopened.close()
+        }
+    }
+}
+
+@tag("e2e")
+test "a viewer held open to be killed" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let .Some(g) = guest() else { return }
+        if !std.sys.Fs.exists("${g.work}/hold")? { return }
+        provide { linwindow.Desktop.Fake } {
+            let log = Vec.new<linwindow.Call>()
+            let o = open_app()
+            until(mut o, mut log, "the app's window", { calls => drawn(calls, titled(calls, "oms68 first")) })
+            tell_app(g, "second")
+            until(mut o, mut log, "a second window", { calls => drawn(calls, titled(calls, "oms68 second")) })
+            assert (try std.sys.write_text("${g.work}/ready", "")).is_ok()
+            while true { turns(mut o, mut log, 100, 0) }
+            o.close()
+        }
+    }
+}

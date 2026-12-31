@@ -1,0 +1,53 @@
+omsubsys: https://github.com/omsubsys/omsubsys
+
+This package holds, besides omsubsys itself:
+
+/usr/lib/omsubsys/omsubsys and omsubsys-viewer
+    Built with Blood 0.0.23 (https://github.com/anomalyco/blood), whose runtime,
+    standard library and ui package are linked into them: MIT License, with the
+    third-party parts in blood-THIRD-PARTY-NOTICES.md.gz. They also contain
+    Wayland protocol code, see wayland-protocols.txt.gz.
+
+/usr/lib/omsubsys/libwgpu_native.so
+    wgpu-native 29.0.0.0 (https://github.com/gfx-rs/wgpu-native), MIT OR
+    Apache-2.0, with its Rust dependencies: see wgpu-native-NOTICES.txt.gz. The
+    upstream release binary, with symbols stripped.
+
+/usr/lib/omsubsys/linux-agents.tar (release builds)
+    x11-bridge-agent, wayland-bridge-agent and omsubsys-server from
+    https://github.com/omsubsys, which omsubsys copies to the machines it
+    connects to: MIT License, as below, Copyright (c) 2026 Scott Murray. They
+    are statically linked with the Blood runtime and standard library (as above),
+    the GNU C Library (LGPL-2.1 or later, see /usr/share/common-licenses/LGPL-2.1)
+    and GCC's support code (GPL-3 with the GCC Runtime Library Exception). The
+    notices and source for the GNU C Library build are not in this package yet.
+
+/usr/share/icons/hicolor/*/apps/omsubsys.png
+    Made from packaging/omarchy-icon.png in the omsubsys source.
+
+The notice files are beside this one, in /usr/share/doc/omsubsys.
+
+omsubsys is under the MIT License
+---------------------------------
+
+MIT License
+
+Copyright (c) 2026 omarchy-launchpad contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

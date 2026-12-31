@@ -1,0 +1,43 @@
+/// The window interface the viewer is written against. Every call is made on
+/// one thread. An id that is not open is ignored.
+namespace linwindow
+
+pub service Desktop {
+    /// Before the first window.
+    fn identify(identity: Identity);
+    /// A new window, not yet shown. `size` is that of its content.
+    fn open(title: str, size: Size) -> WindowId fails { Failed };
+    /// A new popup, not yet shown.
+    fn open_popup(popup: Popup) -> WindowId fails { Failed };
+    /// Moves or resizes a popup, or hangs it from another parent.
+    fn place_popup(window: WindowId, popup: Popup);
+    /// Close a window's popups before the window.
+    fn close(window: WindowId);
+    /// Shows without taking the keyboard from another window.
+    fn show(window: WindowId);
+    fn hide(window: WindowId);
+    /// Restores a minimised window, brings it forward and asks for the
+    /// keyboard. `token` is the activation token of whoever asked for this,
+    /// such as a second launch, or "".
+    fn raise(window: WindowId, token: str);
+    fn set_title(window: WindowId, title: str);
+    /// Asks for a content size. `Event.Resized` says what was given.
+    fn resize(window: WindowId, size: Size);
+    /// The content's current size; zero by zero if not open.
+    fn size(window: WindowId) -> Size;
+    /// The display scale under the window, 100 for unscaled.
+    fn scale_percent(window: WindowId) -> u32;
+    /// Shows `picture`, centred and keeping its shape when the content's size
+    /// differs. The backend keeps a copy and repaints it as needed.
+    fn draw(window: WindowId, picture: omcore.Picture);
+    fn set_icon(window: WindowId, icon: omcore.Picture);
+    /// The clipboard's plain text.
+    fn clipboard() -> Option<str>;
+    /// False when the text could not be put on the clipboard.
+    fn set_clipboard(text: str) -> bool;
+    /// Changes each time anything writes the clipboard, this process included.
+    fn clipboard_change() -> i64;
+    /// Blocks until something happens or `timeout_ms` passes, then gives the
+    /// events in order.
+    fn wait(timeout_ms: u32) -> Vec<Event>;
+}

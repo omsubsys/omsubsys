@@ -1,0 +1,26 @@
+/// The real `Desktop` (OMS-66). Until it exists, no window can be opened and
+/// the display reports itself gone, so a program ends with the reason.
+namespace linwindow
+
+priv const NOT_READY: str = "the Linux viewer is not ready yet."
+
+pub layer Desktop.Native: Desktop {
+    fn identify(identity: Identity) {}
+    fn open(title: str, size: Size) -> WindowId fails { Failed } { fail Failed { why: NOT_READY.clone() } }
+    fn open_popup(popup: Popup) -> WindowId fails { Failed } { fail Failed { why: NOT_READY.clone() } }
+    fn place_popup(window: WindowId, popup: Popup) {}
+    fn close(window: WindowId) {}
+    fn show(window: WindowId) {}
+    fn hide(window: WindowId) {}
+    fn raise(window: WindowId, token: str) {}
+    fn set_title(window: WindowId, title: str) {}
+    fn resize(window: WindowId, size: Size) {}
+    fn size(window: WindowId) -> Size { Size { width: 0, height: 0 } }
+    fn scale_percent(window: WindowId) -> u32 { 100 }
+    fn draw(window: WindowId, picture: omcore.Picture) {}
+    fn set_icon(window: WindowId, icon: omcore.Picture) {}
+    fn clipboard() -> Option<str> { .None }
+    fn set_clipboard(text: str) -> bool { false }
+    fn clipboard_change() -> i64 { 0 }
+    fn wait(timeout_ms: u32) -> Vec<Event> { [.DisplayLost { why: NOT_READY.clone() }] }
+}

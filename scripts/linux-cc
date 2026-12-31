@@ -1,0 +1,22 @@
+#!/usr/bin/env bash
+# The C compiler for Linux builds of anything that uses Blood's `ui` package:
+# name it in BLOOD_CC. Blood 0.0.23 passes -fno-gnu-inline-asm to the C
+# compiler, and `ui`'s Linux sources name their libraries with inline assembly,
+# so they do not compile. This turns that one argument around and runs clang.
+# A stopgap until OMS-64 settles the lasting fix.
+#
+# OMSUBSYS_LINK_WGPU=1 also links wgpu-native, which opening a window needs. Its
+# headers and library must be under /usr/local, because Blood refuses other
+# header folders; the program then looks for the library beside itself.
+args=()
+for arg in "$@"; do
+    case $arg in
+        -fno-gnu-inline-asm) args+=(-fgnu-inline-asm) ;;
+        -Wl,-rpath,/usr/local/lib) [ "${OMSUBSYS_LINK_WGPU:-}" = 1 ] || args+=("$arg") ;;
+        *) args+=("$arg") ;;
+    esac
+done
+if [ "${OMSUBSYS_LINK_WGPU:-}" = 1 ]; then
+    args=(-DUI_LINUX_HAS_WGPU=1 '-Wl,-rpath,$ORIGIN' "${args[@]}")
+fi
+exec clang "${args[@]}"

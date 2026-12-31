@@ -1,0 +1,7 @@
+/// The Linux launcher.
+namespace linclient
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("omsubsys: the Linux launcher is not ready yet.")
+    1u8
+}

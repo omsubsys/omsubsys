@@ -1,0 +1,30 @@
+#!/bin/sh
+# Refuse to install on a processor the programs cannot run on. They need
+# x86-64-v3 and would otherwise stop with "Illegal instruction".
+set -e
+
+case "$1" in
+    install | upgrade) ;;
+    *) exit 0 ;;
+esac
+
+# glibc's loader lists the levels this processor supports. libc6 is essential,
+# so it is here even though the dependencies may not be yet. If its output ever
+# changes so that the level is not listed at all, install rather than guess.
+levels=$(LC_ALL=C /lib64/ld-linux-x86-64.so.2 --help 2>/dev/null) || levels=
+case "$levels" in
+    *'x86-64-v3 (supported'*) ;;
+    *x86-64-v3*)
+        cat >&2 <<'MESSAGE'
+
+omsubsys cannot be installed: this processor is too old.
+
+It needs an x86-64-v3 processor (with AVX2, BMI2 and FMA), which most Intel
+processors since 2013 and AMD processors since 2015 are. In a virtual machine,
+choose a processor model that passes these features through, such as "host".
+
+MESSAGE
+        exit 1
+        ;;
+esac
+exit 0

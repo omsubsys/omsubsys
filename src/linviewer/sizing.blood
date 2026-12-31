@@ -1,0 +1,135 @@
+/// Keeping the guest window the size of the viewer's (OMS-70).
+///
+/// The guest compositor runs at scale 1, so, as on the Mac, it is asked for the
+/// window's size in logical pixels and its picture is scaled up to the window's
+/// physical ones. Drawing and pointer mapping need no scale: the picture goes
+/// where `omcore.aspect_fit` puts it, and `omcore.pointer_to_frame` maps back.
+///
+/// The window is resized once, to fit the first picture on a scaled display.
+/// After that the guest never moves it, so the two cannot chase each other: a
+/// guest that refuses, limits or changes its size is shown fitted in the window.
+namespace linviewer
+
+/// Smaller windows show a scaled-down picture.
+priv const MIN_SIDE: u32 = 64
+priv const MAX_SIDE: u32 = 16384
+/// `Delivery.sync_viewport` waits this long for a size to stop changing.
+priv const SETTLE_NS: u64 = 100_000_000
+/// How long the desktop may take to answer the first resize.
+priv const PLACE_NS: u64 = 500_000_000
+/// How long an overtaken request is expected to still be answered.
+priv const OWED_NS: u64 = 5_000_000_000
+
+priv fn scale(percent: u32) -> u64 {
+    if percent == 0 { 100 } else { std.num.clamp(percent, 100u32, 500u32).to_u64() }
+}
+
+priv fn isqrt(n: u64) -> u64 {
+    let root = n.to_f64().sqrt().to_u64()
+    if root * root > n { root - 1 } else { root }
+}
+
+/// The guest size for a window's content, within what a frame can carry: a
+/// window too large for one is asked for in the same shape, smaller.
+pub fn guest_size(content: linwindow.Size, percent: u32) -> linwindow.Size {
+    let by = scale(percent)
+    let width = std.num.clamp((content.width.to_u64() * 100 + by / 2) / by, MIN_SIDE.to_u64(), MAX_SIDE.to_u64())
+    let height = std.num.clamp((content.height.to_u64() * 100 + by / 2) / by, MIN_SIDE.to_u64(), MAX_SIDE.to_u64())
+    let area = (protocol.MAX_PAYLOAD.to_u64() - 8) / 4
+    if width * height > area {
+        let fitted = std.num.max(isqrt(area * width / height), MIN_SIDE.to_u64())
+        width = std.num.min(width, fitted)
+        height = std.num.min(height, area / width)
+    }
+    linwindow.Size { width: width.to_u32(), height: height.to_u32() }
+}
+
+/// The window content that shows a guest picture at its intended size.
+pub fn window_size(guest: linwindow.Size, percent: u32) -> linwindow.Size {
+    let by = scale(percent)
+    linwindow.Size {
+        width: std.num.min((guest.width.to_u64() * by + 50) / 100, MAX_SIDE.to_u64()).to_u32()
+        height: std.num.min((guest.height.to_u64() * by + 50) / 100, MAX_SIDE.to_u64()).to_u32()
+    }
+}
+
+struct Sizing {
+    /// The first picture has been seen.
+    priv placed: bool = false
+    /// The size before the first resize, and when to stop waiting for it.
+    priv waiting: Option<(linwindow.Size, u64)> = .None
+    /// A content size and scale that already match the guest: nothing to ask.
+    priv matched: Option<(linwindow.Size, u32)> = .None
+    /// The guest size wanted, and when it last changed.
+    priv wanted: linwindow.Size = linwindow.Size { width: 0, height: 0 }
+    priv since: u64 = 0
+    priv settled: bool = false
+    /// The last size asked for that no picture has had yet.
+    priv asked: Option<linwindow.Size> = .None
+    /// Until when a late answer to `asked` has to be corrected; 0 for never.
+    priv owed: u64 = 0
+}
+
+fn Sizing.turn(mut sizing: Sizing, window: linwindow.WindowId, mut delivery: omcore.Delivery, now: u64)
+    needs { linwindow.Desktop }
+{
+    let (frame_width, frame_height) = delivery.frame_size
+    if frame_width == 0 { return }
+    let frame = linwindow.Size { width: frame_width, height: frame_height }
+    let size = linwindow.Desktop.size(window)
+    if size.width == 0 || size.height == 0 { return }
+    let percent = linwindow.Desktop.scale_percent(window)
+    if !sizing.placed {
+        sizing.placed = true
+        // The window was opened at the picture's size.
+        if size == frame {
+            let full = window_size(frame, percent)
+            if full == size {
+                sizing.matched = .Some((size, percent))
+            } else {
+                linwindow.Desktop.resize(window, full)
+                sizing.waiting = .Some((size, now + PLACE_NS))
+                return
+            }
+        }
+    }
+    if sizing.waiting is .Some(waiting) {
+        let (before, deadline) = waiting
+        if size == before && now < deadline { return }
+        sizing.waiting = .None
+        if size == window_size(frame, percent) { sizing.matched = .Some((size, percent)) }
+    }
+    if sizing.matched is .Some(matched) {
+        if matched.0 == size && matched.1 == percent { return }
+        sizing.matched = .None
+    }
+
+    let wanted = guest_size(size, percent)
+    if sizing.asked is .Some(asked) {
+        if asked == frame { sizing.asked = .None }
+    }
+    if wanted != sizing.wanted {
+        sizing.wanted = wanted
+        sizing.since = now
+        sizing.settled = false
+        sizing.owed = 0
+    } else if sizing.owed != 0 && frame != wanted {
+        // `sync_viewport` sends nothing for the size the picture already has,
+        // so an overtaken request is answered first and corrected now. Showing
+        // it another size and then this one makes it ask again.
+        if now < sizing.owed {
+            delivery.sync_viewport((0.0, 0.0), true, now)
+            sizing.since = now
+            sizing.settled = false
+        }
+        sizing.owed = 0
+    }
+    delivery.sync_viewport((wanted.width.to_f64(), wanted.height.to_f64()), false, now)
+    if sizing.settled || now - sizing.since < SETTLE_NS { return }
+    sizing.settled = true
+    if wanted != frame {
+        sizing.asked = .Some(wanted)
+    } else if sizing.asked is .Some(asked) {
+        if asked != wanted { sizing.owed = now + OWED_NS }
+    }
+}

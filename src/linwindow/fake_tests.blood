@@ -1,0 +1,57 @@
+namespace linwindow
+
+priv const SIZE: Size = Size { width: 800, height: 600 }
+
+test "calls are recorded in order and only for open windows" {
+    provide { Desktop.Fake } {
+        let first = Desktop.open("one", SIZE)?
+        Desktop.show(first)
+        Desktop.set_title(first, "two")
+        Desktop.close(first)
+        Desktop.show(first)
+        Desktop.close(first)
+        let want: Vec<Call> = [.Open { window: first, title: "one", size: SIZE }, .Show(first), .Title { window: first, title: "two" }, .Close(first)]
+        assert FakeControl.take_calls() == want
+        assert FakeControl.take_calls().is_empty()
+        assert Desktop.size(first) == Size { width: 0, height: 0 }
+        assert Desktop.open("three", SIZE)? != first
+    }
+}
+
+test "events play back once and update the window" {
+    provide { Desktop.Fake } {
+        let window = Desktop.open("one", SIZE)?
+        let smaller = Size { width: 640, height: 480 }
+        FakeControl.play(.Resized { window: window, size: smaller })
+        FakeControl.play(.ScaleChanged { window: window, percent: 150 })
+        assert Desktop.size(window) == SIZE
+        let events = Desktop.wait(0)
+        assert events.len() == 2
+        assert events[0] == .Resized { window: window, size: smaller }
+        assert events[0].window() == .Some(window)
+        assert Desktop.size(window) == smaller
+        assert Desktop.scale_percent(window) == 150
+        assert Desktop.wait(0).is_empty()
+    }
+}
+
+test "a copy elsewhere is announced and counted" {
+    provide { Desktop.Fake } {
+        let before = Desktop.clipboard_change()
+        FakeControl.copy("hello")
+        assert Desktop.clipboard_change() != before
+        assert Desktop.clipboard() == .Some("hello")
+        let events = Desktop.wait(0)
+        assert events.len() == 1 && events[0] == .ClipboardChanged && events[0].window().is_none()
+        assert Desktop.set_clipboard("mine")
+        assert Desktop.clipboard() == .Some("mine")
+    }
+}
+
+test "a refused window says why" {
+    provide { Desktop.Fake } {
+        FakeControl.refuse_windows("no display")
+        let why = match try Desktop.open("one", SIZE) { .Ok(_) => "", .Err(e) => e.why.clone() }
+        assert why == "no display"
+    }
+}

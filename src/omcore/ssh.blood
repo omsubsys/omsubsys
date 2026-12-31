@@ -12,7 +12,14 @@ pub enum SshMode {
     Tty
 }
 
-pub const SSH_NOT_FOUND: str = "Windows OpenSSH (ssh.exe) was not found in System32\\OpenSSH or Program Files\\OpenSSH."
+/// What to show when `Paths.ssh` says there is no system `ssh`.
+pub const SSH_NOT_FOUND: str = if std.os.target() is .Linux {
+    "OpenSSH (ssh) was not found at /usr/bin/ssh. Install your distribution's OpenSSH client."
+} else {
+    "Windows OpenSSH (ssh.exe) was not found in System32\\OpenSSH or Program Files\\OpenSSH."
+}
+
+priv const LINUX_SSH: str = "/usr/bin/ssh"
 
 /// `value` when it is a full drive path, else `fallback`.
 priv fn drive_path(move value: Option<str>, fallback: str) -> str {
@@ -31,6 +38,19 @@ pub fn find_windows_ssh() -> Option<str> needs { std.sys.Env, std.sys.Fs } {
         }
     }
     .None
+}
+
+/// The system `ssh` on Linux: the one `ssh_argv` runs. `PATH` is not searched.
+pub fn find_linux_ssh() -> Option<str> needs { std.sys.Fs } {
+    if runnable(LINUX_SSH) { .Some(LINUX_SSH.clone()) } else { .None }
+}
+
+/// Whether `path` is, or links to, a file that someone may execute.
+priv fn runnable(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(found) {
+        return found.kind is .File && (found.mode.to_u32() & 0o111) != 0
+    }
+    false
 }
 
 /// The argument vector, program first. `remote` is the shell command to run on
@@ -64,7 +84,7 @@ fn ssh_argv_on(windows: bool, paths: Paths, host: Host, mode: SshMode, remote: s
     }
     // Without a found program, a full path that fails to start beats a search.
     let program: str = if !windows {
-        "/usr/bin/ssh"
+        LINUX_SSH.clone()
     } else if paths.ssh.is_empty() {
         "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
     } else {

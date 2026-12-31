@@ -17,6 +17,7 @@ priv fn trial_refusal(home: str, agent: str, trial: str) -> str
     output.stderr.trim().clone()
 }
 
+// SSH only in that `~/.ssh` is refused: `scripts/trial-vm` runs a VM on a Mac.
 @target(os: "macos")
 test "the VM trial refuses a folder or setup that could touch real data" {
     provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live } {
