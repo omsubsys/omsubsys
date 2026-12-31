@@ -269,6 +269,9 @@ priv fn Engine.hold_silently(mut e: Engine, key: KeyEvent) {
     e.keys.push(Held { key: key, keysym: 0, emitted: false, shift: .None, named: false })
 }
 
+/// Whether this physical key is held, down in the guest or not.
+pub fn Engine.holds(e: Engine, key: KeyEvent) -> bool { e.find(key).is_some() }
+
 /// A key press or host auto-repeat. A repeat presses the held keysym again, as
 /// the Mac client does. Modifiers go through `set_modifiers` only.
 pub fn Engine.key_down(mut e: Engine, key: KeyEvent, translation: Translation) -> Option<Refused> {

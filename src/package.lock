@@ -21,8 +21,8 @@ Lock {
       name: "protocol"
       url: "https://github.com/omsubsys/x11-bridge.git"
       version: "0.1.0"
-      commit: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
-      hash: "blake3:dea28afa2d580fd8307b5c212ccb9f80dc1b675b2cdc2eb682863b437fb743a1"
+      commit: "1840fdb8716f564984bed053a22ea015224e94e8"
+      hash: "blake3:fb24ea610ead9b04d53984ba27c2739c03474c39fbb9b32e5f98ba2bf3fdec1e"
       path: "src/protocol"
     }
     LockedDep {

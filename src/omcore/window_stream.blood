@@ -19,12 +19,25 @@ pub struct StreamUpdate {
     /// Plain text an X11 client copied.
     pub clipboard: Option<str> = .None
     pub destroyed: bool = false
+    /// The latest placement, from an agent that sends one.
+    pub place: Option<Place> = .None
     /// Why the connection ended, for the user; "" while it has not failed.
     pub failed: str = ""
 }
 
+/// What the agent says of where a window is: one of the `protocol.PLACE_`
+/// kinds, its content origin from the parent's in frame pixels, and the
+/// parent's id or 0.
+@derive(Copy, Eq)
+pub struct Place {
+    pub kind: u8
+    pub x: i32
+    pub y: i32
+    pub parent: u32
+}
+
 pub fn StreamUpdate.is_empty(u: StreamUpdate) -> bool {
-    u.title.is_none() && u.frame.is_none() && !u.hidden && u.clipboard.is_none() && !u.destroyed && u.failed.is_empty()
+    u.title.is_none() && u.frame.is_none() && !u.hidden && u.clipboard.is_none() && !u.destroyed && u.failed.is_empty() && u.place.is_none()
 }
 
 /// Straight-alpha RGBA to the premultiplied BGRA that Direct2D takes.
@@ -136,6 +149,12 @@ pub fn Delivery.apply(mut d: Delivery, update: StreamUpdate) {
             d.frame_size = (picture.width, picture.height)
         }
     }
+}
+
+/// Takes `size` as the viewport without asking the guest to match it.
+pub fn Delivery.keep_size(mut d: Delivery, size: (f64, f64)) {
+    d.viewport = size
+    d.resize_since = .None
 }
 
 /// Asks the guest to take the viewport's size once it has stopped changing.
@@ -557,7 +576,7 @@ priv fn greet(mut wire: Wire, mut outbox: Outbox, header: protocol.Header, kind:
     if offered & required != required { fail protocol.Error.Invalid }
     wire.greeted = true
     wire.generation = header.generation
-    wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD))
+    wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD | protocol.CAP_PLACE))
     outbox.push(.Hello { capabilities: wire.capabilities }, header.generation, 0)?
 }
 
@@ -597,6 +616,10 @@ priv fn dispatch(mut wire: Wire, mut pacer: Pacer, move message: protocol.Messag
         .Clipboard(text) => {
             if wire.capabilities & protocol.CAP_CLIPBOARD == 0 { fail protocol.Error.Invalid }
             pending.clipboard = .Some(text)
+        }
+        .Place { kind, x, y, parent } => {
+            if wire.capabilities & protocol.CAP_PLACE == 0 { fail protocol.Error.Invalid }
+            pending.place = .Some(Place { kind: kind, x: x, y: y, parent: parent })
         }
         _ => fail protocol.Error.Invalid
     }
