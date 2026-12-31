@@ -1,21 +1,48 @@
 /// One remote window: applies what its stream reports to the window, and hands
-/// the window's events to the parts that send to the guest.
+/// the window's events to the parts that send to the guest. A menu or tooltip
+/// is one too; `serve.blood` says where it hangs.
 namespace linviewer
 
+priv const XK_ESCAPE: u32 = 0xFF1B
+
 linear struct View {
-    /// Made when the first frame arrives.
+    /// Made when the first frame arrives; a popup's, once its owner is known,
+    /// and only while the guest shows it.
     window: Option<linwindow.WindowId>
     delivery: omcore.Delivery
     input: Input
     clipboard: Clipboard
     sizing: Sizing
-    look: Look
+    /// An ordinary window that is open and drawn but not yet shown: its
+    /// identity goes on first.
+    unshown: bool
     priv title: str
-    priv hidden: bool
+    /// The title of a window that has none.
+    name: str
+    hidden: bool
     /// Why there is nothing more to show; "" while it has not failed.
     failed: str
     /// The caller is to `close` the view.
     ended: bool
+    focused: bool
+    /// What the agent last said of where it is; an older one says nothing.
+    place: Option<omcore.Place>
+    /// What the window was opened or last placed as, while it is a popup.
+    popup: Option<linwindow.Popup>
+    /// The stream id of the view a popup hangs from, else "".
+    parent: str
+    /// Where the pointer was, for a popup whose parent is not known.
+    pointed: Option<linwindow.Point>
+    /// The last frame's size, in guest pixels.
+    guest: (u32, u32)
+    /// A popup's latest frame: it may arrive before there is anywhere to draw.
+    frame: Option<omcore.Picture>
+    priv fresh: bool
+    /// The keys a menu saw go down.
+    pressed: Vec<u32>
+    /// The connection dropped and its replacement has not drawn yet.
+    stale: bool
+    drew: bool
 }
 
 fn View.new(move delivery: omcore.Delivery) -> View {
@@ -25,26 +52,68 @@ fn View.new(move delivery: omcore.Delivery) -> View {
         input: Input {}
         clipboard: Clipboard {}
         sizing: Sizing {}
-        look: Look {}
+        unshown: false
         title: "omsubsys"
+        name: "omsubsys"
         hidden: false
         failed: ""
         ended: false
+        focused: false
+        place: .None
+        popup: .None
+        parent: ""
+        pointed: .None
+        guest: (0, 0)
+        frame: .None
+        fresh: false
+        pressed: Vec.new<u32>()
+        stale: false
+        drew: false
     }
+}
+
+/// The app's name, shown until the guest window has a title of its own.
+fn View.call_it(mut v: View, name: str) {
+    v.name = name.clone()
+    v.title = name.clone()
+}
+
+/// Whether it is drawn as a popup. A window already open as an ordinary one
+/// stays one.
+fn View.is_popup(v: View) -> bool {
+    popup_kind(v.place).is_some() && !(v.window.is_some() && v.popup.is_none())
 }
 
 fn View.update(mut v: View, update: omcore.StreamUpdate) needs { linwindow.Desktop } {
     v.delivery.apply(update)
     if update.title is .Some(title) {
-        v.title = title.clone()
+        let clean = omcore.printable(title)
+        v.title = if clean.is_empty() { v.name.clone() } else { clean.clone() }
         if v.window is .Some(window) { linwindow.Desktop.set_title(window, v.title) }
     }
+    if update.place is .Some(place) { v.place = .Some(place) }
     if update.hidden {
         v.hidden = true
-        v.input.release(mut v.delivery)
-        if v.window is .Some(window) { linwindow.Desktop.hide(window) }
+        v.frame = .None
+        if v.popup.is_some() {
+            // The next showing may be on another window.
+            v.unmap()
+        } else {
+            v.input.release(mut v.delivery)
+            if v.window is .Some(window) { linwindow.Desktop.hide(window) }
+        }
     }
-    if update.frame is .Some(picture) { v.draw(picture) }
+    if update.frame is .Some(picture) {
+        v.guest = (picture.width, picture.height)
+        v.drew = true
+        if v.is_popup() {
+            v.frame = .Some(omcore.Picture { width: picture.width, height: picture.height, pixels: picture.pixels.clone() })
+            v.fresh = true
+            v.hidden = false
+        } else {
+            v.draw(picture)
+        }
+    }
     if update.clipboard is .Some(text) { v.clipboard.receive(text.clone()) }
     if !update.failed.is_empty() { v.failed = update.failed.clone() }
     if update.destroyed || !update.failed.is_empty() { v.ended = true }
@@ -56,8 +125,7 @@ priv fn View.draw(mut v: View, picture: omcore.Picture) needs { linwindow.Deskto
         match try linwindow.Desktop.open(v.title, size) {
             .Ok(window) => {
                 v.window = .Some(window)
-                v.look.apply(window)
-                v.hidden = true
+                v.unshown = true
             }
             .Err(e) => {
                 v.failed = e.why.clone()
@@ -69,16 +137,86 @@ priv fn View.draw(mut v: View, picture: omcore.Picture) needs { linwindow.Deskto
     linwindow.Desktop.draw(window, picture)
     if v.hidden {
         v.hidden = false
-        linwindow.Desktop.show(window)
+        if !v.unshown { linwindow.Desktop.show(window) }
     }
+    v.resume()
+}
+
+/// Shows a new window, once `DockApp.window_opened` has had it.
+fn View.reveal(mut v: View) needs { linwindow.Desktop } {
+    if !v.unshown || v.hidden { return }
+    let .Some(window) = v.window else { return }
+    v.unshown = false
+    linwindow.Desktop.show(window)
+}
+
+/// Opens or moves a popup to `popup`, hung from the view called `parent`, and
+/// draws what is new. True when the popup has just appeared.
+fn View.hang(mut v: View, popup: linwindow.Popup, parent: str) -> bool needs { linwindow.Desktop } {
+    if v.frame.is_none() { return false }
+    let appeared = v.window.is_none()
+    if appeared {
+        match try linwindow.Desktop.open_popup(popup) {
+            .Ok(window) => {
+                v.window = .Some(window)
+                v.fresh = true
+            }
+            .Err(e) => {
+                v.failed = e.why.clone()
+                v.ended = true
+                return false
+            }
+        }
+    }
+    let .Some(window) = v.window else { return false }
+    if !appeared && v.popup != .Some(popup) { linwindow.Desktop.place_popup(window, popup) }
+    v.popup = .Some(popup)
+    v.parent = parent.clone()
+    if v.fresh {
+        v.fresh = false
+        if v.frame is .Some(picture) { linwindow.Desktop.draw(window, picture) }
+        if appeared { linwindow.Desktop.show(window) }
+        v.resume()
+    }
+    appeared
+}
+
+/// Gives a popup that has nothing to hang from an ordinary window.
+fn View.stand_alone(mut v: View) needs { linwindow.Desktop } {
+    v.place = .None
+    let .Some(picture) = std.mem.replace(mut v.frame, .None) else { return }
+    v.draw(picture)
+}
+
+/// Closes a popup's window and keeps the stream.
+fn View.unmap(mut v: View) needs { linwindow.Desktop } {
+    if v.popup.is_none() { return }
+    v.input.release(mut v.delivery)
+    if v.window is .Some(window) {
+        v.clipboard.close(window)
+        linwindow.Desktop.close(window)
+    }
+    v.window = .None
+    v.popup = .None
+    v.parent = ""
+    v.pointed = .None
+    v.focused = false
+    v.fresh = true
+    v.pressed.clear()
 }
 
 /// An event for another window is ignored.
 fn View.event(mut v: View, event: linwindow.Event) needs { linwindow.Desktop } {
     let .Some(window) = v.window else { return }
     if (event.window() ?? window) != window { return }
-    v.input.event(window, event, mut v.delivery)
-    v.clipboard.event(window, event, mut v.delivery)
+    if event is .Focus { focused, .. } { v.focused = focused }
+    // Nothing typed at a dropped connection may reach the next one.
+    if !v.stale {
+        // The clipboard first, so that a paste key cannot overtake a change. A
+        // popup never has the focus, which is what moves text.
+        if v.popup.is_none() { v.clipboard.event(window, event, mut v.delivery) }
+        v.input.event(window, event, mut v.delivery)
+    }
     match event {
         .CloseRequested { .. } => v.ended = true
         .DisplayLost { why } => {
@@ -89,9 +227,55 @@ fn View.event(mut v: View, event: linwindow.Event) needs { linwindow.Desktop } {
     }
 }
 
+/// Lets go of what is held in the guest, for a menu that takes the keys.
+///
+/// The menu's stream and this one are not ordered with each other. A modifier
+/// still held is pressed again on the menu's stream by its next key; should that
+/// arrive before this release, the agent ignores the press and the release then
+/// lifts the modifier, so that one key goes without it. This runs as the menu
+/// appears, so it takes a key typed within a round trip of seeing it.
+fn View.let_go(mut v: View) {
+    v.input.release(mut v.delivery)
+    v.pressed.clear()
+}
+
+/// Sends a menu away with Escape, on its own stream. Letting go first keeps a
+/// held Alt from making it Alt+Escape.
+fn View.dismiss(mut v: View) {
+    if v.stale || popup_kind(v.place) != .Some(.Menu) { return }
+    v.input.release(mut v.delivery)
+    v.delivery.input([.Key { keysym: XK_ESCAPE, pressed: true }, .Key { keysym: XK_ESCAPE, pressed: false }])
+}
+
+/// The connection dropped: the window stays, saying so.
+fn View.lose(mut v: View, host: str) needs { linwindow.Desktop } {
+    v.input.release(mut v.delivery)
+    v.stale = true
+    // The next agent has not been offered the local clipboard.
+    v.clipboard = Clipboard {}
+    if v.window is .Some(window) { linwindow.Desktop.set_title(window, "Reconnecting to $host… ${v.title}") }
+}
+
+/// Takes the delivery of a new connection and gives back the old one.
+fn View.relink(mut v: View, move delivery: omcore.Delivery) -> omcore.Delivery {
+    std.mem.replace(mut v.delivery, delivery)
+}
+
+/// After the first frame of a new connection.
+priv fn View.resume(mut v: View) needs { linwindow.Desktop } {
+    if !v.stale { return }
+    v.stale = false
+    let .Some(window) = v.window else { return }
+    linwindow.Desktop.set_title(window, v.title)
+    if v.focused { v.clipboard.event(window, .Focus { window: window, focused: true }, mut v.delivery) }
+}
+
 /// What is due after a round of events. `now` is in nanoseconds.
 fn View.turn(mut v: View, now: u64) needs { linwindow.Desktop } {
-    if v.window is .Some(window) { v.sizing.turn(window, mut v.delivery, now) }
+    // A popup is never resized: its size is the guest application's.
+    if v.window is .Some(window) {
+        if v.popup.is_none() && !v.stale { v.sizing.turn(window, mut v.delivery, now) }
+    }
     v.delivery.flush_motion()
 }
 
