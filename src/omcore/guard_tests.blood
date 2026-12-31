@@ -27,3 +27,47 @@ test "the end-to-end runner needs every override and a disposable home" {
     assert test_refusal("/w/t", "/w/c", "", true) != ""
     assert test_refusal("/w/t", "/w/c", "p", false) != ""
 }
+
+test "a released Linux program is known by where the package puts it" {
+    let none = Vec.new<str>()
+    assert release_linux_executable("/usr/lib/omsubsys/omsubsys")
+    assert release_linux_executable("/usr/lib/omsubsys/omsubsys-viewer")
+    assert !release_linux_executable("/usr/bin/omsubsys")
+    assert !release_linux_executable("/w/dist/linux/omsubsys")
+    assert !release_linux_executable("/w/usr/lib/omsubsys/omsubsys")
+    assert linux_start_refusal("/usr/lib/omsubsys/omsubsys", "", "/home/u", none.view_of(), false) == ""
+}
+
+test "a Linux development build needs a target file outside the real profile" {
+    let dev = "/w/dist/linux/omsubsys"
+    let real: Vec<str> = ["/home/u/.local/share/omsubsys"]
+    assert linux_start_refusal(dev, "", "/home/u", real.view_of(), false) != ""
+    assert linux_start_refusal(dev, "trial", "/home/u", real.view_of(), false) != ""
+    assert linux_start_refusal(dev, "/w/t", "/home/u", real.view_of(), false) == ""
+    assert linux_start_refusal(dev, "/home/u/.local/share/omsubsys/t", "/home/u", real.view_of(), false) != ""
+    assert linux_start_refusal(dev, "/home/u/.local/share/omsubsys", "/home/u", real.view_of(), false) != ""
+    assert linux_start_refusal(dev, "/home/u/.local/share/omsubsys-trial/t", "/home/u", real.view_of(), false) == ""
+    let moved: Vec<str> = ["/data/omsubsys"]
+    assert linux_start_refusal(dev, "/data/omsubsys/t", "/home/u", moved.view_of(), false) != ""
+    // The real profile stays refused when `HOME` points elsewhere.
+    assert linux_start_refusal(dev, "/home/u/.local/share/omsubsys/t", "/w/home", real.view_of(), true) != ""
+    let scratch: Vec<str> = ["/w/home/.local/share/omsubsys"]
+    assert linux_start_refusal(dev, "/w/home/.local/share/omsubsys/t", "/w/home", scratch.view_of(), true) == ""
+    assert linux_start_refusal(dev, "/w/home/.local/share/omsubsys/t", "/w/home", scratch.view_of(), false) != ""
+}
+
+priv fn links_and_dots() needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("guard")?
+    defer dir.close_quiet()
+    let root = real_path(dir.path())
+    std.sys.Fs.make_dir_all("$root/profile")?
+    std.sys.Fs.symlink("$root/profile", "$root/alias")?
+    assert real_path("$root/alias/new/t") == "$root/profile/new/t"
+    assert real_path("$root/profile/../profile/./t") == "$root/profile/t"
+    assert real_path("$root/missing/../t") == ""
+    assert real_path("") == ""
+}
+
+test "links and dots do not lead into the profile unseen" {
+    provide { std.sys.Host } { assert (try links_and_dots()) is .Ok(_) }
+}

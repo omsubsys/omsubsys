@@ -1,0 +1,251 @@
+/// SSH and viewers on worker threads, so the window never waits on them.
+namespace linclient
+
+/// Ends an SSH process if the thread waiting for it goes away, so that none is
+/// left when the launcher is killed or crashes.
+priv const SETPRIV: str = "/usr/bin/setpriv"
+
+priv const LINUX_SSH: str = "/usr/bin/ssh"
+priv const LIST_SECONDS: u64 = 30u64
+priv const PROBE_SECONDS: u64 = 5u64
+
+pub enum Work {
+    List { argv: Vec<str> }
+    Icons { argv: Vec<str>, input: Vec<u8> }
+    Probe { argv: Vec<str> }
+    /// Scan, Trust, Install or Lock. See `secure`.
+    Secure { command: panels.Command, paths: omcore.Paths, places: Places }
+    Launch { program: str, target: str, id: str, log: str, ticket: u64 }
+}
+
+/// `stop` names a file whose appearance ends the SSH work: the launcher is
+/// quitting.
+pub struct Request { pub gen: u64, pub stop: str, pub work: Work }
+
+pub enum Answer {
+    Listed(panels.Reply)
+    Icons(panels.Reply)
+    Probed(bool)
+    /// `lines` go into `file` if the user accepts the fingerprints.
+    Scanned { prints: str, lines: str, file: str, error: str, on_record: bool }
+    Trusted(panels.Saved)
+    Installed(panels.Reply)
+    Locked(panels.Reply)
+    /// A viewer ended; `why` if it failed soon after starting.
+    Ended { ticket: u64, why: Option<str> }
+    Nothing
+}
+
+pub struct Done { pub gen: u64, pub answer: Answer }
+
+// ---- The hook for Scan, Trust, Install and Lock (OMS-72) --------------------
+
+/// What this build can do. A capability turned on here makes `panels` send its
+/// command, which `secure` must then carry out.
+fn capabilities(paths: omcore.Paths) -> panels.Caps {
+    panels.Caps { lock: false, trust: false, agent_install: false, ssh_missing: paths.ssh.is_empty() }
+}
+
+/// Carries out `command`, one of `.Scan`, `.Trust`, `.Install` or `.Lock`, on a
+/// worker thread, and answers with `.Scanned`, `.Trusted`, `.Installed` or
+/// `.Locked`. Run programs with `run_child`, which ends them when `stop`
+/// appears, and take an SSH command line for the machine from `launcher_ssh`.
+/// The files that ship with the launcher are in `places.here`.
+priv fn secure(paths: omcore.Paths, places: Places, move command: panels.Command, stop: str) -> Answer
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    .Nothing
+}
+
+// ---- Running a program ------------------------------------------------------
+
+priv fn text(bytes: [u8]) -> str {
+    let copy = Vec.new<u8>()
+    for b in bytes { copy.push(b) }
+    std.sys.decode_utf8_lossy(copy).trim().clone()
+}
+
+priv fn stopped(stop: str) -> bool needs { std.sys.Fs } {
+    !stop.is_empty() && ((try std.sys.Fs.exists(stop)) is .Ok(true))
+}
+
+/// Writes `input` and reads stdout to its end. False on the deadline, a stop,
+/// an error or too much output.
+priv fn exchange(mut child: std.sys.IoChild, input: [u8], mut out: std.bytes.Bytes, mut err: std.bytes.Bytes, deadline: u64, stop: str) -> bool
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    // The requests here are a few KiB, well inside the pipe's buffer.
+    let sent = 0u64
+    while sent < input.len() && std.sys.Clock.now() < deadline && !stopped(stop) {
+        match try child.write_some(input[sent..std.num.min(input.len(), sent + 65536u64)]) {
+            .Ok(n) => sent += n
+            .Err(e) => { if !(e.kind is .WouldBlock) { break } }
+        }
+    }
+    child.close_stdin()
+    while std.sys.Clock.now() < deadline && !stopped(stop) && out.len() <= omcore.ICONS_LIMIT {
+        let _ = try child.read_stderr_within(mut err, 1_000_000u64)
+        if err.len() > 8192u64 { err.consume(err.len() - 8192u64) }
+        match try child.read_stdout_within(mut out, 20_000_000u64) {
+            .Ok(n) => { if n == 0u64 { return true } }
+            .Err(e) => { if !(e.kind is .TimedOut) { return false } }
+        }
+    }
+    false
+}
+
+/// Runs `argv`, a full path first, for at most `seconds`. A `code` of -1 means
+/// it was stopped or never started.
+pub fn run_child(argv: [str], input: [u8], seconds: u64, stop: str) -> panels.Reply needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let deadline = std.sys.Clock.now() + seconds * 1_000_000_000u64
+    let guarded = (try std.sys.Fs.exists(SETPRIV)) is .Ok(true)
+    let command = std.sys.command(if guarded { SETPRIV } else { argv[0u64] })
+    if guarded {
+        for a in ["--pdeathsig", "TERM", "--"] { command.args.push(a.clone()) }
+        command.args.push(argv[0u64].clone())
+    }
+    for i in 1u64..argv.len() { command.args.push(argv[i].clone()) }
+    let spawned = try std.sys.spawn_io(command, std.sys.SpawnOptions.piped())
+    let child = match move spawned {
+        .Ok(child) => child
+        .Err(e) => return panels.Reply { err: "Cannot start ${argv[0u64]}: ${e.kind}" }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let status: Option<std.sys.Exit> = .None
+    if exchange(mut child, input, mut out, mut err, deadline, stop) {
+        while status is .None && std.sys.Clock.now() < deadline && !stopped(stop) {
+            match try child.wait_within(20_000_000u64) {
+                .Ok(found) => status = found
+                .Err(_) => break
+            }
+        }
+    }
+    // Only what is there already: something ssh left running, such as a jump
+    // host's, may hold stderr open for as long as it likes.
+    for _ in 0u64..64u64 {
+        let got = try child.read_stderr_within(mut err, 10_000_000u64)
+        if !(got is .Ok(n) && n > 0u64) { break }
+    }
+    child.abort()
+    let .Some(exit) = status else { return panels.Reply { err: text(err.view_of()) } }
+    let code = match exit {
+        .Code { code } => code.to_i32()
+        _ => -1
+    }
+    let bytes = Vec.new<u8>()
+    for b in out.view_of() { bytes.push(b) }
+    panels.Reply { code: code, out: bytes, err: text(err.view_of()) }
+}
+
+// ---- SSH --------------------------------------------------------------------
+
+/// A Unix socket's path holds 107 bytes; `%C` takes 40 and ssh adds 17 more
+/// while it makes the socket.
+priv const SOCKET_ROOM: u64 = 107u64 - 40u64 - 17u64
+
+/// The launcher's own shared connections are in its private folder, apart from
+/// the viewers', so that quitting can end them outright.
+priv fn control_path(folder: str) -> str {
+    let path = "$folder/m-"
+    // Too long a path stops ssh altogether; do without sharing instead.
+    if path.len() > SOCKET_ROOM { "none" } else { "${path.replace("%", "%%")}%C" }
+}
+
+/// `ssh_argv` for a working connection of the launcher's own. `remote` is the
+/// shell command to run on `target`; "" adds none.
+pub fn launcher_ssh(paths: omcore.Paths, folder: str, target: str, remote: str) -> Vec<str> {
+    let argv = omcore.ssh_argv(paths, .Ssh(target.clone()), .Interactive, remote)
+    if argv[0u64] != LINUX_SSH { return argv }
+    // The first value ssh reads for an option is the one it keeps.
+    let own: Vec<str> = [LINUX_SSH.clone(), "-S"]
+    own.push(control_path(folder))
+    for i in 1u64..argv.len() { own.push(argv[i].clone()) }
+    own
+}
+
+/// Ends the launcher's shared connection to `target`. `.None` without one.
+fn exit_argv(paths: omcore.Paths, folder: str, target: str) -> Option<Vec<str>> {
+    let argv = launcher_ssh(paths, folder, target, "")
+    if argv[0u64] != LINUX_SSH || control_path(folder) == "none" { return .None }
+    let ended = Vec.new<str>()
+    let placed = false
+    for a in argv {
+        if a == "--" && !placed {
+            ended.push("-O")
+            ended.push("exit")
+            placed = true
+        }
+        ended.push(a.clone())
+    }
+    if placed { .Some(ended) } else { .None }
+}
+
+// ---- Commands and answers ---------------------------------------------------
+
+/// Where things are for the launcher.
+pub struct Places {
+    /// The folder of the real program file, following the link in `/usr/bin`.
+    pub here: str
+    /// The private folder for SSH sockets and the viewers' stderr.
+    pub folder: str
+}
+
+/// The work a command needs off the main thread, if any. `script` is the text
+/// of `icons.py`, or "" without one. `ticket` numbers a launch.
+pub fn request(s: panels.State, script: str, places: Places, ticket: u64, stop: str, move command: panels.Command) -> Option<Request> needs { std.sys.Process } {
+    let gen = s.gen
+    let work: Work = match move command {
+        .List { gen: asked, target } => {
+            gen = asked
+            .List { argv: launcher_ssh(s.paths, places.folder, target, omcore.agent_command(false, "", ["list"])) }
+        }
+        .Icons { gen: asked, target, ids } => {
+            gen = asked
+            if script.is_empty() { return .None }
+            let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
+            omcore.push_shell_arg(mut remote, script)
+            let input = Vec.new<u8>()
+            for b in std.bytes.of_str(std.text.join(ids.clone(), "\n")).view_of() { input.push(b) }
+            .Icons { argv: launcher_ssh(s.paths, places.folder, target, remote), input: input }
+        }
+        .Probe { gen: asked, target } => {
+            gen = asked
+            .Probe { argv: omcore.ssh_argv(s.paths, .Ssh(target.clone()), .Probe, "") }
+        }
+        .Launch { target, id, name } => .Launch { program: "${places.here}/omsubsys-viewer", target: target.clone(), id: id.clone(), log: "${places.folder}/viewer-${std.sys.Process.pid()}-$ticket.log", ticket: ticket }
+        other => .Secure { command: move other, paths: s.paths.clone(), places: places.clone() }
+    }
+    .Some(Request { gen: gen, stop: stop.clone(), work: work })
+}
+
+pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let Request { gen, stop, work } = request
+    let none = Vec.new<u8>()
+    let answer: Answer = match move work {
+        .List { argv } => .Listed(run_child(argv.view_of(), none.view_of(), LIST_SECONDS, stop))
+        .Icons { argv, input } => .Icons(run_child(argv.view_of(), input.view_of(), LIST_SECONDS, stop))
+        .Probe { argv } => .Probed(run_child(argv.view_of(), none.view_of(), PROBE_SECONDS, stop).code == 0)
+        .Secure { command, paths, places } => secure(paths, places, move command, stop)
+        .Launch { program, target, id, log, ticket } => .Ended { ticket: ticket, why: run_viewer(program, target, id, log) }
+    }
+    Done { gen: gen, answer: answer }
+}
+
+/// Applies the answer to an SSH command. `.Ended` is the launcher's own, and a
+/// reply for a machine since left is dropped. True when something to draw
+/// changed.
+pub fn deliver(mut s: panels.State, gen: u64, move answer: Answer, window: u64) -> bool needs { ui.WindowHost, std.sys.Fs } {
+    if gen != s.gen { return false }
+    match move answer {
+        .Listed(reply) => s.listed(reply)
+        .Icons(reply) => s.show_icons(reply, window)
+        .Probed(online) => return s.probed(online)
+        .Scanned { prints, lines, file, error, on_record } => s.scanned(prints, lines, file, error, on_record)
+        .Trusted(outcome) => s.saved(outcome)
+        .Installed(reply) => s.installed(reply)
+        .Locked(reply) => s.lock_done(reply)
+        .Ended { .. } | .Nothing => return false
+    }
+    true
+}
