@@ -1,7 +1,7 @@
 # Linux testing
 
 The Linux client is checked by the hosted `Linux` workflow. It is not finished:
-`omsubsys` says it is not ready and exits 1.
+the viewer cannot open windows yet (OMS-66).
 
 ## A developer's Linux machine
 
@@ -36,7 +36,7 @@ Then:
 | `make test-linux-ui` | Tests of `panels` and the Linux packages |
 | `make test-linux` | Both sets of tests |
 | `make build-linux` | Builds `dist/linux`, with wgpu-native beside the programs |
-| `make run-linux` | Builds, then starts `dist/linux/omsubsys` |
+| `make run-linux` | Builds, then starts `dist/linux/omsubsys` with a scratch `HOME` |
 | `make deb` | Builds `dist/omsubsys.deb`; see [the package](../packaging/linux/README.md) |
 | `make test-deb` | Checks the package in clean containers. Needs Docker |
 
@@ -44,6 +44,12 @@ Then:
 
 Run the tests as an ordinary user: some check file permissions, which `root`
 ignores. Without a display, run `xvfb-run -a make test-linux-ui`.
+
+A program run from anywhere but `/usr/lib/omsubsys` is a development build: it
+refuses to start without a target file of its own in `OMSUBSYS_CONFIG` and a
+scratch `HOME`. `make run-linux` gives it `./omarchy-launchpad.local`, unless
+`OMSUBSYS_CONFIG` is already set, and `dist/linux-home`. This goes for the
+programs CI uploads too.
 
 `ui` compiles only through the `scripts/linux-cc` wrapper. The Make targets and
 `scripts/build-linux` set it; for a `blood` command of your own, set
@@ -65,8 +71,7 @@ It runs the two scripts above, then `make check`, `make test-linux-shared`,
 build outputs, not releases. It has no Linux agents, so its launcher cannot set
 up a machine.
 
-`linclient` has no tests yet, and the test target says so. No test opens a real
-window: `linwindow`'s tests use its fake.
+No test opens a real window: `linwindow`'s tests use its fake.
 
 ## Releases
 

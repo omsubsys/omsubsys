@@ -29,8 +29,12 @@ dmg: build
 # Opening a window needs wgpu-native linked in, so these builds link it.
 build-linux:
 	OMSUBSYS_LINK_WGPU=1 ./scripts/build-linux
+# Like `debug`: a build run from dist is a development build, which keeps its own
+# target file and HOME.
 run-linux: build-linux
-	dist/linux/omsubsys
+	mkdir -p dist/linux-home && touch dist/linux-home/.omsubsys-test-home
+	env -u XDG_DATA_HOME OMSUBSYS_CONFIG="$${OMSUBSYS_CONFIG:-$$PWD/omarchy-launchpad.local}" \
+		HOME="$$PWD/dist/linux-home" dist/linux/omsubsys
 deb: build-linux
 	./scripts/make-deb dist/linux dist/omsubsys.deb
 test-deb: build-linux
@@ -42,8 +46,6 @@ test-linux-shared:
 		"$$BLOOD" test wininput && \
 		"$$BLOOD" test vmcontract
 # `ui` does not compile on Linux without the BLOOD_CC wrapper scripts/linux-cc.
-# linclient has no tests until OMS-67, and `blood test` exits 2 for that; with a
-# test file in it, any failure counts.
 test-linux-ui:
 	. scripts/blood-env && export BLOOD_CC="$${BLOOD_CC:-$$PWD/scripts/linux-cc}" && \
 		cd src && "$$BLOOD" pkg fetch && \
@@ -51,6 +53,4 @@ test-linux-ui:
 		"$$BLOOD" test linwindow && \
 		"$$BLOOD" test lininput && \
 		"$$BLOOD" test linviewer && \
-		{ "$$BLOOD" test linclient || { status=$$?; \
-			[ $$status = 2 ] && ! ls linclient/*_tests.blood >/dev/null 2>&1 && \
-			echo 'linclient has no tests yet.'; }; }
+		"$$BLOOD" test linclient
