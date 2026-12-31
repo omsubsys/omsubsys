@@ -1,7 +1,344 @@
 /// The Linux launcher.
 namespace linclient
 
-pub fn main() -> u8 needs { std.sys.Stdio } {
-    std.sys.Stdio.eprintln("omsubsys: the Linux launcher is not ready yet.")
-    1u8
+priv const TITLE: str = "omsubsys"
+priv const MACHINES_TITLE: str = "Manage Machines"
+/// A window cannot change height once open here, so Manage Machines gets the
+/// tallest of its pages.
+priv const MANAGE_HEIGHT: i32 = 488
+priv const UNAVAILABLE: str = "omsubsys: could not open a window. It needs a display and a Vulkan driver."
+
+priv fn on(mut s: panels.State, move event: panels.Event) needs { std.sys.Fs } { s.update(move event) }
+
+/// What the launcher knows about where it runs.
+priv struct Setup {
+    /// The folder holding this program.
+    here: str
+    /// The private folder for the lock, socket and viewer logs.
+    folder: str
+    /// `icons.py`, sent to the machine, or "".
+    script: str
+}
+
+/// Why the launcher stays up or goes away is decided here; `panels` hides and
+/// shows its launcher for a tray that Linux does not have.
+///
+/// The launcher window, once shown, stays. It is not shown only when there is
+/// no machine yet and Manage Machines is all there is to do.
+fn launcher_shown(was_shown: bool, s: panels.State) -> bool { was_shown || s.visible || !s.manage.open }
+
+/// Whether the event closes the last window the user has, or the launcher.
+fn quits(s: panels.State, was_shown: bool, event: panels.Event) -> bool {
+    let .Plain(msg) = event else { return false }
+    match msg {
+        .Close | .Escape => true
+        .CloseMachines => !was_shown
+        .MachineEscape => !was_shown && !s.manage.confirming && (s.manage.connecting is .Some(_) || panels.screen(s) == .List || panels.screen(s) == .Empty)
+        _ => false
+    }
+}
+
+/// A second launch: bring forward whatever is there.
+fn come_forward(mut s: panels.State, was_shown: bool) {
+    if !was_shown && s.manage.open {
+        s.open_machines()
+        return
+    }
+    s.present()
+    if s.manage.open { s.manage.raise = true }
+}
+
+priv fn window_spec(width: i32, height: i32, visible: bool) -> ui.app.WindowSpec {
+    ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: width.to_f32(), h: height.to_f32() }, visible: visible } }
+}
+
+/// A launch the user has not yet been told the end of.
+priv struct Opening { ticket: u64, name: str, at: u64 }
+
+priv fn start(paths: omcore.Paths, move refused: str) -> panels.State needs { std.sys.Fs } {
+    let caps = capabilities(paths)
+    let s = panels.State { paths: paths.clone(), caps: caps, locked: refused }
+    s.start()
+    s
+}
+
+priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals }
+{
+    let viewers = Viewers { program: "${setup.here}/omsubsys-viewer", logs: setup.folder.clone() }
+    let stop = "${setup.folder}/quit-${std.sys.Process.pid()}"
+    let _ = try std.sys.Fs.remove(stop)
+    // A logout or `kill` quits as closing the window does.
+    let watched: Vec<std.sys.Signal> = [.Int, .Term, .Hup]
+    let signals = try std.sys.Signals.open(watched)
+    let jobs = Vec.new_linear<std.sys.Thread<Done>>()
+    // Viewer watchers, which are left behind at quit.
+    let watchers = Vec.new_linear<std.sys.Thread<Done>>()
+    let opening = Vec.new<Opening>()
+    let names = Vec.new<Opening>()
+    let used = Vec.new<str>()
+    let ticket = 0u64
+    let r = ui.app.Runner.open<panels.Pane, panels.Event>()
+    // Wake to look for job results. A timer message would redraw every window
+    // each time, which costs a fifth of a core without a GPU.
+    r.set_idle_wait_ms(100u64)
+    let opened = false
+    let quit = false
+    let was_active = false
+    let was_shown = false
+    let shown = false
+    let manager_shown = false
+    let manager_named = false
+    let blink_launcher = false
+    let blink_manager = false
+    while !quit && !r.should_exit() {
+        r.sh.clear()
+        let show = launcher_shown(was_shown, s) && !blink_launcher
+        let managing = s.manage.open && !blink_manager
+        r.sh.window_with(.Launcher, TITLE, window_spec(panels.WIDTH, panels.HEIGHT, show))
+        r.sh.on_close(.Plain(.Close))
+        if s.manage.open {
+            // The first title names the app to a Wayland compositor, so both
+            // windows open as `omsubsys`.
+            let title: str = if manager_named { MACHINES_TITLE } else { TITLE }
+            r.sh.window_with(.Machines, title, window_spec(panels.MANAGE_WIDTH, MANAGE_HEIGHT, managing))
+            r.sh.on_close(.Plain(.CloseMachines))
+        }
+        r.reconcile_windows()
+        if show { was_shown = true }
+        // A window just shown still holds what it showed when it was hidden.
+        if show != shown || managing != manager_shown {
+            shown = show
+            manager_shown = managing
+            r.invalidate_all()
+        }
+        let blinked = blink_launcher || blink_manager
+        blink_launcher = false
+        blink_manager = false
+        let named = r.is_open(.Machines)
+        if named != manager_named {
+            manager_named = named
+            r.invalidate_all()
+        }
+        if !opened {
+            if !r.is_open(.Launcher) && !r.is_open(.Machines) { break }
+            opened = true
+        }
+        let pump = r.begin_pre_shell()
+        loop {
+            match move pump {
+                .Done => {
+                    if r.is_post_route() { break }
+                    if r.check_quit_after_step() { quit = true; break }
+                    let qp = r.maybe_queue_quit()
+                    if !(qp is .Done) {
+                        pump = move qp
+                        continue
+                    }
+                    r.reconcile_wakes()
+                    r.begin_post_route()
+                    pump = r.poll_and_begin_route()
+                }
+                .Draw { slot } => {
+                    let pane: panels.Pane = r.slot_id(slot)
+                    let leased = r.take_slot(slot)
+                    if move leased is .Some(lw) {
+                        defer r.restore_slot(slot, move lw)
+                        if pane == .Launcher {
+                            panels.draw(s, mut lw.session.scene.draft)
+                        } else {
+                            panels.draw_machines(s, mut lw.session.scene.draft)
+                        }
+                    }
+                    pump = r.after_draw()
+                }
+                .On { slot, msg } => {
+                    let sink = r.begin_on_any(slot)
+                    if quits(s, was_shown, msg) { quit = true }
+                    on(mut s, move msg)
+                    pump = r.end_on_any(slot, move sink)
+                }
+                .ShellChange { .. } => pump = .Done
+            }
+        }
+        if quit { break }
+        let changed = panels.keep_focus(mut s, mut r, mut was_active) || blinked
+        if signals is .Ok(watcher) && (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(_)) { break }
+        if instance is .Some(found) && found.asked() {
+            come_forward(mut s, was_shown)
+            changed = true
+        }
+        // There is no call to raise a window: one that is not in front is
+        // hidden for a turn and shown again.
+        if s.raise {
+            s.raise = false
+            let front = (r.window(.Launcher)).map({ move w => w.focused }) ?? false
+            if shown && !front { blink_launcher = true }
+        }
+        if s.manage.raise {
+            s.manage.raise = false
+            let front = (r.window(.Machines)).map({ move w => w.focused }) ?? false
+            if manager_shown && !front { blink_manager = true }
+        }
+        let now = std.sys.Clock.now()
+        // Only the window with the progress bar, and only when the bar moves.
+        if s.tick(now) { r.invalidate(.Machines) }
+        while !s.wanted.is_empty() {
+            let .Ok(command) = try s.wanted.pop() else { break }
+            let launch = command is .Launch
+            if command is .List { target, .. } && !used.contains(target) { used.push(target.clone()) }
+            if command is .Launch { target, name, .. } {
+                ticket += 1u64
+                s.started(name)
+                opening.push(Opening { ticket: ticket, name: name.clone(), at: now + OPENED_AFTER })
+                names.push(Opening { ticket: ticket, name: name.clone(), at: 0u64 })
+                if !used.contains(target) { used.push(target.clone()) }
+                changed = true
+            }
+            if request(s, setup.script, viewers, ticket, stop, move command) is .Some(wanted) {
+                match move std.sys.Thread.spawn(move wanted, std.sys.Thread.Options {}, perform) {
+                    .Ok(thread) => if launch { watchers.push_linear(thread) } else { jobs.push_linear(thread) }
+                    .Err(_) => {
+                        s.notice = "Could not start a worker thread."
+                        if launch { s.not_started("Could not start a worker thread.") }
+                        changed = true
+                    }
+                }
+            }
+        }
+        // Launches that have lasted long enough to be called open.
+        let waiting = Vec.new<Opening>()
+        for each in opening {
+            if now >= each.at {
+                s.finished(each.name, .None)
+                changed = true
+            } else {
+                waiting.push(Opening { ticket: each.ticket, name: each.name.clone(), at: each.at })
+            }
+        }
+        opening = move waiting
+        let finished = Vec.new<Done>()
+        let running = Vec.new_linear<std.sys.Thread<Done>>()
+        while jobs.len() > 0 {
+            let job = jobs.pop_linear() catch { std.NotFound { .. } => break }
+            if job.is_finished() { finished.push(std.sys.Thread.join(move job)) } else { running.push_linear(job) }
+        }
+        running.drain_with({ move job => jobs.push_linear(job) })
+        let watching = Vec.new_linear<std.sys.Thread<Done>>()
+        while watchers.len() > 0 {
+            let job = watchers.pop_linear() catch { std.NotFound { .. } => break }
+            if job.is_finished() { finished.push(std.sys.Thread.join(move job)) } else { watching.push_linear(job) }
+        }
+        watching.drain_with({ move job => watchers.push_linear(job) })
+        // Oldest first, as an answer may ask for more.
+        finished.reverse()
+        while !finished.is_empty() {
+            let .Ok(done) = try finished.pop() else { break }
+            let Done { gen, answer } = done
+            if answer is .Ended { ticket: ended, why } {
+                let name = ""
+                for each in names {
+                    if each.ticket == ended { name = each.name.clone() }
+                }
+                let pending = opening.len()
+                opening.retain({ each => each.ticket != ended })
+                if opening.len() != pending {
+                    s.finished(name, why.clone())
+                } else if why is .Some(reason) {
+                    s.failure = "$name: $reason"
+                }
+                names.retain({ each => each.ticket != ended })
+                changed = true
+            } else if deliver(mut s, gen, move answer, r.window_handle(.Launcher)) {
+                changed = true
+            }
+        }
+        if changed { r.invalidate_all() }
+    }
+    r.close()
+    match move signals {
+        .Ok(watcher) => { let _ = try std.sys.Signals.close(move watcher) }
+        .Err(_) => {}
+    }
+    // End the SSH work in hand, then the shared connections it opened.
+    let _ = try std.sys.Fs.write_atomic(stop, std.bytes.of_str("").view_of())
+    jobs.drain_with({ move job => let _ = std.sys.Thread.join(move job) })
+    let none = Vec.new<u8>()
+    for target in used {
+        if stop_argv(s.paths, target) is .Some(argv) {
+            let _ = run_child(argv.view_of(), none.view_of(), 3u64, "")
+        }
+    }
+    let _ = try std.sys.Fs.remove(stop)
+    match move instance {
+        .Some(found) => found.release()
+        .None => {}
+    }
+    if !opened { std.sys.Stdio.eprintln(UNAVAILABLE) }
+    let status: u8 = if opened { 0u8 } else { 2u8 }
+    // A thread still watching a viewer must not be waited for; the viewer is in
+    // a session of its own and stays open.
+    if watchers.len() > 0 { std.sys.Process.exit(status) }
+    watchers.drain_with({ move job => let _ = std.sys.Thread.join(move job) })
+    status
+}
+
+/// The folder holding this program.
+priv fn program_folder(program: str) -> str {
+    let cut = 0u64
+    for i in 0u64..program.len() {
+        if program.byte(i) == '/' { cut = i }
+    }
+    program[0u64..cut].clone()
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+    let .Ok(program) = try std.sys.Process.self_path() else {
+        std.sys.Stdio.eprintln("omsubsys: cannot find its own program file.")
+        return 1u8
+    }
+    let refusal = omcore.linux_refusal(program)
+    if !refusal.is_empty() {
+        std.sys.Stdio.eprintln("omsubsys: $refusal")
+        return 1u8
+    }
+    // `OMSUBSYS_CONFIG` names another target file, for a trial.
+    let paths = omcore.paths()
+    let refused = ""
+    let private = try omcore.create_private_directory(paths.directory)
+    if move private is .Err(e) {
+        std.sys.Stdio.eprintln("omsubsys: ${e.message}")
+        refused = e.message.clone()
+    }
+    let folder = lock_folder(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", paths.directory)
+    let logs: str = match folder {
+        .Some(found) => found.clone()
+        .None => paths.directory.clone()
+    }
+    provide { std.sys.Unix.Live, std.sys.Net.Live, std.sys.Signals.Live } {
+        let held = match folder {
+            .Some(found) => claim(found, paths.target)
+            .None => Claim.Unavailable("No private folder for the single-launcher lock.")
+        }
+        let instance: Option<Instance> = match move held {
+            .Mine(mine) => .Some(move mine)
+            .Running(socket) => {
+                if notify(socket) { return 0u8 }
+                std.sys.Stdio.eprintln("omsubsys: already running, but it does not answer.")
+                return 1u8
+            }
+            .Unavailable(why) => {
+                std.sys.Stdio.eprintln("omsubsys: $why")
+                .None
+            }
+        }
+        let here = program_folder(program)
+        let setup = Setup {
+            script: std.sys.Fs.read_text("$here/icons.py") ?? ""
+            here: here
+            folder: logs
+        }
+        let s = start(paths, move refused)
+        provide { ui.WindowHost } { serve(mut s, setup, move instance) }
+    }
 }

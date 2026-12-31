@@ -1,0 +1,203 @@
+namespace linclient
+
+priv struct Scratch { dir: str }
+
+priv fn shell(script: str) -> Vec<str> {
+    let argv: Vec<str> = ["/bin/sh", "-c"]
+    argv.push(script.clone())
+    argv
+}
+
+priv fn program(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let path = "$dir/$name"
+    std.sys.Fs.write_atomic(path, std.bytes.of_str("#!/bin/sh\n$body\n").view_of())?
+    let done = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "700", path.clone()]))?
+    assert done.status == (.Code { code: 0 })
+    path
+}
+
+priv fn state(dir: str) -> panels.State {
+    let paths = omcore.Paths { target: "$dir/target", directory: dir.clone(), vm_ssh: "$dir/vm", fixture_ssh_config: .None, host_dir: .None, ssh: "/usr/bin/ssh" }
+    panels.State { paths: paths.clone(), caps: capabilities(paths) }
+}
+
+priv fn running_programs() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("linclient")?
+    defer temp.close_quiet()
+    let dir: str = temp.path().clone()
+
+    let input = std.bytes.of_str("one\ntwo\n")
+    let reply = run_child(shell("cat; echo bad >&2; exit 3").view_of(), input.view_of(), 10u64, "")
+    assert reply.code == 3
+    assert std.sys.decode_utf8_lossy(reply.out.clone()) == "one\ntwo\n"
+    assert reply.err == "bad"
+
+    let none = Vec.new<u8>()
+    // Something left holding stderr, as a jump host's ssh may, is not waited for.
+    let before = std.sys.Clock.now()
+    let held = run_child(shell("echo done; (sleep 5 >/dev/null) & exit 0").view_of(), none.view_of(), 10u64, "")
+    assert held.code == 0 && std.sys.Clock.now() - before < 3_000_000_000u64
+
+    let slow = std.sys.Clock.now()
+    assert run_child(shell("sleep 30").view_of(), none.view_of(), 1u64, "").code == -1
+    assert std.sys.Clock.now() - slow < 5_000_000_000u64
+
+    let stop = "$dir/stop"
+    std.sys.Fs.write_atomic(stop, std.bytes.of_str("").view_of())?
+    let quitting = std.sys.Clock.now()
+    assert run_child(shell("sleep 30").view_of(), none.view_of(), 30u64, stop).code == -1
+    assert std.sys.Clock.now() - quitting < 5_000_000_000u64
+
+    let missing: Vec<str> = ["$dir/no-such-ssh"]
+    assert run_child(missing.view_of(), none.view_of(), 5u64, "").code != 0
+}
+
+test "a program's output, deadline and end" {
+    provide { std.sys.Host } { assert (try running_programs()) is .Ok(_) }
+}
+
+priv fn launching() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let temp = std.r#test.TempDir.with_prefix("linclient")?
+    defer temp.close_quiet()
+    let dir: str = temp.path().clone()
+    let log = "$dir/log"
+
+    let fails_early = program(dir, "fails", "echo noise >&2; echo \"omsubsys-viewer: no window for $$*\" >&2; exit 1")?
+    let why = run_viewer(fails_early, "me@studio", "org.gnome.Nautilus", log)
+    let expected: Option<str> = .Some("no window for --host me@studio --app org.gnome.Nautilus")
+    assert why == expected
+    assert !std.sys.Fs.exists(log)?
+
+    let silent = program(dir, "silent", "exit 7")?
+    assert run_viewer(silent, "h", "a", log) == .Some("the viewer ended with status 7.")
+    let fine = program(dir, "fine", "exit 0")?
+    assert run_viewer(fine, "h", "a", log) is .None
+    // A shell in the id is only ever an argument.
+    let echo = program(dir, "echo", "printf '%s\\n' \"$$4\" >&2; exit 1")?
+    assert run_viewer(echo, "h", "a; touch $dir/owned", log) == .Some("a; touch $dir/owned")
+    assert !std.sys.Fs.exists("$dir/owned")?
+    assert run_viewer("$dir/nothing", "h", "a", log) is .Some(_)
+    // It starts in a session of its own, so it outlives the launcher.
+    let session = program(dir, "session", "read -r _ _ _ _ _ sid _ < /proc/$$$$/stat; echo \"$$sid $$$$\" >&2; exit 1")?
+    let .Some(ids) = run_viewer(session, "h", "a", log) else { assert false; return }
+    let both = ids.split(" ")
+    assert both.len() == 2u64 && both.get_cloned(0u64) == both.get_cloned(1u64)
+}
+
+test "a viewer that does not stay up says why" {
+    provide { std.sys.Host } { assert (try launching()) is .Ok(_) }
+}
+
+priv fn one_launcher() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    // A socket's path must be short.
+    let temp = std.r#test.TempDir.new_in("/tmp", "lc")?
+    defer temp.close_quiet()
+    let dir: str = temp.path().clone()
+    let runtime = "$dir/run"
+    std.sys.Fs.make_dir_all(runtime)?
+    let settings = "$dir/data"
+    assert lock_folder(runtime, settings) == .Some("$runtime/omsubsys")
+    // Without a usable runtime folder, the private settings folder.
+    assert lock_folder("", settings) == .Some(settings.clone())
+    assert lock_folder("relative", settings) == .Some(settings.clone())
+    assert lock_folder("$dir/absent", settings) == .Some(settings.clone())
+    assert lock_folder("", "relative") is .None
+
+    let folder = "$runtime/omsubsys"
+    match move claim(folder, "/a/target") {
+        .Mine(first) => {
+            assert !first.asked()
+            second_launch(first, folder)
+            first.release()
+        }
+        .Running(_) => assert false
+        .Unavailable(_) => assert false
+    }
+    assert claimed(folder, "/a/target")
+}
+
+/// Whether the lock was free; it is left free again.
+priv fn claimed(folder: str, target: str) -> bool needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    match move claim(folder, target) {
+        .Mine(instance) => { instance.release(); true }
+        .Running(at) => false
+        .Unavailable(why) => false
+    }
+}
+
+priv fn second_launch(first: Instance, folder: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    match move claim(folder, "/a/target") {
+        .Running(socket) => {
+            assert notify(socket)
+            assert first.asked()
+            assert !first.asked()
+        }
+        .Mine(second) => { second.release(); assert false }
+        .Unavailable(_) => assert false
+    }
+    // Another target file has a launcher of its own.
+    assert claimed(folder, "/b/target")
+}
+
+test "a second launcher finds the first and asks it forward" {
+    provide { std.sys.Host } { assert (try one_launcher()) is .Ok(_) }
+}
+
+test "commands become SSH work, and the hook is off" {
+    provide { std.sys.Host } {
+        let s = state("/tmp/nowhere")
+        assert !s.caps.lock && !s.caps.trust && !s.caps.agent_install && !s.caps.ssh_missing
+        let viewers = Viewers { program: "/opt/omsubsys-viewer", logs: "/run/x" }
+        let ids: Vec<str> = ["a", "b"]
+        let asked = request(s, "print(1)", viewers, 1u64, "/run/stop", .Icons { gen: 4u64, target: "me@studio", ids: ids.clone() })
+        let .Some(wanted) = move asked else { assert false; return }
+        assert wanted.gen == 4u64 && wanted.stop == "/run/stop"
+        if wanted.work is .Icons { argv, input } {
+            assert argv[0u64] == "/usr/bin/ssh"
+            assert argv.contains("me@studio")
+            assert input.len() == 3u64
+        } else {
+            assert false
+        }
+        assert request(s, "", viewers, 1u64, "", .Icons { gen: 4u64, target: "me@studio", ids: ids.clone() }) is .None
+        let lock = request(s, "", viewers, 1u64, "", .Lock { gen: 2u64, target: "h" })
+        let .Some(hooked) = move lock else { assert false; return }
+        assert hooked.work is .Secure { .. }
+    }
+}
+
+test "the shared connection is stopped, not cut" {
+    let s = state("/tmp/nowhere")
+    let .Some(argv) = stop_argv(s.paths, "me@studio") else { assert false; return }
+    let at: u64 = 0
+    for i in 0u64..argv.len() {
+        if argv[i] == "-O" { at = i }
+    }
+    assert at > 0 && argv[at + 1u64] == "stop" && argv[at + 2u64] == "--" && argv[at + 3u64] == "me@studio"
+    assert argv.contains("-oControlPath=~/.ssh/omarchy-launchpad-z-%C")
+}
+
+test "without a tray, the launcher stays until a window is closed" {
+    let s = state("/tmp/nowhere")
+    s.visible = false
+    // No machine yet: only Manage Machines, and closing it quits.
+    s.open_machines()
+    assert !launcher_shown(false, s)
+    assert quits(s, false, .Plain(.CloseMachines))
+    assert quits(s, false, .Plain(.MachineEscape))
+    // With the launcher there, closing Manage Machines returns to it.
+    assert launcher_shown(true, s)
+    assert !quits(s, true, .Plain(.CloseMachines))
+    assert quits(s, true, .Plain(.Close))
+    assert quits(s, true, .Plain(.Escape))
+    assert !quits(s, true, .Query("x"))
+    // Loading or offline hides it elsewhere, never here.
+    s.manage.open = false
+    assert launcher_shown(false, s)
+
+    s.manage.open = true
+    come_forward(mut s, false)
+    assert !s.visible && s.manage.raise
+    come_forward(mut s, true)
+    assert s.visible && s.raise
+}
