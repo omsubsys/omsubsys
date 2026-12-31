@@ -1,7 +1,7 @@
 namespace linviewer
 
 /// The claim of a launch that must be the viewer.
-priv fn viewer(move c: Claim) -> Instance needs { std.sys.Fs } {
+priv fn claimed_viewer(move c: Claim) -> Instance needs { std.sys.Fs } {
     match c {
         .First(instance) => return instance
         .Handed => assert false
@@ -58,7 +58,7 @@ priv const CLIENT: str = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.
 test "the first viewer takes a later launch's token and answers it" {
     provide { std.sys.Host } {
         let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
-        let first = viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
         assert first.poll().is_none()
         let heard = Vec.new<str>()
         let said = std.bytes.Bytes.new()
@@ -72,7 +72,7 @@ test "the first viewer takes a later launch's token and answers it" {
         assert std.text.from_utf8_lossy(said.view_of()) == "ok\n"
         assert !std.sys.Fs.exists(socket_in(folder))?
         // With it gone the next launch is the viewer.
-        let next = viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        let next = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
         next.release()
         std.sys.Fs.remove_tree(folder)?
     }
@@ -117,7 +117,7 @@ test "a socket left by a dead viewer is replaced" {
         let dead = std.sys.Unix.listen(socket_in(folder), 1)?
         std.sys.Fs.close(move dead)?
         assert std.sys.Fs.exists(socket_in(folder))?
-        let first = viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
         assert first.listener.is_some()
         first.release()
         std.sys.Fs.remove_tree(folder)?
@@ -128,7 +128,7 @@ test "a socket left by a dead viewer is replaced" {
 test "a first viewer that does not answer leaves the second saying so" {
     provide { std.sys.Host, std.sys.Threads.Live } {
         let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
-        let first = viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
         let before = std.sys.Clock.now()
         assert hung(claim(.Some(folder.clone()), id(), "t", 300_000_000))
         assert std.sys.Clock.now() - before < 2_000_000_000
@@ -173,7 +173,7 @@ priv fn hang_up(move conn: Option<std.os.Fd>) needs { std.sys.Fs } {
 test "junk and silence on the socket are ignored" {
     provide { std.sys.Host } {
         let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
-        let first = viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
         let silent = poke(folder, "")
         let junk = poke(folder, "GET / HTTP/1.1\r\n\r\n")
         assert silent.is_some() && junk.is_some()
@@ -192,10 +192,10 @@ test "without a usable socket the app still opens" {
     provide { std.sys.Host } {
         let long: str = "/tmp"
         for _ in 0u32..12 { long.push("/0123456789") }
-        let first = viewer(claim(.Some(long), id(), "", 100_000_000))
+        let first = claimed_viewer(claim(.Some(long), id(), "", 100_000_000))
         assert first.listener.is_none() && first.poll().is_none()
         first.release()
-        let second = viewer(claim(.None, id(), "", 100_000_000))
+        let second = claimed_viewer(claim(.None, id(), "", 100_000_000))
         second.release()
     }
 }
