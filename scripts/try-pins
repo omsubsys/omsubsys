@@ -4,4 +4,4 @@
 # wayland_bridge_rev is also the Wayland agent releases bundle and install.
 x11_bridge_rev=1840fdb8716f564984bed053a22ea015224e94e8
 server_rev=6a28fa217b1a976025feaac7e1263eb35367c3ac
-wayland_bridge_rev=f0cb1db8c4877c28bdfe88d30842a70dc99cf80d
+wayland_bridge_rev=a3c2840b6cac3f053ec010427983c4b5760b0688
