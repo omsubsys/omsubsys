@@ -1,0 +1,137 @@
+namespace lininput
+
+// Random input, with a model of what the guest holds from what was sent.
+
+@derive(Copy)
+priv struct Random {
+    state: u64
+}
+
+priv fn Random.below(mut r: Random, n: u64) -> u64 {
+    // xorshift, so that no step overflows.
+    let x = r.state
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    r.state = x
+    x % n
+}
+
+priv struct Model {
+    keys: Vec<u32>
+    buttons: Vec<u8>
+}
+
+priv fn Model.apply(mut g: Model, batch: Vec<protocol.Input>) {
+    for input in batch {
+        match input {
+            .Key { keysym, pressed } => {
+                g.keys.retain({ k => k != keysym })
+                if pressed { g.keys.push(keysym + 0) }
+            }
+            .Button { button, pressed } => {
+                let n: u8 = button
+                g.buttons.retain({ b => b != n })
+                if pressed && n <= 3 { g.buttons.push(n) }
+            }
+            .ReleaseAll => {
+                g.keys.clear()
+                g.buttons.clear()
+            }
+            .Motion { .. } => {}
+        }
+    }
+}
+
+priv fn Model.empty(g: Model) -> bool { g.keys.len() == 0 && g.buttons.len() == 0 }
+
+/// What a physical key gives: a keysym and its text.
+priv fn symbol(mut r: Random) -> (u32, str) {
+    match r.below(16) {
+        0 => (0xFFE1, "")
+        1 => (0xFFE3, "")
+        2 => (0xFFE9, "")
+        3 => (0xFE03, "")
+        4 => (0xFE51, "")
+        5 => (0xFF51, "")
+        6 => (97, "a")
+        7 => (65, "A")
+        8 => (49, "1")
+        9 => (0xFFB1, "1")
+        10 => (64, "@")
+        11 => (0x6D3, "с")
+        12 => (101, "e")
+        13 => (32, " ")
+        14 => (0xFFE5, "")
+        _ => (0xFFEB, "")
+    }
+}
+
+priv fn modifiers(mut r: Random) -> linwindow.Modifiers {
+    linwindow.Modifiers {
+        shift: r.below(3) == 0
+        control: r.below(4) == 0
+        alt: r.below(6) == 0
+        alt_gr: r.below(6) == 0
+        meta: r.below(8) == 0
+        caps_lock: r.below(4) == 0
+    }
+}
+
+priv fn losing(mut r: Random) -> linwindow.Event {
+    match r.below(3) {
+        0 => .Focus { window: W, focused: false }
+        1 => .Minimized { window: W, minimized: true }
+        _ => .CloseRequested { window: W }
+    }
+}
+
+priv fn run(seed: u64) {
+    let r = Random { state: seed * 2654435761u64 + 1 }
+    let e = Engine.new()
+    let guest = Model { keys: Vec.new<u32>(), buttons: Vec.new<u8>() }
+    for _ in 0..400u64 {
+        let code = 10u32 + r.below(8).to_u32()
+        let (keysym, text) = symbol(mut r)
+        let m = modifiers(mut r)
+        let at = linwindow.Point { x: r.below(140).to_i32() - 20, y: r.below(140).to_i32() - 20 }
+        let button: linwindow.Button = if r.below(2) == 0 { .Left } else { .Right }
+        let released = false
+        match r.below(12) {
+            0 | 1 | 2 | 3 => down(mut e, code, keysym, text, m)
+            4 | 5 | 6 => up(mut e, code, keysym, m)
+            7 => e.event(.ButtonDown { window: W, button: button, at: at, modifiers: m }, SQUARE)
+            8 => e.event(.ButtonUp { window: W, button: button, at: at, modifiers: m }, SQUARE)
+            9 => e.event(.Wheel { window: W, dx: 0, dy: r.below(500).to_i32() - 250, at: at, modifiers: m }, SQUARE)
+            10 => e.event(.Motion { window: W, at: at, modifiers: m }, SQUARE)
+            _ => {
+                e.event(losing(mut r), SQUARE)
+                released = true
+            }
+        }
+        let batch = e.drain()
+        if batch.len() > 0 && r.below(20) == 0 {
+            e.dropped()
+            continue
+        }
+        guest.apply(batch)
+        // Every release leaves nothing held, here or there.
+        if released { assert guest.empty() && !e.holds() }
+    }
+    // Every key and button comes up: nothing may stay, without any release.
+    for code in 10u32..18u32 { up(mut e, code, 97, NONE) }
+    for button in [linwindow.Button.Left, .Right] {
+        e.event(.ButtonUp { window: W, button: button, at: linwindow.Point { x: 0, y: 0 }, modifiers: NONE }, SQUARE)
+    }
+    let ended = e.drain()
+    guest.apply(ended)
+    // A modifier that no key reported, only an event's state, goes at the next.
+    down(mut e, 99, 0xFF1B, "", NONE)
+    up(mut e, 99, 0xFF1B, NONE)
+    guest.apply(e.drain())
+    assert guest.empty() && !e.holds()
+}
+
+test "no key or button stays held after a release" {
+    for seed in 1u64..301u64 { run(seed) }
+}

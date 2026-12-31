@@ -1,0 +1,42 @@
+namespace lininput
+
+// A keyboard and pointer as `linwindow` reports them, and what was sent.
+
+const W: linwindow.WindowId = linwindow.WindowId { raw: 1 }
+const NONE: linwindow.Modifiers = linwindow.Modifiers {}
+const SHIFT: linwindow.Modifiers = linwindow.Modifiers { shift: true }
+const CTRL: linwindow.Modifiers = linwindow.Modifiers { control: true }
+const ALT: linwindow.Modifiers = linwindow.Modifiers { alt: true }
+const ALTGR: linwindow.Modifiers = linwindow.Modifiers { alt_gr: true }
+const SQUARE: Geometry = Geometry { frame: (100, 100), content: (100, 100) }
+
+const SHIFT_KEY: u32 = 50
+const CTRL_KEY: u32 = 37
+const ALT_KEY: u32 = 64
+const ALTGR_KEY: u32 = 108
+
+fn press(keysym: u32) -> protocol.Input { .Key { keysym: keysym, pressed: true } }
+fn release(keysym: u32) -> protocol.Input { .Key { keysym: keysym, pressed: false } }
+fn tapped(keysym: u32) -> Vec<protocol.Input> { [press(keysym), release(keysym)] }
+fn uni(c: u32) -> u32 { 0x01000000 + c }
+fn click(button: u8, pressed: bool) -> protocol.Input {
+    .Button { button: core_button(button), pressed: pressed }
+}
+fn move_to(x: u32, y: u32) -> protocol.Input { .Motion { x: x, y: y } }
+
+fn down(mut e: Engine, code: u32, keysym: u32, text: str, m: linwindow.Modifiers) {
+    let key = linwindow.Key { code: code, keysym: keysym, modifiers: m }
+    e.event(.KeyDown { window: W, key: key, text: text.clone(), repeat: false }, SQUARE)
+}
+
+fn up(mut e: Engine, code: u32, keysym: u32, m: linwindow.Modifiers) {
+    let key = linwindow.Key { code: code, keysym: keysym, modifiers: m }
+    e.event(.KeyUp { window: W, key: key }, SQUARE)
+}
+
+/// Press and release, and what both sent.
+fn typed(mut e: Engine, code: u32, keysym: u32, text: str, m: linwindow.Modifiers) -> Vec<protocol.Input> {
+    down(mut e, code, keysym, text, m)
+    up(mut e, code, keysym, m)
+    e.drain()
+}
