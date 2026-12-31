@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=omsubsys
+GenericName=Omarchy Subsystem
+Comment=Run Omarchy Linux apps from another machine in their own windows
+Exec=omsubsys
+Icon=omsubsys
+Terminal=false
+Categories=Network;RemoteAccess;
+Keywords=omarchy;subsystem;remote;ssh;
+StartupNotify=true
+StartupWMClass=omsubsys

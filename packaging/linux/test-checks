@@ -1,0 +1,91 @@
+#!/bin/sh
+# Run by scripts/test-deb in an ubuntu:26.04 container: lintian and the desktop
+# validators on new.deb, the version order, the private library, and processors
+# older than x86-64-v3, emulated by qemu-user. DEBS holds old.deb and new.deb,
+# and stable is the stable version they must sort below.
+set -eu
+[ $# -eq 2 ] || { echo 'Usage: test-checks DEBS STABLE' >&2; exit 2; }
+debs=$1 stable=$2
+export DEBIAN_FRONTEND=noninteractive
+fail() { echo "FAIL: $*" >&2; exit 1; }
+apt-get update -qq
+apt-get install -y -qq --no-install-recommends appstream desktop-file-utils gcc libc6-dev lintian qemu-user \
+    >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; fail 'cannot install the test tools'; }
+
+echo '== versions'
+old=$(dpkg-deb -f "$debs/old.deb" Version)
+new=$(dpkg-deb -f "$debs/new.deb" Version)
+echo "old $old, new $new, stable $stable"
+dpkg --compare-versions "$old" lt "$new" || fail 'the older build does not sort first'
+dpkg --compare-versions "$new" lt "$stable" || fail 'a rolling build does not sort below stable'
+
+echo '== contents'
+dpkg-deb -I "$debs/new.deb"
+dpkg-deb -c "$debs/new.deb"
+dpkg-deb -e "$debs/new.deb" /tmp/control
+[ "$(cd /tmp/control && echo *)" = 'control md5sums preinst' ] || fail 'unexpected maintainer scripts'
+! grep -E '/home|\$HOME|~/' /tmp/control/preinst || fail 'a maintainer script names a home folder'
+
+echo '== lintian'
+lintian --allow-root --fail-on error --info --display-info --tag-display-limit 0 "$debs/new.deb" ||
+    fail 'lintian found errors'
+
+echo '== desktop entry and metadata'
+dpkg-deb -x "$debs/new.deb" /tmp/root
+desktop-file-validate /tmp/root/usr/share/applications/omsubsys.desktop
+appstreamcli validate --no-net --explain /tmp/root/usr/share/metainfo/*.metainfo.xml
+
+apt-get install -y -qq --no-install-recommends "$debs/new.deb" >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; fail 'install'; }
+
+echo '== private libwgpu_native.so'
+# Loaded from beside the program, through the run path alone, as the real
+# programs load it.
+printf '%s\n' '#include <stdio.h>' 'unsigned wgpuGetVersion(void);' \
+    'int main(void) { printf("wgpu %#x\n", wgpuGetVersion()); return 0; }' > /tmp/probe.c
+gcc /tmp/probe.c -o /usr/lib/omsubsys/probe -L/usr/lib/omsubsys -lwgpu_native -Wl,-rpath,'$ORIGIN'
+env -i /usr/lib/omsubsys/probe || fail 'the private library does not load'
+env -i ldd /usr/lib/omsubsys/probe | grep wgpu
+rm /usr/lib/omsubsys/probe
+! ldconfig -p | grep wgpu || fail 'libwgpu_native.so is visible system-wide'
+
+echo '== processors'
+loader=/lib64/ld-linux-x86-64.so.2
+# The loader must run under qemu too, to report the emulated processor.
+grep -qF "$loader --help" /tmp/control/preinst || fail 'update this test for the new preinst'
+# check_cpu MODEL accept|reject
+check_cpu() {
+    sed "s|$loader --help|qemu-x86_64 -cpu $1 $loader --help|" /tmp/control/preinst > /tmp/preinst.qemu
+    status=0
+    sh /tmp/preinst.qemu install >/tmp/cpu.log 2>&1 || status=$?
+    case $2 in
+        accept) [ "$status" = 0 ] || { cat /tmp/cpu.log; fail "preinst rejected $1"; } ;;
+        reject) [ "$status" = 1 ] && grep -q 'x86-64-v3' /tmp/cpu.log || { cat /tmp/cpu.log; fail "preinst accepted $1"; } ;;
+    esac
+    echo "preinst on $1: ${2}ed"
+}
+sh /tmp/control/preinst install || fail 'preinst rejected this processor'
+check_cpu max accept
+check_cpu qemu64 reject
+check_cpu Nehalem reject
+check_cpu max,-avx2 reject
+check_cpu max,-fma reject
+
+# What the programs themselves do there, which is why the check exists.
+for model in Nehalem max; do
+    for program in omsubsys omsubsys-viewer; do
+        status=0
+        env -u DISPLAY -u WAYLAND_DISPLAY timeout 30 qemu-x86_64 -cpu "$model" "/usr/lib/omsubsys/$program" >/tmp/cpu.log 2>&1 || status=$?
+        echo "$program on $model: exit $status: $(grep -v '^qemu-x86_64: warning' /tmp/cpu.log | head -c 200)"
+    done
+done
+
+# dpkg refuses the package and installs nothing. Only the loader line of this
+# copy differs from the real one.
+apt-get purge -y -qq omsubsys >/dev/null
+dpkg-deb -R "$debs/new.deb" /tmp/old-cpu
+sed -i "s|$loader --help|qemu-x86_64 -cpu Nehalem $loader --help|" /tmp/old-cpu/DEBIAN/preinst
+dpkg-deb --root-owner-group --build /tmp/old-cpu /tmp/old-cpu.deb >/dev/null
+! apt-get install -y -qq --no-install-recommends /tmp/old-cpu.deb >/tmp/apt.log 2>&1 || fail 'apt installed it on an old processor'
+grep -E -B2 -A8 'cannot be installed' /tmp/apt.log || { cat /tmp/apt.log; fail 'no clear message from apt'; }
+[ ! -e /usr/lib/omsubsys ] && [ ! -e /usr/bin/omsubsys ] || fail 'files were installed anyway'
+echo 'Checks passed.'
