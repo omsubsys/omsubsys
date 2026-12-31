@@ -1,4 +1,5 @@
-.PHONY: build run dev debug test test-fast test-ui check dmg build-linux test-linux test-linux-shared test-linux-ui
+.PHONY: build run dev debug test test-fast test-ui check dmg
+.PHONY: build-linux run-linux deb test-deb test-linux test-linux-shared test-linux-ui
 build:
 	./scripts/build-macos
 run: build
@@ -25,8 +26,15 @@ dmg: build
 	./scripts/check-dmg dist/omsubsys.dmg
 
 # The Linux client. `check` above works on Linux too; see docs/linux-testing.md.
+# Opening a window needs wgpu-native linked in, so these builds link it.
 build-linux:
-	./scripts/build-linux
+	OMSUBSYS_LINK_WGPU=1 ./scripts/build-linux
+run-linux: build-linux
+	dist/linux/omsubsys
+deb: build-linux
+	./scripts/make-deb dist/linux dist/omsubsys.deb
+test-deb: build-linux
+	./scripts/test-deb dist/linux
 test-linux: test-linux-shared test-linux-ui
 test-linux-shared:
 	. scripts/blood-env && cd src && "$$BLOOD" pkg fetch && \
@@ -34,13 +42,15 @@ test-linux-shared:
 		"$$BLOOD" test wininput && \
 		"$$BLOOD" test vmcontract
 # `ui` does not compile on Linux without the BLOOD_CC wrapper scripts/linux-cc.
+# linclient has no tests until OMS-67, and `blood test` exits 2 for that; with a
+# test file in it, any failure counts.
 test-linux-ui:
-	. scripts/blood-env && \
-		export BLOOD_CC="$${BLOOD_CC:-$$PWD/scripts/linux-cc}" && \
-		{ command -v "$$BLOOD_CC" >/dev/null || { echo "No C compiler wrapper at $$BLOOD_CC" >&2; exit 1; }; } && \
+	. scripts/blood-env && export BLOOD_CC="$${BLOOD_CC:-$$PWD/scripts/linux-cc}" && \
 		cd src && "$$BLOOD" pkg fetch && \
 		"$$BLOOD" test panels --all-reaching && \
 		"$$BLOOD" test linwindow && \
 		"$$BLOOD" test lininput && \
-		"$$BLOOD" test linclient && \
-		"$$BLOOD" test linviewer
+		"$$BLOOD" test linviewer && \
+		{ "$$BLOOD" test linclient || { status=$$?; \
+			[ $$status = 2 ] && ! ls linclient/*_tests.blood >/dev/null 2>&1 && \
+			echo 'linclient has no tests yet.'; }; }

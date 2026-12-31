@@ -38,20 +38,20 @@ jobs:
       - name: Test the shared packages
         run: make test-linux-shared
 
-      # Needs scripts/linux-cc. Window tests get a virtual X display, where
-      # Mesa's software Vulkan driver draws.
+      # Window tests get a virtual X display, where Mesa's software Vulkan
+      # driver draws.
       - name: Test the panels and Linux packages
         run: xvfb-run -a make test-linux-ui
 
       - name: Build both programs
         run: make build-linux
 
+      - name: Package and check the .deb
+        run: scripts/test-deb dist/linux
+
       # An artifact upload drops the executable bit, so upload an archive.
       - name: Pack the programs
-        run: |
-          count=$(find dist/linux -maxdepth 1 -type f -executable ! -name '*.so*' | wc -l)
-          [ "$count" -ge 2 ] || { echo "Expected both programs in dist/linux, found $count." >&2; ls -l dist/linux >&2; exit 1; }
-          tar -czf "$RUNNER_TEMP/omsubsys-linux-x86_64.tar.gz" -C dist/linux .
+        run: tar -czf "$RUNNER_TEMP/omsubsys-linux-x86_64.tar.gz" -C dist/linux .
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
