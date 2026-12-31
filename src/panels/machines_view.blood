@@ -27,7 +27,9 @@ priv fn head(s: State, mut v: ui.View<Event>) {
     gap(mut v, "top", 18.0)
     v.row("bar", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
         if shown == .Details || shown == .Add || shown == .Edit {
-            plain(mut v, "back", if s.machines.is_empty() { "‹ Setup" } else { "‹ Machines" }, 92.0, .Back)
+            // Inside the frame, which the button's highlight would paint over.
+            v.spacer("left", .Fixed(2.0), .Fixed(1.0))
+            plain(mut v, "back", if s.machines.is_empty() { "‹ Setup" } else { "‹ Machines" }, 90.0, .Back)
         }
         v.spacer("fill", .Fill, .Fixed(1.0))
         button(mut v, "close", "×", 18.0, 28.0, MUTED, 0u32, .CloseMachines)
