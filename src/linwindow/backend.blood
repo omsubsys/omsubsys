@@ -79,6 +79,8 @@ struct Backend {
     /// The keyboard was taken from a window that is still on screen, and none
     /// of this process's has it: the user is in another program.
     away: bool = false
+    /// When the window that had the keyboard was last taken down, or 0.
+    yielded_at: u64 = 0
     /// Whether any ordinary window has been shown yet.
     started: bool = false
     /// The server time of the latest event that carried one.

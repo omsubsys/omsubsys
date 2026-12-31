@@ -392,9 +392,13 @@ class Windows(Case):
         self.until(lambda: self.active() == window.id, "the user back here")
         self.click(window)
         p.expect("ButtonUp")
+        clicked = self.prop(window, "_NET_WM_USER_TIME")[0]
         p.command("close %d" % first)
         id, dialog = self.next_window(p)
         self.assertEqual(self.active(), dialog.id)
+        # GNOME refuses the focus to a window dated before it moved the focus
+        # on from the one that closed, so the click's time is too old.
+        self.assertGreater(self.prop(dialog, "_NET_WM_USER_TIME")[0], clicked)
 
     def test_first_window_completes_the_launch(self):
         other = self.probe()

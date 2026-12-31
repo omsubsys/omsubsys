@@ -246,8 +246,17 @@ fn Backend.resized(mut b: Backend, i: u64, size: Size) {
     b.out.push(.Resized { window: b.windows[i].id, size: size })
 }
 
-fn Backend.close_window(mut b: Backend, id: WindowId) needs { System, std.os.Libc } {
+/// How long after the focused window goes another counts as taking its place.
+priv const REPLACE_NS: u64 = 2_000_000_000
+
+/// Notes that window `i` is about to go while it has the keyboard.
+priv fn Backend.yield_focus(mut b: Backend, i: u64) needs { std.sys.Clock } {
+    if b.windows[i].focused && b.windows[i].popup.is_none() { b.yielded_at = std.sys.Clock.now() }
+}
+
+fn Backend.close_window(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.sys.Clock } {
     let .Some(i) = b.find(id) else { return }
+    b.yield_focus(i)
     try {
         release_segment(mut b.d, b.shm, mut b.windows[i].segment)?
         // FreeGC, then DestroyWindow.
@@ -283,7 +292,12 @@ fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.s
             // focus rules: what a click opens belongs in front. 0 asks for no
             // focus, when there was none or they have since left: not every
             // window manager compares the times.
-            let used = if b.away { 0u32 } else { b.input_time }
+            // One that takes the place of the focused window is dated now:
+            // GNOME has moved the focus on since that input, and refuses a
+            // window dated before it did.
+            let replaces = b.yielded_at != 0 && std.sys.Clock.now() - b.yielded_at < REPLACE_NS
+            b.yielded_at = 0
+            let used = if replaces { b.server_time()? } else if b.away { 0u32 } else { b.input_time }
             b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [used])?
             b.send(x11.request(8, 0, [window]))?
         } else {
@@ -301,9 +315,10 @@ fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.s
     }
 }
 
-fn Backend.hide(mut b: Backend, id: WindowId) needs { System, std.os.Libc } {
+fn Backend.hide(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.sys.Clock } {
     let .Some(i) = b.find(id) else { return }
     if !b.windows[i].mapped { return }
+    b.yield_focus(i)
     b.windows[i].mapped = false
     b.windows[i].minimized = false
     try {
