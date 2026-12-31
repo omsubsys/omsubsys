@@ -97,7 +97,7 @@ fn Backend.add(mut b: Backend, window: u32, size: Size, popup: Option<Popup>) ->
 }
 
 fn Backend.open(mut b: Backend, title: str, size: Size) -> Result<WindowId, str>
-    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs }
 {
     if !b.connect() { return .Err(b.why()) }
     try { .Ok(b.make_window(title, size)?) } catch {
@@ -184,7 +184,7 @@ fn Backend.position(mut b: Backend, popup: Popup) -> (i32, i32) needs { std.os.L
 }
 
 fn Backend.open_popup(mut b: Backend, popup: Popup) -> Result<WindowId, str>
-    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs }
 {
     if !b.connect() { return .Err(b.why()) }
     if b.find(popup.parent).is_none() { return .Err("the popup's window is not open.") }
