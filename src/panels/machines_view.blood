@@ -89,7 +89,8 @@ priv fn saved_row(s: State, mut v: ui.View<Event>, i: u64) {
 }
 
 priv fn saved_list(s: State, mut v: ui.View<Event>) {
-    let height = list_height(s).to_f32()
+    // 256 is what the page has besides the list.
+    let height = std.num.min(list_height(s), (s.room ?? manage_height(s)) - 256).to_f32()
     plain(mut v, "add", "+ Add remote", 150.0, .AddRemote)
     gap(mut v, "above", 8.0)
     let st = v.style(ui.Style { clip_children: true })

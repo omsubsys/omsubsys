@@ -31,8 +31,7 @@ priv fn footer(s: State, mut v: ui.View<Event>) {
     }
 }
 
-priv fn lines(mut v: ui.View<Event>, key: str, text: str, width: u64, size: f32, face: u8, color: u32) {
-    let wrapped = omcore.wrap(text, width)
+priv fn lines(mut v: ui.View<Event>, key: str, move wrapped: Vec<str>, size: f32, face: u8, color: u32) {
     v.col(key, ui.Box { gap: 3.0, align: .Center }) { mut v =>
         for i in 0u64..wrapped.len() {
             v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", wrapped[i], size, face, color) }
@@ -40,12 +39,21 @@ priv fn lines(mut v: ui.View<Event>, key: str, text: str, width: u64, size: f32,
     }
 }
 
-/// A message in place of the list, with a button if `action` names one.
-priv fn centred(mut v: ui.View<Event>, title: str, text: str, detail: str, action: str, msg: Msg) {
+/// A message in place of the list, with a button if `action` names one. A long
+/// `detail` is cut to what fits above the button.
+priv fn centred(s: State, mut v: ui.View<Event>, title: str, text: str, detail: str, action: str, msg: Msg) {
+    // Fingerprints are what the user is asked to check: none may be left out.
+    let advice = broken(text, line_width(s, 48u64))
+    let found = broken(detail, line_width(s, 52u64))
+    let fits = ((body_height(s) - 110.0 - 18.0 * advice.len().to_f32()) / 16.0).to_u64()
+    let most = if msg == .Trust { found.len() } else { std.num.max(fits, 1u64) }
+    let shown = Vec.new<str>()
+    for i in 0u64..std.num.min(found.len(), most) { shown.push(found[i].clone()) }
+    if shown.len() < found.len() { shown[shown.len() - 1u64] = "${shown[shown.len() - 1u64]}…" }
     v.col("state", ui.Box { h: .Fill, gap: 10.0, align: .Center, justify: .Center }) { mut v =>
         label(mut v, "title", title, 16.0, ui.FACE_SEMIBOLD, HEADING)
-        lines(mut v, "advice", text, 48u64, 12.0, ui.FACE_REGULAR, TEXT)
-        lines(mut v, "detail", detail, 52u64, 11.0, ui.FACE_MONO, MUTED)
+        lines(mut v, "advice", advice, 12.0, ui.FACE_REGULAR, TEXT)
+        lines(mut v, "detail", shown, 11.0, ui.FACE_MONO, MUTED)
         if !action.is_empty() {
             gap(mut v, "gap", 4.0)
             button(mut v, "action", action, 13.0, 160.0, TEXT, BORDER, msg)
@@ -91,8 +99,11 @@ priv fn app_row(s: State, mut v: ui.View<Event>, i: u64) {
 
 priv fn list(s: State, mut v: ui.View<Event>) {
     let st = v.style(ui.Style { clip_children: true })
+    let rows = launcher_rows(s)
+    // A longer status can shorten the list under the highlight.
+    let top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), rows)
     v.col("list", ui.Box { h: .Fill, gap: 2.0, style: st }) { mut v =>
-        for i in s.top..std.num.min(s.shown.len(), s.top + ROWS + 1u64) { app_row(s, mut v, i) }
+        for i in top..std.num.min(s.shown.len(), top + rows + 1u64) { app_row(s, mut v, i) }
     }
 }
 
@@ -115,19 +126,19 @@ priv fn failure(s: State, mut v: ui.View<Event>, problem: omcore.Problem) {
     let detail: str = if s.notice.is_empty() { s.detail.clone() } else { s.notice.clone() }
     let asks = problem == .UnknownHost && s.caps.trust
     if asks && !s.prints.is_empty() {
-        centred(mut v, problem.title(), problem.advice(), s.prints, "Trust and connect", .Trust)
+        centred(s, mut v, problem.title(), problem.advice(), s.prints, "Trust and connect", .Trust)
     } else if asks && s.notice.is_empty() {
-        centred(mut v, "Reading the host key…", target_of(s), "", "", .Tick)
+        centred(s, mut v, "Reading the host key…", target_of(s), "", "", .Tick)
     } else if problem == .AgentMissing && s.installing {
-        centred(mut v, "Setting up access…", "Installing the agent on ${target_of(s)}.", "", "", .Tick)
+        centred(s, mut v, "Setting up access…", "Installing the agent on ${target_of(s)}.", "", "", .Tick)
     } else if problem == .AgentMissing && s.caps.agent_install {
-        centred(mut v, problem.title(), "Install agent puts it in ~/.local/bin on the machine.", s.notice, "Install agent", .Setup)
+        centred(s, mut v, problem.title(), "Install agent puts it in ~/.local/bin on the machine.", s.notice, "Install agent", .Setup)
     } else if problem == .AgentMissing {
-        centred(mut v, problem.title(), "This build has no Linux agents. Put x11-bridge-agent and wayland-bridge-agent from an omsubsys release in ~/.local/bin on the machine, then try again.", s.notice, "Try again", .Refresh)
+        centred(s, mut v, problem.title(), "This build has no Linux agents. Put x11-bridge-agent and wayland-bridge-agent from an omsubsys release in ~/.local/bin on the machine, then try again.", s.notice, "Try again", .Refresh)
     } else if problem == .UnknownHost {
-        centred(mut v, "Couldn’t read the host key", "Connect to it once with ssh in a terminal to check its key.", s.notice, "Try again", .Refresh)
+        centred(s, mut v, "Couldn’t read the host key", "Connect to it once with ssh in a terminal to check its key.", s.notice, "Try again", .Refresh)
     } else {
-        centred(mut v, problem.title(), problem.advice(), detail, "Try again", .Refresh)
+        centred(s, mut v, problem.title(), problem.advice(), detail, "Try again", .Refresh)
     }
 }
 
@@ -146,12 +157,15 @@ pub fn draw(s: State, mut v: ui.View<Event>) {
         v.on_key(.Up, ui.Mods {}, .Plain(.Up))
         v.on_key(.Down, ui.Mods {}, .Plain(.Down))
         gap(mut v, "above", 10.0)
-        v.col("body", ui.Box { h: .Fixed(LIST_HEIGHT) }) { mut v => body(s, mut v) }
-        gap(mut v, "between", 10.0)
-        let line = omcore.wrap(status(s), 52u64)
-        v.col("status", ui.Box { h: .Fixed(34.0) }) { mut v =>
-            for i in 0u64..std.num.min(line.len(), 2u64) {
-                v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", line[i], 12.0, ui.FACE_REGULAR, MUTED) }
+        let clipped = v.style(ui.Style { clip_children: true })
+        v.col("body", ui.Box { h: .Fixed(body_height(s)), style: clipped }) { mut v => body(s, mut v) }
+        if !status_hidden(s) {
+            gap(mut v, "between", 10.0)
+            let line = status_lines(s)
+            v.col("status", ui.Box { h: .Fixed(status_height(s)), style: clipped }) { mut v =>
+                for i in 0u64..line.len() {
+                    v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", line[i], 12.0, ui.FACE_REGULAR, MUTED) }
+                }
             }
         }
         gap(mut v, "foot", 6.0)

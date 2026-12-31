@@ -6,6 +6,10 @@ priv const MACHINES_TITLE: str = "Manage Machines"
 /// A window cannot change height once open here, so Manage Machines gets the
 /// tallest of its pages.
 priv const MANAGE_HEIGHT: i32 = 488
+/// What is left of the screen's work area for a window's title bar.
+priv const TITLE_BAR: i32 = 48
+/// Three apps, or three saved machines, still show at this height.
+priv const LEAST_HEIGHT: i32 = 452
 priv const UNAVAILABLE: str = "omsubsys: could not open a window. It needs a display and a Vulkan driver."
 
 priv fn on(mut s: panels.State, move event: panels.Event) needs { std.sys.Fs } { s.update(move event) }
@@ -85,9 +89,16 @@ priv fn window_spec(width: i32, height: i32, visible: bool) -> ui.app.WindowSpec
 /// A launch the user has not yet been told the end of.
 priv struct Opening { ticket: u64, name: str, at: u64 }
 
-priv fn start(paths: omcore.Paths, move refused: str) -> panels.State needs { std.sys.Fs } {
+/// The tallest window content that fits a work area of `work` points, or the
+/// Mac's sizes when the screen cannot be asked.
+fn room(work: Option<i32>) -> i32 {
+    let .Some(found) = work else { return panels.HEIGHT }
+    std.num.clamp(found - TITLE_BAR, LEAST_HEIGHT, panels.HEIGHT)
+}
+
+priv fn start(paths: omcore.Paths, move refused: str, room: i32) -> panels.State needs { std.sys.Fs } {
     let caps = capabilities(paths)
-    let s = panels.State { paths: paths.clone(), caps: caps, locked: refused }
+    let s = panels.State { paths: paths.clone(), caps: caps, locked: refused, room: .Some(room) }
     s.start()
     s
 }
@@ -127,13 +138,13 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
         r.sh.clear()
         let show = launcher_shown(was_shown, s) && !blink_launcher
         let managing = s.manage.open && !blink_manager
-        r.sh.window_with(.Launcher, TITLE, window_spec(panels.WIDTH, panels.HEIGHT, show))
+        r.sh.window_with(.Launcher, TITLE, window_spec(panels.WIDTH, panels.launcher_height(s), show))
         r.sh.on_close(.Plain(.Close))
         if s.manage.open {
             // The first title names the app to a Wayland compositor, so both
             // windows open as `omsubsys`.
             let title: str = if manager_named { MACHINES_TITLE } else { TITLE }
-            r.sh.window_with(.Machines, title, window_spec(panels.MANAGE_WIDTH, MANAGE_HEIGHT, managing))
+            r.sh.window_with(.Machines, title, window_spec(panels.MANAGE_WIDTH, std.num.min(MANAGE_HEIGHT, s.room ?? MANAGE_HEIGHT), managing))
             r.sh.on_close(.Plain(.CloseMachines))
         }
         r.reconcile_windows()
@@ -388,7 +399,8 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Thre
             here: here
             folder: logs
         }
-        let s = start(paths, move refused)
+        let work = provide { linwindow.System } { linwindow.work_area_height() }
+        let s = start(paths, move refused, room(work))
         provide { ui.WindowHost, linwindow.System } { serve(mut s, setup, move instance) }
     }
 }

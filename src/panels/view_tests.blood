@@ -116,3 +116,68 @@ test "double clicking the partly visible row connects that machine" {
         assert s.selected == 3u64 && s.manage.connecting is .Some(_)
     }
 }
+
+/// Where the footer and the status are, in points.
+priv fn parts(mut w: ui.Scene<Event>, s: State) -> (ui.Rect, ui.Rect) {
+    let root = ui.key("root")
+    let empty = ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    (w.rect_of(root.child("status")) ?? empty, w.rect_of(root.child("actions")) ?? empty)
+}
+
+priv fn many_apps() -> State {
+    let s = listing()
+    for name in ["D", "E", "F", "G", "H", "I", "J", "K"] { s.apps.push(omcore.App { id: name.clone(), name: name.clone() }) }
+    s.filter()
+    s
+}
+
+test "a short screen gives the app list less height and keeps the footer in the window" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = many_apps()
+        assert launcher_height(s) == HEIGHT && launcher_rows(s) == 7u64 && body_height(s) == LIST_HEIGHT
+        s.room = .Some(460)
+        assert launcher_height(s) == 460 && launcher_rows(s) == 5u64 && body_height(s) == LIST_HEIGHT - 96.0
+        let w = ui.Scene.open<Event>(256, WIDTH.to_f32(), 460.0)
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+        let (status, actions) = parts(mut w, s)
+        assert status.y + status.h <= actions.y && actions.y + actions.h <= 460.0
+        // The highlight stays in the shorter list.
+        for _ in 0u64..5u64 { send(mut w, mut s, .Key { key: .Down }) }
+        s.update(.Plain(.Down))
+        assert s.cursor >= s.top && s.cursor < s.top + 5u64 && s.top > 0u64
+        // Open App, 96 points higher than on the Mac.
+        click(mut w, mut s, 300.0, 427.0)
+        assert s.wanted.len() == 1u64
+    }
+}
+
+test "a long error takes height from the list and never reaches the footer" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        for height in [HEIGHT, 460] {
+            let s = many_apps()
+            if height != HEIGHT { s.room = .Some(height) }
+            let list = body_height(s)
+            s.failure = "Files: the display refused the window, and /usr/lib/omsubsys/a-very-long-path-with-no-space-in-it/omsubsys-viewer ended. ".repeat(4u64)
+            assert status_lines(s).len() == 6u64 && status_lines(s)[5u64].ends_with("…")
+            for line in status_lines(s) { assert line.len() <= 55u64 }
+            assert body_height(s) == list - 68.0
+            let w = ui.Scene.open<Event>(256, WIDTH.to_f32(), height.to_f32())
+            let sh = ui.FakeShell {}
+            w.prefer(.Instant)
+            let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw)
+            let (status, actions) = parts(mut w, s)
+            assert status.h == 102.0 && status.y + status.h <= actions.y
+            assert actions.y + actions.h <= height.to_f32()
+        }
+    }
+}
+
+test "a message of two lines keeps the Mac's layout" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = many_apps()
+        s.failure = "Files: the viewer ended with status 1 before it opened a window."
+        assert status_lines(s).len() == 2u64 && body_height(s) == LIST_HEIGHT && launcher_rows(s) == 7u64
+    }
+}
