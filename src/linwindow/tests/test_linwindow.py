@@ -343,6 +343,24 @@ class Windows(Case):
         time.sleep(0.3)
         return id, window
 
+    def test_a_plain_start_asks_for_the_keyboard_too(self):
+        # Open App passes no launch token, and the window may be as large as
+        # the screen, which GNOME does not focus by itself.
+        p = self.probe()
+        self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        self.x.sync()
+        id = p.open(300, 200)
+        p.command("show %d" % id)
+        mine = self.window(p)
+        self.until(lambda: self.viewable(mine), "the window")
+        time.sleep(0.3)
+        asked = []
+        while self.x.pending_events():
+            e = self.x.next_event()
+            if e.type == X.ClientMessage and e.client_type == self.atom("_NET_ACTIVE_WINDOW"):
+                asked.append((e.window.id, e.data[1][0], e.data[1][1] != 0))
+        self.assertIn((mine.id, 1, True), asked)
+
     def test_a_window_opened_after_input_takes_the_keyboard(self):
         for input_ in ("click", "key"):
             with self.subTest(input_):

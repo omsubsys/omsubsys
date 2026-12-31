@@ -285,8 +285,10 @@ fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.s
             b.send(x11.request(12, 0, [window, 0x40, 0]))?
         } else if !std.mem.replace(mut b.started, true) && b.launch.is_empty() {
             // The first window is the launch itself: the window manager treats
-            // it as it would any program that has just been started.
+            // it as it would any program that has just been started. It is
+            // asked for too: see `ask_active`.
             b.send(x11.request(8, 0, [window]))?
+            b.ask_active(window, b.server_time()?)?
         } else if b.launch.is_empty() {
             // Dated by the user's last input here, for the window manager's
             // focus rules: what a click opens belongs in front. 0 asks for no
