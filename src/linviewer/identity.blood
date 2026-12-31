@@ -231,12 +231,12 @@ pub linear enum Start {
 priv fn fetch_commands(host: omcore.Host, paths: omcore.Paths, script: str) -> (Vec<str>, Vec<str>) {
     let vm = host is .LocalVm { .. }
     let args: Vec<str> = ["list"]
-    let list = omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", args.view_of()))
+    let list = unasking(omcore.ssh_argv(paths, host, .Interactive, omcore.agent_command(vm, "", args.view_of())).view_of())
     let icons = Vec.new<str>()
     if !script.is_empty() {
         let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
         omcore.push_shell_arg(mut remote, script)
-        icons = omcore.ssh_argv(paths, host, .Interactive, remote)
+        icons = unasking(omcore.ssh_argv(paths, host, .Interactive, remote).view_of())
     }
     (list, icons)
 }

@@ -83,6 +83,8 @@ fn run_viewer(program: str, target: str, id: str, log: str) -> Option<str> needs
     let _ = try std.sys.Fs.remove(log)
     match status {
         .Some(.Code { code }) => if code == 0u8 { .None } else { .Some(if why.is_empty() { "the viewer ended with status $code." } else { why }) }
+        // Asked to stop, as locking the machine does: not a failure.
+        .Some(.Signal { number: 15 }) => .None
         .Some(.Signal { number }) => .Some(if why.is_empty() { "the viewer was stopped by signal $number." } else { why })
         _ => .None
     }

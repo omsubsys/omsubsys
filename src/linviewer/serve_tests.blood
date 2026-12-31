@@ -519,3 +519,14 @@ test "a notification carries the text as text" {
         let _ = std.sys.Process.run(remove)?
     }
 }
+
+test "ssh run for a viewer cannot open a password window" {
+    let argv: Vec<str> = ["/bin/sh", "-c", "echo $${SSH_ASKPASS-unset} $$SSH_ASKPASS_REQUIRE"]
+    let command = std.sys.argv_command(unasking(argv.view_of()))
+    command.stdout = .Capture
+    provide { std.sys.Host } {
+        let ran: Option<std.sys.Output> = try std.sys.Process.run(command)
+        let .Some(done) = ran else { assert false; return }
+        assert done.stdout.trim() == "unset never"
+    }
+}
