@@ -1,0 +1,151 @@
+/// Fitting a picture into a window of another size: centred, shape kept, black
+/// bars. Bilinear between pixel centres, except that an enlargement by about a
+/// whole number, as on a 200% display, repeats pixels: sharp, and far cheaper.
+namespace linwindow
+
+priv const BLACK: u32 = 0xff000000
+priv const MAX_PICTURE: u32 = 16384
+
+priv fn well_formed(p: omcore.Picture) -> bool {
+    p.width > 0 && p.height > 0 && p.width <= MAX_PICTURE && p.height <= MAX_PICTURE &&
+        p.pixels.len() == p.width.to_u64() * p.height.to_u64() * 4
+}
+
+/// The two sources around the centre of destination pixel `at`, and how far in
+/// 256ths the sample lies from the first to the second.
+priv fn sample(at: u64, from: u64, to: u64) -> (u64, u64, u32) {
+    // 16.16 fixed point; half a pixel is 32768.
+    let position = (2 * at + 1) * from * 32768 / to
+    let position = if position > 32768 { position - 32768 } else { 0 }
+    let first = std.num.min(position >> 16, from - 1)
+    (first, std.num.min(first + 1, from - 1), ((position >> 8) & 0xff).to_u32())
+}
+
+/// `a` and `b` mixed, `part` 256ths of `b`, two channels at a time.
+priv fn mix(a: u32, b: u32, part: u32) -> u32 {
+    if a == b { return a }
+    let keep = 256 - part
+    let low = (((a & 0x00ff00ff) * keep + (b & 0x00ff00ff) * part) >> 8) & 0x00ff00ff
+    let high = (((a >> 8) & 0x00ff00ff) * keep + ((b >> 8) & 0x00ff00ff) * part) & 0xff00ff00
+    low | high
+}
+
+/// Half the size, each pixel the mean of four; an odd last row or column is
+/// dropped.
+priv fn halve(source: [u8], width: u64, height: u64) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(width / 2 * (height / 2) * 4)
+    for y in 0..height / 2 {
+        let top = 2 * y * width
+        for x in 0..width / 2 {
+            let at = (top + 2 * x) * 4
+            let upper = mix(source.load_u32_le(at), source.load_u32_le(at + 4), 128)
+            let lower = mix(source.load_u32_le(at + width * 4), source.load_u32_le(at + width * 4 + 4), 128)
+            out.push_u32_le(mix(upper, lower, 128))
+        }
+    }
+    out.into_vec()
+}
+
+/// One source row, stretched across the columns.
+priv fn stretch(source: [u8], start: u64, columns: Vec<(u64, u64, u32)>, mut into: Vec<u32>) {
+    into.clear()
+    for c in columns {
+        into.push(mix(source.load_u32_le((start + c.0) * 4), source.load_u32_le((start + c.1) * 4), c.2))
+    }
+}
+
+/// `picture`, well formed, as the pixels of a window of `size`, drawn where
+/// `omcore.aspect_fit` says, which is how clicks are mapped back.
+priv fn fit_pixels(picture: omcore.Picture, size: Size) -> Vec<u8> {
+    let frame = omcore.PixelSize { width: picture.width, height: picture.height }
+    let view = omcore.PixelSize { width: size.width, height: size.height }
+    let .Some(at) = omcore.aspect_fit(frame, view) else { return Vec.new<u8>() }
+    // Shrinking to less than half would skip pixels: average them down first.
+    let width = picture.width.to_u64()
+    let height = picture.height.to_u64()
+    let smaller = Vec.new<u8>()
+    while width >= 2 * at.width.to_u64() && height >= 2 * at.height.to_u64() {
+        smaller = halve(if smaller.is_empty() { picture.pixels.view_of() } else { smaller.view_of() }, width, height)
+        width /= 2
+        height /= 2
+    }
+    let source = if smaller.is_empty() { picture.pixels.view_of() } else { smaller.view_of() }
+    if nearly_whole(at.width.to_u64(), width) && nearly_whole(at.height.to_u64(), height) {
+        repeat_to(source, width, height, size, at)
+    } else {
+        stretch_to(source, width, height, size, at)
+    }
+}
+
+/// `to` is two or more times `from`, within a fiftieth of a whole number.
+priv fn nearly_whole(to: u64, from: u64) -> bool {
+    let times = (to + from / 2) / from
+    let exact = times * from
+    let off = if to > exact { to - exact } else { exact - to }
+    times >= 2 && off * 50 <= to
+}
+
+/// Each pixel of the window is the source pixel under its centre, the one
+/// `omcore.pointer_to_frame` sends a click to.
+priv fn repeat_to(source: [u8], sw: u64, sh: u64, size: Size, at: omcore.PixelRect) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(size.width.to_u64() * size.height.to_u64() * 4)
+    let bar = std.bytes.Bytes.with_capacity(size.width.to_u64() * 4)
+    for _ in 0..size.width { bar.push_u32_le(BLACK) }
+    let columns = Vec.with_capacity<u64>(at.width.to_u64())
+    for x in 0..at.width.to_u64() { columns.push(std.num.min((2 * x + 1) * sw / (2 * at.width.to_u64()), sw - 1)) }
+    // A whole line of the window, rebuilt only when the source row changes.
+    let line = std.bytes.Bytes.with_capacity(size.width.to_u64() * 4)
+    let built: u64 = sh
+    for y in 0..size.height {
+        if y < at.y || y >= at.y + at.height {
+            out.push_bytes(bar.view_of())
+            continue
+        }
+        let row = std.num.min((2 * (y - at.y).to_u64() + 1) * sh / (2 * at.height.to_u64()), sh - 1)
+        if row != built {
+            built = row
+            line.clear()
+            for _ in 0..at.x { line.push_u32_le(BLACK) }
+            for c in columns { line.push_u32_le(source.load_u32_le((row * sw + c) * 4)) }
+            for _ in at.x + at.width..size.width { line.push_u32_le(BLACK) }
+        }
+        out.push_bytes(line.view_of())
+    }
+    out.into_vec()
+}
+
+priv fn stretch_to(source: [u8], sw: u64, sh: u64, size: Size, at: omcore.PixelRect) -> Vec<u8> {
+    let out = std.bytes.Bytes.with_capacity(size.width.to_u64() * size.height.to_u64() * 4)
+    let columns = Vec.with_capacity<(u64, u64, u32)>(at.width.to_u64())
+    for x in 0..at.width.to_u64() { columns.push(sample(x, sw, at.width.to_u64())) }
+    // The two source rows in hand, already stretched: when scaling up, several
+    // rows of the window come from each.
+    let upper = Vec.with_capacity<u32>(columns.len())
+    let lower = Vec.with_capacity<u32>(columns.len())
+    let upper_row: u64 = sh
+    let lower_row: u64 = sh
+    for y in 0..size.height {
+        if y < at.y || y >= at.y + at.height {
+            for _ in 0..size.width { out.push_u32_le(BLACK) }
+            continue
+        }
+        let row = sample((y - at.y).to_u64(), sh, at.height.to_u64())
+        if upper_row != row.0 {
+            if lower_row == row.0 {
+                std.mem.swap(mut upper, mut lower)
+                lower_row = upper_row
+            } else {
+                stretch(source, row.0 * sw, columns, mut upper)
+            }
+            upper_row = row.0
+        }
+        if lower_row != row.1 {
+            stretch(source, row.1 * sw, columns, mut lower)
+            lower_row = row.1
+        }
+        for _ in 0..at.x { out.push_u32_le(BLACK) }
+        for i in 0..upper.len() { out.push_u32_le(mix(upper[i], lower[i], row.2)) }
+        for _ in at.x + at.width..size.width { out.push_u32_le(BLACK) }
+    }
+    out.into_vec()
+}

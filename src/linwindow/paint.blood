@@ -1,0 +1,176 @@
+/// Putting pictures on the screen: MIT-SHM where the server has it, else
+/// PutImage split to its request limit.
+namespace linwindow
+
+priv const IPC_PRIVATE: i32 = 0
+priv const IPC_CREATE: i32 = 0o1000
+priv const IPC_REMOVE: i32 = 0
+priv const OWNER_ONLY: i32 = 0o600
+/// Segments grow in steps, so that a drag does not make one per pixel.
+priv const SEGMENT_STEP: u64 = 1_048_576
+/// The most a request can be without BIG-REQUESTS.
+priv const MAX_REQUEST: u64 = 262140
+
+/// A shared memory segment the server has attached; `id` 0 is none.
+struct Segment {
+    id: u32
+    address: std.ffi.MutPtr<u8>
+    bytes: u64
+}
+
+fn Segment.none() -> Segment {
+    Segment { id: 0, address: std.ffi.MutPtr.null<u8>(), bytes: 0 }
+}
+
+/// MIT-SHM's opcode, or 0.
+priv fn start_shm(mut d: x11.Display) -> u8 needs { std.os.Libc } {
+    try { x11.query_extension(mut d, "MIT-SHM")?.major } catch {
+        x11.Unavailable { .. } => 0u8
+    }
+}
+
+priv fn detach_segment(mut segment: Segment) needs { System } {
+    if segment.id != 0 { let _ = System.shmdt(segment.address) }
+    segment = Segment.none()
+}
+
+priv fn release_segment(mut d: x11.Display, shm: u8, mut segment: Segment) needs { System, std.os.Libc } fails { x11.Unavailable } {
+    if segment.id != 0 {
+        // ShmDetach.
+        let _ = x11.send_request(mut d, x11.request(shm, 2, [segment.id]))?
+    }
+    detach_segment(mut segment)
+}
+
+/// Make `segment` hold `bytes`. False when the server cannot share memory,
+/// as when it runs in another container.
+priv fn reserve_segment(mut d: x11.Display, shm: u8, mut segment: Segment, bytes: u64) -> bool
+    needs { System, std.os.Libc } fails { x11.Unavailable }
+{
+    if segment.id != 0 && segment.bytes >= bytes { return true }
+    release_segment(mut d, shm, mut segment)?
+    let size = (bytes + SEGMENT_STEP - 1) / SEGMENT_STEP * SEGMENT_STEP
+    let id = System.shmget(IPC_PRIVATE, std.ffi.CSize.from_u64(size), IPC_CREATE | OWNER_ONLY)
+    if id < 0 { return false }
+    // Removed once both ends are attached: it goes when they do, however they end.
+    defer { let _ = System.shmctl(id, IPC_REMOVE, 0) }
+    let address = System.shmat(id, 0, 0)
+    if address.raw() == std.u64.MAX { return false }
+    let attached = d.generate_id()
+    // ShmAttach, read only for the server.
+    if x11.checked(mut d, x11.request(shm, 1, [attached, id.to_u32(), 1]))? != 0 {
+        let _ = System.shmdt(address)
+        return false
+    }
+    segment = Segment { id: attached, address: address, bytes: size }
+    true
+}
+
+/// ShmPutImage of the whole window, waited for: the segment is written again
+/// only once the server has read it.
+priv fn put_shared(mut d: x11.Display, shm: u8, window: u32, gc: u32, depth: u8, size: Size, segment: u32)
+    needs { std.os.Libc } fails { x11.Unavailable }
+{
+    let whole = size.width | (size.height << 16)
+    let words: Vec<u32> = [
+        window, gc, whole,
+        // Source corner, source size, destination corner.
+        0, whole, 0,
+        // Depth, ZPixmap, no completion event.
+        depth.to_u32() | (2 << 8), segment, 0
+    ]
+    if x11.checked(mut d, x11.request(shm, 3, words.view_of()))? != 0 { fail x11.Unavailable {} }
+}
+
+/// PutImage of the whole window, in as many requests as its size needs.
+priv fn put_copied(mut d: x11.Display, window: u32, gc: u32, depth: u8, size: Size, pixels: [u8])
+    needs { std.os.Libc } fails { x11.Unavailable }
+{
+    let room = (std.num.min(d.max_request_bytes, MAX_REQUEST) - 24) / 4
+    let width = size.width.to_u64()
+    let height = size.height.to_u64()
+    let columns = std.num.min(width, room)
+    let rows = std.num.max(room / columns, 1)
+    let request = std.bytes.Bytes.with_capacity(24 + columns * rows * 4)
+    let y: u64 = 0
+    while y < height {
+        let tall = std.num.min(rows, height - y)
+        let x: u64 = 0
+        while x < width {
+            let wide = std.num.min(columns, width - x)
+            request.clear()
+            request.push_byte(72)
+            // ZPixmap.
+            request.push_byte(2)
+            request.push_u16_le((6 + wide * tall).to_u16())
+            request.push_u32_le(window)
+            request.push_u32_le(gc)
+            request.push_u16_le(wide.to_u16())
+            request.push_u16_le(tall.to_u16())
+            request.push_u16_le(x.to_u16())
+            request.push_u16_le(y.to_u16())
+            request.push_byte(0)
+            request.push_byte(depth)
+            request.push_u16_le(0)
+            for row in y..y + tall {
+                let from = (row * width + x) * 4
+                request.push_bytes(pixels[from..from + wide * 4])
+            }
+            let _ = x11.send_request(mut d, request)?
+            x += wide
+        }
+        y += tall
+    }
+    x11.sync(mut d)?
+}
+
+fn Backend.draw(mut b: Backend, id: WindowId, picture: omcore.Picture) needs { System, std.os.Libc } {
+    let .Some(i) = b.find(id) else { return }
+    if !well_formed(picture) { return }
+    b.windows[i].picture = .Some(omcore.Picture { width: picture.width, height: picture.height, pixels: picture.pixels.clone() })
+    try { b.present(i)? } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}
+
+/// Fit window `i`'s kept picture to its size and put it on the screen.
+fn Backend.present(mut b: Backend, i: u64) needs { System, std.os.Libc } fails { x11.Unavailable } {
+    b.windows[i].stale = false
+    b.windows[i].exposed = false
+    let size = b.windows[i].size
+    let .Some(picture) = b.windows[i].picture else { return }
+    let exact = picture.width == size.width && picture.height == size.height
+    let bytes = size.width.to_u64() * size.height.to_u64() * 4
+    b.windows[i].fitted = if exact { Vec.new<u8>() } else { fit_pixels(picture, size) }
+    b.put(i, bytes)?
+}
+
+/// Window `i`'s pixels as last fitted, onto the screen.
+fn Backend.put(mut b: Backend, i: u64, bytes: u64) needs { System, std.os.Libc } fails { x11.Unavailable } {
+    let size = b.windows[i].size
+    let window = b.windows[i].window
+    let gc = b.windows[i].gc
+    if b.shm != 0 && !reserve_segment(mut b.d, b.shm, mut b.windows[i].segment, bytes)? { b.shm = 0 }
+    let .Some(picture) = b.windows[i].picture else { return }
+    let pixels = if b.windows[i].fitted.is_empty() { picture.pixels.view_of() } else { b.windows[i].fitted.view_of() }
+    if pixels.len() != bytes { return }
+    if b.shm != 0 {
+        System.copy(b.windows[i].segment.address, pixels)
+        put_shared(mut b.d, b.shm, window, gc, b.depth, size, b.windows[i].segment.id)?
+    } else {
+        put_copied(mut b.d, window, gc, b.depth, size, pixels)?
+    }
+}
+
+/// Redraw what has changed size or been uncovered.
+fn Backend.repaint(mut b: Backend) needs { System, std.os.Libc } fails { x11.Unavailable } {
+    for i in 0..b.windows.len() {
+        if b.windows[i].stale {
+            b.present(i)?
+        } else if b.windows[i].exposed {
+            b.windows[i].exposed = false
+            let size = b.windows[i].size
+            b.put(i, size.width.to_u64() * size.height.to_u64() * 4)?
+        }
+    }
+}

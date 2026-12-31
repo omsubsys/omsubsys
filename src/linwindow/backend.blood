@@ -1,0 +1,239 @@
+/// The connection and what is shared by the parts of the X11 backend.
+namespace linwindow
+
+priv const LOST: str = "the connection to the display was lost."
+priv const NO_DISPLAY: str = "cannot connect to the X display. The viewer needs X11, or Xwayland under Wayland."
+priv const BAD_SCREEN: str = "the display has no 24-bit colour mode the viewer can draw in."
+
+priv const SIGPIPE: i32 = 13
+priv const SIG_IGN: u64 = 1
+priv const PROPERTY_CHANGE_MASK: u32 = 0x400000
+priv const STRUCTURE_NOTIFY_MASK: u32 = 0x20000
+
+/// Atoms by name, in the order `ATOM_NAMES` interns them.
+struct Atoms {
+    wm_protocols: u32 = 0
+    wm_delete: u32 = 0
+    net_wm_ping: u32 = 0
+    net_wm_pid: u32 = 0
+    net_wm_name: u32 = 0
+    net_wm_icon_name: u32 = 0
+    net_wm_icon: u32 = 0
+    window_type: u32 = 0
+    type_normal: u32 = 0
+    type_menu: u32 = 0
+    type_tooltip: u32 = 0
+    active_window: u32 = 0
+    startup_id: u32 = 0
+    startup_begin: u32 = 0
+    startup_more: u32 = 0
+    user_time: u32 = 0
+    wm_state: u32 = 0
+    net_wm_state: u32 = 0
+    state_hidden: u32 = 0
+    utf8: u32 = 0
+    text: u32 = 0
+    text_plain: u32 = 0
+    text_plain_utf8: u32 = 0
+    clipboard: u32 = 0
+    targets: u32 = 0
+    timestamp: u32 = 0
+    incr: u32 = 0
+    transfer: u32 = 0
+    stamp: u32 = 0
+    xsettings_selection: u32 = 0
+    xsettings: u32 = 0
+    manager: u32 = 0
+}
+
+struct Backend {
+    d: x11.Display
+    identity: Identity
+    tried: bool = false
+    /// Why the display is gone; "" while it is not.
+    lost: str = ""
+    atoms: Atoms
+    /// The visual every window uses, and its colormap.
+    visual: u32 = 0
+    depth: u8 = 0
+    colormap: u32 = 0
+    /// An unmapped window for the clipboard, timestamps and messages.
+    helper: u32 = 0
+    windows: Vec<Win>
+    opened: u32 = 0
+    /// Events for the next `wait`.
+    out: Vec<Event>
+    keys: Keys
+    clip: Clip
+    scale: u32 = 100
+    settings_owner: u32 = 0
+    /// MIT-SHM's opcode, or 0 when pictures go by PutImage.
+    shm: u8 = 0
+    randr: u8 = 0
+    /// The startup notification this process was launched with, until the
+    /// first window shown completes it.
+    launch: str = ""
+    /// The server time of the latest event that carried one.
+    time: u32 = 0
+}
+
+fn Backend.new() -> Backend {
+    Backend {
+        d: x11.Display.closed()
+        identity: Identity { id: "omsubsys", name: "omsubsys" }
+        atoms: Atoms {}
+        windows: Vec.new<Win>()
+        out: Vec.new<Event>()
+        keys: Keys.new()
+        clip: Clip.new()
+    }
+}
+
+/// Connects on first use. False when there is no display to use.
+fn Backend.connect(mut b: Backend) -> bool needs { System, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if !b.tried {
+        b.tried = true
+        // Writing to a server that has gone must be an error, not the end of
+        // the process: ignore SIGPIPE.
+        let _ = System.signal(SIGPIPE, SIG_IGN)
+        b.launch = std.sys.Env.var("DESKTOP_STARTUP_ID") ?? std.sys.Env.var("XDG_ACTIVATION_TOKEN") ?? ""
+        match open_display() {
+            .None => b.lose(NO_DISPLAY)
+            .Some(d) => {
+                b.d = d
+                try { b.start()? } catch {
+                    x11.Unavailable { .. } => b.lose(NO_DISPLAY)
+                }
+            }
+        }
+    }
+    b.lost.is_empty()
+}
+
+fn Backend.lose(mut b: Backend, why: str) needs { System, std.os.Libc } {
+    if !b.lost.is_empty() { return }
+    b.lost = why.clone()
+    b.out.push(.DisplayLost { why: why.clone() })
+    for win in mut b.windows { detach_segment(mut win.segment) }
+    b.windows.clear()
+    x11.close(mut b.d)
+}
+
+fn Backend.atom(mut b: Backend, name: str) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
+    x11.intern_atom(mut b.d, name)?
+}
+
+fn Backend.start(mut b: Backend) needs { System, std.os.Libc, std.sys.Env } fails { x11.Unavailable } {
+    let screen = "_XSETTINGS_S${screen_number(std.sys.Env.var("DISPLAY") ?? "")}"
+    b.atoms = Atoms {
+        wm_protocols: b.atom("WM_PROTOCOLS")?
+        wm_delete: b.atom("WM_DELETE_WINDOW")?
+        net_wm_ping: b.atom("_NET_WM_PING")?
+        net_wm_pid: b.atom("_NET_WM_PID")?
+        net_wm_name: b.atom("_NET_WM_NAME")?
+        net_wm_icon_name: b.atom("_NET_WM_ICON_NAME")?
+        net_wm_icon: b.atom("_NET_WM_ICON")?
+        window_type: b.atom("_NET_WM_WINDOW_TYPE")?
+        type_normal: b.atom("_NET_WM_WINDOW_TYPE_NORMAL")?
+        type_menu: b.atom("_NET_WM_WINDOW_TYPE_POPUP_MENU")?
+        type_tooltip: b.atom("_NET_WM_WINDOW_TYPE_TOOLTIP")?
+        active_window: b.atom("_NET_ACTIVE_WINDOW")?
+        startup_id: b.atom("_NET_STARTUP_ID")?
+        startup_begin: b.atom("_NET_STARTUP_INFO_BEGIN")?
+        startup_more: b.atom("_NET_STARTUP_INFO")?
+        user_time: b.atom("_NET_WM_USER_TIME")?
+        wm_state: b.atom("WM_STATE")?
+        net_wm_state: b.atom("_NET_WM_STATE")?
+        state_hidden: b.atom("_NET_WM_STATE_HIDDEN")?
+        utf8: b.atom("UTF8_STRING")?
+        text: b.atom("TEXT")?
+        text_plain: b.atom("text/plain")?
+        text_plain_utf8: b.atom("text/plain;charset=utf-8")?
+        clipboard: b.atom("CLIPBOARD")?
+        targets: b.atom("TARGETS")?
+        timestamp: b.atom("TIMESTAMP")?
+        incr: b.atom("INCR")?
+        transfer: b.atom("OMSUBSYS_SELECTION")?
+        stamp: b.atom("OMSUBSYS_TIMESTAMP")?
+        xsettings_selection: b.atom(screen)?
+        xsettings: b.atom("_XSETTINGS_SETTINGS")?
+        manager: b.atom("MANAGER")?
+    }
+    b.choose_visual()?
+    b.helper = x11.create_hidden_window(mut b.d)?
+    x11.set_event_mask(mut b.d, b.helper, PROPERTY_CHANGE_MASK)?
+    // RESOURCE_MANAGER changes, and the MANAGER message of a new XSETTINGS owner.
+    x11.set_event_mask(mut b.d, b.d.root, PROPERTY_CHANGE_MASK | STRUCTURE_NOTIFY_MASK)?
+    b.start_keyboard()?
+    b.start_clipboard()?
+    b.shm = start_shm(mut b.d)
+    b.randr = start_randr(mut b.d)
+    b.read_scale()?
+}
+
+/// The `S` of `:N.S`.
+priv fn screen_number(display: str) -> str {
+    let parts = display.split(".")
+    if parts.len() == 2 { parts[1].clone() } else { "0" }
+}
+
+/// Pictures are 8-bit BGRA, so windows need a visual that stores pixels so.
+fn Backend.choose_visual(mut b: Backend) needs { std.os.Libc } fails { x11.Unavailable } {
+    let found: u32 = 0
+    let depth: u8 = 0
+    let root_depth = if x11.get_geometry(mut b.d, b.d.root)? is .Some(g) { g.depth } else { 0u8 }
+    if fits(b.d, b.d.root_visual, root_depth) {
+        found = b.d.root_visual
+        depth = root_depth
+    } else {
+        // A 30-bit screen, say: it still has a 24-bit visual.
+        for id in b.d.visual_ids() {
+            if fits(b.d, id, 24) {
+                found = id
+                depth = 24
+                break
+            }
+        }
+    }
+    let format_ok = if b.d.format(depth) is .Some(f) { f.bits == 32 } else { false }
+    if found == 0 || !format_ok || b.d.image_byte_order != 0 {
+        b.lose_quietly(BAD_SCREEN)
+        fail x11.Unavailable {}
+    }
+    b.visual = found
+    b.depth = depth
+    b.colormap = b.d.generate_id()
+    // CreateColormap, AllocNone.
+    let _ = x11.send_request(mut b.d, x11.request(78, 0, [b.colormap, b.d.root, found]))?
+}
+
+priv fn fits(d: x11.Display, id: u32, depth: u8) -> bool {
+    let .Some(v) = d.visual(id) else { return false }
+    (depth == 24 || depth == 32) && v.depth == depth && v.class == 4 &&
+        v.red_mask == 0xff0000 && v.green_mask == 0xff00 && v.blue_mask == 0xff
+}
+
+/// Records why, for the `lose` that follows to report.
+fn Backend.lose_quietly(mut b: Backend, why: str) {
+    b.lost = why.clone()
+    b.out.push(.DisplayLost { why: why.clone() })
+}
+
+fn Backend.find(b: Backend, id: WindowId) -> Option<u64> {
+    for i in 0..b.windows.len() {
+        if b.windows[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+fn Backend.find_x(b: Backend, window: u32) -> Option<u64> {
+    for i in 0..b.windows.len() {
+        if b.windows[i].window == window { return .Some(i) }
+    }
+    .None
+}
+
+/// Why a window could not be made.
+fn Backend.why(b: Backend) -> str {
+    if b.lost.is_empty() { LOST.clone() } else { b.lost.clone() }
+}

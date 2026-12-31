@@ -5,9 +5,9 @@ namespace linviewer
 /// The longest a frame or a queued control waits for the loop.
 priv const TURN_MS: u32 = 8
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock } {
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
-    let failed = provide { linwindow.Desktop.Native } { run(controls.sink()) }
+    let failed = provide { linwindow.System, linwindow.Desktop.Native } { run(controls.sink()) }
     std.sync.Channel.release(move controls)
     std.sys.Stdio.eprintln("omsubsys-viewer: $failed")
     1u8

@@ -1,0 +1,103 @@
+/// The display scale, from XSETTINGS as GNOME publishes it, or `Xft.dpi`.
+namespace linwindow
+
+priv const ATOM_RESOURCE_MANAGER: u32 = 23
+/// Longest settings read, in 4-byte units.
+priv const SETTINGS_WORDS: u32 = 65536
+
+/// A DPI as a percentage of 96, held to what a display could mean.
+priv fn percent(dpi_1024ths: u64) -> u32 {
+    std.num.clamp((dpi_1024ths * 100 + 96 * 512) / (96 * 1024), 50, 500).to_u32()
+}
+
+/// `Xft.dpi` in a resource database, in 1024ths.
+priv fn resource_dpi(resources: str) -> Option<u64> {
+    for line in resources.split("\n") {
+        let parts = line.split(":")
+        if parts.len() != 2 || parts[0].trim() != "Xft.dpi" { continue }
+        // Whole dots: a fraction is dropped.
+        let whole = parts[1].trim().split(".")
+        let dpi = std.num.parse_u64(whole[0]) catch {
+            std.Malformed { .. } | std.Overflow { .. } => return .None
+        }
+        if dpi == 0 || dpi > 2000 { return .None }
+        return .Some(dpi * 1024)
+    }
+    .None
+}
+
+priv fn read_number(data: [u8], at: u64, bytes: u64, little: bool) -> u64 {
+    let value: u64 = 0
+    for n in 0..bytes {
+        let byte = data[at + n].to_u64()
+        if little { value |= byte << (8 * n).to_u32() } else { value = (value << 8) | byte }
+    }
+    value
+}
+
+/// An integer setting by name from `_XSETTINGS_SETTINGS`.
+priv fn setting(data: [u8], name: str) -> Option<u64> {
+    if data.len() < 12 { return .None }
+    // LSBFirst is 0.
+    let little = data[0] == 0
+    let count = read_number(data, 8, 4, little)
+    let at: u64 = 12
+    for _ in 0..count {
+        if at + 4 > data.len() { return .None }
+        let kind = data[at]
+        let length = read_number(data, at + 2, 2, little)
+        let name_at = at + 4
+        // The name, padded to four, then the serial.
+        let value_at = name_at + (length + 3) / 4 * 4 + 4
+        if value_at + 4 > data.len() { return .None }
+        if kind == 0 && std.bytes.eq(data[name_at..name_at + length], std.bytes.of_str(name).view_of()) {
+            let value = read_number(data, value_at, 4, little)
+            return if value <= 0x7fffffff { .Some(value) } else { .None }
+        }
+        let size = match kind {
+            0 => 4u64
+            1 => {
+                let text = read_number(data, value_at, 4, little)
+                4 + (text + 3) / 4 * 4
+            }
+            2 => 8u64
+            _ => return .None
+        }
+        at = value_at + size
+    }
+    .None
+}
+
+/// What the XSETTINGS manager says, in percent; `.None` without one. Watches it.
+fn Backend.settings_percent(mut b: Backend) -> Option<u32> needs { std.os.Libc } fails { x11.Unavailable } {
+    b.settings_owner = x11.selection_owner(mut b.d, b.atoms.xsettings_selection)?
+    if b.settings_owner == 0 { return .None }
+    // PropertyChange and StructureNotify, to hear of changes and of its going.
+    x11.set_event_mask(mut b.d, b.settings_owner, PROPERTY_CHANGE_MASK | STRUCTURE_NOTIFY_MASK)?
+    let .Some(found) = x11.get_property(mut b.d, b.settings_owner, b.atoms.xsettings, 0, SETTINGS_WORDS, false)? else { return .None }
+    if setting(found.value.view_of(), "Xft/DPI") is .Some(dpi) {
+        if dpi > 0 { return .Some(percent(dpi)) }
+    }
+    if setting(found.value.view_of(), "Gdk/WindowScalingFactor") is .Some(factor) {
+        if factor > 0 && factor <= 5 { return .Some(factor.to_u32() * 100) }
+    }
+    .None
+}
+
+fn Backend.current_scale(mut b: Backend) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
+    if b.settings_percent()? is .Some(found) { return found }
+    let .Some(found) = x11.get_property(mut b.d, b.d.root, ATOM_RESOURCE_MANAGER, 0, SETTINGS_WORDS, false)? else { return 100 }
+    let text = found.value.view_of()
+    let resources = std.bytes.Bytes.new()
+    resources.push_bytes(text)
+    if resource_dpi(resources.into_str_lossy()) is .Some(dpi) { return percent(dpi) }
+    100
+}
+
+/// Reads the scale again, and tells each window of a change.
+fn Backend.read_scale(mut b: Backend) needs { std.os.Libc } fails { x11.Unavailable } {
+    let now = b.current_scale()?
+    if now == b.scale { return }
+    b.scale = now
+    for win in b.windows { b.out.push(.ScaleChanged { window: win.id, percent: now }) }
+}

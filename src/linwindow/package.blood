@@ -3,7 +3,33 @@
 Package {
     name: "linwindow"
     version: "0.1.0"
-    deps: [Dep { name: "omcore" }]
-    // For the backend, so that adding it does not change the packages above.
+    // `blood run linwindow` starts the driver the tests in `tests/` talk to.
+    entry: "linwindow.probe.main"
+    deps: [
+        Dep { name: "omcore" }
+        // For the clipboard's size limit.
+        Dep {
+            name: "protocol"
+            source: .Git {
+                url: "https://github.com/omsubsys/x11-bridge.git"
+                rev: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
+                path: "src/protocol"
+            }
+        }
+        // LOCAL X11-BRIDGE PIN (OMS-66). The `x11` package is on the unpushed
+        // x11-bridge branch oms-66-x11-package, so it comes from this computer's
+        // clone. Once that commit is pushed and merged, use
+        //   url: "https://github.com/omsubsys/x11-bridge.git"
+        // with its rev, and run `blood pkg lock`.
+        Dep {
+            name: "x11"
+            allow_ffi: true
+            source: .Git {
+                url: "file:///home/scott/Documents/github/omsubsys/x11-bridge"
+                rev: "43ac703819142b402d519ad27f5955eebfc1068c"
+                path: "src/x11"
+            }
+        }
+    ]
     ffi: Ffi { symbols: ["*"] }
 }

@@ -1,0 +1,479 @@
+/// Windows and popups.
+namespace linwindow
+
+priv const ATOM_ATOM: u32 = 4
+priv const ATOM_CARDINAL: u32 = 6
+priv const ATOM_STRING: u32 = 31
+priv const ATOM_WINDOW: u32 = 33
+priv const ATOM_WM_CLIENT_MACHINE: u32 = 36
+priv const ATOM_WM_HINTS: u32 = 35
+priv const ATOM_WM_NAME: u32 = 39
+priv const ATOM_WM_CLASS: u32 = 67
+priv const ATOM_WM_TRANSIENT_FOR: u32 = 68
+
+/// KeyPress, KeyRelease, ButtonPress, ButtonRelease, PointerMotion, Exposure,
+/// StructureNotify, FocusChange and PropertyChange.
+priv const WINDOW_EVENTS: u32 = 0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000 | 0x200000 | 0x400000
+/// SubstructureRedirect and SubstructureNotify: a message to the window manager.
+priv const TO_MANAGER: u32 = 0x180000
+/// What X's signed 16-bit coordinates allow.
+priv const MAX_SIDE: u32 = 32767
+priv const MAX_TITLE: u64 = 1024
+/// Larger icons are scaled down to this.
+priv const MAX_ICON: u32 = 256
+
+struct Win {
+    id: WindowId
+    window: u32
+    gc: u32
+    size: Size
+    popup: Option<Popup> = .None
+    mapped: bool = false
+    minimized: bool = false
+    focused: bool = false
+    /// A `resize` not yet answered.
+    asked: bool = false
+    /// The picture must be fitted again, to a new size.
+    stale: bool = false
+    /// Part of it was uncovered: what was last fitted is to be sent again.
+    exposed: bool = false
+    picture: Option<omcore.Picture> = .None
+    /// The picture fitted to the window; empty when the picture already fits.
+    fitted: Vec<u8>
+    segment: Segment
+}
+
+priv fn clamp_size(size: Size) -> Size {
+    Size { width: std.num.clamp(size.width, 1, MAX_SIDE), height: std.num.clamp(size.height, 1, MAX_SIDE) }
+}
+
+priv fn pack(x: i32, y: i32) -> u32 {
+    (x.to_u32() & 0xffff) | (y.to_u32() << 16)
+}
+
+fn Backend.send(mut b: Backend, request: std.bytes.Bytes) needs { std.os.Libc } fails { x11.Unavailable } {
+    let _ = x11.send_request(mut b.d, request)?
+}
+
+fn Backend.set_words(mut b: Backend, window: u32, property: u32, typ: u32, words: [u32])
+    needs { std.os.Libc } fails { x11.Unavailable }
+{
+    let data = std.bytes.Bytes.with_capacity(words.len() * 4)
+    for word in words { data.push_u32_le(word) }
+    let _ = x11.set_property(mut b.d, window, property, typ, 32, data.view_of())?
+}
+
+fn Backend.set_text(mut b: Backend, window: u32, property: u32, typ: u32, text: str)
+    needs { std.os.Libc } fails { x11.Unavailable }
+{
+    let _ = x11.set_property(mut b.d, window, property, typ, 8, std.bytes.of_str(text).view_of())?
+}
+
+/// An unmapped window of `size` at `(x, y)` on the root.
+fn Backend.create(mut b: Backend, x: i32, y: i32, size: Size, popup: bool) -> u32 needs { std.os.Libc } fails { x11.Unavailable } {
+    let window = b.d.generate_id()
+    // back pixel, border pixel, override redirect, event mask and colormap.
+    let words: Vec<u32> = [
+        window, b.d.root, pack(x, y), size.width | (size.height << 16),
+        // No border, InputOutput.
+        1u32 << 16, b.visual, 0x2 | 0x8 | 0x200 | 0x800 | 0x2000,
+        0, 0, if popup { 1u32 } else { 0u32 }, WINDOW_EVENTS, b.colormap
+    ]
+    if x11.checked(mut b.d, x11.request(1, b.depth, words.view_of()))? != 0 { fail x11.Unavailable {} }
+    window
+}
+
+/// Makes the graphics context and keeps the window.
+fn Backend.add(mut b: Backend, window: u32, size: Size, popup: Option<Popup>) -> WindowId
+    needs { std.os.Libc } fails { x11.Unavailable }
+{
+    let gc = b.d.generate_id()
+    // CreateGC with graphics exposures off.
+    b.send(x11.request(55, 0, [gc, window, 0x10000, 0]))?
+    b.opened += 1
+    let id = WindowId { raw: b.opened }
+    b.windows.push(Win { id: id, window: window, gc: gc, size: size, popup: popup, fitted: Vec.new<u8>(), segment: Segment.none() })
+    id
+}
+
+fn Backend.open(mut b: Backend, title: str, size: Size) -> Result<WindowId, str>
+    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if !b.connect() { return .Err(b.why()) }
+    try { .Ok(b.make_window(title, size)?) } catch {
+        x11.Unavailable { .. } => {
+            b.lose(LOST)
+            .Err(b.why())
+        }
+    }
+}
+
+fn Backend.make_window(mut b: Backend, title: str, size: Size) -> WindowId
+    needs { System, std.os.Libc, std.sys.Fs } fails { x11.Unavailable }
+{
+    let size_given = clamp_size(size)
+    let window = b.create(0, 0, size_given, false)?
+    let a_protocols: Vec<u32> = [b.atoms.wm_delete, b.atoms.net_wm_ping]
+    b.set_words(window, b.atoms.wm_protocols, ATOM_ATOM, a_protocols.view_of())?
+    // Instance and class, each ended by a NUL.
+    let class = std.bytes.Bytes.new()
+    for _ in 0..2 {
+        class.push_str(b.identity.id)
+        class.push_byte(0)
+    }
+    let _ = x11.set_property(mut b.d, window, ATOM_WM_CLASS, ATOM_STRING, 8, class.view_of())?
+    b.set_words(window, b.atoms.net_wm_pid, ATOM_CARDINAL, [System.getpid().to_u32()])?
+    let host = hostname()
+    if !host.is_empty() {
+        let _ = x11.set_property(mut b.d, window, ATOM_WM_CLIENT_MACHINE, ATOM_STRING, 8, host.view_of())?
+    }
+    b.set_words(window, b.atoms.window_type, ATOM_ATOM, [b.atoms.type_normal])?
+    // WM_HINTS: the window takes keyboard input.
+    b.set_words(window, ATOM_WM_HINTS, ATOM_WM_HINTS, [1, 1, 0, 0, 0, 0, 0, 0, 0])?
+    b.write_title(window, title)?
+    b.add(window, size_given, .None)?
+}
+
+fn Backend.write_title(mut b: Backend, window: u32, title: str) needs { std.os.Libc } fails { x11.Unavailable } {
+    let kept = clean_title(title)
+    for property in [b.atoms.net_wm_name, b.atoms.net_wm_icon_name, ATOM_WM_NAME] {
+        b.set_text(window, property, b.atoms.utf8, kept)?
+    }
+}
+
+/// Without control characters, and not endlessly long.
+priv fn clean_title(title: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for c in title.chars() {
+        if out.len() + 4 > MAX_TITLE { break }
+        let code = c
+        if code >= 0x20 && code != 0x7f {
+            let _ = out.push_scalar(code)
+        }
+    }
+    out.into_str_lossy()
+}
+
+fn Backend.set_title(mut b: Backend, id: WindowId, title: str) needs { System, std.os.Libc } {
+    let .Some(i) = b.find(id) else { return }
+    try { b.write_title(b.windows[i].window, title)? } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}
+
+/// Where a popup of `parent` goes, on the root, kept on one monitor.
+fn Backend.position(mut b: Backend, popup: Popup) -> (i32, i32) needs { std.os.Libc } fails { x11.Unavailable } {
+    let origin_x: i32 = 0
+    let origin_y: i32 = 0
+    let parent_size = Size { width: 0, height: 0 }
+    if b.find(popup.parent) is .Some(i) {
+        parent_size = b.windows[i].size
+        if x11.try_translate(mut b.d, b.windows[i].window, b.d.root, 0, 0)? is .Some(at) {
+            origin_x = at.x.to_i32()
+            origin_y = at.y.to_i32()
+        }
+    }
+    let x = origin_x + std.num.clamp(popup.at.x, -65536, 65536)
+    let y = origin_y + std.num.clamp(popup.at.y, -65536, 65536)
+    let monitors = b.monitors()?
+    // The monitor under the popup's corner, else under the parent's middle.
+    let centre = (origin_x + parent_size.width.to_i32() / 2, origin_y + parent_size.height.to_i32() / 2)
+    let area = monitor_at(monitors.view_of(), x, y) ?? monitor_at(monitors.view_of(), centre.0, centre.1) ?? monitors[0]
+    let size = clamp_size(popup.size)
+    (keep_within(x, size.width.to_i32(), area.x, area.width), keep_within(y, size.height.to_i32(), area.y, area.height))
+}
+
+fn Backend.open_popup(mut b: Backend, popup: Popup) -> Result<WindowId, str>
+    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if !b.connect() { return .Err(b.why()) }
+    if b.find(popup.parent).is_none() { return .Err("the popup's window is not open.") }
+    try { .Ok(b.make_popup(popup)?) } catch {
+        x11.Unavailable { .. } => {
+            b.lose(LOST)
+            .Err(b.why())
+        }
+    }
+}
+
+fn Backend.make_popup(mut b: Backend, popup: Popup) -> WindowId needs { std.os.Libc } fails { x11.Unavailable } {
+    let size = clamp_size(popup.size)
+    let at = b.position(popup)?
+    let window = b.create(at.0, at.1, size, true)?
+    b.set_popup_hints(window, popup)?
+    b.add(window, size, .Some(popup))?
+}
+
+fn Backend.set_popup_hints(mut b: Backend, window: u32, popup: Popup) needs { std.os.Libc } fails { x11.Unavailable } {
+    let kind = match popup.kind {
+        .Menu => b.atoms.type_menu
+        .Tooltip => b.atoms.type_tooltip
+    }
+    b.set_words(window, b.atoms.window_type, ATOM_ATOM, [kind])?
+    if b.find(popup.parent) is .Some(i) {
+        b.set_words(window, ATOM_WM_TRANSIENT_FOR, ATOM_WINDOW, [b.windows[i].window])?
+    }
+}
+
+fn Backend.place_popup(mut b: Backend, id: WindowId, popup: Popup) needs { System, std.os.Libc } {
+    let .Some(i) = b.find(id) else { return }
+    if b.windows[i].popup.is_none() { return }
+    b.windows[i].popup = .Some(popup)
+    try {
+        b.set_popup_hints(b.windows[i].window, popup)?
+        b.move_popup(i)?
+        b.repaint()?
+    } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}
+
+/// Puts popup `i` where its `Popup` says, now.
+fn Backend.move_popup(mut b: Backend, i: u64) needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(popup) = b.windows[i].popup else { return }
+    let size = clamp_size(popup.size)
+    let at = b.position(popup)?
+    // x, y, width and height.
+    b.send(x11.request(12, 0, [b.windows[i].window, 0xf, at.0.to_u32(), at.1.to_u32(), size.width, size.height]))?
+    if size != b.windows[i].size { b.resized(i, size) }
+}
+
+/// Records the content's new size.
+fn Backend.resized(mut b: Backend, i: u64, size: Size) {
+    b.windows[i].size = size
+    b.windows[i].stale = true
+    b.windows[i].asked = false
+    b.out.push(.Resized { window: b.windows[i].id, size: size })
+}
+
+fn Backend.close_window(mut b: Backend, id: WindowId) needs { System, std.os.Libc } {
+    let .Some(i) = b.find(id) else { return }
+    try {
+        release_segment(mut b.d, b.shm, mut b.windows[i].segment)?
+        // FreeGC, then DestroyWindow.
+        b.send(x11.request(60, 0, [b.windows[i].gc]))?
+        b.send(x11.request(4, 0, [b.windows[i].window]))?
+        x11.sync(mut b.d)?
+    } catch {
+        x11.Unavailable { .. } => {
+            b.lose(LOST)
+            return
+        }
+    }
+    b.windows.retain({ w => w.id != id })
+}
+
+fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.sys.Clock } {
+    let .Some(i) = b.find(id) else { return }
+    if b.windows[i].mapped { return }
+    b.windows[i].mapped = true
+    try {
+        let window = b.windows[i].window
+        if b.windows[i].popup.is_some() {
+            // The parent may have moved since the popup was placed.
+            b.move_popup(i)?
+            b.send(x11.request(8, 0, [window]))?
+            b.send(x11.request(12, 0, [window, 0x40, 0]))?
+        } else if b.launch.is_empty() {
+            // A user time of 0 asks the window manager not to focus it.
+            b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [0])?
+            b.send(x11.request(8, 0, [window]))?
+        } else {
+            // The window the launch was for: it says the launch has arrived,
+            // and may have the keyboard the launcher was given.
+            let token = std.mem.replace(mut b.launch, "")
+            b.claim(window, token)?
+            b.send(x11.request(8, 0, [window]))?
+            b.announce(token)?
+        }
+        x11.sync(mut b.d)?
+    } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}
+
+fn Backend.hide(mut b: Backend, id: WindowId) needs { System, std.os.Libc } {
+    let .Some(i) = b.find(id) else { return }
+    if !b.windows[i].mapped { return }
+    b.windows[i].mapped = false
+    b.windows[i].minimized = false
+    try {
+        let window = b.windows[i].window
+        b.send(x11.request(10, 0, [window]))?
+        if b.windows[i].popup.is_none() {
+            // ICCCM: tell the manager even if the window was already unmapped,
+            // as when minimised. An UnmapNotify.
+            b.send_event(b.d.root, TO_MANAGER, 18, 0, [b.d.root, window, 0, 0, 0, 0, 0])?
+        }
+        x11.sync(mut b.d)?
+    } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}
+
+/// SendEvent of a 32-byte event whose words after the first four bytes are
+/// `words`.
+fn Backend.send_event(mut b: Backend, to: u32, mask: u32, code: u8, detail: u8, words: [u32])
+    needs { std.os.Libc } fails { x11.Unavailable }
+{
+    let request = std.bytes.Bytes.with_capacity(44)
+    request.push_byte(25)
+    request.push_byte(0)
+    request.push_u16_le(11)
+    request.push_u32_le(to)
+    request.push_u32_le(mask)
+    request.push_byte(code)
+    request.push_byte(detail)
+    request.push_u16_le(0)
+    for word in words { request.push_u32_le(word) }
+    b.send(request)?
+}
+
+/// The time a startup or activation token carries, as `..._TIME1234`.
+priv fn token_time(token: str) -> Option<u32> {
+    let parts = token.split("_TIME")
+    if parts.len() < 2 { return .None }
+    let number = std.num.parse_u64(parts[parts.len() - 1]) catch {
+        std.Malformed { .. } | std.Overflow { .. } => return .None
+    }
+    if number == 0 || number > 0xffffffff { return .None }
+    .Some(number.to_u32())
+}
+
+/// The startup-notification message that says `token`'s launch has arrived.
+priv fn startup_remove(token: str) -> std.bytes.Bytes {
+    let message = std.bytes.Bytes.new()
+    message.push_str("remove: ID=\"")
+    for c in token.chars() {
+        let code = c
+        if code == 0 { continue }
+        if code == '"' || code == '\\' { message.push_byte('\\') }
+        let _ = message.push_scalar(code)
+    }
+    message.push_byte('"')
+    message.push_byte(0)
+    message
+}
+
+fn Backend.raise_window(mut b: Backend, id: WindowId, token: str)
+    needs { System, std.os.Libc, std.sys.Clock }
+{
+    let .Some(i) = b.find(id) else { return }
+    try { b.activate(i, token)? } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}
+
+fn Backend.activate(mut b: Backend, i: u64, token: str) needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let window = b.windows[i].window
+    if b.windows[i].popup.is_some() {
+        b.send(x11.request(12, 0, [window, 0x40, 0]))?
+        x11.sync(mut b.d)?
+        return
+    }
+    // The launch this process came from is complete once a window is up.
+    let launch = std.mem.replace(mut b.launch, "")
+    let used = if token.len() > 512 { "" } else if token.is_empty() { launch.clone() } else { token.clone() }
+    let time = b.claim(window, used)?
+    b.windows[i].mapped = true
+    // MapWindow restores a minimised window; then stack it on top.
+    b.send(x11.request(8, 0, [window]))?
+    b.send(x11.request(12, 0, [window, 0x40, 0]))?
+    // _NET_ACTIVE_WINDOW from an application.
+    b.send_event(b.d.root, TO_MANAGER, 33, 32, [window, b.atoms.active_window, 1, time, 0, 0, 0])?
+    b.announce(used)?
+    if !launch.is_empty() && launch != used { b.announce(launch)? }
+    x11.sync(mut b.d)?
+}
+
+/// Puts the token and its time on the window, before it is mapped: what Mutter
+/// and others read to let it take the focus. Returns that time.
+fn Backend.claim(mut b: Backend, window: u32, token: str) -> u32 needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    // A token without a time is as fresh as the request that carried it.
+    let time = token_time(token) ?? b.server_time()?
+    b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [time])?
+    if !token.is_empty() && token.len() <= 512 { b.set_text(window, b.atoms.startup_id, b.atoms.utf8, token)? }
+    time
+}
+
+/// Tells the desktop that `token`'s launch has arrived.
+fn Backend.announce(mut b: Backend, token: str) needs { std.os.Libc } fails { x11.Unavailable } {
+    if token.is_empty() || token.len() > 512 { return }
+    let message = startup_remove(token)
+    let at: u64 = 0
+    while at < message.len() {
+        let chunk = std.bytes.Bytes.zeroed(20)
+        chunk.copy_from_slice(0, message.view_of(), at, std.num.min(20, message.len() - at))
+        let words = std.bytes.Bytes.new()
+        words.push_u32_le(b.helper)
+        words.push_u32_le(if at == 0 { b.atoms.startup_begin } else { b.atoms.startup_more })
+        words.push_bytes(chunk.view_of())
+        let list = Vec.with_capacity<u32>(7)
+        for n in 0..7 { list.push(words.view_of().load_u32_le(n * 4)) }
+        b.send_event(b.d.root, PROPERTY_CHANGE_MASK, 33, 8, list.view_of())?
+        at += 20
+    }
+}
+
+fn Backend.resize(mut b: Backend, id: WindowId, size: Size) needs { System, std.os.Libc } {
+    let .Some(i) = b.find(id) else { return }
+    let wanted = clamp_size(size)
+    b.windows[i].asked = true
+    try {
+        // Width and height.
+        b.send(x11.request(12, 0, [b.windows[i].window, 0xc, wanted.width, wanted.height]))?
+        x11.sync(mut b.d)?
+    } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}
+
+fn Backend.size(b: Backend, id: WindowId) -> Size {
+    if b.find(id) is .Some(i) { b.windows[i].size } else { Size { width: 0, height: 0 } }
+}
+
+/// `_NET_WM_ICON`'s words: width, height, then straight-alpha ARGB.
+priv fn icon_words(icon: omcore.Picture) -> Option<std.bytes.Bytes> {
+    if !well_formed(icon) { return .None }
+    let width = icon.width
+    let height = icon.height
+    let longest = std.num.max(width, height)
+    if longest > MAX_ICON {
+        width = std.num.max((width.to_u64() * MAX_ICON.to_u64() / longest.to_u64()).to_u32(), 1)
+        height = std.num.max((height.to_u64() * MAX_ICON.to_u64() / longest.to_u64()).to_u32(), 1)
+    }
+    let pixels = if width == icon.width && height == icon.height {
+        icon.pixels.clone()
+    } else {
+        fit_pixels(icon, Size { width: width, height: height })
+    }
+    let out = std.bytes.Bytes.with_capacity(8 + pixels.len())
+    out.push_u32_le(width)
+    out.push_u32_le(height)
+    let at: u64 = 0
+    while at + 4 <= pixels.len() {
+        out.push_u32_le(straight(pixels.view_of().load_u32_le(at)))
+        at += 4
+    }
+    .Some(out)
+}
+
+/// A premultiplied ARGB pixel with its alpha divided out.
+priv fn straight(p: u32) -> u32 {
+    let a = p >> 24
+    if a == 255 || a == 0 { return p }
+    let r = std.num.min((((p >> 16) & 0xff) * 255 + a / 2) / a, 255)
+    let g = std.num.min((((p >> 8) & 0xff) * 255 + a / 2) / a, 255)
+    let bl = std.num.min(((p & 0xff) * 255 + a / 2) / a, 255)
+    (a << 24) | (r << 16) | (g << 8) | bl
+}
+
+fn Backend.set_icon(mut b: Backend, id: WindowId, icon: omcore.Picture) needs { System, std.os.Libc } {
+    let .Some(i) = b.find(id) else { return }
+    let .Some(words) = icon_words(icon) else { return }
+    try {
+        let _ = x11.set_property(mut b.d, b.windows[i].window, b.atoms.net_wm_icon, ATOM_CARDINAL, 32, words.view_of())?
+    } catch {
+        x11.Unavailable { .. } => b.lose(LOST)
+    }
+}

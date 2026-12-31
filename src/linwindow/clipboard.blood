@@ -1,0 +1,294 @@
+/// The CLIPBOARD selection both ways, with INCR for large text. Whatever owns it
+/// is another program: every wait for one has a limit, and every read a cap.
+namespace linwindow
+
+/// How long an owner may take between one step and the next.
+priv const ANSWER_MS: u64 = 1000
+/// And for a whole transfer.
+priv const TRANSFER_MS: u64 = 5000
+/// A requestor that stops asking is dropped after this.
+priv const IDLE_MS: u64 = 10000
+/// Larger values go by INCR, this much at a time.
+priv const PIECE: u64 = 65536
+priv const MAX_TRANSFERS: u64 = 16
+
+/// Text on its way to a requestor, a piece per deletion of the property.
+struct Outgoing {
+    requestor: u32
+    property: u32
+    target: u32
+    data: std.bytes.Bytes
+    at: u64
+    until: u64
+}
+
+struct Clip {
+    /// XFIXES' first event, or 0 without it.
+    xfixes_event: u8 = 0
+    owned: Option<str> = .None
+    /// When the text was taken up.
+    since: u32 = 0
+    changes: i64 = 0
+    sending: Vec<Outgoing>
+}
+
+fn Clip.new() -> Clip {
+    Clip { sending: Vec.new<Outgoing>() }
+}
+
+fn Backend.start_clipboard(mut b: Backend) needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(xfixes) = x11.start_xfixes(mut b.d)? else { return }
+    b.clip.xfixes_event = xfixes.1
+    // SelectSelectionInput: a new owner, its window destroyed, its client gone.
+    if x11.checked(mut b.d, x11.request(xfixes.0, 2, [b.helper, b.atoms.clipboard, 7]))? != 0 { fail x11.Unavailable {} }
+}
+
+/// An XFIXES notice that the clipboard has a new owner, or none.
+fn Backend.owner_changed(mut b: Backend, event: [u8]) {
+    if event.load_u32_le(12) != b.atoms.clipboard { return }
+    // This process's own writes are counted where they are made.
+    if event.load_u32_le(8) == b.helper { return }
+    b.clip.owned = .None
+    b.clip.changes += 1
+    b.out.push(.ClipboardChanged)
+}
+
+fn Backend.set_clipboard(mut b: Backend, text: str) -> bool
+    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if !b.connect() || text.len() > protocol.MAX_CLIPBOARD { return false }
+    try { b.own_clipboard(text)? } catch {
+        x11.Unavailable { .. } => {
+            b.lose(LOST)
+            false
+        }
+    }
+}
+
+fn Backend.own_clipboard(mut b: Backend, text: str) -> bool needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let time = b.server_time()?
+    // Set before the server is asked: requests can come in while waiting.
+    b.clip.owned = .Some(text.clone())
+    b.clip.since = time
+    // SetSelectionOwner.
+    b.send(x11.request(22, 0, [b.helper, b.atoms.clipboard, time]))?
+    if x11.selection_owner(mut b.d, b.atoms.clipboard)? != b.helper {
+        b.clip.owned = .None
+        return false
+    }
+    b.clip.changes += 1
+    true
+}
+
+fn Backend.clipboard_change(mut b: Backend) -> i64 needs { System, std.os.Libc, std.sys.Clock } {
+    if b.tried && b.lost.is_empty() {
+        try { b.pump()? } catch {
+            x11.Unavailable { .. } => b.lose(LOST)
+        }
+    }
+    b.clip.changes
+}
+
+fn Backend.clipboard_text(mut b: Backend) -> Option<str>
+    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    if !b.connect() { return .None }
+    try { b.read_clipboard()? } catch {
+        x11.Unavailable { .. } => {
+            b.lose(LOST)
+            .None
+        }
+    }
+}
+
+fn Backend.read_clipboard(mut b: Backend) -> Option<str> needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let owner = x11.selection_owner(mut b.d, b.atoms.clipboard)?
+    if owner == 0 { return .None }
+    if owner == b.helper { return b.clip.owned.clone() }
+    let until = std.sys.Clock.now() + TRANSFER_MS * MILLISECOND
+    // UTF-8 if it can; old programs have only Latin-1.
+    for target in [b.atoms.utf8, ATOM_STRING] {
+        match b.fetch(target, until)? {
+            .Refused => continue
+            .Failed => return .None
+            .Value(data) => return text_in(data, target == ATOM_STRING)
+        }
+    }
+    .None
+}
+
+/// Text as it was sent, NUL bytes and all. `.None` when it is not the UTF-8 it
+/// claims to be, or too long to pass on.
+priv fn text_in(move data: std.bytes.Bytes, latin: bool) -> Option<str> {
+    let text = if latin { from_latin1(data.view_of()) } else {
+        try { data.into_str()? } catch {
+            std.Malformed { .. } => return .None
+        }
+    }
+    if text.len() > protocol.MAX_CLIPBOARD { .None } else { .Some(text) }
+}
+
+enum Fetched {
+    Value(std.bytes.Bytes)
+    /// The owner has nothing in this form.
+    Refused
+    /// It did not answer in time, or sent too much.
+    Failed
+}
+
+fn Backend.fetch(mut b: Backend, target: u32, until: u64) -> Fetched needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let helper = b.helper
+    let property = b.atoms.transfer
+    let selection = b.atoms.clipboard
+    // DeleteProperty: nothing of an earlier transfer is left.
+    b.send(x11.request(19, 0, [helper, property]))?
+    let time = b.server_time()?
+    x11.convert_selection(mut b.d, helper, selection, target, property, time)?
+    let answered = b.await_event(b.step(until), { event =>
+        x11.event_kind(event) == 31 && event.load_u32_le(8) == helper && event.load_u32_le(12) == selection &&
+            event.load_u32_le(16) == target && event.load_u32_le(4) == time
+    })?
+    let .Some(answer) = answered else { return .Failed }
+    if answer.view_of().load_u32_le(20) == 0 { return .Refused }
+    let words = (protocol.MAX_CLIPBOARD / 4 + 1).to_u32()
+    let .Some(first) = x11.get_property(mut b.d, helper, property, 0, words, false)? else { return .Failed }
+    if first.typ != b.atoms.incr {
+        if first.typ != target && first.typ != 0 {
+            b.send(x11.request(19, 0, [helper, property]))?
+            return .Refused
+        }
+        // Deleted here rather than by the read, which keeps a value too long.
+        b.send(x11.request(19, 0, [helper, property]))?
+        if first.bytes_after != 0 || first.format != 8 || first.value.len() > protocol.MAX_CLIPBOARD { return .Failed }
+        return .Value(first.value.clone())
+    }
+    // INCR: deleting the property asks for each piece; an empty one ends it.
+    b.send(x11.request(19, 0, [helper, property]))?
+    let all = std.bytes.Bytes.new()
+    loop {
+        let piece = b.await_event(b.step(until), { event =>
+            x11.event_kind(event) == 28 && event.load_u32_le(4) == helper && event.load_u32_le(8) == property && event[16] == 0
+        })?
+        if piece.is_none() { return .Failed }
+        let .Some(next) = x11.get_property(mut b.d, helper, property, 0, words, true)? else { return .Failed }
+        if next.typ == 0 { continue }
+        if next.typ != target {
+            b.send(x11.request(19, 0, [helper, property]))?
+            return .Refused
+        }
+        if next.bytes_after != 0 || next.format != 8 || all.len() + next.value.len() > protocol.MAX_CLIPBOARD {
+            b.send(x11.request(19, 0, [helper, property]))?
+            return .Failed
+        }
+        if next.value.is_empty() { return .Value(all) }
+        all.push_bytes(next.value.view_of())
+    }
+}
+
+/// The end of the next step of a transfer that must be over by `until`.
+fn Backend.step(b: Backend, until: u64) -> u64 needs { std.sys.Clock } {
+    std.num.min(std.sys.Clock.now() + ANSWER_MS * MILLISECOND, until)
+}
+
+priv fn from_latin1(data: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for byte in data { let _ = out.push_scalar(byte.to_u32()) }
+    out.into_str_lossy()
+}
+
+priv fn to_latin1(text: str) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    for c in text.chars() {
+        let code = c
+        out.push_byte(if code < 256 { code.to_u8() } else { '?' })
+    }
+    out
+}
+
+fn Backend.selection_cleared(mut b: Backend, event: [u8]) needs { std.os.Libc } fails { x11.Unavailable } {
+    if event.load_u32_le(8) != b.helper || event.load_u32_le(12) != b.atoms.clipboard { return }
+    // It can be stale: the text may have taken the selection back since.
+    if x11.selection_owner(mut b.d, b.atoms.clipboard)? != b.helper { b.clip.owned = .None }
+}
+
+/// SelectionRequest: another program wants the text.
+fn Backend.selection_asked(mut b: Backend, event: [u8]) needs { std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let time = event.load_u32_le(4)
+    let requestor = event.load_u32_le(12)
+    let selection = event.load_u32_le(16)
+    let target = event.load_u32_le(20)
+    // Obsolete requestors pass no property and expect the target's name.
+    let property = if event.load_u32_le(24) == 0 { target } else { event.load_u32_le(24) }
+    let stored = event.load_u32_le(8) == b.helper && selection == b.atoms.clipboard && b.answer(requestor, target, property)?
+    x11.notify_selection(mut b.d, requestor, selection, target, if stored { property } else { 0 }, time)?
+}
+
+/// Puts `target`'s form of the text on the requestor's property.
+fn Backend.answer(mut b: Backend, requestor: u32, target: u32, property: u32) -> bool
+    needs { std.os.Libc, std.sys.Clock } fails { x11.Unavailable }
+{
+    let .Some(text) = b.clip.owned else { return false }
+    if target == b.atoms.targets {
+        let list: Vec<u32> = [
+            b.atoms.targets, b.atoms.timestamp, b.atoms.utf8, b.atoms.text,
+            b.atoms.text_plain_utf8, b.atoms.text_plain, ATOM_STRING
+        ]
+        let data = std.bytes.Bytes.new()
+        for atom in list { data.push_u32_le(atom) }
+        return x11.set_property(mut b.d, requestor, property, ATOM_ATOM, 32, data.view_of())?
+    }
+    if target == b.atoms.timestamp {
+        let data = std.bytes.Bytes.new()
+        data.push_u32_le(b.clip.since)
+        return x11.set_property(mut b.d, requestor, property, ATOM_CARDINAL, 32, data.view_of())?
+    }
+    let latin = target == ATOM_STRING
+    if !latin && target != b.atoms.utf8 && target != b.atoms.text && target != b.atoms.text_plain_utf8 &&
+        target != b.atoms.text_plain {
+        return false
+    }
+    let typ = if target == b.atoms.text { b.atoms.utf8 } else { target }
+    let data = if latin { to_latin1(text) } else {
+        let copy = std.bytes.Bytes.with_capacity(text.len())
+        copy.push_str(text)
+        copy
+    }
+    if data.len() <= PIECE {
+        return x11.set_property(mut b.d, requestor, property, typ, 8, data.view_of())?
+    }
+    if b.clip.sending.len() >= MAX_TRANSFERS { return false }
+    // Hear the requestor delete the property; our own window already does.
+    if requestor != b.helper { x11.set_event_mask(mut b.d, requestor, PROPERTY_CHANGE_MASK)? }
+    let size = std.bytes.Bytes.new()
+    size.push_u32_le(data.len().to_u32())
+    if !x11.set_property(mut b.d, requestor, property, b.atoms.incr, 32, size.view_of())? { return false }
+    b.clip.sending.retain({ t => t.requestor != requestor || t.property != property })
+    b.clip.sending.push(Outgoing {
+        requestor: requestor, property: property, target: typ, data: data, at: 0
+        until: std.sys.Clock.now() + IDLE_MS * MILLISECOND
+    })
+    true
+}
+
+/// A requestor has taken a piece: give it the next, an empty one at the end.
+fn Backend.transfer_on(mut b: Backend, window: u32, property: u32) needs { std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    for i in 0..b.clip.sending.len() {
+        if b.clip.sending[i].requestor != window || b.clip.sending[i].property != property { continue }
+        let at = b.clip.sending[i].at
+        let end = std.num.min(at + PIECE, b.clip.sending[i].data.len())
+        let kept = x11.set_property(mut b.d, window, property, b.clip.sending[i].target, 8,
+            b.clip.sending[i].data.view_range(at, end))?
+        b.clip.sending[i].at = end
+        b.clip.sending[i].until = std.sys.Clock.now() + IDLE_MS * MILLISECOND
+        if !kept || at == end {
+            b.clip.sending.retain({ t => t.requestor != window || t.property != property })
+        }
+        return
+    }
+}
+
+fn Backend.expire_transfers(mut b: Backend) needs { std.sys.Clock } {
+    if b.clip.sending.is_empty() { return }
+    let now = std.sys.Clock.now()
+    b.clip.sending.retain({ t => t.until > now })
+}
