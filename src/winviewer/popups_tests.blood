@@ -1,0 +1,125 @@
+namespace winviewer
+
+priv fn slot(id: str, parent: str) -> Slot { Slot { id: id.clone(), parent: parent.clone(), shown: true, menu: !parent.is_empty() } }
+
+test "typing in a second ordinary window goes to no other stream" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", ""), slot("3", "1")]
+    assert key_target(slots.view_of(), 1) == 1
+    // The first window's popup takes the first window's keys only.
+    assert key_target(slots.view_of(), 0) == 2
+}
+
+test "keys go to the newest open popup of the focused window" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", "1"), slot("3", "2")]
+    assert key_target(slots.view_of(), 0) == 2
+    slots[2].shown = false
+    assert key_target(slots.view_of(), 0) == 1
+    slots[1].shown = false
+    assert key_target(slots.view_of(), 0) == 0
+}
+
+test "a tooltip is a popup that takes no keys" {
+    let tip: Option<omcore.Place> = .Some(omcore.Place { kind: protocol.PLACE_TOOLTIP, parent: 1, x: 0, y: 0 })
+    let menu: Option<omcore.Place> = .Some(omcore.Place { kind: protocol.PLACE_MENU, parent: 1, x: 0, y: 0 })
+    assert is_popup(tip) && !is_menu(tip)
+    assert is_popup(menu) && is_menu(menu)
+    assert !is_popup(.None) && !is_menu(.None)
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", "1")]
+    slots[1].menu = false
+    assert key_target(slots.view_of(), 0) == 0
+}
+
+test "typed characters and composition are routed as keys are" {
+    assert is_keyboard(win.WM_CHAR) && is_keyboard(win.EVENT_COMPOSING) && is_keyboard(win.WM_KEYDOWN)
+    assert !is_keyboard(win.WM_LBUTTONDOWN)
+}
+
+test "closing a window takes its own popups only" {
+    let slots: Vec<Slot> = [slot("1", ""), slot("2", ""), slot("3", "1"), slot("4", "3"), slot("5", "2")]
+    assert belongs_to(slots.view_of(), 2, 0) && belongs_to(slots.view_of(), 3, 0)
+    assert !belongs_to(slots.view_of(), 4, 0) && !belongs_to(slots.view_of(), 1, 0)
+}
+
+test "without the agent's word every window is ordinary" {
+    assert popup_owner(.None, ["1"]).is_none()
+    assert popup_owner(.Some(omcore.Place { kind: protocol.PLACE_WINDOW, parent: 1, x: 0, y: 0 }), ["1"]).is_none()
+    assert popup_owner(.Some(omcore.Place { kind: protocol.PLACE_MENU, parent: 1, x: 0, y: 0 }), []).is_none()
+}
+
+test "a popup's parent is one of the viewer's windows, else it goes by the pointer" {
+    let .Some(named) = popup_owner(.Some(omcore.Place { kind: protocol.PLACE_MENU, parent: 2, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
+    assert named.id == "2" && !named.by_pointer
+    for parent in [0u32, 9u32] {
+        let .Some(owner) = popup_owner(.Some(omcore.Place { kind: protocol.PLACE_MENU, parent: parent, x: 0, y: 0 }), ["1", "2"]) else { assert false; return }
+        assert owner.id == "1" && owner.by_pointer
+    }
+}
+
+test "a popup is placed over its parent at the parent's scale and kept on the monitor" {
+    let work: (i32, i32, i32, i32) = (0, 0, 1920, 1040)
+    assert popup_rect((100, 50), (800, 600), (800, 600), (10, 20), (304, 355), work) == (110, 70, 304, 355)
+    assert popup_rect((100, 50), (800, 600), (1200, 900), (10, 20), (304, 355), work) == (115, 80, 456, 533)
+    assert popup_rect((1800, 900), (800, 600), (800, 600), (0, 0), (304, 355), work) == (1616, 685, 304, 355)
+    assert popup_rect((0, 0), (800, 600), (800, 600), (-5, -5), (10, 10), work) == (0, 0, 10, 10)
+    // Whatever the agent says, it stays on the monitor.
+    assert popup_rect((0, 0), (800, 600), (800, 600), (2147483647, -2147483647), (10, 10), work) == (1910, 0, 10, 10)
+}
+
+priv fn menu_of(parent: u32) -> Option<omcore.Place> {
+    .Some(omcore.Place { kind: protocol.PLACE_MENU, parent: parent, x: 0, y: 0 })
+}
+
+test "a reused menu hangs from the window it is opened on each time" {
+    let anchors: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600)), ("2", 200, (640, 480))]
+    let .Some(first) = attach(menu_of(1), anchors.view_of(), .None, (0, 0)) else { assert false; return }
+    assert first.parent == "1" && first.owner == 100
+    // The agent says it now belongs to the second document.
+    let .Some(moved) = attach(menu_of(2), anchors.view_of(), .Some(first), (0, 0)) else { assert false; return }
+    assert moved.parent == "2" && moved.owner == 200 && moved.guest.0 == 640
+}
+
+test "a popup is scaled by its owner's size as it is now" {
+    let before: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600))]
+    let .Some(first) = attach(menu_of(1), before.view_of(), .None, (0, 0)) else { assert false; return }
+    let after: Vec<(str, u64, (u32, u32))> = [("1", 100, (1024, 768))]
+    let .Some(again) = attach(menu_of(1), after.view_of(), .Some(first), (0, 0)) else { assert false; return }
+    assert again.guest.0 == 1024 && again.guest.1 == 768
+}
+
+test "a popup placed by the pointer takes it afresh each showing and keeps it meanwhile" {
+    let anchors: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600))]
+    let .Some(first) = attach(menu_of(0), anchors.view_of(), .None, (5, 5)) else { assert false; return }
+    let .Some(kept) = attach(menu_of(0), anchors.view_of(), .Some(first), (9, 9)) else { assert false; return }
+    assert kept.by_pointer == .Some((5, 5))
+    let .Some(shown_again) = attach(menu_of(0), anchors.view_of(), .None, (9, 9)) else { assert false; return }
+    assert shown_again.by_pointer == .Some((9, 9))
+}
+
+/// One loop turn for a reused menu with a window, last hung from document "1".
+priv fn turn(has_frame: bool, parent: u32) -> Step {
+    let anchors: Vec<(str, u64, (u32, u32))> = [("1", 100, (800, 600)), ("2", 200, (640, 480))]
+    step("9", menu_of(parent), 5, "1", has_frame, .None, anchors.view_of(), (0, 0))
+}
+
+test "a hidden menu waits for a new frame, then hangs from where it is opened" {
+    assert turn(false, 1) is .Stay
+    let .Hang(found) = turn(true, 2) else { assert false; return }
+    assert found.parent == "2" && found.owner == 200
+}
+
+test "closing a window does not take a menu hidden over it" {
+    // The turn after hiding leaves it undecided, so it belongs to no window.
+    let decided = turn(false, 1) is .Hang(_)
+    let slots: Vec<Slot> = [slot("1", ""), slot("9", "")]
+    slots[1].parent = slot_parent(decided, "1")
+    assert !belongs_to(slots.view_of(), 1, 0)
+}
+
+test "a popup is not shown while its owner is minimised, and is on restore" {
+    assert !popup_to_show(5, true, true, true)
+    assert !popup_to_show(0, true, true, true)
+    // Restored: shown if it is still hidden, and left alone if Windows did it.
+    assert popup_to_show(5, true, true, false)
+    assert popup_to_show(0, true, true, false)
+    assert !popup_to_show(5, true, false, false)
+}

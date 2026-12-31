@@ -66,12 +66,8 @@ priv fn modal_turn(owner: u64, message: win.Message) -> bool
         .Some(open) => {
             let Open { windows, errors } = open
             let taken = false
-            for i in 0u64..windows.len() {
-                if message.message != 0x0113u32 && windows[i].window == message.window {
-                    taken = windows[i].handle(message)
-                }
-                windows[i].turn(mut errors)
-            }
+            if message.message != 0x0113u32 { taken = deliver(mut windows, message) }
+            for i in 0u64..windows.len() { windows[i].turn(mut errors) }
             std.hot.box_put(owner - 1, Option<Open>.Some(Open { windows: windows, errors: errors }))
             taken
         }

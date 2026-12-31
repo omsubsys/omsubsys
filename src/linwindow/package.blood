@@ -12,7 +12,7 @@ Package {
             name: "protocol"
             source: .Git {
                 url: "https://github.com/omsubsys/x11-bridge.git"
-                rev: "be60f53a4959b8ec0765e8b9a102ddee93ac7a40"
+                rev: "1840fdb8716f564984bed053a22ea015224e94e8"
                 path: "src/protocol"
             }
         }
@@ -26,7 +26,7 @@ Package {
             allow_ffi: true
             source: .Git {
                 url: "file:///home/scott/Documents/github/omsubsys/x11-bridge"
-                rev: "43ac703819142b402d519ad27f5955eebfc1068c"
+                rev: "28da7dbff4f8288f3e51e939a58ca5b85fa5ab59"
                 path: "src/x11"
             }
         }

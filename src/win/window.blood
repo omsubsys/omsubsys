@@ -69,7 +69,10 @@ pub shareable extern service User {
     fn monitor_of(window: u64, flags: u32) -> u64 = "MonitorFromWindow";
     fn monitor_info(monitor: u64, mut info: MonitorInfo) -> i32 = "GetMonitorInfoW";
     fn is_iconic(window: u64) -> i32 = "IsIconic";
+    fn get_ancestor(window: u64, flags: u32) -> u64 = "GetAncestor";
     fn is_zoomed(window: u64) -> i32 = "IsZoomed";
+    fn client_to_screen(window: u64, mut point: Point) -> i32 = "ClientToScreen";
+    fn cursor_position(mut at: Point) -> i32 = "GetCursorPos";
     fn screen_to_client(window: u64, mut point: Point) -> i32 = "ScreenToClient";
     fn is_visible(window: u64) -> i32 = "IsWindowVisible";
     fn set_timer(window: u64, id: u64, ms: u32, procedure: u64) -> u64 = "SetTimer";
@@ -111,14 +114,16 @@ pub fn register_window_class(procedure: u64) -> bool needs { User, Kernel, std.U
     User.register_class(info) != 0u16
 }
 
-/// A shown window with a 960x640 logical client area, or 0. `block` is its
+/// A shown window with a client area of `size`, else 960x640 logical, or 0. `block` is its
 /// surface.
-pub fn open_window(title: str, block: u64) -> u64 needs { User, Kernel, std.Unsafe } {
+pub fn open_window(title: str, block: u64, size: Option<(u32, u32)>) -> u64 needs { User, Kernel, std.Unsafe } {
     let dpi = User.dpi_for_system().to_i32()
     let area = Rect { left: 0, top: 0, right: 1280, bottom: 720 }
     // SPI_GETWORKAREA
     let _ = User.work_area(48u32, 0u32, mut area, 0u32)
-    let outer = Rect { left: 0, top: 0, right: 960 * dpi / 96, bottom: 640 * dpi / 96 }
+    // `size` is in pixels, to show a picture as it is.
+    let client = if size is .Some(own) { (own.0.to_i32(), own.1.to_i32()) } else { (960 * dpi / 96, 640 * dpi / 96) }
+    let outer = Rect { left: 0, top: 0, right: client.0, bottom: client.1 }
     let _ = User.adjust_for_dpi(mut outer, STYLE, 0, 0u32, dpi.to_u32())
     let width = std.num.min(outer.right - outer.left, area.right - area.left)
     let height = std.num.min(outer.bottom - outer.top, area.bottom - area.top)
@@ -157,6 +162,60 @@ pub fn error_box(title: str, text: str) needs { User, Kernel, std.Unsafe } {
     free(heading)
 }
 
+/// The client area's top left on screen, and the monitor's work area.
+pub fn client_origin(window: u64) -> ((i32, i32), (i32, i32, i32, i32)) needs { User } {
+    let at = Point { x: 0, y: 0 }
+    let _ = User.client_to_screen(window, mut at)
+    let zero = Rect { left: 0, top: 0, right: 0, bottom: 0 }
+    let info = MonitorInfo { size: 40u32, monitor: zero, work: zero, flags: 0u32 }
+    let _ = User.monitor_info(User.monitor_of(window, 2u32), mut info)
+    ((at.x, at.y), (info.work.left, info.work.top, info.work.right, info.work.bottom))
+}
+
+pub fn pointer_position() -> (i32, i32) needs { User } {
+    let at = Point { x: 0, y: 0 }
+    let _ = User.cursor_position(mut at)
+    (at.x, at.y)
+}
+
+/// A borderless window owned by `owner`, with no taskbar button, shown without
+/// taking the keyboard. `rect` is left, top, width, height.
+pub fn open_popup(owner: u64, rect: (i32, i32, i32, i32), block: u64) -> u64 needs { User, Kernel, std.Unsafe } {
+    let name = wide_alloc(VIEWER_CLASS)
+    // WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE, WS_POPUP
+    let window = User.create_window(0x08000080u32, name, 0u64, 0x80000000u32, rect.0, rect.1, rect.2, rect.3, owner, 0u64, Kernel.module_handle(0u64), block)
+    free(name)
+    // SW_SHOWNOACTIVATE
+    if window != 0u64 { let _ = User.show_window(window, 4) }
+    window
+}
+
+/// Changes which window a popup is owned by; 0 for none, so that closing its
+/// last owner does not destroy a hidden popup.
+pub fn set_popup_owner(window: u64, owner: u64) needs { User } {
+    // GWLP_HWNDPARENT
+    let _ = User.set_data(window, -8, owner)
+}
+
+pub fn move_popup(window: u64, rect: (i32, i32, i32, i32)) needs { User } {
+    // SWP_NOZORDER | SWP_NOACTIVATE
+    let _ = User.set_window_pos(window, 0u64, rect.0, rect.1, rect.2, rect.3, 0x14u32)
+}
+
+/// Whether the window, or the one that owns it through any number of popups,
+/// is minimised.
+pub fn minimised(window: u64) -> bool needs { User } {
+    // GA_ROOTOWNER
+    window != 0u64 && User.is_iconic(User.get_ancestor(window, 3u32)) != 0
+}
+
+/// Puts a popup above the other windows without giving it the keyboard.
+pub fn raise_popup(window: u64) needs { User } {
+    // HWND_TOP; SWP_NOSIZE | SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOOWNERZORDER:
+    // the owner stays where it is, and an owned window is always above it.
+    let _ = User.set_window_pos(window, 0u64, 0, 0, 0, 0, 0x213u32)
+}
+
 /// Moves and shrinks the window to fit its monitor's work area.
 pub fn keep_on_screen(window: u64) needs { User } {
     if User.is_iconic(window) != 0 || User.is_zoomed(window) != 0 { return }
@@ -187,6 +246,12 @@ pub fn window_proc(window: u64, message: u32, wparam: u64, lparam: i64) -> i64 n
         let block = User.get_data(window, -21)
         if block == 0u64 { return User.default_proc(window, message, wparam, lparam) }
         match message {
+            // WM_MOUSEACTIVATE: a click in a popup leaves the keyboard where it
+            // is (MA_NOACTIVATE).
+            0x0021u32 => {
+                // GWL_EXSTYLE, WS_EX_NOACTIVATE
+                if User.get_data(window, -20) & 0x08000000u64 != 0u64 { 3i64 } else { User.default_proc(window, message, wparam, lparam) }
+            }
             // WM_PAINT
             0x000Fu32 => {
                 let paint = PaintStruct { dc: 0u64, erase: 0, paint: Rect { left: 0, top: 0, right: 0, bottom: 0 }, restore: 0, update: 0, reserved: [0u8; 32] }
