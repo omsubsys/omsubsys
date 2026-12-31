@@ -93,7 +93,7 @@ priv fn start(paths: omcore.Paths, move refused: str) -> panels.State needs { st
 }
 
 priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>) -> u8
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals }
+    needs { ui.WindowHost, linwindow.System, std.os.Libc, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals }
 {
     let places = Places { here: setup.here.clone(), folder: setup.folder.clone() }
     let stop = "${setup.folder}/quit-${std.sys.Process.pid()}"
@@ -121,6 +121,8 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
     let manager_named = false
     let blink_launcher = false
     let blink_manager = false
+    // The activation token of a later launch, until a raise has used it.
+    let token = ""
     while !quit && !r.should_exit() {
         r.sh.clear()
         let show = launcher_shown(was_shown, s) && !blink_launcher
@@ -153,6 +155,8 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
         if !opened {
             if !r.is_open(.Launcher) && !r.is_open(.Machines) { break }
             opened = true
+            // `ui` does not say that the launch has arrived.
+            linwindow.complete_startup(linviewer.activation_token())
         }
         let pump = r.begin_pre_shell()
         loop {
@@ -194,22 +198,27 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
         if quit { break }
         let changed = panels.keep_focus(mut s, mut r, mut was_active) || blinked
         if signals is .Ok(watcher) && (try std.sys.Signals.try_recv(watcher)) is .Ok(.Some(_)) { break }
-        if instance is .Some(found) && found.asked() {
+        if instance is .Some(found) && found.asked() is .Some(sent) {
+            token = sent.clone()
+            // A window still to be shown is raised by being shown.
+            if !shown && !manager_shown { linwindow.complete_startup(token) }
             come_forward(mut s, was_shown)
             changed = true
         }
-        // There is no call to raise a window: one that is not in front is
-        // hidden for a turn and shown again.
+        // `ui` cannot raise a window. On X11 it is done beside it; on Wayland
+        // one that is not in front is hidden for a turn and shown again.
         if s.raise {
             s.raise = false
             let front = (r.window(.Launcher)).map({ move w => w.focused }) ?? false
-            if shown && !front { blink_launcher = true }
+            if shown && !linwindow.raise_own_window(TITLE, token) && !front { blink_launcher = true }
         }
         if s.manage.raise {
             s.manage.raise = false
             let front = (r.window(.Machines)).map({ move w => w.focused }) ?? false
-            if manager_shown && !front { blink_manager = true }
+            let title: str = if manager_named { MACHINES_TITLE } else { TITLE }
+            if manager_shown && !linwindow.raise_own_window(title, token) && !front { blink_manager = true }
         }
+        token = ""
         let now = std.sys.Clock.now()
         // Only the window with the progress bar, and only when the bar moves.
         if s.tick(now) { r.invalidate(.Machines) }
@@ -322,7 +331,17 @@ priv fn program_folder(program: str) -> str {
     program[0u64..cut].clone()
 }
 
-pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
+/// Under Wayland `ui`'s window has no title bar; on Xwayland it has one, and is
+/// as sharp. Without an X display that answers, stay on Wayland.
+priv fn prefer_xwayland() needs { linwindow.Environment, std.os.Libc, std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("WAYLAND_DISPLAY") is .None || std.sys.Env.var_non_empty("DISPLAY") is .None { return }
+    if linwindow.display_answers() { linwindow.leave_wayland() }
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.os.Libc } {
+    // First, as `ui` picks its display from the environment and no thread may be
+    // running while that changes.
+    provide { linwindow.Environment } { prefer_xwayland() }
     let .Ok(program) = try std.sys.Process.self_path() else {
         std.sys.Stdio.eprintln("omsubsys: cannot find its own program file.")
         return 1u8
@@ -353,7 +372,7 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Thre
         let instance: Option<Instance> = match move held {
             .Mine(mine) => .Some(move mine)
             .Running(socket) => {
-                if notify(socket) { return 0u8 }
+                if notify(socket, linviewer.activation_token()) { return 0u8 }
                 std.sys.Stdio.eprintln("omsubsys: already running, but it does not answer.")
                 return 1u8
             }
@@ -369,6 +388,6 @@ pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Thre
             folder: logs
         }
         let s = start(paths, move refused)
-        provide { ui.WindowHost } { serve(mut s, setup, move instance) }
+        provide { ui.WindowHost, linwindow.System } { serve(mut s, setup, move instance) }
     }
 }

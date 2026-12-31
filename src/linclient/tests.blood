@@ -114,7 +114,7 @@ priv fn one_launcher() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys
     let folder = "$runtime/omsubsys"
     match move claim(folder, "/a/target") {
         .Mine(first) => {
-            assert !first.asked()
+            assert first.asked().is_none()
             second_launch(first, folder)
             first.release()
         }
@@ -136,9 +136,9 @@ priv fn claimed(folder: str, target: str) -> bool needs { std.sys.Fs, std.sys.Un
 priv fn second_launch(first: Instance, folder: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock } {
     match move claim(folder, "/a/target") {
         .Running(socket) => {
-            assert notify(socket)
-            assert first.asked()
-            assert !first.asked()
+            assert notify(socket, "seat_TIME42")
+            assert first.asked() == .Some("seat_TIME42")
+            assert first.asked().is_none()
         }
         .Mine(second) => { second.release(); assert false }
         .Unavailable(_) => assert false

@@ -1,0 +1,85 @@
+/// For a program whose windows another library draws (the launcher, drawn by
+/// `ui`): the X11 calls that library lacks.
+namespace linwindow
+
+/// `unsetenv` reads a C string; the length a slice adds is ignored.
+pub extern service Environment {
+    fn unsetenv(name: [u8]) -> i32 = "unsetenv";
+}
+
+/// Whether the X display in `DISPLAY` lets this program in.
+pub fn display_answers() -> bool needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let .Some(d) = open_display() else { return false }
+    x11.close(mut d)
+    true
+}
+
+/// Takes `WAYLAND_DISPLAY` from this process and those it starts, so that a
+/// library opening windows later uses X11. Call before any thread is started.
+pub fn leave_wayland() needs { Environment } {
+    let _ = Environment.unsetenv(std.bytes.of_str("WAYLAND_DISPLAY\0").view_of())
+}
+
+/// Tells the desktop that the launch which gave `token` has arrived, ending its
+/// busy cursor. Nothing happens without a token or an X display.
+pub fn complete_startup(token: str) needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if token.is_empty() { return }
+    let b = Backend.new()
+    if b.connect() {
+        try {
+            b.announce(token)?
+            x11.sync(mut b.d)?
+        } catch {
+            x11.Unavailable { .. } => {}
+        }
+    }
+    x11.close(mut b.d)
+}
+
+/// Brings this process's window titled `title` to the front with the keyboard,
+/// restoring it if minimised. `token` is the activation token of the launch
+/// that asked, or "", and that launch is completed. False when there is no such
+/// window to raise.
+pub fn raise_own_window(title: str, token: str) -> bool needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let b = Backend.new()
+    let raised = false
+    if b.connect() {
+        try { raised = b.raise_titled(title, token)? } catch {
+            x11.Unavailable { .. } => {}
+        }
+    }
+    x11.close(mut b.d)
+    raised
+}
+
+/// The window manager's list holds the client windows themselves, under any
+/// frames it has put round them.
+fn Backend.raise_titled(mut b: Backend, title: str, token: str) -> bool
+    needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable }
+{
+    let list = b.atom("_NET_CLIENT_LIST")?
+    let .Some(clients) = x11.get_property(mut b.d, b.d.root, list, 0, 4096, false)? else { return false }
+    if clients.format != 32 { return false }
+    let ours = System.getpid()
+    let wanted = std.bytes.of_str(title)
+    let used = if token.len() > 512 { "" } else { token.clone() }
+    for n in 0..clients.value.len() / 4 {
+        let window = clients.value.view_of().load_u32_le(n * 4)
+        let pid = b.words(window, b.atoms.net_wm_pid)?
+        if pid.len() != 1 || pid[0] != ours.to_u32() { continue }
+        let .Some(name) = x11.get_property(mut b.d, window, b.atoms.net_wm_name, 0, 64, false)? else { continue }
+        if !std.bytes.eq(name.value.view_of(), wanted.view_of()) { continue }
+        let time = b.claim(window, used)?
+        // MapWindow restores a minimised window; then stack it on top.
+        b.send(x11.request(8, 0, [window]))?
+        b.send(x11.request(12, 0, [window, 0x40, 0]))?
+        // _NET_ACTIVE_WINDOW from an application.
+        b.send_event(b.d.root, TO_MANAGER, 33, 32, [window, b.atoms.active_window, 1, time, 0, 0, 0])?
+        b.announce(used)?
+        x11.sync(mut b.d)?
+        return true
+    }
+    b.announce(used)?
+    x11.sync(mut b.d)?
+    false
+}
