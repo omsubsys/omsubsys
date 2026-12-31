@@ -20,11 +20,25 @@ fn core_button(number: u8) -> protocol.Button {
     }
 }
 
-/// The guest pixel under a window position, through the rectangle the picture
-/// is drawn in: `wininput.fit`, centred and keeping its shape. Outside it,
-/// `.None`, or with `clamp` the nearest edge.
+/// The guest pixel under a window position, by the rule the window draws with
+/// (`omcore.aspect_fit`). Outside the picture, `.None`, or with `clamp` the
+/// nearest edge.
 pub fn guest_point(geometry: Geometry, at: linwindow.Point, clamp: bool) -> Option<(u32, u32)> {
-    wininput.map_point(geometry.frame, geometry.content, at.x, at.y, clamp)
+    let frame = omcore.PixelSize { width: geometry.frame.0, height: geometry.frame.1 }
+    let content = omcore.PixelSize { width: geometry.content.0, height: geometry.content.1 }
+    let .Some(drawn) = omcore.aspect_fit(frame, content) else { return .None }
+    let x = at.x.to_i64()
+    let y = at.y.to_i64()
+    if clamp {
+        let left = drawn.x.to_i64()
+        let top = drawn.y.to_i64()
+        x = std.num.clamp(x, left, left + drawn.width.to_i64() - 1)
+        y = std.num.clamp(y, top, top + drawn.height.to_i64() - 1)
+    }
+    if x < 0 || y < 0 { return .None }
+    let point = omcore.PixelPoint { x: x.to_u32(), y: y.to_u32() }
+    let .Some(found) = omcore.pointer_to_frame(frame, content, point) else { return .None }
+    .Some((found.x, found.y))
 }
 
 /// Only a drag is followed off the picture.
