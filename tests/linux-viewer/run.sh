@@ -92,6 +92,9 @@ export OMSUBSYS_VIEWER_E2E_BIN="$work/omsubsys-viewer"
 echo '== scenarios'
 "$BLOOD" test linviewer -k 'end to end' --show-output --timeout 180
 
+echo '== replaced windows and lost watches'
+"$BLOOD" test linviewer -k 'guest scenarios' --show-output --timeout 180
+
 echo '== killed viewer'
 : > "$work/hold"
 "$BLOOD" test linviewer -k 'a viewer held open' --show-output --timeout 180 >"$work/held.log" 2>&1 &

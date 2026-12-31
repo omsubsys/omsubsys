@@ -405,6 +405,9 @@ pub fn DockApp.turn(mut d: DockApp, windows: [linwindow.WindowId])
     }
 }
 
+/// Whether a launch of the app is still waiting for a window to raise.
+pub fn DockApp.asked(d: DockApp) -> bool { d.pending.is_some() }
+
 /// Gives up the fetch and lets the next launch be the viewer. Call as the last
 /// window closes.
 pub fn DockApp.close(move d: DockApp) needs { std.sys.Fs } {
