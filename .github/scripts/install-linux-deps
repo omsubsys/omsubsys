@@ -1,0 +1,41 @@
+#!/bin/sh
+# Install what the Linux client builds and tests with, on Ubuntu 26.04 x86-64:
+# Clang and the development packages from apt, and wgpu-native in /usr/local,
+# where Blood's `ui` package looks for it. CI and developer machines both run
+# this; see docs/linux-testing.md. It uses sudo unless run as root.
+set -eu
+wgpu=v29.0.0.0
+# Computed from the release asset; it matched the digest GitHub reports for it.
+# wgpu-native publishes no checksum file for us to compare against.
+wgpu_checksum=cf614af80f23c6364a13f6569e7ae4ca7367ebf6062e3d3d6e80e205264636b4
+[ "$(uname -sm)" = 'Linux x86_64' ] || { echo 'This is for Linux x86-64.' >&2; exit 1; }
+command -v apt-get >/dev/null || { echo 'This needs apt (Ubuntu 26.04).' >&2; exit 1; }
+
+as_root() {
+    if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+as_root apt-get update
+# libvulkan1 and mesa-vulkan-drivers (lavapipe) with xvfb let window tests run
+# without a display or a GPU.
+as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git make python3 unzip \
+    clang \
+    libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+    libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu-core \
+    libvulkan1 mesa-vulkan-drivers xvfb xauth
+
+major=$(clang -dumpversion | cut -d. -f1)
+[ "$major" -ge 19 ] || { echo "Clang 19 or newer is required; clang is $major." >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+curl -fsSL --retry 3 -o "$work/wgpu.zip" \
+    "https://github.com/gfx-rs/wgpu-native/releases/download/$wgpu/wgpu-linux-x86_64-release.zip"
+printf '%s  %s\n' "$wgpu_checksum" "$work/wgpu.zip" | sha256sum -c -
+unzip -q "$work/wgpu.zip" -d "$work/wgpu"
+as_root install -d /usr/local/include/webgpu /usr/local/lib
+as_root install -m 644 "$work/wgpu/include/webgpu/webgpu.h" "$work/wgpu/include/webgpu/wgpu.h" \
+    /usr/local/include/webgpu/
+as_root install -m 755 "$work/wgpu/lib/libwgpu_native.so" /usr/local/lib/
+as_root ldconfig
