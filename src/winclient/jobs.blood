@@ -198,13 +198,7 @@ priv fn scan(ssh: Vec<str>, tools: str, home: str, program_data: str, scratch: s
     let prints = run(["$tools\\ssh-keygen.exe", "-l", "-f", "-"], input.view_of())
     if prints.code != 0 { return refused("Could not read the fingerprint. ${prints.err}") }
     if text(prints.out.view_of()).lines().len() != lines.lines().len() { return refused("Could not fingerprint every key.") }
-    // Each line is "bits SHA256:... name (TYPE)".
-    let out = ""
-    for line in text(prints.out.view_of()).lines() {
-        let fields = line.split(" ")
-        if fields.len() >= 3u64 { out.push("${(fields.get_cloned(fields.len() - 1u64) ?? "").replace("(", "").replace(")", "")}\n${fields.get_cloned(1u64) ?? ""}\n") }
-    }
-    .Scanned { prints: out.trim().clone(), lines: lines, file: files[0u64].clone(), error: "", on_record: false }
+    .Scanned { prints: omcore.key_fingerprints(text(prints.out.view_of())), lines: lines, file: files[0u64].clone(), error: "", on_record: false }
 }
 
 pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
