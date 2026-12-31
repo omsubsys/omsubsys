@@ -1,15 +1,25 @@
 #!/bin/sh
-# Install the Blood toolchain scripts/blood-env expects, on a macOS ARM64 runner.
+# Install the Blood toolchain scripts/blood-env expects, on a macOS ARM64 or
+# Linux x86-64 machine.
 set -eu
 version=0.0.23
-checksum=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
-[ "$(uname -sm)" = 'Darwin arm64' ] || { echo 'Blood releases macOS builds for ARM64 only.' >&2; exit 1; }
+case $(uname -sm) in
+    'Darwin arm64')
+        platform=macos-arm64
+        checksum=f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+        sha256='shasum -a 256' ;;
+    'Linux x86_64')
+        platform=linux-x86_64
+        checksum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a
+        sha256=sha256sum ;;
+    *) echo 'This installs Blood on macOS ARM64 and Linux x86-64 only.' >&2; exit 1 ;;
+esac
 toolchain=$HOME/.blood/toolchains/v$version
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 curl -fsSL --retry 3 -o "$work/blood.tar.gz" \
-    "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-macos-arm64.tar.gz"
-printf '%s  %s\n' "$checksum" "$work/blood.tar.gz" | shasum -a 256 -c -
+    "https://github.com/anomalyco/blood/releases/download/v$version/blood-$version-$platform.tar.gz"
+printf '%s  %s\n' "$checksum" "$work/blood.tar.gz" | $sha256 -c -
 mkdir -p "$toolchain"
 tar -xzf "$work/blood.tar.gz" -C "$toolchain"
 BLOOD_TOOLCHAIN=local "$toolchain/blood" --version

@@ -1,0 +1,37 @@
+#!/bin/sh
+# Install what the Linux client builds, tests and packages with, on Ubuntu 26.04
+# x86-64: Clang and the development packages from apt, and wgpu-native (the
+# release packaging/linux/fetch-wgpu pins) in /usr/local, where Blood accepts its
+# headers. CI and developer machines both run this; see docs/linux-testing.md.
+# It uses sudo unless run as root.
+set -eu
+repo=$(cd "$(dirname "$0")/../.." && pwd)
+[ "$(uname -sm)" = 'Linux x86_64' ] || { echo 'This is for Linux x86-64.' >&2; exit 1; }
+command -v apt-get >/dev/null || { echo 'This needs apt (Ubuntu 26.04).' >&2; exit 1; }
+
+as_root() {
+    if [ "$(id -u)" = 0 ]; then "$@"; else sudo "$@"; fi
+}
+
+as_root apt-get update
+# libvulkan1 and mesa-vulkan-drivers (lavapipe) with xvfb let window tests run
+# without a display or a GPU.
+as_root env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+    ca-certificates curl git make openssh-client python3 unzip \
+    clang libc6-dev \
+    binutils chrpath dpkg-dev imagemagick xz-utils \
+    libwayland-dev libxcb1-dev libxcb-randr0-dev libxkbcommon-dev \
+    libfreetype-dev libharfbuzz-dev libfontconfig-dev fonts-dejavu-core \
+    libvulkan1 mesa-vulkan-drivers xvfb xauth
+
+major=$(clang -dumpversion | cut -d. -f1)
+[ "$major" -ge 19 ] || { echo "Clang 19 or newer is required; clang is $major." >&2; exit 1; }
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+"$repo/packaging/linux/fetch-wgpu" "$work/wgpu"
+as_root install -d /usr/local/include/webgpu /usr/local/lib
+as_root install -m 644 "$work/wgpu/include/webgpu/webgpu.h" "$work/wgpu/include/webgpu/wgpu.h" \
+    /usr/local/include/webgpu/
+as_root install -m 755 "$work/wgpu/lib/libwgpu_native.so" /usr/local/lib/
+as_root ldconfig

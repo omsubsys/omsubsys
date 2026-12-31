@@ -181,8 +181,66 @@ jobs:
             x11-bridge/omsubsys-server-${{ matrix.arch }}.sha256
           if-no-files-found: error
 
-  build-and-release:
+  build-linux-deb:
     needs: build-linux-agent
+    runs-on: ubuntu-24.04
+    # The programs need the glibc of 26.04.
+    container: ubuntu:26.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      # Before the checkout, which without git downloads no history, and
+      # scripts/make-deb versions a rolling build by its commit.
+      - name: Install git
+        run: |
+          apt-get update
+          DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates git
+
+      - name: Check out omsubsys
+        uses: actions/checkout@v4
+        with:
+          path: omsubsys
+          persist-credentials: false
+
+      - name: Download bundled Linux agents
+        uses: actions/download-artifact@v4
+        with:
+          pattern: linux-agent-*
+          path: omsubsys/dist/linux-agents
+          merge-multiple: true
+
+      - name: Install Clang, the system packages and wgpu-native
+        working-directory: omsubsys
+        run: .github/scripts/install-linux-deps
+
+      - name: Install Blood
+        working-directory: omsubsys
+        run: .github/scripts/install-blood
+
+      - name: Build the package
+        working-directory: omsubsys
+        env:
+          OMSUBSYS_CHANNEL: ${{ startsWith(github.ref, 'refs/tags/v') && !inputs.verify_only && 'stable' || 'rolling' }}
+        run: |
+          set -eu
+          git config --global --add safe.directory "$PWD"
+          make build-linux
+          for arch in aarch64 x86_64; do
+            test -s "dist/linux-agents/omsubsys-server-$arch"
+            test -s "dist/linux-agents/wayland-bridge-agent-$arch"
+          done
+          OMSUBSYS_LINUX_AGENTS=dist/linux-agents scripts/make-deb dist/linux dist/omsubsys.deb
+
+      - name: Upload Linux package
+        uses: actions/upload-artifact@v4
+        with:
+          name: omsubsys-linux-deb
+          path: omsubsys/dist/omsubsys.deb
+          if-no-files-found: error
+
+  build-and-release:
+    needs: [build-linux-agent, build-linux-deb]
     runs-on: macos-15
     env:
       GH_TOKEN: ${{ github.token }}
@@ -236,7 +294,13 @@ jobs:
           path: omsubsys/dist/linux-agents
           merge-multiple: true
 
-      - name: Build disk image
+      - name: Download Linux package
+        uses: actions/download-artifact@v4
+        with:
+          name: omsubsys-linux-deb
+          path: omsubsys/dist
+
+      - name: Build disk image and name the packages
         working-directory: omsubsys
         env:
           VERSION: ${{ steps.release.outputs.version }}
@@ -248,7 +312,8 @@ jobs:
           done
           make dmg
           mv dist/omsubsys.dmg "dist/omsubsys-${VERSION}-macos.dmg"
-          (cd dist && shasum -a 256 "omsubsys-${VERSION}-macos.dmg" > SHA256SUMS)
+          mv dist/omsubsys.deb "dist/omsubsys-${VERSION}-linux-amd64.deb"
+          (cd dist && shasum -a 256 "omsubsys-${VERSION}-macos.dmg" "omsubsys-${VERSION}-linux-amd64.deb" > SHA256SUMS)
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -256,6 +321,7 @@ jobs:
           name: omsubsys-${{ steps.release.outputs.version }}-macos
           path: |
             omsubsys/dist/*.dmg
+            omsubsys/dist/*.deb
             omsubsys/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
@@ -273,9 +339,9 @@ jobs:
           args=(--verify-tag --generate-notes --notes "$(cat .github/release-install.md)" --title "$TAG")
           [[ "$VERSION" == *-* ]] && args+=(--prerelease)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.dmg dist/SHA256SUMS --clobber
+            gh release upload "$TAG" dist/*.dmg dist/*.deb dist/SHA256SUMS --clobber
           else
-            gh release create "$TAG" "${args[@]}" dist/*.dmg dist/SHA256SUMS
+            gh release create "$TAG" "${args[@]}" dist/*.dmg dist/*.deb dist/SHA256SUMS
           fi
 
       - name: Publish rolling release
@@ -298,7 +364,7 @@ jobs:
           notes+=$'\n\n'"$(cat .github/release-install.md)"
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
             gh release edit "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease
-            gh release upload "$CHANNEL" dist/*.dmg dist/SHA256SUMS --clobber
+            gh release upload "$CHANNEL" dist/*.dmg dist/*.deb dist/SHA256SUMS --clobber
           else
-            gh release create "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease dist/*.dmg dist/SHA256SUMS
+            gh release create "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease dist/*.dmg dist/*.deb dist/SHA256SUMS
           fi
