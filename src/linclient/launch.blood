@@ -12,6 +12,8 @@ const EARLY: u64 = 30_000_000_000u64
 
 priv const NANOS_PER_TURN: u64 = 100_000_000u64
 
+priv const ENV: str = "/usr/bin/env"
+
 /// The viewer's last line on stderr. It is bounded, as it may repeat what the
 /// guest said.
 priv fn last_words(log: str) -> str needs { std.sys.Fs } {
@@ -37,11 +39,17 @@ priv fn last_words(log: str) -> str needs { std.sys.Fs } {
 }
 
 /// Starts `program --host target --app id` in a session of its own, so that it
-/// outlives the launcher, with its stderr in `log`. Returns when it ends:
-/// `.Some(why)` if it failed early. Runs on a worker thread, which the launcher
-/// does not wait for when it quits.
+/// outlives the launcher, with its stderr in `log`. `target` is the machine's
+/// `omcore.Host.name`, which the viewer's identity comes from. Returns when it
+/// ends: `.Some(why)` if it failed early; status 0 is success, as when the app
+/// is already open. Runs on a worker thread, which the launcher does not wait
+/// for when it quits.
 fn run_viewer(program: str, target: str, id: str, log: str) -> Option<str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let command = std.sys.command(program)
+    // `ui` gives no activation token for the click, and whatever started the
+    // launcher left one that is spent.
+    let command = std.sys.command(ENV)
+    for a in ["-u", "XDG_ACTIVATION_TOKEN", "-u", "DESKTOP_STARTUP_ID"] { command.args.push(a.clone()) }
+    command.args.push(program.clone())
     command.args.push("--host")
     command.args.push(target.clone())
     command.args.push("--app")

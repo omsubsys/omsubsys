@@ -48,6 +48,36 @@ fn come_forward(mut s: panels.State, was_shown: bool) {
     if s.manage.open { s.manage.raise = true }
 }
 
+/// The saved SSH machines, each as `--host` takes it.
+fn saved_hosts(s: panels.State) -> Vec<str> {
+    let hosts = Vec.new<str>()
+    for i in 0u64..s.machines.len() {
+        if !panels.is_vm(s, i) { hosts.push(s.machines[i].address()) }
+    }
+    hosts
+}
+
+/// The machines in `before` that are no longer saved.
+fn removed_hosts(before: [str], s: panels.State) -> Vec<str> {
+    let now = saved_hosts(s)
+    let gone = Vec.new<str>()
+    for host in before {
+        if !now.contains(host) { gone.push(host.clone()) }
+    }
+    gone
+}
+
+/// Applies an event. A machine it removes takes its apps' desktop entries with
+/// it.
+priv fn on_event(mut s: panels.State, move event: panels.Event) needs { std.sys.Env, std.sys.Fs } {
+    let removing = event is .Plain(.Remove)
+    let before = saved_hosts(s)
+    on(mut s, move event)
+    if removing {
+        for host in removed_hosts(before.view_of(), s) { let _ = linviewer.remove_machine_entries(host) }
+    }
+}
+
 priv fn window_spec(width: i32, height: i32, visible: bool) -> ui.app.WindowSpec {
     ui.app.WindowSpec { kind: .Standard { initial_size: ui.app.Size { w: width.to_f32(), h: height.to_f32() }, visible: visible } }
 }
@@ -63,7 +93,7 @@ priv fn start(paths: omcore.Paths, move refused: str) -> panels.State needs { st
 }
 
 priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>) -> u8
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals }
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals }
 {
     let places = Places { program: "${setup.here}/omsubsys-viewer", folder: setup.folder.clone() }
     let stop = "${setup.folder}/quit-${std.sys.Process.pid()}"
@@ -155,7 +185,7 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
                 .On { slot, msg } => {
                     let sink = r.begin_on_any(slot)
                     if quits(s, was_shown, msg) { quit = true }
-                    on(mut s, move msg)
+                    on_event(mut s, move msg)
                     pump = r.end_on_any(slot, move sink)
                 }
                 .ShellChange { .. } => pump = .Done

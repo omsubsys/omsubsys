@@ -77,6 +77,9 @@ priv fn launching() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Cl
     assert run_viewer(echo, "h", "a; touch $dir/owned", log) == .Some("a; touch $dir/owned")
     assert !std.sys.Fs.exists("$dir/owned")?
     assert run_viewer("$dir/nothing", "h", "a", log) is .Some(_)
+    // A spent activation token is not passed on.
+    let token = program(dir, "token", "echo \"[$${XDG_ACTIVATION_TOKEN-unset} $${DESKTOP_STARTUP_ID-unset}]\" >&2; exit 1")?
+    assert run_viewer(token, "h", "a", log) == .Some("[unset unset]")
     // It starts in a session of its own, so it outlives the launcher.
     let session = program(dir, "session", "read -r _ _ _ _ _ sid _ < /proc/$$$$/stat; echo \"$$sid $$$$\" >&2; exit 1")?
     let .Some(ids) = run_viewer(session, "h", "a", log) else { assert false; return }
@@ -181,6 +184,17 @@ test "the launcher shares a connection of its own and ends it" {
     let deep = "/home/somebody-with-a-long-name/.local/share/omsubsys"
     assert launcher_ssh(s.paths, deep, "h", "true")[2u64] == "none"
     assert exit_argv(s.paths, deep, "h") is .None
+}
+
+test "only a machine that is no longer saved loses its desktop entries" {
+    let s = state("/tmp/nowhere")
+    s.machines.push(omcore.Machine.from_host(.Ssh("me@studio")))
+    s.machines.push(omcore.Machine.from_host(.Ssh("laptop")))
+    let before = saved_hosts(s)
+    assert removed_hosts(before.view_of(), s).is_empty()
+    let _ = try s.machines.pop()
+    let gone: Vec<str> = ["laptop"]
+    assert removed_hosts(before.view_of(), s) == gone
 }
 
 test "without a tray, the launcher stays until a window is closed" {
