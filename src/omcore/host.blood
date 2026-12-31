@@ -101,7 +101,7 @@ pub fn parse_host(raw: str) -> Host fails { Invalid } {
 pub struct Paths {
     /// The selected-target file.
     pub target: str
-    /// `~/Library/Application Support/omarchy-launchpad`.
+    /// The state folder. See `state_places`.
     pub directory: str
     /// Keys and known hosts for local VMs.
     pub vm_ssh: str
@@ -110,7 +110,8 @@ pub struct Paths {
     /// `OMSUBSYS_HOST_DIR`: the folder of the remote home that a trial's agent
     /// and server run from. See `trial_host.blood`.
     pub host_dir: Option<str>
-    /// The system `ssh.exe` found on Windows; "" elsewhere.
+    /// The system `ssh` found on Windows or Linux, where "" means it is missing;
+    /// always "" on a Mac.
     pub ssh: str = ""
 }
 
@@ -149,36 +150,115 @@ pub fn lab_transport(paths: Paths) -> Option<str> {
     if value.starts_with(TRANSPORT) { .Some(value[TRANSPORT.len()..value.len()].clone()) } else { .None }
 }
 
-/// Reads `HOME`, `OMSUBSYS_CONFIG` (or the older `OMARCHY_LAUNCHPAD_CONFIG`)
-/// and `OMSUBSYS_FIXTURE_SSH_CONFIG`. On Windows the home is `USERPROFILE` and
-/// the state is in `%LOCALAPPDATA%\omsubsys`, where earlier releases put it.
+/// The environment values that decide where state goes; `.None` when unset.
+priv struct Homes {
+    pub home: Option<str> = .None
+    pub userprofile: Option<str> = .None
+    pub localappdata: Option<str> = .None
+    pub xdg_data_home: Option<str> = .None
+}
+
+priv struct StatePlaces {
+    pub directory: str
+    pub vm_ssh: str
+    /// The selected-target file unless `OMSUBSYS_CONFIG` names another.
+    pub target: str
+}
+
+priv fn set_or(move value: Option<str>, fallback: str) -> str {
+    let found: str = value ?? ""
+    if found.is_empty() { fallback.clone() } else { found }
+}
+
+priv fn absolute_or(move value: Option<str>, fallback: str) -> str {
+    let found: str = value ?? ""
+    if found.starts_with("/") { found } else { fallback.clone() }
+}
+
+/// Where `os` keeps the client's state. Mac and Windows users have files there
+/// already, so those two never move:
+/// - Mac: `~/Library/Application Support/omarchy-launchpad`, VM keys in
+///   `~/.ssh/seams-vm`.
+/// - Windows: `%LOCALAPPDATA%\omsubsys`, VM keys in `ssh\vm` inside it.
+/// - Linux: `$$XDG_DATA_HOME/omsubsys`, else `~/.local/share/omsubsys`, VM keys
+///   in `ssh/vm` inside it. The XDG specification ignores a relative path.
+///
+/// The fallbacks name nothing, so that no file is written relative to the
+/// current directory.
+priv fn state_places(os: std.os.Os, move homes: Homes) -> StatePlaces {
+    let Homes { home, userprofile, localappdata, xdg_data_home } = homes
+    match os {
+        .Windows => {
+            let profile = set_or(move userprofile, "C:\\nonexistent")
+            let local = set_or(move localappdata, "$profile\\AppData\\Local")
+            let directory = "$local\\omsubsys"
+            StatePlaces {
+                vm_ssh: "$directory\\ssh\\vm"
+                target: "$directory\\$TARGET_FILE"
+                directory: directory
+            }
+        }
+        .Linux => {
+            let data = absolute_or(move xdg_data_home, "${absolute_or(move home, "/var/empty")}/.local/share")
+            let directory = "$data/omsubsys"
+            StatePlaces { vm_ssh: "$directory/ssh/vm", target: "$directory/$TARGET_FILE", directory: directory }
+        }
+        _ => {
+            let home: str = home ?? "/var/empty"
+            let directory = "$home/Library/Application Support/omarchy-launchpad"
+            StatePlaces { vm_ssh: "$home/.ssh/seams-vm", target: "$directory/$TARGET_FILE", directory: directory }
+        }
+    }
+}
+
+/// Reads the home folder variables (see `state_places`), `OMSUBSYS_CONFIG` (or
+/// the older `OMARCHY_LAUNCHPAD_CONFIG`) and `OMSUBSYS_FIXTURE_SSH_CONFIG`, and
+/// looks for the system `ssh` on Windows and Linux.
 pub fn paths() -> Paths needs { std.sys.Env, std.sys.Fs } {
-    let windows = on_windows()
-    // The fallbacks name nothing, so that no file is written relative to the
-    // current directory.
-    let home: str = if windows {
-        std.sys.Env.var_non_empty("USERPROFILE") ?? "C:\\nonexistent"
-    } else {
-        std.sys.Env.var("HOME") ?? "/var/empty"
-    }
-    let directory: str = if windows {
-        let local = std.sys.Env.var_non_empty("LOCALAPPDATA") ?? "$home\\AppData\\Local"
-        "$local\\omsubsys"
-    } else {
-        "$home/Library/Application Support/omarchy-launchpad"
-    }
+    let os = std.os.target()
+    let places = state_places(os, Homes {
+        home: std.sys.Env.var("HOME")
+        userprofile: std.sys.Env.var("USERPROFILE")
+        localappdata: std.sys.Env.var("LOCALAPPDATA")
+        xdg_data_home: std.sys.Env.var("XDG_DATA_HOME")
+    })
+    let StatePlaces { directory, vm_ssh, target } = places
     let chosen = std.sys.Env.var("OMSUBSYS_CONFIG") ?? (std.sys.Env.var("OMARCHY_LAUNCHPAD_CONFIG") ?? "")
     // Only beside a scratch target file: the released profile never runs a trial.
     let host_dir: Option<str> = if chosen.is_empty() { .None } else { std.sys.Env.var_non_empty("OMSUBSYS_HOST_DIR") }
-    let default_target: str = if windows { "$directory\\$TARGET_FILE" } else { "$directory/$TARGET_FILE" }
+    let ssh: str = match os {
+        .Windows => find_windows_ssh() ?? ""
+        .Linux => find_linux_ssh() ?? ""
+        _ => ""
+    }
     Paths {
         host_dir: host_dir
-        target: if chosen.is_empty() { default_target } else { chosen.clone() }
-        vm_ssh: if windows { "$directory\\ssh\\vm" } else { "$home/.ssh/seams-vm" }
+        target: if chosen.is_empty() { target } else { chosen.clone() }
+        vm_ssh: vm_ssh
         directory: directory
         fixture_ssh_config: fixture(chosen, std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_TRANSPORT"),
             std.sys.Env.var_non_empty("OMSUBSYS_FIXTURE_SSH_CONFIG"))
-        ssh: if windows { find_windows_ssh() ?? "" } else { "" }
+        ssh: ssh
+    }
+}
+
+/// Makes the folders missing from `$$1` owner-only, and `$$1` itself even when it
+/// was there already, unless another user owns it.
+priv const PRIVATE_DIRECTORY: str = "umask 077\nmkdir -p -- \"$$1\" || exit 1\n[ -O \"$$1\" ] || { echo 'It belongs to another user.' >&2; exit 1; }\nchmod 700 \"$$1\""
+
+/// Creates the folder `path` with mode 0700, or tightens one the user already
+/// owns, following a link to it. For the Linux client's `Paths.directory`,
+/// before anything is written there; the Windows client has its own in `win`.
+pub fn create_private_directory(path: str) needs { std.sys.Process } fails { Invalid } {
+    if !path.starts_with("/") { fail Invalid { message: "Could not make $path private: not a full path." } }
+    let command = std.sys.argv_command(["/bin/sh", "-c", PRIVATE_DIRECTORY, "private-directory", path.clone()])
+    command.stderr = .Capture
+    let output = try std.sys.Process.run_status(command)
+    match move output {
+        .Ok(done) => if done.status != (.Code { code: 0 }) {
+            fail Invalid { message: "Could not make $path private. ${done.stderr.trim()}" }
+        }
+        .Err(e) => fail Invalid { message: "Could not make $path private. ${e.kind}" }
     }
 }
 

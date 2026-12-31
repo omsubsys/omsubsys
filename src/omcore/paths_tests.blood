@@ -1,0 +1,119 @@
+namespace omcore
+
+priv fn homes(home: str) -> Homes { Homes { home: .Some(home.clone()) } }
+
+test "mac state stays where earlier releases kept it, whatever XDG says" {
+    let places = state_places(.MacOs, Homes { home: .Some("/Users/a"), xdg_data_home: .Some("/elsewhere") })
+    assert places.directory == "/Users/a/Library/Application Support/omarchy-launchpad"
+    assert places.target == "/Users/a/Library/Application Support/omarchy-launchpad/omarchy-launchpad.local"
+    assert places.vm_ssh == "/Users/a/.ssh/seams-vm"
+    assert state_places(.MacOs, Homes {}).directory == "/var/empty/Library/Application Support/omarchy-launchpad"
+    // As released: only an unset HOME has a fallback.
+    assert state_places(.MacOs, homes("")).vm_ssh == "/.ssh/seams-vm"
+}
+
+test "windows state stays where earlier releases kept it" {
+    let places = state_places(.Windows, Homes {
+        home: .Some("/h")
+        userprofile: .Some("C:\\Users\\a")
+        localappdata: .Some("D:\\Local")
+        xdg_data_home: .Some("/elsewhere")
+    })
+    assert places.directory == "D:\\Local\\omsubsys"
+    assert places.target == "D:\\Local\\omsubsys\\omarchy-launchpad.local"
+    assert places.vm_ssh == "D:\\Local\\omsubsys\\ssh\\vm"
+    for local in [Option<str>.None, .Some("")] {
+        let places = state_places(.Windows, Homes { userprofile: .Some("C:\\Users\\a"), localappdata: local.clone() })
+        assert places.directory == "C:\\Users\\a\\AppData\\Local\\omsubsys"
+    }
+    assert state_places(.Windows, Homes { userprofile: .Some("") }).directory == "C:\\nonexistent\\AppData\\Local\\omsubsys"
+}
+
+test "linux state follows XDG_DATA_HOME, with the VM keys inside it" {
+    let places = state_places(.Linux, Homes { home: .Some("/home/a"), xdg_data_home: .Some("/data/a b") })
+    assert places.directory == "/data/a b/omsubsys"
+    assert places.target == "/data/a b/omsubsys/omarchy-launchpad.local"
+    assert places.vm_ssh == "/data/a b/omsubsys/ssh/vm"
+    for ignored in [Option<str>.None, .Some(""), .Some("data"), .Some("./data")] {
+        let places = state_places(.Linux, Homes { home: .Some("/home/a"), xdg_data_home: ignored.clone() })
+        assert places.directory == "/home/a/.local/share/omsubsys"
+        assert places.vm_ssh == "/home/a/.local/share/omsubsys/ssh/vm"
+    }
+    for home in [Option<str>.None, .Some(""), .Some("a")] {
+        assert state_places(.Linux, Homes { home: home.clone() }).directory == "/var/empty/.local/share/omsubsys"
+    }
+}
+
+@target(os: "linux")
+test "linux paths are read from the environment, and OMSUBSYS_CONFIG moves only the target" {
+    provide { std.sys.Env.Test, std.sys.SystemFs } {
+        std.sys.Env.TestControl.set("HOME", "/home/a")
+        std.sys.Env.TestControl.set("XDG_DATA_HOME", "/data")
+        let found = paths()
+        assert found.directory == "/data/omsubsys"
+        assert found.target == "/data/omsubsys/$TARGET_FILE"
+        assert found.vm_ssh == "/data/omsubsys/ssh/vm"
+        std.sys.Env.TestControl.set("OMSUBSYS_CONFIG", "/trial/target")
+        let trial = paths()
+        assert trial.target == "/trial/target"
+        assert trial.directory == "/data/omsubsys" && trial.vm_ssh == "/data/omsubsys/ssh/vm"
+    }
+}
+
+@target(os: "linux")
+test "a missing linux ssh is reported as none" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = scratch()?
+        let ssh = "$dir/ssh"
+        let missing = !runnable(ssh)
+        std.sys.Fs.write(ssh, std.bytes.of_str("#!/bin/sh\n"))?
+        let plain = !runnable(ssh)
+        let _ = std.sys.Process.run(std.sys.argv_command(["/bin/chmod", "755", ssh.clone()]))?
+        let program = runnable(ssh)
+        let folder = !runnable(dir)
+        std.sys.Fs.symlink(ssh, "$ssh-link")?
+        let linked = runnable("$ssh-link")
+        remove_quietly(dir)
+        assert missing && plain && program && folder && linked
+        assert paths().ssh == (find_linux_ssh() ?? "")
+        assert SSH_NOT_FOUND.contains("/usr/bin/ssh")
+    }
+}
+
+priv fn state_mode(path: str) -> u32 needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.stat(path)?.mode.to_u32() & 0o777
+}
+
+priv fn not_private(path: str) -> bool needs { std.sys.Process } {
+    (try create_private_directory(path)).is_err()
+}
+
+@target(os: "linux")
+test "the state folder is made owner-only, and one already there is tightened" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live } {
+        let dir = scratch()?
+        let parent = "$dir/new parent"
+        let state = "$parent/omsubsys"
+        create_private_directory(state)?
+        assert state_mode(state)? == 0o700
+        assert state_mode(parent)? == 0o700
+        let open = std.sys.argv_command(["/bin/chmod", "755", parent.clone(), state.clone()])
+        let _ = std.sys.Process.run(open)?
+        create_private_directory(state)?
+        assert state_mode(state)? == 0o700
+        // A folder above it that was there already is not the client's to change.
+        assert state_mode(parent)? == 0o755
+
+        std.sys.Fs.write("$dir/file", std.bytes.of_str("x"))?
+        assert not_private("$dir/file")
+        assert not_private("relative")
+        assert not_private("")
+        // Never tried as root, which owns it.
+        if std.os.current_euid() != .Some(0u32) {
+            let before = state_mode("/usr")?
+            assert not_private("/usr")
+            assert state_mode("/usr")? == before
+        }
+        remove_quietly(dir)
+    }
+}

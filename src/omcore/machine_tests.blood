@@ -463,7 +463,7 @@ test "a remote entry holding a vm address loads with the others intact" {
     assert loaded[1].connection == .Remote { destination: "user@host" }
 }
 
-@target(os: "macos")
+@target(os: "macos", os: "linux")
 test "a folder whose name ends in a colon is made like any other" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Random.Live, std.sys.SystemProcess } {
         let dir = scratch()?
