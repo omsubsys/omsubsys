@@ -77,7 +77,9 @@ up a machine.
 
 `.github/workflows/release.yml` builds `omsubsys-<version>-linux-amd64.deb` in an
 `ubuntu:26.04` container and publishes it beside the Mac's disk image. If the
-package fails to build, nothing is published, for the Mac either.
+package fails to build, a tag's release publishes nothing, for the Mac either.
+The bleeding-edge and nightly releases go out without it: their notes say so, and
+an earlier build's `.deb` is removed from the release.
 
 ## The Ubuntu VM
 

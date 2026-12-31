@@ -241,6 +241,11 @@ jobs:
 
   build-and-release:
     needs: [build-linux-agent, build-linux-deb]
+    # A rolling release goes out without the .deb if that job fails. A tag's
+    # release does not.
+    if: >-
+      !cancelled() && needs.build-linux-agent.result == 'success' &&
+      (needs.build-linux-deb.result == 'success' || !startsWith(github.ref, 'refs/tags/'))
     runs-on: macos-15
     env:
       GH_TOKEN: ${{ github.token }}
@@ -295,6 +300,7 @@ jobs:
           merge-multiple: true
 
       - name: Download Linux package
+        if: needs.build-linux-deb.result == 'success'
         uses: actions/download-artifact@v4
         with:
           name: omsubsys-linux-deb
@@ -305,6 +311,7 @@ jobs:
         env:
           VERSION: ${{ steps.release.outputs.version }}
           OMSUBSYS_LINUX_AGENTS: dist/linux-agents
+          DEB_RESULT: ${{ needs.build-linux-deb.result }}
         run: |
           for arch in aarch64 x86_64; do
             test -s "dist/linux-agents/omsubsys-server-$arch"
@@ -312,8 +319,12 @@ jobs:
           done
           make dmg
           mv dist/omsubsys.dmg "dist/omsubsys-${VERSION}-macos.dmg"
-          mv dist/omsubsys.deb "dist/omsubsys-${VERSION}-linux-amd64.deb"
-          (cd dist && shasum -a 256 "omsubsys-${VERSION}-macos.dmg" "omsubsys-${VERSION}-linux-amd64.deb" > SHA256SUMS)
+          packages=("omsubsys-${VERSION}-macos.dmg")
+          if [[ "$DEB_RESULT" == success ]]; then
+            mv dist/omsubsys.deb "dist/omsubsys-${VERSION}-linux-amd64.deb"
+            packages+=("omsubsys-${VERSION}-linux-amd64.deb")
+          fi
+          (cd dist && shasum -a 256 "${packages[@]}" > SHA256SUMS)
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v4
@@ -350,6 +361,7 @@ jobs:
         env:
           CHANNEL: ${{ steps.release.outputs.channel }}
           SHA: ${{ github.sha }}
+          DEB_RESULT: ${{ needs.build-linux-deb.result }}
         shell: bash
         run: |
           set -euo pipefail
@@ -361,10 +373,23 @@ jobs:
           git tag --force "$CHANNEL" "$SHA"
           git push origin "refs/tags/$CHANNEL" --force
           notes="Automated $title build of [$SHA]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/commit/$SHA)."
+          if [[ "$DEB_RESULT" != success ]]; then
+            notes+=$'\n\n''**This build has no Linux package**: building it failed. Ignore the Linux steps below.'
+          fi
           notes+=$'\n\n'"$(cat .github/release-install.md)"
+          # Without a .deb this is the .dmg and SHA256SUMS.
+          shopt -s nullglob
+          assets=(dist/*.dmg dist/*.deb dist/SHA256SUMS)
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
             gh release edit "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease
-            gh release upload "$CHANNEL" dist/*.dmg dist/*.deb dist/SHA256SUMS --clobber
+            # An earlier build's .deb would be stale, and SHA256SUMS would not list it.
+            if [[ "$DEB_RESULT" != success ]]; then
+              old=$(gh release view "$CHANNEL" --json assets --jq '.assets[].name | select(endswith(".deb"))')
+              for name in $old; do
+                gh release delete-asset "$CHANNEL" "$name" --yes
+              done
+            fi
+            gh release upload "$CHANNEL" "${assets[@]}" --clobber
           else
-            gh release create "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease dist/*.dmg dist/*.deb dist/SHA256SUMS
+            gh release create "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease "${assets[@]}"
           fi
