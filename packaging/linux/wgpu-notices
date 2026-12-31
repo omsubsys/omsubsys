@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+"""Write licenses/wgpu-native.txt: the notices for libwgpu_native.so.
+
+Usage: wgpu-notices SOURCE CARGO_HOME > licenses/wgpu-native.txt
+SOURCE is a checkout of gfx-rs/wgpu-native at the tag fetch-wgpu names. Run it
+again, and check the gaps it lists, whenever that version changes. It needs
+cargo and the network, and takes only texts that the crates themselves ship.
+"""
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+if len(sys.argv) != 3:
+    sys.exit(__doc__)
+source, cargo_home = (Path(a).resolve() for a in sys.argv[1:])
+env = dict(os.environ, CARGO_HOME=str(cargo_home))
+# Run from CARGO_HOME, so cargo reads no configuration out of the checkout.
+tree = subprocess.run(
+    ["cargo", "tree", "--manifest-path", str(source / "Cargo.toml"), "--locked",
+     "--target", "x86_64-unknown-linux-gnu", "-e", "normal,no-proc-macro",
+     "--prefix", "none", "-f", "{p}|{l}|{r}"],
+    cwd=cargo_home, env=env, check=True, capture_output=True, text=True).stdout
+crates = sorted({line.removesuffix(" (*)") for line in tree.splitlines() if line})
+
+NOTICE = re.compile(r"^(licen[sc]e|copying|copyright|notice|unlicense)", re.I)
+texts, listing, missing = {}, [], []
+
+
+def add(label, folder):
+    files = sorted(f for f in folder.iterdir() if f.is_file() and NOTICE.match(f.name))
+    for f in files:
+        text = f.read_text(errors="replace").replace("\r\n", "\n").strip("\n")
+        texts.setdefault(text, []).append(f"{label}: {f.name}")
+    return bool(files)
+
+
+for line in crates:
+    package, licence, repository = line.split("|")
+    name, version = package.split()[:2]
+    version = version.removeprefix("v")
+    label = f"{name} {version}"
+    if name == "wgpu-native":
+        label = "wgpu-native 29.0.0.0"
+        folder = source
+    else:
+        found = list(cargo_home.glob(f"registry/src/*/{name}-{version}"))
+        if not found:
+            sys.exit(f"{label} was not downloaded")
+        folder = found[0]
+    listing.append(f"{label}\n    declared licence: {licence}\n    source: {repository}")
+    if not add(label, folder):
+        missing.append(f"{label} ({licence})")
+
+print("""Third-party notices for libwgpu_native.so (wgpu-native 29.0.0.0)
+
+The library links the Rust crates below. This list is what `cargo tree` reports
+for x86_64-unknown-linux-gnu from wgpu-native's Cargo.lock at tag v29.0.0.0,
+without build dependencies and procedural macros. The declared licences and the
+texts are those of the crates' own packages.
+
+It also contains the Rust standard library (Rust 1.91, MIT OR Apache-2.0),
+whose notices are not collected here.
+""")
+print("Gaps: these crates ship no licence or notice file in their package:")
+print("".join(f"    {m}\n" for m in missing) or "    none\n")
+print("Crates\n======\n")
+print("\n".join(listing))
+print("\nTexts\n=====")
+for text, users in texts.items():
+    print("\n" + "-" * 72)
+    print("\n".join(users))
+    print("-" * 72)
+    print(text)

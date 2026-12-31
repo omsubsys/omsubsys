@@ -1,0 +1,250 @@
+/// One viewer per machine and app: a lock and a Unix socket in the user's
+/// runtime folder. The first viewer holds both. A later launch sends it the
+/// activation token the desktop gave that launch, and is done when answered.
+///
+/// The request is `raise TOKEN\n`, the token possibly empty, and the answer
+/// `ok\n`. Nothing else is accepted, and only from the same user.
+///
+/// The first viewer answers from its own loop (`Instance.poll`), so an answer
+/// means it is alive: a hung one leaves the later launch with `Hung`.
+namespace linviewer
+
+/// The longest activation token passed on, in bytes.
+pub const TOKEN_LIMIT: u64 = 1024
+priv const REQUEST_LIMIT: u64 = 1031
+priv const REQUEST_HEAD: str = "raise "
+/// The longest path a Unix socket takes on Linux.
+priv const SOCKET_PATH_LIMIT: u64 = 107
+/// How long a later launch waits for the first to answer.
+pub const PATIENCE_NS: u64 = 4_000_000_000
+/// How long the first waits for a request it has accepted a connection for.
+priv const REQUEST_WAIT_NS: u64 = 50_000_000
+
+/// Printable UTF-8 of a bounded length.
+pub fn valid_token(token: str) -> bool {
+    if token.len() > TOKEN_LIMIT { return false }
+    if (try std.text.from_utf8_slice(std.bytes.of_str(token).view_of())) is .Err(_) { return false }
+    for i in 0..token.len() {
+        let b = token.byte(i)
+        if b < 32 || b == 127 { return false }
+    }
+    true
+}
+
+/// The token the desktop gave this launch, or "": `XDG_ACTIVATION_TOKEN`, else
+/// the X11 `DESKTOP_STARTUP_ID`.
+pub fn activation_token() -> str needs { std.sys.Env } {
+    for name in ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"] {
+        let value: str = std.sys.Env.var(name) ?? ""
+        if !value.is_empty() && valid_token(value) { return value }
+    }
+    ""
+}
+
+/// The token in a request, or `.None` when it is not exactly one.
+pub fn parse_request(data: [u8]) -> Option<str> {
+    let head = REQUEST_HEAD.len()
+    if data.len() <= head || data.len() > REQUEST_LIMIT || data[data.len() - 1] != '\n' { return .None }
+    if !std.bytes.eq(data[0..head], std.bytes.of_str(REQUEST_HEAD).view_of()) { return .None }
+    let .Ok(text) = try std.text.from_utf8_slice(data[head..data.len() - 1]) else { return .None }
+    let owned: str = text.clone()
+    if valid_token(owned) { .Some(owned) } else { .None }
+}
+
+/// Makes `path` this user's own, mode 0700. A link or a file is refused.
+priv fn private_folder(path: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(found) {
+        if !(found.kind is .Dir) { return false }
+    }
+    (try omcore.create_private_directory(path)) is .Ok(_)
+}
+
+/// `$$XDG_RUNTIME_DIR/omsubsys`; without a usable runtime folder,
+/// `omsubsys/run` in the user's cache, which nobody else can have taken first
+/// as they could a name in `/tmp`.
+pub fn runtime_folder() -> Option<str> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let runtime: str = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if runtime.starts_with("/") {
+        if (try std.sys.Fs.lstat(runtime)) is .Ok(found) {
+            let path = "$runtime/omsubsys"
+            if found.kind is .Dir && (found.mode.to_u32() & 0o077) == 0 && private_folder(path) { return .Some(path) }
+        }
+    }
+    let cache: str = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    if !cache.starts_with("/") {
+        let home: str = std.sys.Env.var("HOME") ?? ""
+        if !home.starts_with("/") { return .None }
+        cache = "$home/.cache"
+    }
+    let path = "$cache/omsubsys/run"
+    if private_folder(path) { .Some(path) } else { .None }
+}
+
+/// What the first viewer of an app holds. Both are `.None` when there is no way
+/// to keep to one viewer, and the app opens anyway.
+pub linear struct Instance {
+    priv lock: Option<std.sys.Fs.Lock>
+    priv listener: Option<std.os.Fd>
+    priv socket: str
+    priv user: u32
+}
+
+pub linear enum Claim {
+    /// This launch shows the app.
+    First(Instance)
+    /// A running viewer has taken it over: exit with success.
+    Handed
+    /// A viewer of this app runs and does not answer.
+    Hung
+}
+
+priv fn alone() -> Claim {
+    .First(Instance { lock: .None, listener: .None, socket: "", user: 0 })
+}
+
+/// This process's user id, as a socket reports it.
+priv fn own_user() -> Option<u32> needs { std.sys.Unix, std.sys.Fs } {
+    match try std.sys.Unix.pair() {
+        .Ok(ends) => {
+            let (a, b) = ends
+            let user = (try std.sys.Unix.peer(a)).ok()
+            drop_fd(move a)
+            drop_fd(move b)
+            match move user {
+                .Some(peer) => .Some(peer.uid())
+                .None => .None
+            }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn drop_fd(move fd: std.os.Fd) needs { std.sys.Fs } {
+    let _ = try std.sys.Fs.close(move fd)
+}
+
+priv fn same_user(fd: std.os.Fd, user: u32) -> bool needs { std.sys.Unix } {
+    if (try std.sys.Unix.peer(fd)) is .Ok(peer) { return peer.uid() == user }
+    false
+}
+
+/// Whether `fd` has something to read, or has closed, within `ns`.
+priv fn readable(fd: std.os.Fd, ns: u64) -> bool needs { std.sys.Poll } {
+    let .Ok(poller) = try std.sys.Poll.open() else { return false }
+    let ready = false
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 },
+        std.sys.Interest.of(.Readable))) is .Ok(_) {
+        let events = Vec.new<std.sys.PollEvent>()
+        if (try std.sys.Poll.wait(mut poller, mut events, .Some(ns))) is .Ok(count) { ready = count > 0 }
+    }
+    let _ = try std.sys.Poll.close(mut poller)
+    ready
+}
+
+priv enum Answer {
+    Ok
+    /// Nothing within the time given.
+    Silent
+    /// Refused or closed: try again.
+    Gone
+}
+
+priv fn ask(conn: std.os.Fd, token: str, ns: u64) -> Answer needs { std.sys.Fs, std.sys.Poll } {
+    let request = std.bytes.of_str("$REQUEST_HEAD$token\n")
+    if (try std.sys.Fs.write_all(conn, request.view_of())) is .Err(_) { return .Gone }
+    if !readable(conn, ns) { return .Silent }
+    let reply = std.bytes.Bytes.new()
+    if (try std.sys.Fs.read_some(conn, mut reply)) is .Err(_) { return .Gone }
+    if std.bytes.eq(reply.view_of(), std.bytes.of_str("ok\n").view_of()) { .Ok } else { .Gone }
+}
+
+/// Becomes the viewer for `id` in the folder from `runtime_folder`, or hands
+/// `token` to the one that is. Waits at most `patience_ns` for it.
+///
+/// The lock (on a file of its own beside the socket) decides: it goes when its holder dies, so a socket left by a dead
+/// viewer is replaced, and of two started together one takes the lock and the
+/// other waits for its socket.
+pub fn claim(folder: Option<str>, id: str, token: str, patience_ns: u64) -> Claim
+    needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Unix, std.sys.Poll }
+{
+    let .Some(dir) = folder else { return alone() }
+    // Short, as a socket's path must be: 64 bits are plenty among one user's apps.
+    let socket = "$dir/${id[ID_PREFIX.len()..ID_PREFIX.len() + 16]}.sock"
+    if socket.len() > SOCKET_PATH_LIMIT { return alone() }
+    let .Some(user) = own_user() else { return alone() }
+    // A closed peer is an error from `write`, not a signal that ends us.
+    std.sys.Process.ignore_sigpipe()
+    let deadline = std.sys.Clock.now() + patience_ns
+    loop {
+        let .Ok(found) = try std.sys.Fs.try_lock_path(socket) else { return alone() }
+        match move found {
+            .Some(lock) => {
+                let _ = try std.sys.Fs.remove(socket)
+                // The folder is private; `listen_with_mode` would need a longer path.
+                match try std.sys.Unix.listen(socket, 64) {
+                    .Ok(listener) => {
+                        return .First(Instance { lock: .Some(lock), listener: .Some(listener), socket: socket, user: user })
+                    }
+                    .Err(_) => {
+                        // Holding it would make later launches wait for nothing.
+                        lock.release()
+                        return alone()
+                    }
+                }
+            }
+            .None => {}
+        }
+        let now = std.sys.Clock.now()
+        if now >= deadline { return .Hung }
+        if (try std.sys.Unix.connect(socket)) is .Ok(conn) {
+            // Another user's socket gets no token.
+            if !same_user(conn, user) {
+                drop_fd(move conn)
+                return alone()
+            }
+            let answer = ask(conn, token, deadline - now)
+            drop_fd(move conn)
+            match answer {
+                .Ok => return .Handed
+                .Silent => return .Hung
+                .Gone => {}
+            }
+        }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
+/// The token of a later launch that asked since the last call, if any: raise the
+/// app's windows with it. Call once each turn of the loop; it does not wait for
+/// anything that has not connected.
+pub fn Instance.poll(mut i: Instance) -> Option<str> needs { std.sys.Fs, std.sys.Unix, std.sys.Poll } {
+    let asked: Option<str> = .None
+    if i.listener is .Some(listener) {
+        for _ in 0u32..4 {
+            if !readable(listener, 0) { break }
+            let .Ok(conn) = try std.sys.Unix.accept(listener) else { break }
+            if same_user(conn, i.user) && readable(conn, REQUEST_WAIT_NS) {
+                let request = std.bytes.Bytes.new()
+                if (try std.sys.Fs.read_some(conn, mut request)) is .Ok(_) {
+                    if parse_request(request.view_of()) is .Some(token) {
+                        let _ = try std.sys.Fs.write_all(conn, std.bytes.of_str("ok\n").view_of())
+                        asked = .Some(token.clone())
+                    }
+                }
+            }
+            drop_fd(move conn)
+        }
+    }
+    asked
+}
+
+/// The socket goes before the lock, so a later launch never finds one without
+/// the other in a state it cannot recover from.
+pub fn Instance.release(move i: Instance) needs { std.sys.Fs } {
+    let Instance { lock, listener, socket, .. } = i
+    if move listener is .Some(fd) {
+        let _ = try std.sys.Fs.remove(socket)
+        drop_fd(move fd)
+    }
+    if move lock is .Some(held) { held.release() }
+}

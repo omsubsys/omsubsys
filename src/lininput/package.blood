@@ -4,7 +4,7 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "linwindow", allow_ffi: true }
-        // Dead key, keysym, queue and fit rules that are not Windows-specific.
+        // Dead key, keysym and wheel rules that are not Windows-specific.
         Dep { name: "wininput" }
         Dep { name: "omcore" }
         Dep {

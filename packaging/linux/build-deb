@@ -1,0 +1,145 @@
+#!/bin/sh
+# The part of scripts/make-deb that needs Ubuntu:
+#   packaging/linux/build-deb INPUT OUTPUT VERSION EPOCH
+# INPUT holds the programs and their files, libwgpu_native.so and, optionally,
+# linux-agents.tar or the folder agents/. The package is written to OUTPUT, and
+# is the same, byte for byte, for the same input, version, epoch and tools.
+set -eu
+[ $# -eq 4 ] || { echo 'Usage: packaging/linux/build-deb INPUT OUTPUT VERSION EPOCH' >&2; exit 2; }
+input=$(cd "$1" && pwd)
+output=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+version=$3
+epoch=$4
+here=$(cd "$(dirname "$0")" && pwd)
+export LC_ALL=C TZ=UTC SOURCE_DATE_EPOCH="$epoch"
+umask 022
+
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+trap 'exit 1' INT TERM
+# dpkg-shlibdeps expects this layout, and so knows our own library as ours.
+root=$work/debian/omsubsys
+private=$root/usr/lib/omsubsys
+doc=$root/usr/share/doc/omsubsys
+mkdir -p "$private" "$doc" "$root/DEBIAN" "$root/usr/bin" "$root/usr/share/applications" \
+    "$root/usr/share/metainfo" "$root/usr/share/man/man1"
+
+programs='omsubsys omsubsys-viewer'
+for program in $programs; do
+    install -m 755 "$input/$program" "$private/$program"
+    strip -R .comment "$private/$program"
+done
+for file in icons.py install-linux.sh VERSION; do
+    install -m 644 "$input/$file" "$private/$file"
+done
+install -m 644 "$input/libwgpu_native.so" "$private/libwgpu_native.so"
+strip --strip-unneeded -R .comment -R .note "$private/libwgpu_native.so"
+ln -s ../lib/omsubsys/omsubsys "$root/usr/bin/omsubsys"
+
+# The programs look for libwgpu_native.so beside themselves, and nowhere a user
+# or another package could put a different library. Blood's ui package adds
+# /usr/local/lib to the run path, so it is taken out here.
+for program in $programs; do
+    dynamic=$(readelf -d "$private/$program")
+    runpath=$(printf '%s\n' "$dynamic" | sed -n 's/.*(R[UN]*PATH).*\[\(.*\)\]$/\1/p')
+    if [ -n "$runpath" ] && [ "$runpath" != '$ORIGIN' ]; then
+        echo "$program: replacing the run path $runpath with \$ORIGIN" >&2
+        chrpath -r '$ORIGIN' "$private/$program" >/dev/null
+    elif [ -z "$runpath" ] && printf '%s\n' "$dynamic" | grep -q 'NEEDED.*libwgpu_native'; then
+        echo "$program needs libwgpu_native.so but has no run path: link it with -Wl,-rpath,\$ORIGIN" >&2
+        exit 1
+    fi
+done
+
+# The Linux agents the launcher installs on the machines it connects to.
+if [ -f "$input/linux-agents.tar" ]; then
+    install -m 644 "$input/linux-agents.tar" "$private/linux-agents.tar"
+elif [ -d "$input/agents" ]; then
+    # Bare names: the installer extracts them by name.
+    (
+        cd "$input/agents"
+        set --
+        for arch in aarch64 x86_64; do
+            for agent in x11-bridge-agent wayland-bridge-agent omsubsys-server; do
+                file=$agent-$arch
+                [ -f "$file" ] || { echo "Missing Linux agent: $file" >&2; exit 1; }
+                set -- "$@" "$file"
+                # The installer requires these two checksums. The X11 agent's is
+                # checked if the build made one.
+                if [ -f "$file.sha256" ]; then
+                    sha256sum --quiet --strict -c "$file.sha256"
+                    set -- "$@" "$file.sha256"
+                elif [ "$agent" != x11-bridge-agent ]; then
+                    echo "Missing checksum: $file.sha256" >&2
+                    exit 1
+                fi
+            done
+        done
+        tar --format=gnu --owner=0 --group=0 --numeric-owner --mode=u=rwX,go=rX \
+            --mtime="@$epoch" -cf "$private/linux-agents.tar" "$@"
+    )
+else
+    echo 'No Linux agents supplied: the package cannot set up access on a machine.' >&2
+fi
+
+install -m 644 "$here/omsubsys.desktop" "$root/usr/share/applications/omsubsys.desktop"
+sed -e "s/@VERSION@/$version/" -e "s/@DATE@/$(date -d "@$epoch" +%Y-%m-%d)/" \
+    "$here/omsubsys.metainfo.xml.in" > "$root/usr/share/metainfo/io.github.omsubsys.omsubsys.metainfo.xml"
+for size in 16 24 32 48 64 128 256; do
+    icons=$root/usr/share/icons/hicolor/${size}x$size/apps
+    mkdir -p "$icons"
+    convert "$input/icon.png" -filter Lanczos -resize "${size}x$size" -strip \
+        -define png:exclude-chunk=date,time "PNG32:$icons/omsubsys.png"
+done
+gzip -9n < "$here/omsubsys.1" > "$root/usr/share/man/man1/omsubsys.1.gz"
+
+install -m 644 "$here/copyright" "$doc/copyright"
+for notice in "$here"/licenses/*; do
+    gzip -9n < "$notice" > "$doc/$(basename "$notice").gz"
+done
+cat <<CHANGELOG | gzip -9n > "$doc/changelog.gz"
+omsubsys ($version) resolute; urgency=medium
+
+  * Build $version.
+    Release notes: https://github.com/omsubsys/omsubsys/releases
+
+ -- omsubsys contributors <omsubsys@users.noreply.github.com>  $(date -R -d "@$epoch")
+CHANGELOG
+
+# Libraries the programs load themselves at run time do not show in their
+# headers: wgpu-native opens the Vulkan loader, which needs a driver. openssh is
+# run as a command.
+printf 'Source: omsubsys\n\nPackage: omsubsys\nArchitecture: amd64\n' > "$work/debian/control"
+shlibs=$(cd "$work" && dpkg-shlibdeps -O -l"$private" \
+    debian/omsubsys/usr/lib/omsubsys/omsubsys \
+    debian/omsubsys/usr/lib/omsubsys/omsubsys-viewer \
+    debian/omsubsys/usr/lib/omsubsys/libwgpu_native.so)
+depends=$(printf '%s\n' "$shlibs" | sed -n 's/^shlibs:Depends=//p')
+[ -n "$depends" ] || { echo 'dpkg-shlibdeps named no libraries.' >&2; exit 1; }
+depends="$depends, libvulkan1, mesa-vulkan-drivers | vulkan-icd, openssh-client"
+
+install -m 755 "$here/preinst" "$root/DEBIAN/preinst"
+# Installed-Size as Debian policy counts it, the same on every filesystem.
+size=$(find "$root" -path "$root/DEBIAN" -prune -o -printf '%y %s\n' |
+    awk '{ total += $1 == "f" ? int(($2 + 1023) / 1024) : 1 } END { print total }')
+cat > "$root/DEBIAN/control" <<CONTROL
+Package: omsubsys
+Version: $version
+Architecture: amd64
+Maintainer: omsubsys contributors <omsubsys@users.noreply.github.com>
+Installed-Size: $size
+Depends: $depends
+Section: net
+Priority: optional
+Homepage: https://github.com/omsubsys/omsubsys
+Description: run Omarchy apps from another machine in their own windows
+ Omarchy Subsystem connects to an Omarchy machine over SSH and shows its
+ Linux apps as windows on this computer.
+ .
+ It needs an x86-64-v3 processor and a Vulkan driver.
+CONTROL
+(cd "$root" && find . -type f ! -path './DEBIAN/*' | sed 's|^\./||' | sort | xargs -d '\n' md5sum > DEBIAN/md5sums)
+
+find "$root" -exec touch -h -d "@$epoch" {} +
+dpkg-deb --root-owner-group --threads-max=1 -Zxz -z9 --build "$root" "$work/omsubsys.deb" >/dev/null
+mv -f "$work/omsubsys.deb" "$output"

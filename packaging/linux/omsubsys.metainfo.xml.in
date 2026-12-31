@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>io.github.omsubsys.omsubsys</id>
+  <metadata_license>MIT</metadata_license>
+  <project_license>MIT</project_license>
+  <name>omsubsys</name>
+  <summary>Run Omarchy apps from another machine in their own windows</summary>
+  <description>
+    <p>
+      Omarchy Subsystem connects to an Omarchy machine over SSH and shows its
+      Linux apps as windows on this computer. You need an Omarchy machine that
+      you can sign in to with an SSH key.
+    </p>
+    <p>
+      Saved machines and settings are kept in ~/.local/share/omsubsys (or
+      $XDG_DATA_HOME/omsubsys). Removing the app leaves them there.
+    </p>
+  </description>
+  <developer id="io.github.omsubsys">
+    <name>omsubsys contributors</name>
+  </developer>
+  <url type="homepage">https://github.com/omsubsys/omsubsys</url>
+  <url type="bugtracker">https://github.com/omsubsys/omsubsys/issues</url>
+  <categories>
+    <category>Network</category>
+    <category>RemoteAccess</category>
+  </categories>
+  <launchable type="desktop-id">omsubsys.desktop</launchable>
+  <icon type="stock">omsubsys</icon>
+  <provides>
+    <binary>omsubsys</binary>
+  </provides>
+  <content_rating type="oars-1.1"/>
+  <releases>
+    <release version="@VERSION@" date="@DATE@"/>
+  </releases>
+</component>
