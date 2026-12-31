@@ -82,14 +82,17 @@ test "after a reconnect the guest's earlier text does not replace a newer copy" 
         view.update(omcore.StreamUpdate { frame: .Some(picture(4, 2)) })
         view.update(omcore.StreamUpdate { clipboard: .Some("older guest text") })
         assert (linwindow.Desktop.clipboard() ?? "") == "copied while cut off"
+        while controls.try_recv() is .Ok {}
 
-        // Once the user has pressed something, guest copies arrive again.
+        // The first thing pressed offers the text again, ahead of itself. Once the user has pressed something, guest copies arrive again.
         view.event(.KeyDown {
             window: window
             key: linwindow.Key { code: 55, keysym: 0x76, modifiers: linwindow.Modifiers { control: true } }
             text: ""
             repeat: false
         })
+        let .Ok(first) = controls.try_recv() else { assert false; return }
+        assert first is .Clipboard(text) && text == "copied while cut off"
         view.update(omcore.StreamUpdate { clipboard: .Some("copied in the app") })
         assert (linwindow.Desktop.clipboard() ?? "") == "copied in the app"
         view.close()
