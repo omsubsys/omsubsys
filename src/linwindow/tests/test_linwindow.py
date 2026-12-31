@@ -104,22 +104,34 @@ class Case(unittest.TestCase):
 
     def setUp(self):
         r, w = os.pipe()
+        log = open("/tmp/xvfb.log", "wb")
+        self.addCleanup(log.close)
         self.server = subprocess.Popen(
             ["Xvfb", "-noreset", "-displayfd", str(w), "-screen", "0", "%dx%dx24" % SCREEN, *self.server_options],
-            pass_fds=[w], stderr=open("/tmp/xvfb.log", "wb"), stdout=subprocess.DEVNULL)
+            pass_fds=[w], stderr=log, stdout=subprocess.DEVNULL)
         os.close(w)
-        number = os.read(r, 32).decode().strip()
+        self.wm = None
+        self.probes = []
+        # Registered at once: a server that fails during set-up is reported too.
+        self.addCleanup(self.stop)
+        # The number and its newline are written separately, and Xvfb gives up
+        # if the pipe closes in between.
+        number = b""
+        while not number.endswith(b"\n"):
+            more = os.read(r, 32)
+            if not more:
+                break
+            number += more
+        number = number.decode().strip()
         os.close(r)
         os.environ["DISPLAY"] = ":" + number
         self.x = xdisplay.Display()
         self.root = self.x.screen().root
-        self.wm = None
         if self.window_manager:
             self.wm = subprocess.Popen(["openbox"], stderr=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
             self.until(lambda: self.prop(self.root, "_NET_SUPPORTING_WM_CHECK"), "openbox")
-        self.probes = []
 
-    def tearDown(self):
+    def stop(self):
         for p in self.probes:
             p.close()
         # Ended politely, so that the server removes its socket and lock.
