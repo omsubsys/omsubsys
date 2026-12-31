@@ -1,0 +1,204 @@
+/// What a host key means to the guest. Pure tables over the X keysyms and
+/// physical codes `linwindow` reports.
+namespace lininput
+
+/// The modifiers the guest is given keys for. AltGr is not one: the backend
+/// reports the character it made.
+@derive(Copy, Eq)
+pub enum Modifier { Shift, Control, Alt, Super }
+
+@derive(Copy, Eq)
+pub enum Kind {
+    /// Forwarded as this modifier, left or right alike.
+    Held(Modifier)
+    /// Lock, level, group and compose keys: the host has applied them already.
+    Ignored
+    /// A dead key and the accent it stands for.
+    Dead(u32)
+    /// A key that is not a character, as the guest is to get it.
+    Named(u32)
+    /// Anything else: its text, or under a shortcut its keysym, decides.
+    Character
+}
+
+pub fn modifier_keysym(m: Modifier) -> u32 {
+    match m {
+        .Shift => wininput.SHIFT_L
+        .Control => wininput.CONTROL_L
+        .Alt => wininput.ALT_L
+        .Super => wininput.SUPER_L
+    }
+}
+
+/// Keypad navigation, Num Lock off, as the keys it doubles for.
+priv fn keypad_navigation(keysym: u32) -> Option<u32> {
+    let plain: u32 = match keysym {
+        0xFF95 => 0xFF50
+        0xFF96 => 0xFF51
+        0xFF97 => 0xFF52
+        0xFF98 => 0xFF53
+        0xFF99 => 0xFF54
+        0xFF9A => 0xFF55
+        0xFF9B => 0xFF56
+        0xFF9C => 0xFF57
+        0xFF9E => 0xFF63
+        0xFF9F => 0xFFFF
+        _ => 0
+    }
+    if plain == 0 { .None } else { .Some(plain) }
+}
+
+/// The spacing form of a dead keysym's accent.
+priv fn dead_accent(keysym: u32) -> u32 {
+    match keysym {
+        0xFE50 => 0x60
+        0xFE51 => 0xB4
+        0xFE52 => 0x5E
+        0xFE53 => 0x7E
+        0xFE54 => 0xAF
+        0xFE55 => 0x2D8
+        0xFE56 => 0x2D9
+        0xFE57 => 0xA8
+        0xFE58 => 0x2DA
+        0xFE59 => 0x2DD
+        0xFE5A => 0x2C7
+        0xFE5B => 0xB8
+        0xFE5C => 0x2DB
+        _ => 0
+    }
+}
+
+/// `has_text` matters for the keypad's decimal key, a comma on some layouts.
+pub fn classify(keysym: u32, has_text: bool) -> Kind {
+    match keysym {
+        0xFFE1 | 0xFFE2 => return .Held(.Shift)
+        0xFFE3 | 0xFFE4 => return .Held(.Control)
+        // Meta is what Shift makes of Alt.
+        0xFFE7 | 0xFFE8 | 0xFFE9 | 0xFFEA => return .Held(.Alt)
+        0xFFEB | 0xFFEC => return .Held(.Super)
+        0xFFE5 | 0xFFE6 | 0xFFED | 0xFFEE | 0xFF7E | 0xFF7F => return .Ignored
+        // ISO_Left_Tab is what Shift makes of Tab.
+        0xFE20 => return .Named(0xFF09)
+        // The guest has no keypad digit without Num Lock: the main keys.
+        0xFF8D => return .Named(0xFF0D)
+        0xFF89 => return .Named(0xFF09)
+        0xFF80 => return .Named(0x20)
+        0xFFBD => return .Named(0x3D)
+        0xFFAC | 0xFFAE => return if has_text { .Character } else { .Named(0x2E) }
+        _ => {}
+    }
+    if keysym >= 0xFFB0 && keysym <= 0xFFB9 { return .Named(0x30 + (keysym - 0xFFB0)) }
+    if keypad_navigation(keysym) is .Some(plain) { return .Named(plain) }
+    if keysym >= 0xFE50 && keysym <= 0xFE93 {
+        let accent = dead_accent(keysym)
+        return if accent == 0 { .Ignored } else { .Dead(accent) }
+    }
+    // The other ISO keys, and Multi_key with the input method keys.
+    if (keysym >= 0xFE00 && keysym <= 0xFEFF) || (keysym >= 0xFF20 && keysym <= 0xFF3F) { return .Ignored }
+    // Function and editing keys, then the XF86 media keys.
+    if (keysym >= 0xFF00 && keysym <= 0xFFFF) || (keysym >= 0x10080000 && keysym <= 0x1008FFFF) { return .Named(keysym) }
+    .Character
+}
+
+/// The character a keysym stands for without a table: Latin-1 and Unicode
+/// keysyms. The older national sets give `.None`.
+pub fn keysym_character(keysym: u32) -> Option<u32> {
+    if (keysym >= 0x20 && keysym <= 0x7E) || (keysym >= 0xA0 && keysym <= 0xFF) { return .Some(keysym) }
+    if keysym >= 0x01000100 && keysym <= 0x0110FFFF { return .Some(keysym - 0x01000000) }
+    .None
+}
+
+/// A character as the guest is sent it. ASCII goes as the US key and Shift, the
+/// wire convention. The agent types anything its keymap lacks at level zero by
+/// giving a spare key that keysym, with the capital it derives under Shift. So
+/// Greek and Cyrillic capitals go as the small letter and Shift, using one of
+/// its 32 spare keys for both cases. Every other character goes as itself: a
+/// guest keymap may have é on a key where Shift gives a digit.
+pub fn character_stroke(c: u32) -> Option<wininput.Stroke> {
+    if c < 0x80 { return wininput.stroke(c) }
+    if c < 0xA0 || (c >= 0xD800 && c <= 0xDFFF) || c > 0x10FFFF { return .None }
+    if (c >= 0x391 && c <= 0x3A9 && c != 0x3A2) || (c >= 0x410 && c <= 0x42F) {
+        return .Some(wininput.Stroke { keysym: 0x01000000 + c + 0x20, shift: true })
+    }
+    if c >= 0x400 && c <= 0x40F { return .Some(wininput.Stroke { keysym: 0x01000000 + c + 0x50, shift: true }) }
+    .Some(wininput.Stroke { keysym: if c <= 0xFF { c } else { 0x01000000 + c }, shift: false })
+}
+
+priv fn pick(bases: str, results: str, base: u32) -> Option<u32> {
+    let at: u64 = 0
+    let found: Option<u64> = .None
+    for ch in bases.chars() {
+        if ch + 0 == base { found = .Some(at) }
+        at += 1
+    }
+    let .Some(index) = found else { return .None }
+    let n: u64 = 0
+    for ch in results.chars() {
+        if n == index { return .Some(ch + 0) }
+        n += 1
+    }
+    .None
+}
+
+/// `wininput.compose_dead`, and the accents of Central European and Baltic
+/// layouts, which Windows composes itself.
+pub fn compose(accent: u32, base: u32) -> Option<u32> {
+    if wininput.compose_dead(accent, base) is .Some(made) { return .Some(made) }
+    match accent {
+        0x2C7 => pick("cdelnrstzCDELNRSTZ", "čďěľňřšťžČĎĚĽŇŘŠŤŽ", base)
+        0x2DB => pick("aeiuAEIU", "ąęįųĄĘĮŲ", base)
+        0x2D9 => pick("zegcZEGCI", "żėġċŻĖĠĊİ", base)
+        0x2DD => pick("ouOU", "őűŐŰ", base)
+        0xAF => pick("aeiouAEIOU", "āēīōūĀĒĪŌŪ", base)
+        0x2D8 => pick("agAG", "ăğĂĞ", base)
+        _ => .None
+    }
+}
+
+priv fn row(code: u32, first: u32, keys: str) -> Option<u32> {
+    if code < first { return .None }
+    let at: u32 = first
+    for ch in keys.chars() {
+        if at == code { return .Some(ch + 0) }
+        at += 1
+    }
+    .None
+}
+
+/// The US keysym at a physical key, an X keycode (the evdev code plus 8).
+pub fn us_key(code: u32) -> Option<u32> {
+    if row(code, 10, "1234567890-=") is .Some(c) { return .Some(c) }
+    if row(code, 24, "qwertyuiop[]") is .Some(c) { return .Some(c) }
+    if row(code, 38, "asdfghjkl;'`") is .Some(c) { return .Some(c) }
+    row(code, 51, r#"\zxcvbnm,./"#)
+}
+
+/// The key a shortcut means. `letter` follows the host's Shift.
+@derive(Copy, Eq)
+pub struct Shortcut {
+    pub keysym: u32
+    /// `.None` follows the host.
+    pub shift: Option<bool>
+}
+
+/// A Latin character is sent as itself. On a layout of another script, the US
+/// key at the same place, as desktop toolkits fall back to the Latin layout.
+pub fn shortcut_key(code: u32, keysym: u32) -> Option<Shortcut> {
+    let found = keysym_character(keysym) ?? 0
+    // Greek and Hebrew put punctuation where Q and W are.
+    let misplaced = (code == 24 && (found == 0x3B || found == 0x2F)) || (code == 25 && found == 0x27)
+    if found == 0 || found > 0xFF || misplaced {
+        let .Some(us) = us_key(code) else { return .None }
+        return .Some(Shortcut { keysym: us, shift: .None })
+    }
+    // Letters, whatever Caps Lock made of them.
+    if (found >= 0x61 && found <= 0x7A) || (found >= 0xE0 && found <= 0xFE && found != 0xF7) {
+        return .Some(Shortcut { keysym: found, shift: .None })
+    }
+    if (found >= 0x41 && found <= 0x5A) || (found >= 0xC0 && found <= 0xDE && found != 0xD7) {
+        return .Some(Shortcut { keysym: found + 32, shift: .None })
+    }
+    if found == 0x20 { return .Some(Shortcut { keysym: found, shift: .None }) }
+    let .Some(stroke) = wininput.stroke(found) else { return .None }
+    .Some(Shortcut { keysym: stroke.keysym, shift: .Some(stroke.shift) })
+}

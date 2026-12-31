@@ -1,0 +1,69 @@
+namespace lininput
+
+test "keysyms by what they are" {
+    assert classify(0xFFE1, false) == .Held(.Shift) && classify(0xFFE4, false) == .Held(.Control)
+    assert classify(0xFFE7, false) == .Held(.Alt) && classify(0xFFEC, false) == .Held(.Super)
+    // Caps, Num, AltGr, level five, group switch, Compose and Henkan.
+    for keysym in [0xFFE5u32, 0xFF7F, 0xFE03, 0xFE11, 0xFE08, 0xFF7E, 0xFF20, 0xFF23] {
+        assert classify(keysym, false) == .Ignored
+    }
+    assert classify(0xFE51, false) == .Dead(0xB4) && classify(0xFE5A, false) == .Dead(0x2C7)
+    assert classify(0xFE80, false) == .Ignored
+    assert classify(0xFE20, false) == .Named(0xFF09)
+    assert classify(0xFFB7, true) == .Named(0x37) && classify(0xFF95, false) == .Named(0xFF50)
+    assert classify(0xFF8D, false) == .Named(0xFF0D) && classify(0xFFAB, true) == .Named(0xFFAB)
+    assert classify(0xFFAE, true) == .Character && classify(0xFFAE, false) == .Named(0x2E)
+    for keysym in [0xFF08u32, 0xFF0D, 0xFF1B, 0xFF51, 0xFFBE, 0xFFC9, 0xFFFF, 0xFF67, 0x1008FF13] {
+        assert classify(keysym, false) == .Named(keysym)
+    }
+    for keysym in [0x61u32, 0xE9, 0x7E1, 0x20AC, 0x010020AC] { assert classify(keysym, true) == .Character }
+}
+
+test "characters as the guest is sent them" {
+    let table: [(u32, u32, bool); 14] = [
+        (0x61, 0x61, false), (0x41, 0x61, true), (0x40, 0x32, true), (0x7B, 0x5B, true),
+        // Latin-1 as itself, capitals included: the agent gives them a spare key.
+        (0xE9, 0xE9, false), (0xC9, 0xC9, false), (0xDF, 0xDF, false),
+        (0x20AC, 0x010020AC, false), (0x104, 0x01000104, false),
+        // Greek and Cyrillic capitals share the small letter's key.
+        (0x3A3, 0x010003C3, true), (0x3C3, 0x010003C3, false),
+        (0x416, 0x01000436, true), (0x401, 0x01000451, true),
+        (0x1F600, 0x0101F600, false),
+    ]
+    for i in 0..14u64 {
+        let (c, keysym, shift) = table[i]
+        assert character_stroke(c) == .Some(wininput.Stroke { keysym: keysym, shift: shift })
+    }
+    for c in [0u32, 13, 0x7F, 0x85, 0xD800, 0x110000] { assert character_stroke(c).is_none() }
+}
+
+test "accents compose, those of Windows and the rest" {
+    let table: [(u32, u32, u32); 10] = [
+        (0xB4, 101, 0xE9), (0x5E, 97, 0xE2), (0xA8, 85, 0xDC), (0x7E, 110, 0xF1),
+        (0x2C7, 99, 0x10D), (0x2DB, 97, 0x105), (0x2D9, 122, 0x17C), (0x2DD, 111, 0x151),
+        (0xAF, 101, 0x113), (0x2D8, 103, 0x11F),
+    ]
+    for i in 0..10u64 {
+        let (accent, base, made) = table[i]
+        assert compose(accent, base) == .Some(made)
+        assert compose(accent, 32) == .Some(accent)
+    }
+    assert compose(0xB4, 98).is_none() && compose(0x2C7, 98).is_none()
+}
+
+test "physical keys and the shortcuts they mean" {
+    assert us_key(10) == .Some(49) && us_key(24) == .Some(113) && us_key(54) == .Some(99)
+    assert us_key(61) == .Some(47) && us_key(9).is_none() && us_key(65).is_none()
+    // Cyrillic es (0x6D3) and Greek psi (0x7F8), both on C.
+    for keysym in [0x6D3u32, 0x7F8, 0x01000441] {
+        assert shortcut_key(54, keysym) == .Some(Shortcut { keysym: 99, shift: .None })
+    }
+    assert shortcut_key(24, 0x3B) == .Some(Shortcut { keysym: 113, shift: .None })
+    // Dvorak's own punctuation there stays.
+    assert shortcut_key(24, 0x27) == .Some(Shortcut { keysym: 39, shift: .Some(false) })
+    // A German z is z wherever it sits, and a capital is its small letter.
+    assert shortcut_key(29, 0x5A) == .Some(Shortcut { keysym: 122, shift: .None })
+    assert shortcut_key(34, 0xDC) == .Some(Shortcut { keysym: 0xFC, shift: .None })
+    assert shortcut_key(21, 0x2B) == .Some(Shortcut { keysym: 61, shift: .Some(true) })
+    assert shortcut_key(200, 0x6D3).is_none()
+}
