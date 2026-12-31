@@ -1,0 +1,342 @@
+namespace linviewer
+
+priv const MS: u64 = 1_000_000
+priv const WINDOW_TITLE: str = "guest"
+
+priv fn size_of(width: u32, height: u32) -> linwindow.Size { linwindow.Size { width: width, height: height } }
+
+@derive(Copy)
+priv struct Limits {
+    pub min: u32 = 1
+    pub max: u32 = 16384
+    pub step: u32 = 1
+}
+
+priv fn Limits.give(l: Limits, asked: u32) -> u32 {
+    std.num.clamp(asked / l.step * l.step, l.min, l.max)
+}
+
+/// A sizing rule between the fake window and a model guest that answers each
+/// request after `latency`, in order.
+priv linear struct Rig {
+    window: linwindow.WindowId
+    sizing: Sizing
+    delivery: omcore.Delivery
+    controls: std.sync.Channel<omcore.StreamControl>
+    guest: linwindow.Size
+    limits: Limits
+    latency: u64
+    due: Vec<(u64, linwindow.Size)>
+    requests: Vec<linwindow.Size>
+    now: u64
+}
+
+priv fn Rig.show(mut r: Rig, size: linwindow.Size) {
+    r.guest = size
+    r.delivery.apply(omcore.StreamUpdate { frame: .Some(omcore.Picture { width: size.width, height: size.height, pixels: Vec.new<u8>() }) })
+}
+
+priv fn rig(first: linwindow.Size, percent: u32) -> Rig needs { linwindow.Desktop, linwindow.FakeControl } {
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    let opened = try linwindow.Desktop.open(WINDOW_TITLE, first)
+    let window = match opened {
+        .Ok(id) => id
+        .Err(_) => linwindow.WindowId { raw: 0 }
+    }
+    linwindow.FakeControl.play(.ScaleChanged { window: window, percent: percent })
+    let _ = linwindow.Desktop.wait(0)
+    let _ = linwindow.FakeControl.take_calls()
+    let r = Rig {
+        window: window
+        sizing: Sizing {}
+        delivery: omcore.new_delivery(controls.sink())
+        controls: controls
+        guest: first
+        limits: Limits {}
+        latency: 30 * MS
+        due: Vec.new<(u64, linwindow.Size)>()
+        requests: Vec.new<linwindow.Size>()
+        now: 1_000 * MS
+    }
+    r.show(first)
+    r
+}
+
+priv fn Rig.close(move r: Rig) {
+    let Rig { delivery, controls, .. } = r
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+/// The desktop gives the window a size, or moves it to another display.
+priv fn Rig.user(mut r: Rig, size: linwindow.Size) needs { linwindow.Desktop, linwindow.FakeControl } {
+    linwindow.FakeControl.play(.Resized { window: r.window, size: size })
+    let _ = linwindow.Desktop.wait(0)
+}
+
+priv fn Rig.scale(mut r: Rig, percent: u32) needs { linwindow.Desktop, linwindow.FakeControl } {
+    linwindow.FakeControl.play(.ScaleChanged { window: r.window, percent: percent })
+    let _ = linwindow.Desktop.wait(0)
+}
+
+/// Turns every 8 ms, as the viewer's loop does, for `ms`.
+priv fn Rig.run(mut r: Rig, ms: u64) needs { linwindow.Desktop } {
+    let end = r.now + ms * MS
+    while r.now < end {
+        r.now += 8 * MS
+        while r.due.len() > 0 && r.due[0].0 <= r.now {
+            let (_, size) = r.due.remove(0) catch { std.NotFound { .. } => break }
+            r.show(size)
+        }
+        r.sizing.turn(r.window, mut r.delivery, r.now)
+        loop {
+            let .Ok(control) = r.controls.try_recv() else { break }
+            if control is .Resize { width, height } {
+                let w: u32 = width
+                let h: u32 = height
+                r.requests.push(size_of(w, h))
+                r.due.push((r.now + r.latency, size_of(r.limits.give(w), r.limits.give(h))))
+            }
+        }
+    }
+}
+
+/// The window sizes the rule has asked the desktop for.
+priv fn window_requests() -> Vec<linwindow.Size> needs { linwindow.FakeControl } {
+    let sizes = Vec.new<linwindow.Size>()
+    for call in linwindow.FakeControl.take_calls() {
+        if call is .Resize { size, .. } { sizes.push(size) }
+    }
+    sizes
+}
+
+test "a drag asks once, for the exact final size" {
+    provide { linwindow.Desktop.Fake } {
+        let r = rig(size_of(800, 600), 100)
+        r.run(500)
+        assert r.requests.is_empty()
+        for i in 1..100u32 {
+            r.user(size_of(800 + i * 3, 600 + i))
+            r.run(16)
+        }
+        assert r.requests.is_empty()
+        r.run(500)
+        let once: Vec<linwindow.Size> = [size_of(1097, 699)]
+        assert r.requests == once
+        assert r.guest == size_of(1097, 699) && window_requests().is_empty()
+        r.close()
+    }
+}
+
+test "maximise, restore and minimise" {
+    provide { linwindow.Desktop.Fake } {
+        let r = rig(size_of(800, 600), 100)
+        r.run(200)
+        r.user(size_of(1920, 1048))
+        r.run(300)
+        r.user(size_of(800, 600))
+        r.run(300)
+        let both: Vec<linwindow.Size> = [size_of(1920, 1048), size_of(800, 600)]
+        assert r.requests == both
+        linwindow.FakeControl.play(.Minimized { window: r.window, minimized: true })
+        let _ = linwindow.Desktop.wait(0)
+        r.run(1000)
+        // A desktop that reports no size while minimised.
+        r.user(size_of(0, 0))
+        r.run(1000)
+        r.user(size_of(800, 600))
+        r.run(1000)
+        assert r.requests == both
+        r.close()
+    }
+}
+
+test "a guest that limits its size is shown as it is, without a loop" {
+    for limits in [Limits { max: 700 }, Limits { min: 1200 }, Limits { step: 37 }, Limits { min: 800, max: 800 }] {
+        provide { linwindow.Desktop.Fake } {
+            let r = rig(size_of(800, 800), 100)
+            r.limits = limits
+            r.run(200)
+            r.user(size_of(1000, 900))
+            r.run(10_000)
+            let once: Vec<linwindow.Size> = [size_of(1000, 900)]
+            assert r.requests == once
+            assert window_requests().is_empty()
+            r.close()
+        }
+    }
+}
+
+test "a guest that resizes itself is left alone, and so is the window" {
+    provide { linwindow.Desktop.Fake } {
+        let r = rig(size_of(800, 600), 100)
+        r.run(200)
+        r.show(size_of(400, 300))
+        r.run(1000)
+        r.show(size_of(1600, 1200))
+        r.run(1000)
+        assert r.requests.is_empty() && window_requests().is_empty()
+        r.close()
+    }
+}
+
+test "going back before the guest has answered still ends on the final size" {
+    provide { linwindow.Desktop.Fake } {
+        let r = rig(size_of(800, 600), 100)
+        r.latency = 400 * MS
+        r.run(200)
+        r.user(size_of(900, 700))
+        r.run(150)
+        r.user(size_of(1000, 700))
+        r.run(150)
+        r.user(size_of(800, 600))
+        r.run(2000)
+        assert r.guest == size_of(800, 600)
+        assert r.requests.len() == 3
+        r.close()
+    }
+}
+
+test "very small and very large windows are asked for within the limits" {
+    assert guest_size(size_of(1, 1), 100) == size_of(64, 64)
+    assert guest_size(size_of(3840, 2160), 100) == size_of(3840, 2160)
+    assert guest_size(size_of(10240, 4320), 200) == guest_size(size_of(5120, 2160), 100)
+    for content in [size_of(5120, 2880), size_of(16384, 16384), size_of(4294967295, 1), size_of(1, 4294967295)] {
+        for percent in [0u32, 100, 125, 200, 4294967295] {
+            let got = guest_size(content, percent)
+            assert got.width >= 64 && got.height >= 64 && got.width <= 16384 && got.height <= 16384
+            assert got.width.to_u64() * got.height.to_u64() * 4 + 8 <= protocol.MAX_PAYLOAD.to_u64()
+        }
+    }
+    let wide = guest_size(size_of(5120, 2880), 100)
+    // The same shape, to a pixel.
+    assert wide.width * 9 >= wide.height * 16 - 16 && wide.width * 9 <= wide.height * 16 + 16
+    provide { linwindow.Desktop.Fake } {
+        let r = rig(size_of(800, 600), 100)
+        r.run(200)
+        r.user(size_of(5120, 2880))
+        r.run(500)
+        assert r.requests.len() == 1 && r.guest == wide
+        r.close()
+    }
+}
+
+test "each scale asks for logical pixels and maps the pointer back" {
+    for percent in [100u32, 125, 150, 175, 200] {
+        provide { linwindow.Desktop.Fake } {
+            // The first picture gets a window of its intended size, and the
+            // guest is not asked for anything.
+            let first = size_of(641, 479)
+            let r = rig(first, percent)
+            r.run(50)
+            let full = window_size(first, percent)
+            if percent == 100 {
+                assert window_requests().is_empty()
+            } else {
+                let once: Vec<linwindow.Size> = [full]
+                assert window_requests() == once
+                r.user(full)
+            }
+            r.run(1000)
+            assert r.requests.is_empty() && guest_size(full, percent) == first
+
+            r.user(size_of(1500, 1001))
+            r.run(500)
+            let want = guest_size(size_of(1500, 1001), percent)
+            assert want.width == (150_000 + percent / 2) / percent
+            assert r.requests.len() == 1 && r.guest == want
+
+            // The corners of the content are the corners of the picture, to
+            // within the pixel or two that rounding can leave as a bar.
+            let frame = omcore.PixelSize { width: want.width, height: want.height }
+            let view = omcore.PixelSize { width: 1500, height: 1001 }
+            let .Some(rect) = omcore.aspect_fit(frame, view) else { assert false; return }
+            assert rect.x <= 1 && rect.y <= 1 && rect.width >= 1497 && rect.height >= 998
+            assert omcore.pointer_to_frame(frame, view, omcore.PixelPoint { x: rect.x, y: rect.y }) == .Some(omcore.PixelPoint { x: 0, y: 0 })
+            let far = omcore.PixelPoint { x: rect.x + rect.width - 1, y: rect.y + rect.height - 1 }
+            assert omcore.pointer_to_frame(frame, view, far) == .Some(omcore.PixelPoint { x: want.width - 1, y: want.height - 1 })
+            r.close()
+        }
+    }
+}
+
+test "moving between displays asks the guest and leaves the window" {
+    provide { linwindow.Desktop.Fake } {
+        let r = rig(size_of(1200, 900), 100)
+        r.run(200)
+        r.scale(200)
+        r.run(500)
+        r.scale(150)
+        r.run(500)
+        r.scale(100)
+        r.run(500)
+        let asked: Vec<linwindow.Size> = [size_of(600, 450), size_of(800, 600), size_of(1200, 900)]
+        assert r.requests == asked && window_requests().is_empty()
+        r.close()
+    }
+}
+
+test "a desktop that refuses the first resize leaves the guest to fit the window" {
+    provide { linwindow.Desktop.Fake } {
+        let r = rig(size_of(800, 600), 200)
+        r.run(2000)
+        let window: Vec<linwindow.Size> = [size_of(1600, 1200)]
+        let guest: Vec<linwindow.Size> = [size_of(400, 300)]
+        assert window_requests() == window && r.requests == guest
+        r.close()
+    }
+}
+
+@overflow(wrap)
+priv fn chance(mut state: u64, below: u64) -> u32 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    ((state >> 33u64) % below).to_u32()
+}
+
+test "random resizes, guests and latencies settle, ask little and end on the final size" (seed: u64) {
+    let state = seed * 7919 + 3
+    for trial in 0..30 {
+        provide { linwindow.Desktop.Fake } {
+            let percent = 100 + 25 * chance(mut state, 5)
+            let r = rig(size_of(100 + chance(mut state, 2000), 100 + chance(mut state, 1200)), percent)
+            r.latency = chance(mut state, 600).to_u64() * MS
+            if trial % 3 == 1 { r.limits = Limits { min: 200 + chance(mut state, 300), max: 700 + chance(mut state, 800), step: 1 + chance(mut state, 20) } }
+            let size = linwindow.Desktop.size(r.window)
+            let last = percent
+            let changes: u64 = 1
+            for _ in 0..40 {
+                let choice = chance(mut state, 10)
+                if choice == 0 {
+                    last = 100 + 25 * chance(mut state, 5)
+                    r.scale(last)
+                } else {
+                    // A few sizes, so that going back is common.
+                    size = size_of(300 + 250 * chance(mut state, 4) + chance(mut state, 2), 300 + 200 * chance(mut state, 3))
+                    r.user(size)
+                }
+                changes += 1
+                r.run(chance(mut state, 400).to_u64())
+            }
+            // The user ends by going away and back, which the guest may not yet
+            // have answered.
+            size = size_of(900 + chance(mut state, 300), 700)
+            r.user(size)
+            r.run(150 + chance(mut state, 200).to_u64())
+            r.user(size_of(1400, 900))
+            r.run(120 + chance(mut state, 200).to_u64())
+            r.user(size)
+            changes += 3
+            r.run(5000)
+            let asked = r.requests.len()
+            r.run(5000)
+            assert r.requests.len() == asked
+            assert r.due.is_empty()
+            assert asked <= 2 * changes
+            assert window_requests().len() <= 1
+            let want = guest_size(size, last)
+            assert r.requests.len() > 0
+            assert r.guest == size_of(r.limits.give(want.width), r.limits.give(want.height))
+            r.close()
+        }
+    }
+}
