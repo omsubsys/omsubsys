@@ -240,3 +240,16 @@ test "after a dropped batch the next one releases everything" {
     assert e.drain() == [.ReleaseAll]
     assert typed(mut e, 38, 97, "a", NONE) == tapped(97)
 }
+
+test "losing the window with Alt held is not a tap of Alt" {
+    // As Alt+Tab leaves it: a Qt application would open its menu bar.
+    let e = Engine.new()
+    down(mut e, 64, 0xFFE9, "", NONE)
+    assert e.drain() == [.Key { keysym: 0xFFE9, pressed: true }]
+    e.event(.Focus { window: W, focused: false }, SQUARE)
+    assert e.drain() == [
+        .Key { keysym: 0xFFE3, pressed: true }, .Key { keysym: 0xFFE3, pressed: false },
+        .Key { keysym: 0xFFE9, pressed: false }, .ReleaseAll,
+    ]
+    assert !e.holds()
+}

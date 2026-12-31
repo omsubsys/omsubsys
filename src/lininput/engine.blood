@@ -142,6 +142,18 @@ pub fn Engine.release(mut e: Engine) {
     e.forget()
 }
 
+/// The keyboard left the window. An application that saw Alt go down and then
+/// sees only its release takes that for a tap and opens its menu bar, as after
+/// Alt+Tab, and the next keys go to the menu. A Control between the two says
+/// otherwise.
+priv fn Engine.leave(mut e: Engine) {
+    if e.guest.alt && !e.guest.control {
+        e.out.push(.Key { keysym: wininput.CONTROL_L, pressed: true })
+        e.out.push(.Key { keysym: wininput.CONTROL_L, pressed: false })
+    }
+    e.release()
+}
+
 /// Takes one event of the window whose stream this is.
 pub fn Engine.event(mut e: Engine, event: linwindow.Event, geometry: Geometry) {
     match event {
@@ -151,7 +163,7 @@ pub fn Engine.event(mut e: Engine, event: linwindow.Event, geometry: Geometry) {
         .ButtonDown { button, at, modifiers, .. } => e.button_down(button, at, modifiers, geometry)
         .ButtonUp { button, at, .. } => e.button_up(button, at, geometry)
         .Wheel { dy, at, modifiers, .. } => e.wheel(dy, at, modifiers, geometry)
-        .Focus { focused, .. } => if !focused { e.release() }
+        .Focus { focused, .. } => if !focused { e.leave() }
         .Minimized { minimized, .. } => if minimized { e.release() }
         .Resized { .. } => e.position = .None
         .CloseRequested { .. } => e.release()
