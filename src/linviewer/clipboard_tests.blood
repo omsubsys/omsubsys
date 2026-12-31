@@ -1,0 +1,308 @@
+namespace linviewer
+
+priv const ONE: linwindow.WindowId = linwindow.WindowId { raw: 1 }
+priv const TWO: linwindow.WindowId = linwindow.WindowId { raw: 2 }
+
+/// One viewer: its clipboard and what it has queued for its guest.
+priv linear struct Viewer {
+    id: linwindow.WindowId
+    clipboard: Clipboard
+    delivery: omcore.Delivery
+    controls: std.sync.Channel<omcore.StreamControl>
+}
+
+priv fn viewer(id: linwindow.WindowId) -> Viewer {
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    Viewer { id: id, clipboard: Clipboard {}, delivery: omcore.new_delivery(controls.sink()), controls: controls }
+}
+
+priv fn Viewer.close(move v: Viewer) needs { linwindow.Desktop } {
+    v.clipboard.close(v.id)
+    let Viewer { delivery, controls, .. } = v
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}
+
+priv fn Viewer.event(mut v: Viewer, event: linwindow.Event) needs { linwindow.Desktop } {
+    v.clipboard.event(v.id, event, mut v.delivery)
+}
+
+priv fn Viewer.focus(mut v: Viewer, on: bool) needs { linwindow.Desktop } {
+    v.event(.Focus { window: v.id, focused: on })
+}
+
+/// The texts queued for the guest since the last call.
+priv fn Viewer.sent(mut v: Viewer) -> Vec<str> {
+    let texts = Vec.new<str>()
+    loop {
+        let .Ok(control) = v.controls.try_recv() else { break }
+        if control is .Clipboard(text) { texts.push(text.clone()) }
+    }
+    texts
+}
+
+priv fn local() -> str needs { linwindow.Desktop } { linwindow.Desktop.clipboard() ?? "<no text>" }
+
+priv fn press(window: linwindow.WindowId) -> linwindow.Event {
+    .KeyDown {
+        window: window
+        key: linwindow.Key { code: 55, keysym: 0x76, modifiers: linwindow.Modifiers { control: true } }
+        text: ""
+        repeat: false
+    }
+}
+
+test "local text goes to the focused app, once for each change" {
+    provide { linwindow.Desktop.Fake } {
+        let v = viewer(ONE)
+        linwindow.FakeControl.copy("first")
+        v.event(.ClipboardChanged)
+        v.event(press(ONE))
+        assert v.sent().is_empty()
+
+        v.focus(true)
+        let first: Vec<str> = ["first"]
+        assert v.sent() == first
+        v.event(.ClipboardChanged)
+        v.event(press(ONE))
+        v.focus(false)
+        v.focus(true)
+        assert v.sent().is_empty()
+
+        linwindow.FakeControl.copy("second")
+        v.event(.ClipboardChanged)
+        let second: Vec<str> = ["second"]
+        assert v.sent() == second
+
+        v.focus(false)
+        linwindow.FakeControl.copy("third")
+        v.event(.ClipboardChanged)
+        assert v.sent().is_empty()
+        v.focus(true)
+        let third: Vec<str> = ["third"]
+        assert v.sent() == third
+        v.close()
+    }
+}
+
+test "a paste shortcut finds a change that has not been announced" {
+    provide { linwindow.Desktop.Fake } {
+        let v = viewer(ONE)
+        v.focus(true)
+        let _ = linwindow.Desktop.set_clipboard("late")
+        v.event(press(ONE))
+        let late: Vec<str> = ["late"]
+        assert v.sent() == late
+        v.close()
+    }
+}
+
+test "a copy in the focused app reaches the local clipboard and is not sent back" {
+    provide { linwindow.Desktop.Fake } {
+        let v = viewer(ONE)
+        v.focus(true)
+        v.clipboard.receive("from the guest")
+        assert local() == "from the guest"
+        v.event(.ClipboardChanged)
+        v.event(press(ONE))
+        v.focus(false)
+        v.focus(true)
+        assert v.sent().is_empty()
+        v.close()
+    }
+}
+
+test "a background app cannot replace the clipboard" {
+    provide { linwindow.Desktop.Fake } {
+        linwindow.FakeControl.copy("mine")
+        let v = viewer(ONE)
+        v.clipboard.receive("before it ever had focus")
+        assert local() == "mine"
+        v.focus(true)
+        v.focus(false)
+        v.clipboard.receive("while unfocused")
+        assert local() == "mine"
+
+        // It is written when the user goes back to that app,
+        v.focus(true)
+        assert local() == "while unfocused"
+
+        // but not once something else has been copied.
+        v.focus(false)
+        v.clipboard.receive("overtaken")
+        linwindow.FakeControl.copy("newer")
+        v.event(.ClipboardChanged)
+        v.focus(true)
+        assert local() == "newer"
+        v.focus(false)
+        assert local() == "newer"
+        v.close()
+        assert local() == "newer"
+    }
+}
+
+test "closing an unfocused viewer writes nothing" {
+    provide { linwindow.Desktop.Fake } {
+        linwindow.FakeControl.copy("mine")
+        let v = viewer(ONE)
+        v.clipboard.receive("theirs")
+        v.close()
+        assert local() == "mine"
+    }
+}
+
+test "copy in one app, paste in another: the text is queued ahead of the keys" {
+    provide { linwindow.Desktop.Fake } {
+        let from = viewer(ONE)
+        let to = viewer(TWO)
+        from.focus(true)
+        from.clipboard.receive("carried")
+        // The other app's guest reports the same copy, or an older one.
+        to.clipboard.receive("older")
+        from.focus(false)
+        to.focus(true)
+        to.event(press(TWO))
+        to.delivery.input([.Key { keysym: 0x76, pressed: true }])
+        let .Ok(first) = to.controls.try_recv() else { assert false; return }
+        assert first == .Clipboard("carried")
+        let .Ok(next) = to.controls.try_recv() else { assert false; return }
+        assert next == .Input([.Key { keysym: 0x76, pressed: true }])
+        assert local() == "carried"
+        from.close()
+        to.close()
+    }
+}
+
+priv fn repeated(piece: str, bytes: u64) -> str {
+    let out = std.bytes.Bytes.with_capacity(bytes)
+    while out.len() < bytes { out.push_bytes(std.bytes.of_str(piece).view_of()) }
+    let text = try out.to_str()
+    text.ok() ?? ""
+}
+
+test "text crosses both ways byte for byte" {
+    let large = repeated("größe 日本語 🧑‍🚀\n", 700_000)
+    let full = repeated("x", protocol.MAX_CLIPBOARD)
+    let texts: Vec<str> = [
+        "",
+        "Zoë — Ελληνικά, 中文, עברית 👩🏽‍💻",
+        "one\r\ntwo\rthree\n\n",
+        "before\0after",
+        large,
+        full,
+    ]
+    for text in texts {
+        provide { linwindow.Desktop.Fake } {
+            let v = viewer(ONE)
+            linwindow.FakeControl.copy("start")
+            v.focus(true)
+            let _ = v.sent()
+            linwindow.FakeControl.copy(text)
+            v.event(.ClipboardChanged)
+            let out = v.sent()
+            assert out.len() == 1 && out[0] == text
+            linwindow.FakeControl.copy("other")
+            v.event(.ClipboardChanged)
+            v.clipboard.receive(text.clone())
+            assert local() == text
+            v.close()
+        }
+    }
+}
+
+test "text over the limit is carried neither way" {
+    let over = repeated("x", protocol.MAX_CLIPBOARD + 1)
+    provide { linwindow.Desktop.Fake } {
+        let v = viewer(ONE)
+        linwindow.FakeControl.copy(over)
+        v.focus(true)
+        assert v.sent().is_empty()
+        linwindow.FakeControl.copy("kept")
+        v.event(.ClipboardChanged)
+        v.clipboard.receive(over.clone())
+        assert local() == "kept"
+        v.close()
+    }
+}
+
+test "a clipboard without text sends nothing" {
+    provide { linwindow.Desktop.Fake } {
+        // The fake starts with no text, as a clipboard holding a picture reads.
+        let v = viewer(ONE)
+        v.focus(true)
+        v.event(.ClipboardChanged)
+        v.event(press(ONE))
+        assert v.sent().is_empty()
+        v.close()
+    }
+}
+
+@overflow(wrap)
+priv fn roll(mut state: u64, below: u64) -> u64 {
+    state = state * 6364136223846793005u64 + 1442695040888963407u64
+    (state >> 33u64) % below
+}
+
+/// What `v` queued is only ever the focused window's, and the local text.
+priv fn check_sent(mut v: Viewer, holds: bool) needs { linwindow.Desktop } {
+    let out = v.sent()
+    if out.is_empty() { return }
+    assert holds && out.len() == 1 && out[0] == local()
+    // A guest is never sent its own copy back.
+    assert !out[0].starts_with("guest ${v.id.raw} ")
+}
+
+/// One random step for one window. `held` is the focused window's number, 0 for
+/// none.
+priv fn act(mut v: Viewer, choice: u64, step: u64, held: u32) needs { linwindow.Desktop } {
+    let before = local()
+    if choice == 3 {
+        v.clipboard.receive("guest ${v.id.raw} $step")
+        if held != v.id.raw { assert local() == before }
+    } else {
+        v.event(press(v.id))
+    }
+}
+
+test "random sequences never move text for an unfocused window" (seed: u64) {
+    provide { linwindow.Desktop.Fake } {
+        let state = seed * 977 + 1
+        let a = viewer(ONE)
+        let b = viewer(TWO)
+        let held: u32 = 0
+        for step in 0..600u64 {
+            let first = roll(mut state, 2) == 0
+            let choice = roll(mut state, 6)
+            if choice <= 1 {
+                if held == 1 { a.focus(false) }
+                if held == 2 { b.focus(false) }
+                held = 0
+                if choice == 0 {
+                    if first {
+                        a.focus(true)
+                        held = 1
+                    } else {
+                        b.focus(true)
+                        held = 2
+                    }
+                }
+            } else if choice == 2 {
+                linwindow.FakeControl.copy("local $step")
+                a.event(.ClipboardChanged)
+                b.event(.ClipboardChanged)
+            } else if first {
+                act(mut a, choice, step, held)
+            } else {
+                act(mut b, choice, step, held)
+            }
+            check_sent(mut a, held == 1)
+            check_sent(mut b, held == 2)
+            // The focused guest has been offered whatever another side copied.
+            let count = linwindow.Desktop.clipboard_change()
+            if held == 1 { assert !a.clipboard.state.focus(count) }
+            if held == 2 { assert !b.clipboard.state.focus(count) }
+        }
+        a.close()
+        b.close()
+    }
+}
