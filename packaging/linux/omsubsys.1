@@ -9,10 +9,15 @@ start its apps.
 .SH FILES
 .TP
 .I ~/.local/share/omsubsys
-Saved machines, settings and the SSH keys for virtual machines, or
+Saved machines and settings, or
 .I $XDG_DATA_HOME/omsubsys
 if that variable is set. Upgrading and removing the package leave this folder
 alone; delete it yourself to forget everything.
+.TP
+.I ~/.local/share/applications/io.github.omsubsys.app_*.desktop
+An entry for each remote app opened, with its icon under
+.IR ~/.local/share/icons/hicolor .
+Removing the package leaves these too.
 .TP
 .I /usr/lib/omsubsys
 The programs and the files they use.

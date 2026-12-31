@@ -1,6 +1,6 @@
 # Omarchy Subsystem
 
-Run Omarchy Linux apps in native macOS windows from a local VM or a remote machine over SSH. Omarchy Subsystem is `omsubsys` for short.
+Run Omarchy Linux apps in native macOS or Ubuntu windows: from a remote machine over SSH, or on macOS from a local VM. Omarchy Subsystem is `omsubsys` for short.
 
 ![Omarchy Subsystem with a remote ChatGPT window on macOS](screenshot.png)
 
@@ -14,12 +14,14 @@ I want to create the ability to use remote machines and VMs in a way that is ind
 
 ## Limitations
 
-Currently the only supported *client* is OSX with 2 modes of running
+The supported *clients* are macOS and [Linux](#linux). There are 2 modes of running
 
 - Remote: A preconfigured SSH enabled Omarchy instance (and sufficient access)
-- Virtual Machine: An Omarchy instance running locally on your Mac
+- Virtual Machine: An Omarchy instance running locally on your Mac. Not on Linux yet
 
 ## Install
+
+On macOS. For Ubuntu, see [Linux](#linux).
 
 1. Download the `omsubsys-*-macos.dmg` from [Releases](https://github.com/omsubsys/omsubsys/releases).
 2. Open it and drag `omsubsys` to Applications.
@@ -43,6 +45,67 @@ You can supply a guest password for later sign-ins and `sudo`. If you leave it b
 
 In **Manage Machines**, **Remove** stops the selected VM and deletes its disk files. If that VM was active, it also clears the current selection.
 
+## Linux
+
+The Linux client shows apps from an SSH machine in their own windows. It does not run local VMs yet.
+
+It needs:
+
+- Ubuntu 26.04 on x86-64, with its GNOME desktop
+- an x86-64-v3 processor (most since 2013 to 2015)
+- an Omarchy machine you can sign in to with an SSH key
+
+### Install on Ubuntu
+
+1. Download `omsubsys-*-linux-amd64.deb` from [Releases](https://github.com/omsubsys/omsubsys/releases).
+2. In the folder you saved it to, run `sudo apt install ./omsubsys-*.deb`.
+3. Open `omsubsys` from the app grid.
+
+### First use
+
+1. Make sure the machine accepts your SSH key, for example with `ssh-copy-id user@host`.
+2. In omsubsys, choose **Use SSH…**, enter an SSH alias or `user@host`, then choose **Save Machine** and **Connect**.
+3. For a machine that is not in `known_hosts`, compare the fingerprint with the machine's own, then choose **Trust and connect**.
+4. If the machine has no bridge agent, choose **Install agent**. It goes in `~/.local/bin` there.
+5. Pick an app and choose **Open App**.
+
+Each app has its own dock entry, named after the app and the machine, and you can pin it. Closing the launcher leaves app windows open. **Lock** locks the Omarchy session.
+
+### Upgrade and uninstall
+
+To upgrade, close omsubsys and its windows, download the newer `.deb` and install it the same way. Saved machines are kept. **Install agent**, on a machine's page under **Machines…**, replaces the agents there with the ones from your version.
+
+To uninstall, run `sudo apt remove omsubsys`. This leaves your saved machines, the dock entries and icons made for remote apps, the keys you accepted in `~/.ssh/known_hosts`, and the agents on your Omarchy machines. To delete the local data too:
+
+```sh
+rm -rf ~/.local/share/omsubsys
+rm -f ~/.local/share/applications/io.github.omsubsys.app_*.desktop
+rm -f ~/.local/share/icons/hicolor/128x128/apps/io.github.omsubsys.app_*.png
+```
+
+If you set `XDG_DATA_HOME`, these are under it instead. Removing a machine in omsubsys deletes that machine's dock entries and icons. Close its windows first.
+
+### Troubleshooting
+
+- **Your SSH key was refused.** omsubsys cannot ask for a password or passphrase. If your key has a passphrase, run `ssh-add` and choose **Try again**. If the machine only accepts passwords, turn on public key login there and run `ssh-copy-id user@host`.
+- **The host key has changed.** Someone may be intercepting the connection. Only if you know why it changed, for example you reinstalled the machine, remove the old key with `ssh-keygen -R HOST` (`ssh-keygen -R '[HOST]:PORT'` for a port other than 22). `HOST` is the name in `known_hosts`, which for an SSH alias is usually its `HostName`. Then choose **Try again**.
+- **No window opens.** Run `omsubsys` in a terminal. If it says it needs a display and a Vulkan driver, run `sudo apt install mesa-vulkan-drivers`, or install your graphics card's Vulkan driver.
+- **The package refuses to install.** The processor is older than x86-64-v3. In a virtual machine, choose a processor model that passes the host's features through, such as `host`.
+
+### Known limits
+
+- The picture is slightly soft at 125% and 150% display scaling.
+- Shortcuts that GNOME keeps, such as those with Super, never reach the remote app.
+- There is no horizontal scrolling.
+- Input methods such as IBus are untested.
+- Some punctuation is wrong when the Omarchy machine uses a keyboard layout other than US.
+- Closing a window only detaches from it. The app keeps running.
+- Reopening an app that has several windows brings back only one.
+- Pressing on a window, dragging onto a menu item and releasing does not select it.
+- Only plain text is copied, up to 1 MiB. Very large copies from a remote app can be lost.
+- Text copied from a remote app is lost when that app's viewer exits, such as when you close its last window.
+- Locking a machine closes its windows on this computer. The apps keep running.
+
 ## Build from source
 
 The macOS app is written in [Blood](https://github.com/anomalyco/blood) and needs macOS 14.4 or later. To build it you need an Apple silicon Mac, the Xcode command line tools and [Blood 0.0.23](https://github.com/anomalyco/blood/releases/tag/v0.0.23).
@@ -58,6 +121,16 @@ make dmg     # build dist/omsubsys.dmg; needs Python 3.11 or later
 
 A source build does not bundle the Linux bridge agent. To build the agent, or to run `make dev` and `scripts/test-native`, clone [x11-bridge](https://github.com/omsubsys/x11-bridge) next to this repository as `../x11-bridge`. `make dev` needs that checkout on current x11-bridge `main`, and [wayland-bridge](https://github.com/omsubsys/wayland-bridge) at its current `main` as `../wayland-bridge` to show native Wayland windows. `scripts/test-blood e2e` (also run by `scripts/test-native`) builds the pinned agent and server in Docker itself. The client's protocol revision is pinned in `src/omcore/package.blood`. The app's version is in `VERSION`; a release tag is `v` followed by it.
 
+To build the Linux client, on Ubuntu 26.04 (x86-64) run this from the checkout. See [Linux testing](docs/linux-testing.md).
+
+```sh
+.github/scripts/install-linux-deps   # uses sudo
+.github/scripts/install-blood
+make check
+make test-linux                      # needs Docker
+make deb                             # build dist/omsubsys.deb
+```
+
 ## On the Horizon
 
 - Windows Support
@@ -69,11 +142,14 @@ A source build does not bundle the Linux bridge agent. To build the agent, or to
 
 `src/` holds the Blood packages: `omcore` (platform-neutral logic), `appkit`
 and `client` (the macOS app), `win`, `wininput`, `winclient`, `winviewer`,
-`winhyperv` and `winhyperv_helper` (the Windows app), `vmcontract` and `winvm`
+`winhyperv` and `winhyperv_helper` (the Windows app), `linclient`, `linviewer`,
+`linwindow` and `lininput` (the Linux app), `panels` (the launcher the Windows
+and Linux apps share), `vmcontract` and `winvm`
 (local VM contracts and image delivery), `smoke` (end-to-end scenarios, never
 packaged) and `proof` (AppKit feasibility checks).
-See [package boundaries](docs/architecture.md) and
-[Windows testing](docs/windows-testing.md).
+See [package boundaries](docs/architecture.md),
+[Windows testing](docs/windows-testing.md) and
+[Linux testing](docs/linux-testing.md).
 
 With Blood 0.0.23, the Xcode command line tools and Python 3, run
 `./scripts/agent-setup` once per checkout or after dependency changes. It

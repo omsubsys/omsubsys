@@ -1,6 +1,7 @@
 # Linux testing
 
-The Linux client is checked by the hosted `Linux` workflow. It is not finished.
+The Linux client is checked by the hosted `Linux` workflow and tried by hand in an
+Ubuntu VM.
 
 ## A developer's Linux machine
 
@@ -45,6 +46,9 @@ Then:
 Run the tests as an ordinary user: some check file permissions, which `root`
 ignores. Without a display, run `xvfb-run -a make test-linux-ui`.
 
+`make deb` packs the Linux agents from the folder `OMSUBSYS_LINUX_AGENTS` names.
+Without them the package cannot set up access on a machine.
+
 A program run from anywhere but `/usr/lib/omsubsys` is a development build: it
 refuses to start without a target file of its own in `OMSUBSYS_CONFIG` and a
 scratch `HOME`. `make run-linux` gives it `./omarchy-launchpad.local`, unless
@@ -83,5 +87,25 @@ an earlier build's `.deb` is removed from the release.
 
 ## The Ubuntu VM
 
-A VM for trying the programs on a desktop is being set up in `~/VMs/ubuntu-dev`.
-How to use it is still to be written here.
+CI has no desktop, so try windows, the dock, the clipboard and the keyboard in a
+VM. The repository does not include one. Set up:
+
+- Ubuntu 26.04 Desktop, x86-64, in the default GNOME Wayland session.
+- A processor model that passes x86-64-v3 through, such as `host` in QEMU/KVM.
+- Automatic login, with the screen lock and suspend off.
+- An SSH server, to copy builds in.
+
+Keep two snapshots. In the first, install nothing else: test the `.deb` there.
+In the second, run the two install scripts above, to build inside the VM. A
+linked git worktree copied into the VM has no working git, which `make deb`
+needs.
+
+The VM draws with Mesa's software Vulkan driver and has no real GPU, so judge
+drawing speed on real hardware.
+
+To try a package:
+
+1. `make deb`, with the agents as above.
+2. On the first snapshot, `sudo apt install ./omsubsys.deb`.
+3. Open `omsubsys` and connect to an Omarchy machine, or another test machine,
+   that the VM can reach with an SSH key.
