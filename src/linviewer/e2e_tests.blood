@@ -64,7 +64,7 @@ priv fn open_app() -> Open needs { linwindow.Desktop, Host } {
         }
     }
     let docks = Vec.new_linear<DockApp>()
-    match app_start(agent.host.clone(), agent.app) {
+    match app_start(agent.host, agent.app) {
         .Run(dock) => {
             linwindow.Desktop.identify(dock.identity())
             docks.push_linear(dock)

@@ -119,7 +119,7 @@ priv fn run() -> u8 needs { linwindow.Desktop, Services } {
 }
 
 /// Gives up being the app's one viewer, if this still is.
-priv fn stand_down(mut docks: Vec<DockApp>) needs { std.sys.Fs, std.sys.Threads } {
+priv fn stand_down(mut docks: Vec<DockApp>) needs { std.sys.Fs } {
     while docks.len() > 0 {
         let dock = docks.pop_linear() catch { std.NotFound { .. } => break }
         dock.close()

@@ -444,7 +444,7 @@ priv fn Server.arrange(mut s: Server) needs { linwindow.Desktop } {
 }
 
 /// Takes the view at `at` out, its popups first.
-priv fn Server.drop_at(mut s: Server, at: u64, now: u64) needs { linwindow.Desktop, std.sys.Threads } {
+priv fn Server.drop_at(mut s: Server, at: u64, now: u64) needs { linwindow.Desktop } {
     let slots = s.slots()
     // Its menus are sent away, and their streams stay long enough to say so.
     s.dismiss_under(at)
@@ -557,7 +557,7 @@ fn Server.shown(s: Server) -> Vec<linwindow.WindowId> {
 }
 
 /// Detaches from every window, popups first.
-fn Server.close(move s: Server) needs { linwindow.Desktop, std.sys.Threads } {
+fn Server.close(move s: Server) needs { linwindow.Desktop } {
     for i in 0u64..s.remotes.len() { s.remotes[i].view.unmap() }
     let Server { remotes, .. } = s
     remotes.drain_with({ move r => r.close() })

@@ -13,7 +13,8 @@ cd "$(dirname "$0")/../.."
 root=$PWD
 . scripts/blood-env
 export BLOOD_CC="$root/scripts/linux-cc"
-unset DISPLAY WAYLAND_DISPLAY
+# Nor a notification: nothing here may reach the desktop.
+unset DISPLAY WAYLAND_DISPLAY DBUS_SESSION_BUS_ADDRESS
 name=${OMS_E2E_NAME:-oms-68}
 umask 077
 # Short, for the control socket's path.
