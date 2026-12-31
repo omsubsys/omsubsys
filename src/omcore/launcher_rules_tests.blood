@@ -5,6 +5,10 @@ test "failures are told apart" {
     assert launcher_problem(255, "@ WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED! @\nHost key verification failed.") == .ChangedHostKey
     assert launcher_problem(255, "a@b: Permission denied (publickey).") == .KeyRefused
     assert launcher_problem(1, "Install the current x11-bridge-agent in ~/.local/bin on Linux.") == .AgentMissing
+    assert launcher_problem(126, "bash: /home/a/.local/bin/x11-bridge-agent: cannot execute binary file") == .AgentMissing
+    assert launcher_problem(1, "usage: x11-bridge-agent --display DISPLAY [--window XID [--allow-input]]") == .AgentMissing
+    // As just after a reboot, before anyone is logged in.
+    assert launcher_problem(1, "x11-bridge-agent: No authenticated desktop DISPLAY.") == .Other
     assert launcher_problem(255, "ssh: connect to host x port 22: Connection refused") == .Unreachable
     assert launcher_problem(-1, "") == .Unreachable
 }

@@ -20,8 +20,17 @@ pub fn launcher_problem(code: i32, stderr: str) -> Problem {
         .HostKeyUnknown => .UnknownHost
         .Authentication => .KeyRefused
         .TimedOut | .Connection => .Unreachable
-        .RemoteCommand => if stderr.contains("x11-bridge-agent") { .AgentMissing } else { .Other }
+        .RemoteCommand => if names_missing_agent(stderr) { .AgentMissing } else { .Other }
     }
+}
+
+// The script, the shell and the usage text of an old agent all name it. A line
+// the agent itself wrote, starting with its name, shows that it is there.
+priv fn names_missing_agent(stderr: str) -> bool {
+    for line in stderr.lines() {
+        if line.contains("x11-bridge-agent") && !line.starts_with("x11-bridge-agent: ") { return true }
+    }
+    false
 }
 
 pub fn Problem.title(p: Problem) -> str {
