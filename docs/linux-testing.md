@@ -1,7 +1,6 @@
 # Linux testing
 
-The Linux client is checked by the hosted `Linux` workflow. It is not finished:
-the viewer cannot open windows yet (OMS-66).
+The Linux client is checked by the hosted `Linux` workflow. It is not finished.
 
 ## A developer's Linux machine
 
@@ -34,7 +33,8 @@ Then:
 | `make check` | `blood check` and lint, for every platform's packages |
 | `make test-linux-shared` | Tests of `omcore`, `wininput` and `vmcontract` |
 | `make test-linux-ui` | Tests of `panels` and the Linux packages |
-| `make test-linux` | Both sets of tests |
+| `make test-linux-window` | The real X11 window against Xvfb and a window manager. Needs Docker |
+| `make test-linux` | All three sets of tests |
 | `make build-linux` | Builds `dist/linux`, with wgpu-native beside the programs |
 | `make run-linux` | Builds, then starts `dist/linux/omsubsys` with a scratch `HOME` |
 | `make deb` | Builds `dist/omsubsys.deb`; see [the package](../packaging/linux/README.md) |
@@ -65,13 +65,13 @@ manual dispatch (`gh workflow run linux.yml --ref BRANCH`), on a GitHub-hosted
 `ubuntu-26.04` runner with read-only `contents` permission and no secrets.
 
 It runs the two scripts above, then `make check`, `make test-linux-shared`,
-`xvfb-run -a make test-linux-ui`, `make build-linux` and
+`xvfb-run -a make test-linux-ui`, `make test-linux-window`, `make build-linux` and
 `scripts/test-deb dist/linux`. It uploads `omsubsys-linux-x86_64` (7 days), a
 `.tar.gz` of `dist/linux` that keeps the programs executable. These are unsigned
 build outputs, not releases. It has no Linux agents, so its launcher cannot set
 up a machine.
 
-No test opens a real window: `linwindow`'s tests use its fake.
+`make test-linux-window` is the only step that opens real windows.
 
 ## Releases
 

@@ -38,10 +38,13 @@ jobs:
       - name: Test the shared packages
         run: make test-linux-shared
 
-      # Window tests get a virtual X display, where Mesa's software Vulkan
-      # driver draws.
+      # ui gets a virtual X display, where Mesa's software Vulkan driver draws.
       - name: Test the panels and Linux packages
         run: xvfb-run -a make test-linux-ui
+
+      # In a container with its own Xvfb and window manager.
+      - name: Test the X11 window
+        run: make test-linux-window
 
       - name: Build both programs
         run: make build-linux

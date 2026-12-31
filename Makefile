@@ -1,5 +1,5 @@
 .PHONY: build run dev debug test test-fast test-ui check dmg
-.PHONY: build-linux run-linux deb test-deb test-linux test-linux-shared test-linux-ui
+.PHONY: build-linux run-linux deb test-deb test-linux test-linux-shared test-linux-ui test-linux-window
 build:
 	./scripts/build-macos
 run: build
@@ -39,7 +39,7 @@ deb: build-linux
 	./scripts/make-deb dist/linux dist/omsubsys.deb
 test-deb: build-linux
 	./scripts/test-deb dist/linux
-test-linux: test-linux-shared test-linux-ui
+test-linux: test-linux-shared test-linux-ui test-linux-window
 test-linux-shared:
 	. scripts/blood-env && cd src && "$$BLOOD" pkg fetch && \
 		"$$BLOOD" test omcore --all-reaching && \
@@ -54,3 +54,6 @@ test-linux-ui:
 		"$$BLOOD" test lininput && \
 		"$$BLOOD" test linviewer && \
 		"$$BLOOD" test linclient
+# The real window against Xvfb and a window manager. Needs Docker.
+test-linux-window:
+	sh src/linwindow/tests/run.sh
