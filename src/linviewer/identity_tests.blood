@@ -89,7 +89,11 @@ test "a window gets an entry at once, and the name and icon when they arrive" {
         let png = encode_png(omcore.Pixels { w: 16, h: 16, rgba: Vec.filled<u8>(16 * 16 * 4, 255u8) }, "x")
         std.sys.Fs.write("$root/png", png.clone())?
         let icons = shell("cat >/dev/null; printf 'org.example.Paint.desktop\\t${png.len()}\\n'; cat '$root/png'")
-        let list = shell("printf 'other.desktop\\tOther\\norg.example.Paint.desktop\\tTux Paint\\n'")
+        // The list waits at a pipe, so that the fetch cannot be over, and the
+        // channel closed, before the test has a sender of its own.
+        let fifo = std.sys.argv_command(["/usr/bin/mkfifo", "$root/go"])
+        assert (try std.sys.Process.run_status(fifo)) is .Ok(_)
+        let list = shell("cat '$root/go' >/dev/null; printf 'other.desktop\\tOther\\norg.example.Paint.desktop\\tTux Paint\\n'")
         let .Some(dock) = running(start_with(setup(root, move list, move icons, "tok-1"))) else { assert false; return }
         assert dock.identity().name == "Paint (devbox)"
         assert dock.identity().id == app_id("devbox", "org.example.Paint.desktop")
@@ -101,12 +105,16 @@ test "a window gets an entry at once, and the name and icon when they arrive" {
         let second = open("two")
         dock.window_opened(second)
         let windows: Vec<linwindow.WindowId> = [first, second]
-        let tries = 0u32
-        while dock.pixels.is_none() && tries < 500 {
-            std.sys.Clock.sleep(std.time.millis(10))
-            dock.turn(windows.view_of())
-            tries += 1
-        }
+        // Wait for both to arrive, then put them back for the turn to take in.
+        let hold = dock.found.sink()
+        let go = std.sys.argv_command(["/usr/bin/timeout", "10", "/bin/sh", "-c", ": > '$root/go'"])
+        assert (try std.sys.Process.run_status(go)) is .Ok(_)
+        let .Ok(name) = dock.found.recv_timeout(10_000_000_000) else { assert false; return }
+        let .Ok(icon) = dock.found.recv_timeout(10_000_000_000) else { assert false; return }
+        assert hold.try_send(move name).is_ok()
+        assert hold.try_send(move icon).is_ok()
+        std.sync.Sink.release(move hold)
+        dock.turn(windows.view_of())
         assert dock.identity().name == "Tux Paint (devbox)"
         let text: str = (try std.sys.Fs.read_text(entry)).ok() ?? ""
         assert text.contains("\nName=Tux Paint (devbox)\n")

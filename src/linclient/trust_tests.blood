@@ -203,13 +203,18 @@ test "a job can never ask, and ends at its time limit or a stop with everything 
         assert session.code == 0
         // A child of the child, as a jump host's ssh is.
         for stop in ["", "$root/stop"] {
-            let script: str = "sleep 30 & echo $$! > '$root/pid'; [ -z '$stop' ] || : > '$stop'; wait"
+            // Both hold the pipe open for writing, so its reader reaches the end
+            // only once both have gone. It gives up well before `sleep` would.
+            sh_do("rm -f '$root/alive' && mkfifo '$root/alive'")
+            let watch = std.sys.argv_command(["/usr/bin/timeout", "10", "/bin/cat", "$root/alive"])
+            let .Ok(reader) = try std.sys.spawn_io(watch, std.sys.SpawnOptions.piped()) else { assert false; return }
+            let script: str = "exec 9>'$root/alive'; sleep 30 & [ -z '$stop' ] || : > '$stop'; wait"
             let slow = run_child(["/bin/sh", "-c", script], [], 1u64, stop)
             assert slow.code == -1
-            let pid = get("$root/pid").trim().clone()
-            std.sys.Clock.sleep(std.time.millis(200))
-            let state = get("/proc/$pid/stat")
-            assert !pid.is_empty() && (state.is_empty() || state.contains(") Z "))
+            let ended = try reader.wait_within(15_000_000_000)
+            reader.abort()
+            // Anything else, and `timeout` had to stop it: one of them lived on.
+            assert ended is .Ok(.Some(.Code { code: 0 }))
         }
         assert run_child(["/bin/true"], [], 10u64, "$root/stop").code == -1
         std.sys.Fs.remove_tree(root)?

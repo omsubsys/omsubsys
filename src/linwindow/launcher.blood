@@ -21,19 +21,25 @@ pub fn leave_wayland() needs { Environment } {
 }
 
 /// Tells the desktop that the launch which gave `token` has arrived, ending its
-/// busy cursor. Nothing happens without a token or an X display.
-pub fn complete_startup(token: str) needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
-    if token.is_empty() { return }
+/// busy cursor. False when the desktop could not be told: there was no token,
+/// no X display, or the connection failed.
+pub fn complete_startup(token: str) -> bool needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if token.is_empty() { return false }
     let b = Backend.new()
-    if b.connect() {
-        try {
-            b.announce(token)?
-            x11.sync(mut b.d)?
-        } catch {
-            x11.Unavailable { .. } => {}
-        }
-    }
+    let told = b.connect() && b.announced(token)
     x11.close(mut b.d)
+    told
+}
+
+/// Whether the server took the announcement of `token`.
+fn Backend.announced(mut b: Backend, token: str) -> bool needs { System, std.os.Libc, std.sys.Clock } {
+    try {
+        b.announce(token)?
+        x11.sync(mut b.d)?
+        true
+    } catch {
+        x11.Unavailable { .. } => false
+    }
 }
 
 /// Brings this process's window titled `title` to the front with the keyboard,
@@ -42,11 +48,8 @@ pub fn complete_startup(token: str) needs { System, std.os.Libc, std.sys.Env, st
 /// window to raise.
 pub fn raise_own_window(title: str, token: str) -> bool needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     let b = Backend.new()
-    let raised = false
-    if b.connect() {
-        try { raised = b.raise_titled(title, token)? } catch {
-            x11.Unavailable { .. } => {}
-        }
+    let raised = b.connect() && try { b.raise_titled(title, token)? } catch {
+        x11.Unavailable { .. } => false
     }
     x11.close(mut b.d)
     raised

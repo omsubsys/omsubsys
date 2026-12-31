@@ -156,7 +156,8 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
             if !r.is_open(.Launcher) && !r.is_open(.Machines) { break }
             opened = true
             // `ui` does not say that the launch has arrived.
-            linwindow.complete_startup(linviewer.activation_token())
+            // Only the busy cursor depends on it, so a failure is let be.
+            let _ = linwindow.complete_startup(linviewer.activation_token())
         }
         let pump = r.begin_pre_shell()
         loop {
@@ -201,7 +202,7 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
         if instance is .Some(found) && found.asked() is .Some(sent) {
             token = sent.clone()
             // A window still to be shown is raised by being shown.
-            if !shown && !manager_shown { linwindow.complete_startup(token) }
+            if !shown && !manager_shown { let _ = linwindow.complete_startup(token) }
             come_forward(mut s, was_shown)
             changed = true
         }

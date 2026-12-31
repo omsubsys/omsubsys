@@ -8,14 +8,13 @@ priv struct Guest {
     work: str
 }
 
-priv fn guest() -> Option<Guest> needs { std.sys.Env, std.sys.Stdio } {
+/// The runner's guest. Without the runner this ends the test as skipped:
+/// `std.test.skip` does not return.
+priv fn guest() -> Guest needs { std.sys.Env, std.test.Asserts } {
     let container = std.sys.Env.var("OMSUBSYS_VIEWER_E2E") ?? ""
     let work = std.sys.Env.var("OMSUBSYS_VIEWER_E2E_DIR") ?? ""
-    if container.is_empty() || work.is_empty() {
-        std.sys.Stdio.eprintln("not run: needs tests/linux-viewer/run.sh")
-        return .None
-    }
-    .Some(Guest { container: container, work: work })
+    if container.is_empty() || work.is_empty() { std.test.skip("needs tests/linux-viewer/run.sh") }
+    Guest { container: container, work: work }
 }
 
 priv fn inside(g: Guest, script: str) -> str needs { std.sys.Process } {
@@ -256,7 +255,7 @@ priv fn measure(g: Guest, mut o: Open, first: linwindow.WindowId, fixed: u32, la
 @tag("e2e")
 test "end to end: windows, popups, detaching and a dropped connection" {
     provide { std.sys.Host, std.sys.Threads.Live } {
-        let .Some(g) = guest() else { return }
+        let g = guest()
         provide { linwindow.Desktop.Fake } {
             let log = Vec.new<linwindow.Call>()
             let o = open_app()
@@ -363,8 +362,10 @@ test "end to end: windows, popups, detaching and a dropped connection" {
 @tag("e2e")
 test "a viewer held open to be killed" {
     provide { std.sys.Host, std.sys.Threads.Live } {
-        let .Some(g) = guest() else { return }
-        if !std.sys.Fs.exists("${g.work}/hold")? { return }
+        let g = guest()
+        if !std.sys.Fs.exists("${g.work}/hold")? {
+            std.test.skip("run.sh holds a viewer only for its killed-viewer check")
+        }
         provide { linwindow.Desktop.Fake } {
             let log = Vec.new<linwindow.Call>()
             let o = open_app()
