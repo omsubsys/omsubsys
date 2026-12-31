@@ -42,6 +42,38 @@ fn Backend.announced(mut b: Backend, token: str) -> bool needs { System, std.os.
     }
 }
 
+/// The height in points of the screen's work area, which panels and docks are
+/// not part of, at the scale `ui` draws with: `Xft.dpi`. `.None` when the X
+/// display does not say. With several monitors, the shortest one limits it.
+pub fn work_area_height() -> Option<i32> needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let b = Backend.new()
+    let found: Option<i32> = .None
+    if b.connect() {
+        found = try { b.work_height()? } catch {
+            x11.Unavailable { .. } => .None
+        }
+    }
+    x11.close(mut b.d)
+    found
+}
+
+fn Backend.work_height(mut b: Backend) -> Option<i32> needs { std.os.Libc } fails { x11.Unavailable } {
+    let area = b.atom("_NET_WORKAREA")?
+    let words = b.words(b.d.root, area)?
+    if words.len() < 4 { return .None }
+    let height = words[3]
+    for monitor in b.monitors()? { height = std.num.min(height, monitor.height.to_u32()) }
+    let dpi = 96.0
+    if x11.get_property(mut b.d, b.d.root, ATOM_RESOURCE_MANAGER, 0, SETTINGS_WORDS, false)? is .Some(found) {
+        let resources = std.bytes.Bytes.new()
+        resources.push_bytes(found.value.view_of())
+        if resource_dpi(resources.into_str_lossy()) is .Some(set) { dpi = percent(set).to_f64() * 0.96 }
+    }
+    let points = height.to_f64() * 96.0 / std.num.max(dpi, 96.0)
+    if points < 1.0 || points > 100000.0 { return .None }
+    .Some(points.to_i32())
+}
+
 /// Brings this process's window titled `title` to the front with the keyboard,
 /// restoring it if minimised. `token` is the activation token of the launch
 /// that asked, or "", and that launch is completed. False when there is no such

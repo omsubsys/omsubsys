@@ -110,6 +110,10 @@ pub struct IconImage { pub id: str, pub image: ui.ImageId }
 pub struct State {
     pub paths: omcore.Paths
     pub caps: Caps = Caps {}
+    /// The tallest a window's content may be, where windows are fitted to the
+    /// screen. Only Linux sets it, and its fonts are taken to be wider than the
+    /// Mac's. Without it both windows have the Mac's layout.
+    pub room: Option<i32> = Option.None
     pub machines: Vec<omcore.Machine> = Vec.new()
     pub selected: u64 = 0u64
     pub load: Load = Load.NoMachine
@@ -609,14 +613,15 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             }
             .Machines => s.open_machines()
             .WheelUp | .WheelDown => {
-                s.top = omcore.wheel_top(s.top, s.shown.len(), ROWS, if msg == .WheelDown { 120.0 } else { -120.0 })
+                let rows = launcher_rows(s)
+                s.top = omcore.wheel_top(s.top, s.shown.len(), rows, if msg == .WheelDown { 120.0 } else { -120.0 })
                 // Enter opens something on screen.
-                s.cursor = std.num.clamp(s.cursor, s.top, s.top + ROWS - 1u64)
+                s.cursor = std.num.clamp(s.cursor, s.top, s.top + rows - 1u64)
                 if s.cursor >= s.shown.len() { s.cursor = if s.shown.is_empty() { 0u64 } else { s.shown.len() - 1u64 } }
             }
             .Up | .Down => {
                 s.cursor = omcore.move_cursor(s.cursor, s.shown.len(), msg == .Down)
-                s.top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), ROWS)
+                s.top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), launcher_rows(s))
             }
             .Submit => s.open_app(s.cursor)
             .Escape | .Close => s.visible = false

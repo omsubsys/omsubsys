@@ -5,9 +5,79 @@ pub const WIDTH: i32 = 376
 pub const HEIGHT: i32 = 556
 pub const INSET: f32 = 24.0
 pub const ROW_HEIGHT: f32 = 40.0
+/// The app list when there is room: seven whole rows, an eighth cut off.
 pub const LIST_HEIGHT: f32 = 320.0
-/// Whole rows the list shows; an eighth is cut off at the bottom.
-pub const ROWS: u64 = 7u64
+
+priv const STATUS_HEIGHT: f32 = 34.0
+priv const STATUS_LINE: f32 = 17.0
+priv const STATUS_LINES: u64 = 6u64
+
+/// The launcher window's height: the Mac's, or what there is room for.
+pub fn launcher_height(s: State) -> i32 {
+    std.num.min(HEIGHT, s.room ?? HEIGHT)
+}
+
+/// The most characters a line of 11 or 12 point text is given, so that it is
+/// not wrapped a second time where it is drawn.
+fn line_width(s: State, mac: u64) -> u64 {
+    if s.room.is_some() { mac - 8u64 } else { mac }
+}
+
+/// `text` in lines of at most `width` characters, also breaking a word that is
+/// longer than a line, such as a path.
+fn broken(text: str, width: u64) -> Vec<str> {
+    let out = Vec.new<str>()
+    for line in omcore.wrap(text, width) {
+        let part = ""
+        let count = 0u64
+        for c in line.chars() {
+            if count == width {
+                out.push(part.clone())
+                part = ""
+                count = 0u64
+            }
+            part.push_char(c)
+            count += 1u64
+        }
+        if !part.is_empty() { out.push(part.clone()) }
+    }
+    out
+}
+
+/// The status as drawn: at most `STATUS_LINES`, the last marked if more follows.
+fn status_lines(s: State) -> Vec<str> {
+    let all = broken(status(s), line_width(s, 52u64))
+    if all.len() <= STATUS_LINES { return all }
+    let kept = Vec.new<str>()
+    for i in 0u64..STATUS_LINES - 1u64 { kept.push(all[i].clone()) }
+    kept.push("${all[STATUS_LINES - 1u64]}…")
+    kept
+}
+
+/// Two lines fit the Mac's box. A longer message takes height from the list.
+fn status_height(s: State) -> f32 {
+    let lines = status_lines(s).len()
+    if lines <= 2u64 { STATUS_HEIGHT } else { lines.to_f32() * STATUS_LINE }
+}
+
+/// Where the screen is short, a failure with no status under it has that space
+/// too.
+fn status_hidden(s: State) -> bool {
+    s.room.is_some() && s.load is .Failed { .. } && status(s).is_empty()
+}
+
+/// The height of what is between the search field and the status.
+pub fn body_height(s: State) -> f32 {
+    let cut = (HEIGHT - launcher_height(s)).to_f32()
+    let status = if status_hidden(s) { -10.0 } else { status_height(s) }
+    LIST_HEIGHT - cut - (status - STATUS_HEIGHT)
+}
+
+/// Whole rows the app list shows.
+pub fn launcher_rows(s: State) -> u64 {
+    let rows = ((body_height(s) + 2.0) / (ROW_HEIGHT + 2.0)).to_u64()
+    std.num.max(rows, 1u64)
+}
 
 pub const PANEL: u32 = 0x1d1f29
 pub const BORDER: u32 = 0x3a3f5b
