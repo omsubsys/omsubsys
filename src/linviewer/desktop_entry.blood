@@ -1,0 +1,460 @@
+/// The desktop entry and icon that make one remote app findable and pinnable.
+///
+/// The app is visible in search as well as pinnable: GNOME offers "Pin to Dash"
+/// only for entries it may show, so a hidden (`NoDisplay`) one could not be
+/// pinned at all. Names end in the machine, so search results stay apart.
+///
+/// Every file made here carries a mark. A file without it is never written over
+/// or removed. Names and ids are the guest's: nothing of theirs reaches a file
+/// except through the escaping below.
+namespace linviewer
+
+/// What every id, and so every file name made here, starts with.
+pub const ID_PREFIX: str = "io.github.omsubsys.app_"
+/// The icon of an app whose own could not be had.
+pub const DEFAULT_ICON: str = "application-x-executable"
+pub const ICON_PIXELS: u64 = 128
+
+priv const GROUP: str = "[Desktop Entry]"
+priv const MARK: str = "X-Omsubsys-Managed=true"
+priv const MACHINE_KEY: str = "X-Omsubsys-Machine"
+priv const LABEL_KEY: str = "X-Omsubsys-Label"
+/// Larger than any file written here; a larger one is not ours.
+priv const FILE_LIMIT: u64 = 262144
+/// The longest app id or program path an entry is written for, in bytes.
+priv const ARGUMENT_LIMIT: u64 = 4096
+
+/// Where the user's desktop entries and icons go: `$$XDG_DATA_HOME`, else
+/// `~/.local/share`. A relative path is ignored, as the XDG specification says.
+pub fn data_home() -> Option<str> needs { std.sys.Env } {
+    let xdg: str = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if xdg.starts_with("/") { return .Some(xdg) }
+    let home: str = std.sys.Env.var("HOME") ?? ""
+    if home.starts_with("/") { return .Some("$home/.local/share") }
+    .None
+}
+
+pub fn entry_path(data: str, id: str) -> str { "$data/applications/$id.desktop" }
+
+pub fn icon_path(data: str, id: str) -> str { "$data/icons/hicolor/128x128/apps/$id.png" }
+
+/// A value of type `string` or `localestring`, as the Desktop Entry
+/// specification escapes it.
+pub fn escape_string(value: str) -> str {
+    let out: str = ""
+    let leading = true
+    for c in value.chars() {
+        if c == ' ' && leading {
+            out.push("\\s")
+            continue
+        }
+        leading = false
+        if c == '\\' {
+            out.push("\\\\")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\t' {
+            out.push("\\t")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+pub fn unescape_string(value: str) -> str {
+    let out: str = ""
+    let escaped = false
+    for c in value.chars() {
+        if escaped {
+            escaped = false
+            if c == 's' {
+                out.push(" ")
+            } else if c == 'n' {
+                out.push("\n")
+            } else if c == 't' {
+                out.push("\t")
+            } else if c == 'r' {
+                out.push("\r")
+            } else {
+                std.text.push_scalar(mut out, c)
+            }
+        } else if c == '\\' {
+            escaped = true
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out
+}
+
+/// The characters that make the specification require quotes.
+priv fn reserved(c: u32) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '"' || c == '\'' || c == '\\' || c == '>' || c == '<' ||
+        c == '~' || c == '|' || c == '&' || c == ';' || c == '$' || c == '*' || c == '?' || c == '#' || c == '(' ||
+        c == ')' || c == '`'
+}
+
+/// One argument of `Exec`, before the string escaping of the whole value. A
+/// literal `%` is doubled; inside quotes `"`, backquote, `$$` and `\` take a
+/// backslash. `.None` for a control character the file cannot hold.
+pub fn exec_argument(arg: str) -> Option<str> {
+    let quote = arg.is_empty()
+    for c in arg.chars() {
+        if (c < 32 && c != '\t' && c != '\n' && c != '\r') || c == 127 { return .None }
+        if reserved(c) { quote = true }
+    }
+    let out: str = if quote { "\"" } else { "" }
+    for c in arg.chars() {
+        if quote && (c == '"' || c == '`' || c == '$' || c == '\\') { out.push("\\") }
+        if c == '%' { out.push("%") }
+        std.text.push_scalar(mut out, c)
+    }
+    if quote { out.push("\"") }
+    .Some(out)
+}
+
+/// The text after `Exec=` that runs `argv`, or `.None` if it cannot be written:
+/// an argument is not UTF-8 or too long, holds another control character, or the
+/// program's path holds `=`.
+pub fn exec_value(argv: [str]) -> Option<str> {
+    if argv.is_empty() || argv[0].contains("=") { return .None }
+    let line: str = ""
+    for i in 0..argv.len() {
+        if !writable(argv[i]) { return .None }
+        let .Some(word) = exec_argument(argv[i]) else { return .None }
+        if i > 0 { line.push(" ") }
+        line.push(word)
+    }
+    .Some(escape_string(line))
+}
+
+priv fn utf8(data: [u8]) -> bool {
+    (try std.text.from_utf8_slice(data)) is .Ok(_)
+}
+
+/// UTF-8 of a reasonable length: a desktop entry is a UTF-8 file.
+priv fn writable(value: str) -> bool {
+    value.len() <= ARGUMENT_LIMIT && utf8(std.bytes.of_str(value).view_of())
+}
+
+/// One remote app's desktop entry.
+pub struct Entry {
+    /// The window class and the file name: `app_id`.
+    pub id: str
+    /// What the user reads, from `display_name`.
+    pub name: str
+    /// The app's part of `name`, already cleaned, kept for the next start.
+    pub label: str
+    /// The machine as `--host` takes it.
+    pub host: str
+    /// The guest's desktop id as `--app` takes it.
+    pub app: str
+    /// The installed viewer, a full path.
+    pub program: str
+}
+
+/// The file's text, or `.None` when `program`, `host` or `app` cannot be written
+/// exactly. `icon` is a theme icon name.
+pub fn render_entry(e: Entry, icon: str) -> Option<str> {
+    if !e.program.starts_with("/") || e.app.is_empty() || e.host.is_empty() { return .None }
+    for c in e.app.chars() {
+        // The catalogue never lists a control character. U+FFFD stands for
+        // bytes that were not UTF-8, so the shortcut would not open the app.
+        if c < 32 || c == 127 || c == 0xFFFD { return .None }
+    }
+    let argv: Vec<str> = [e.program.clone(), "--host", e.host.clone(), "--app", e.app.clone()]
+    let exec = exec_value(argv.view_of())?
+    let lines: Vec<str> = [
+        GROUP.clone(),
+        "Type=Application",
+        "Name=${escape_string(e.name)}",
+        "Exec=$exec",
+        "TryExec=${escape_string(e.program)}",
+        "Icon=${escape_string(icon)}",
+        "Terminal=false",
+        "StartupNotify=true",
+        "StartupWMClass=${escape_string(e.id)}",
+        "SingleMainWindow=true",
+        MARK.clone(),
+        "$MACHINE_KEY=${escape_string(e.host)}",
+        "$LABEL_KEY=${escape_string(e.label)}",
+    ]
+    let out: str = ""
+    for line in lines {
+        out.push(line)
+        out.push("\n")
+    }
+    .Some(out)
+}
+
+/// The keys of an entry made here: `.None` for any other file.
+priv struct Ours {
+    host: str
+    label: str
+}
+
+priv fn read_mark(text: str) -> Option<Ours> {
+    let inside = false
+    let marked = false
+    let ours = Ours { host: "", label: "" }
+    for line in text.lines() {
+        if line.starts_with("[") {
+            inside = line == GROUP
+        } else if inside {
+            if line == MARK { marked = true }
+            if line.starts_with("$MACHINE_KEY=") {
+                ours.host = unescape_string(line[MACHINE_KEY.len() + 1..line.len()].clone())
+            }
+            if line.starts_with("$LABEL_KEY=") {
+                ours.label = unescape_string(line[LABEL_KEY.len() + 1..line.len()].clone())
+            }
+        }
+    }
+    if marked { .Some(ours) } else { .None }
+}
+
+/// What is at a path: nothing, a small plain file, or something to leave alone.
+priv enum Found {
+    Nothing
+    File(Vec<u8>)
+    Other
+}
+
+priv fn look_at(path: str) -> Found needs { std.sys.Fs } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(stat) => {
+            if !(stat.kind is .File) || stat.len > FILE_LIMIT { return .Other }
+            match try std.sys.Fs.read(path) {
+                .Ok(bytes) => .File(bytes)
+                .Err(_) => .Other
+            }
+        }
+        .Err(e) => if e.kind is .NotFound { .Nothing } else { .Other }
+    }
+}
+
+priv fn entry_mark(bytes: [u8]) -> Option<Ours> {
+    read_mark(std.text.from_utf8_lossy(bytes))
+}
+
+/// The app's name as the entry last written for `id` has it, or "".
+pub fn saved_label(data: str, id: str) -> str needs { std.sys.Fs } {
+    if look_at(entry_path(data, id)) is .File(bytes) {
+        if entry_mark(bytes.view_of()) is .Some(ours) { return ours.label.clone() }
+    }
+    ""
+}
+
+@derive(Eq, Show)
+pub enum Published {
+    /// A file was made or changed.
+    Written
+    Unchanged
+    /// Someone else's file is where the entry would go.
+    Foreign
+    /// The app cannot have an entry, or it could not be written.
+    Failed
+}
+
+/// Makes or updates the icon, when there is one, and then the entry. Without a
+/// new icon, one written earlier stays in use.
+pub fn publish(data: str, e: Entry, icon: Option<omcore.Pixels>) -> Published needs { std.sys.Fs } {
+    if !valid_id(e.id) { return .Failed }
+    let picture = icon_path(data, e.id)
+    let have = false
+    let changed = false
+    let found = look_at(picture)
+    let mine = match found {
+        .Nothing => true
+        .File(bytes) => png_machine(bytes.view_of()).is_some()
+        .Other => false
+    }
+    if mine { have = found is .File(_) }
+    if icon is .Some(pixels) {
+        // Nothing is made for an entry that cannot be.
+        if mine && render_entry(e, e.id).is_some() {
+            let png = encode_png(fit_icon(pixels), e.host)
+            let same = match found {
+                .File(bytes) => std.bytes.eq(bytes.view_of(), png.view_of())
+                _ => false
+            }
+            if !same && write(picture, png.view_of()) {
+                changed = true
+                have = true
+                touch_theme(data)
+            }
+        }
+    }
+    let name: str = if have { e.id.clone() } else { DEFAULT_ICON.clone() }
+    let .Some(text) = render_entry(e, name) else { return .Failed }
+    let path = entry_path(data, e.id)
+    let wanted = std.bytes.of_str(text)
+    match look_at(path) {
+        .Nothing => {}
+        .File(bytes) => {
+            if entry_mark(bytes.view_of()).is_none() { return .Foreign }
+            if std.bytes.eq(bytes.view_of(), wanted.view_of()) {
+                return if changed { .Written } else { .Unchanged }
+            }
+        }
+        .Other => return .Foreign
+    }
+    if write(path, wanted.view_of()) { .Written } else { .Failed }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if !id.starts_with(ID_PREFIX) || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '.' || b == '_') { return false }
+    }
+    true
+}
+
+/// Through a temporary file and a rename, so a reader never sees part of one.
+priv fn write(path: str, bytes: [u8]) -> bool needs { std.sys.Fs } {
+    let slash: u64 = 0
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { slash = i }
+    }
+    if (try std.sys.Fs.make_dir_all(path[0..slash].clone())) is .Err(_) { return false }
+    (try std.sys.Fs.write_atomic(path, bytes)) is .Ok(_)
+}
+
+/// The shell looks for new icons when the theme folder's time changes, which a
+/// file deeper down does not do.
+priv fn touch_theme(data: str) needs { std.sys.Fs } {
+    let stamp = "$data/icons/hicolor/.omsubsys-changed"
+    if (try std.sys.Fs.write_atomic(stamp, std.bytes.of_str("").view_of())) is .Ok(_) {
+        let _ = try std.sys.Fs.remove(stamp)
+    }
+}
+
+/// Removes the entries and icons made for the machine `host`, written as
+/// `--host` takes it (`omcore.Host.name`), and nothing else. Returns how many
+/// entries went. Call it when a saved machine is removed, after its viewers
+/// have closed: one still running could write its entry again.
+pub fn remove_machine_entries(host: str) -> u64 needs { std.sys.Env, std.sys.Fs } {
+    let .Some(data) = data_home() else { return 0 }
+    remove_machine_from(data, host)
+}
+
+pub fn remove_machine_from(data: str, host: str) -> u64 needs { std.sys.Fs } {
+    let removed: u64 = 0
+    let applications = "$data/applications"
+    for name in our_names(applications, ".desktop") {
+        let path = "$applications/$name"
+        if look_at(path) is .File(bytes) {
+            if entry_mark(bytes.view_of()) is .Some(ours) {
+                if ours.host == host && (try std.sys.Fs.remove(path)) is .Ok(_) { removed += 1 }
+            }
+        }
+    }
+    let icons = "$data/icons/hicolor/128x128/apps"
+    let touched = false
+    for name in our_names(icons, ".png") {
+        let path = "$icons/$name"
+        if look_at(path) is .File(bytes) {
+            if png_machine(bytes.view_of()) is .Some(machine) {
+                if machine == host && (try std.sys.Fs.remove(path)) is .Ok(_) { touched = true }
+            }
+        }
+    }
+    if touched { touch_theme(data) }
+    removed
+}
+
+priv fn our_names(folder: str, suffix: str) -> Vec<str> needs { std.sys.Fs } {
+    let names = Vec.new<str>()
+    if (try std.sys.Fs.list(folder)) is .Ok(found) {
+        for entry in found {
+            if entry.name.starts_with(ID_PREFIX) && entry.name.ends_with(suffix) { names.push(entry.name.clone()) }
+        }
+    }
+    names
+}
+
+/// `pixels` centred in a square of `ICON_PIXELS`, scaled to fit, which is the
+/// size the theme folder promises.
+pub fn fit_icon(pixels: omcore.Pixels) -> omcore.Pixels {
+    let side = ICON_PIXELS
+    let out = Vec.filled<u8>(side * side * 4, 0u8)
+    let longest = if pixels.w > pixels.h { pixels.w } else { pixels.h }
+    if longest > 0 && pixels.rgba.len() == pixels.w * pixels.h * 4 {
+        let wide = pixels.w * side / longest
+        let high = pixels.h * side / longest
+        let left = (side - wide) / 2
+        let top = (side - high) / 2
+        for y in 0..high {
+            let from_y = y * longest / side
+            for x in 0..wide {
+                let from = (from_y * pixels.w + x * longest / side) * 4
+                let to = ((top + y) * side + left + x) * 4
+                for k in 0u64..4 { out[to + k] = pixels.rgba[from + k] }
+            }
+        }
+    }
+    omcore.Pixels { w: side, h: side, rgba: out }
+}
+
+priv fn push_be32(mut out: Vec<u8>, value: u64) {
+    for shift in [24u64, 16u64, 8u64, 0u64] { out.push(((value >> shift) & 255).to_u8()) }
+}
+
+priv fn push_chunk(mut out: Vec<u8>, tag: str, body: [u8]) {
+    push_be32(mut out, body.len())
+    let checked = Vec.with_capacity<u8>(body.len() + 4)
+    for i in 0..tag.len() { checked.push(tag.byte(i)) }
+    for b in body { checked.push(b) }
+    for b in checked { out.push(b) }
+    push_be32(mut out, std.hash.crc32(checked.view_of()).to_u64())
+}
+
+/// An RGBA PNG made from decoded pixels, so that nothing else of the guest's
+/// file survives, with the mark naming the machine in a `tEXt` chunk.
+pub fn encode_png(pixels: omcore.Pixels, host: str) -> Vec<u8> {
+    let out: Vec<u8> = [137u8, 80, 78, 71, 13, 10, 26, 10]
+    let header = Vec.new<u8>()
+    push_be32(mut header, pixels.w)
+    push_be32(mut header, pixels.h)
+    for b in [8u8, 6, 0, 0, 0] { header.push(b) }
+    push_chunk(mut out, "IHDR", header.view_of())
+    let text = Vec.new<u8>()
+    for i in 0..MACHINE_KEY.len() { text.push(MACHINE_KEY.byte(i)) }
+    text.push(0u8)
+    for i in 0..host.len() { text.push(host.byte(i)) }
+    push_chunk(mut out, "tEXt", text.view_of())
+    let stride = pixels.w * 4
+    let rows = Vec.with_capacity<u8>((stride + 1) * pixels.h)
+    for y in 0..pixels.h {
+        rows.push(0u8)
+        for x in 0..stride { rows.push(pixels.rgba[y * stride + x]) }
+    }
+    let packed = std.compress.deflate.deflate_zlib(rows.view_of())
+    push_chunk(mut out, "IDAT", packed.view_of())
+    let none = Vec.new<u8>()
+    push_chunk(mut out, "IEND", none.view_of())
+    out
+}
+
+/// The machine a PNG made here is marked with; `.None` for any other file.
+pub fn png_machine(data: [u8]) -> Option<str> {
+    let at: u64 = 8
+    while at + 12 <= data.len() {
+        let length = (data[at].to_u64() << 24) | (data[at + 1].to_u64() << 16) | (data[at + 2].to_u64() << 8) |
+            data[at + 3].to_u64()
+        if length > data.len() - at - 12 { return .None }
+        let tag = data[at + 4..at + 8]
+        let body = data[at + 8..at + 8 + length]
+        let key = MACHINE_KEY.len()
+        if std.bytes.eq(tag, std.bytes.of_str("tEXt").view_of()) && length > key && body[key] == 0 &&
+            std.bytes.eq(body[0..key], std.bytes.of_str(MACHINE_KEY).view_of()) {
+            return .Some(std.text.from_utf8_lossy(body[key + 1..length]))
+        }
+        at += 12 + length
+    }
+    .None
+}

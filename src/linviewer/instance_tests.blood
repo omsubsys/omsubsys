@@ -1,0 +1,244 @@
+namespace linviewer
+
+/// The claim of a launch that must be the viewer.
+priv fn claimed_viewer(move c: Claim) -> Instance needs { std.sys.Fs } {
+    match c {
+        .First(instance) => return instance
+        .Handed => assert false
+        .Hung => assert false
+    }
+    Instance { lock: .None, listener: .None, socket: "", user: 0 }
+}
+
+priv fn hung(move c: Claim) -> bool needs { std.sys.Fs } {
+    match c {
+        .Hung => true
+        .First(instance) => {
+            instance.release()
+            false
+        }
+        .Handed => false
+    }
+}
+
+priv fn id() -> str { app_id("devbox", "a.desktop") }
+
+priv fn socket_in(folder: str) -> str { "$folder/${id()[ID_PREFIX.len()..ID_PREFIX.len() + 16]}.sock" }
+
+priv fn lines(said: std.bytes.Bytes) -> u64 {
+    let count: u64 = 0
+    for b in said.view_of() {
+        if b == '\n' { count += 1 }
+    }
+    count
+}
+
+/// Another process at the other end: a thread cannot be given the socket
+/// services, and a second launch is a process anyway.
+priv fn python(script: str, folder: str) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    let argv: Vec<str> = ["/usr/bin/env", "python3", "-c", script.clone(), socket_in(folder)]
+    (try std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped())).ok()
+}
+
+/// Adds what `child` prints to `said` until it holds `count` lines, or five
+/// seconds pass.
+priv fn hear(mut child: std.sys.IoChild, mut said: std.bytes.Bytes, count: u64, mut first: Instance, mut heard: Vec<str>)
+    needs { std.sys.Fs, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Clock }
+{
+    let until = std.sys.Clock.now() + 5_000_000_000
+    while std.sys.Clock.now() < until && lines(said) < count {
+        if first.poll() is .Some(token) { heard.push(token.clone()) }
+        let _ = try child.read_stdout_within(mut said, 5_000_000)
+    }
+}
+
+priv const CLIENT: str = "import socket,sys\ns=socket.socket(socket.AF_UNIX)\ns.connect(sys.argv[1])\ns.sendall(b'raise gnome token_TIME9\\n')\nprint(s.recv(16).decode().strip(),flush=True)\n"
+
+@target(os: "linux")
+test "the first viewer takes a later launch's token and answers it" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        assert first.poll().is_none()
+        let heard = Vec.new<str>()
+        let said = std.bytes.Bytes.new()
+        if python(CLIENT, folder) is .Some(child) {
+            hear(mut child, mut said, 1, mut first, mut heard)
+            child.abort()
+        }
+        first.release()
+        let expected: Vec<str> = ["gnome token_TIME9"]
+        assert heard == expected
+        assert std.text.from_utf8_lossy(said.view_of()) == "ok\n"
+        assert !std.sys.Fs.exists(socket_in(folder))?
+        // With it gone the next launch is the viewer.
+        let next = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        next.release()
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+/// A first viewer: holds the lock, then answers one request and prints it.
+priv const SERVER: str = "import fcntl,socket,sys,time\nimport os\nd,n=os.path.split(sys.argv[1])\nl=open(d+'/.'+n+'.lock','w')\nfcntl.flock(l,fcntl.LOCK_EX)\nprint('locked',flush=True)\ntime.sleep(0.2)\ns=socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen()\nc,_=s.accept()\nprint(c.recv(2048).decode(),end='',flush=True)\nc.sendall(b'ok\\n')\ntime.sleep(5)\n"
+
+@target(os: "linux")
+test "a second launch waits for the first's socket, hands over and is done" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        let said = std.bytes.Bytes.new()
+        let handed = false
+        if python(SERVER, folder) is .Some(child) {
+            let tries = 0u32
+            while lines(said) < 1 && tries < 20 {
+                let _ = try child.read_stdout_within(mut said, 250_000_000)
+                tries += 1
+            }
+            match claim(.Some(folder.clone()), id(), "tok", 4_000_000_000) {
+                .Handed => handed = true
+                .Hung => {}
+                .First(instance) => instance.release()
+            }
+            while lines(said) < 2 && tries < 40 {
+                let _ = try child.read_stdout_within(mut said, 250_000_000)
+                tries += 1
+            }
+            child.abort()
+        }
+        assert handed
+        assert std.text.from_utf8_lossy(said.view_of()) == "locked\nraise tok\n"
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+@target(os: "linux")
+test "a socket left by a dead viewer is replaced" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        let dead = std.sys.Unix.listen(socket_in(folder), 1)?
+        std.sys.Fs.close(move dead)?
+        assert std.sys.Fs.exists(socket_in(folder))?
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        assert first.listener.is_some()
+        first.release()
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+@target(os: "linux")
+test "a first viewer that does not answer leaves the second saying so" {
+    provide { std.sys.Host, std.sys.Threads.Live } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        let before = std.sys.Clock.now()
+        assert hung(claim(.Some(folder.clone()), id(), "t", 300_000_000))
+        assert std.sys.Clock.now() - before < 2_000_000_000
+        // The abandoned request does it no harm later.
+        let _ = first.poll()
+        first.release()
+
+        // The same with the lock held and no socket at all.
+        let lock = std.sys.Fs.lock_path(socket_in(folder))?
+        let waited = hung(claim(.Some(folder.clone()), id(), "", 200_000_000))
+        lock.release()
+        assert waited
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+test "requests are small and exact" {
+    let good: Vec<str> = ["raise \n", "raise abc\n", "raise a b/c-1_TIME2\n"]
+    for text in good { assert parse_request(std.bytes.of_str(text).view_of()).is_some() }
+    let bad: Vec<str> = ["", "raise\n", "raise x", "RAISE x\n", "raise x\nraise y\n", "raise x\ny", "quit \n",
+        "raise a\tb\n", "raise \u{7f}\n"]
+    for text in bad { assert parse_request(std.bytes.of_str(text).view_of()).is_none() }
+    let long: str = "raise "
+    for _ in 0u32..1025 { long.push("a") }
+    long.push("\n")
+    assert parse_request(std.bytes.of_str(long).view_of()).is_none()
+    assert !valid_token("a\nb")
+}
+
+/// A connection that sends `text` and stays open.
+priv fn poke(folder: str, text: str) -> Option<std.os.Fd> needs { std.sys.Unix, std.sys.Fs } {
+    let .Ok(conn) = try std.sys.Unix.connect(socket_in(folder)) else { return .None }
+    if !text.is_empty() { assert (try std.sys.Fs.write_all(conn, std.bytes.of_str(text).view_of())) is .Ok(_) }
+    .Some(conn)
+}
+
+priv fn hang_up(move conn: Option<std.os.Fd>) needs { std.sys.Fs } {
+    if move conn is .Some(fd) { assert (try std.sys.Fs.close(move fd)) is .Ok(_) }
+}
+
+@target(os: "linux")
+test "junk and silence on the socket are ignored" {
+    provide { std.sys.Host } {
+        let folder = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        let first = claimed_viewer(claim(.Some(folder.clone()), id(), "", 1_000_000_000))
+        let silent = poke(folder, "")
+        let junk = poke(folder, "GET / HTTP/1.1\r\n\r\n")
+        assert silent.is_some() && junk.is_some()
+        let before = std.sys.Clock.now()
+        assert first.poll().is_none()
+        assert std.sys.Clock.now() - before < 1_000_000_000
+        hang_up(move silent)
+        hang_up(move junk)
+        first.release()
+        std.sys.Fs.remove_tree(folder)?
+    }
+}
+
+@target(os: "linux")
+test "without a usable socket the app still opens" {
+    provide { std.sys.Host } {
+        let long: str = "/tmp"
+        for _ in 0u32..12 { long.push("/0123456789") }
+        let first = claimed_viewer(claim(.Some(long), id(), "", 100_000_000))
+        assert first.listener.is_none() && first.poll().is_none()
+        first.release()
+        let second = claimed_viewer(claim(.None, id(), "", 100_000_000))
+        second.release()
+    }
+}
+
+test "the activation token comes from either variable, when it is clean" {
+    provide { std.sys.Env.Test } {
+        assert activation_token() == ""
+        std.sys.Env.TestControl.set("DESKTOP_STARTUP_ID", "x11_TIME1")
+        assert activation_token() == "x11_TIME1"
+        std.sys.Env.TestControl.set("XDG_ACTIVATION_TOKEN", "wayland")
+        assert activation_token() == "wayland"
+        std.sys.Env.TestControl.set("XDG_ACTIVATION_TOKEN", "bad\ntoken")
+        assert activation_token() == "x11_TIME1"
+    }
+}
+
+priv fn chmod(mode: str, path: str) needs { std.sys.Process } {
+    let argv: Vec<str> = ["/bin/chmod", mode.clone(), path.clone()]
+    assert (try std.sys.Process.run_status(std.sys.argv_command(argv))) is .Ok(_)
+}
+
+@target(os: "linux")
+test "the socket's folder is private, in the runtime folder or else the cache" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.Random.Live, std.sys.Env.Test } {
+        let root = std.r#test.TempDir.new_in("/tmp", "oms")?.keep()
+        std.sys.Env.TestControl.set("HOME", "$root/home")
+        std.sys.Fs.create_dir_mode("$root/run", 0o700u32)?
+        std.sys.Env.TestControl.set("XDG_RUNTIME_DIR", "$root/run")
+        assert runtime_folder() == .Some("$root/run/omsubsys")
+        assert std.sys.Fs.lstat("$root/run/omsubsys")?.mode.to_u32() & 0o777 == 0o700
+
+        // One that others can write to is not used.
+        chmod("777", "$root/run")
+        assert runtime_folder() == .Some("$root/home/.cache/omsubsys/run")
+
+        // Nor is a link in its place.
+        chmod("700", "$root/run")
+        std.sys.Fs.remove_tree("$root/run/omsubsys")?
+        std.sys.Fs.symlink("$root", "$root/run/omsubsys")?
+        assert runtime_folder() == .Some("$root/home/.cache/omsubsys/run")
+
+        std.sys.Env.TestControl.set("HOME", "relative")
+        assert runtime_folder().is_none()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
