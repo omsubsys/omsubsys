@@ -106,7 +106,8 @@ done
 clients() { pgrep -f -- "-F $work/config .*(attach-app|desktop)" || true; }
 before=$(clients | wc -l)
 viewer=$(ps -o ppid= -p "$(clients | head -1)" | tr -d ' ')
-agents() { docker exec "$container" pgrep -c -f 'x11-bridge-agent --' || true; }
+# Not `--keep`: the agent leaves that one with the app for as long as it runs.
+agents() { docker exec "$container" pgrep -c -f 'x11-bridge-agent --[^k]' || true; }
 echo "before: $before ssh clients here, $(agents) agents in the guest"
 [ "$before" -ge 3 ]
 kill -KILL "$viewer"
