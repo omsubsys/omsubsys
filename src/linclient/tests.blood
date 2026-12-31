@@ -147,7 +147,7 @@ test "commands become SSH work, and the hook is off" {
     provide { std.sys.Host } {
         let s = state("/tmp/nowhere")
         assert !s.caps.lock && !s.caps.trust && !s.caps.agent_install && !s.caps.ssh_missing
-        let viewers = Viewers { program: "/opt/omsubsys-viewer", logs: "/run/x" }
+        let viewers = Places { program: "/opt/omsubsys-viewer", folder: "/run/x" }
         let ids: Vec<str> = ["a", "b"]
         let asked = request(s, "print(1)", viewers, 1u64, "/run/stop", .Icons { gen: 4u64, target: "me@studio", ids: ids.clone() })
         let .Some(wanted) = move asked else { assert false; return }
@@ -166,15 +166,21 @@ test "commands become SSH work, and the hook is off" {
     }
 }
 
-test "the shared connection is stopped, not cut" {
+test "the launcher shares a connection of its own and ends it" {
     let s = state("/tmp/nowhere")
-    let .Some(argv) = stop_argv(s.paths, "me@studio") else { assert false; return }
+    let work = launcher_ssh(s.paths, "/run/user/1000/omsubsys", "me@studio", "true")
+    assert work[1u64] == "-S" && work[2u64] == "/run/user/1000/omsubsys/m-%C"
+    let .Some(argv) = exit_argv(s.paths, "/run/user/1000/omsubsys", "me@studio") else { assert false; return }
     let at: u64 = 0
     for i in 0u64..argv.len() {
         if argv[i] == "-O" { at = i }
     }
-    assert at > 0 && argv[at + 1u64] == "stop" && argv[at + 2u64] == "--" && argv[at + 3u64] == "me@studio"
-    assert argv.contains("-oControlPath=~/.ssh/omarchy-launchpad-z-%C")
+    assert at > 0 && argv[at + 1u64] == "exit" && argv[at + 2u64] == "--" && argv[at + 3u64] == "me@studio"
+    assert argv[2u64] == "/run/user/1000/omsubsys/m-%C"
+    // A folder too deep for a socket means no sharing, not a broken ssh.
+    let deep = "/home/somebody-with-a-long-name/.local/share/omsubsys"
+    assert launcher_ssh(s.paths, deep, "h", "true")[2u64] == "none"
+    assert exit_argv(s.paths, deep, "h") is .None
 }
 
 test "without a tray, the launcher stays until a window is closed" {

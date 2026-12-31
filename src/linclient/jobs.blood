@@ -14,7 +14,7 @@ pub enum Work {
     Icons { argv: Vec<str>, input: Vec<u8> }
     Probe { argv: Vec<str> }
     /// Scan, Trust, Install or Lock. See `secure`.
-    Secure { command: panels.Command, paths: omcore.Paths }
+    Secure { command: panels.Command, paths: omcore.Paths, folder: str }
     Launch { program: str, target: str, id: str, log: str, ticket: u64 }
 }
 
@@ -48,9 +48,9 @@ fn capabilities(paths: omcore.Paths) -> panels.Caps {
 
 /// Carries out `command`, one of `.Scan`, `.Trust`, `.Install` or `.Lock`, on a
 /// worker thread, and answers with `.Scanned`, `.Trusted`, `.Installed` or
-/// `.Locked`. Run programs with `run_child`, which ends them when the launcher
-/// quits.
-priv fn secure(paths: omcore.Paths, move command: panels.Command, stop: str) -> Answer
+/// `.Locked`. Run programs with `run_child`, which ends them when `stop`
+/// appears, and take an SSH command line for the machine from `launcher_ssh`.
+priv fn secure(paths: omcore.Paths, folder: str, move command: panels.Command, stop: str) -> Answer
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     .Nothing
@@ -137,45 +137,66 @@ pub fn run_child(argv: [str], input: [u8], seconds: u64, stop: str) -> panels.Re
     panels.Reply { code: code, out: bytes, err: text(err.view_of()) }
 }
 
-/// Ends the shared connection to `target` once the sessions on it have, so that
-/// a viewer keeps its own and nothing else stays. `.None` without one.
-fn stop_argv(paths: omcore.Paths, target: str) -> Option<Vec<str>> {
-    let argv = omcore.ssh_argv(paths, .Ssh(target.clone()), .Interactive, "")
-    if argv[0u64] != LINUX_SSH { return .None }
-    let stop = Vec.new<str>()
+// ---- SSH --------------------------------------------------------------------
+
+/// A Unix socket's path holds 107 bytes; `%C` takes 40 and ssh adds 17 more
+/// while it makes the socket.
+priv const SOCKET_ROOM: u64 = 107u64 - 40u64 - 17u64
+
+/// The launcher's own shared connections are in its private folder, apart from
+/// the viewers', so that quitting can end them outright.
+priv fn control_path(folder: str) -> str {
+    let path = "$folder/m-"
+    // Too long a path stops ssh altogether; do without sharing instead.
+    if path.len() > SOCKET_ROOM { "none" } else { "${path.replace("%", "%%")}%C" }
+}
+
+/// `ssh_argv` for a working connection of the launcher's own. `remote` is the
+/// shell command to run on `target`; "" adds none.
+pub fn launcher_ssh(paths: omcore.Paths, folder: str, target: str, remote: str) -> Vec<str> {
+    let argv = omcore.ssh_argv(paths, .Ssh(target.clone()), .Interactive, remote)
+    if argv[0u64] != LINUX_SSH { return argv }
+    // The first value ssh reads for an option is the one it keeps.
+    let own: Vec<str> = [LINUX_SSH.clone(), "-S"]
+    own.push(control_path(folder))
+    for i in 1u64..argv.len() { own.push(argv[i].clone()) }
+    own
+}
+
+/// Ends the launcher's shared connection to `target`. `.None` without one.
+fn exit_argv(paths: omcore.Paths, folder: str, target: str) -> Option<Vec<str>> {
+    let argv = launcher_ssh(paths, folder, target, "")
+    if argv[0u64] != LINUX_SSH || control_path(folder) == "none" { return .None }
+    let ended = Vec.new<str>()
     let placed = false
     for a in argv {
         if a == "--" && !placed {
-            stop.push("-O")
-            stop.push("stop")
+            ended.push("-O")
+            ended.push("exit")
             placed = true
         }
-        stop.push(a.clone())
+        ended.push(a.clone())
     }
-    if placed { .Some(stop) } else { .None }
+    if placed { .Some(ended) } else { .None }
 }
 
 // ---- Commands and answers ---------------------------------------------------
 
-priv fn ssh_command(paths: omcore.Paths, target: str, remote: str) -> Vec<str> {
-    omcore.ssh_argv(paths, .Ssh(target.clone()), .Interactive, remote)
-}
-
-/// Where launched viewers are and where they write.
-pub struct Viewers {
+/// Where the viewer is, and the launcher's private folder for SSH sockets and
+/// the viewers' stderr.
+pub struct Places {
     pub program: str
-    /// A private folder for their stderr.
-    pub logs: str
+    pub folder: str
 }
 
 /// The work a command needs off the main thread, if any. `script` is the text
 /// of `icons.py`, or "" without one. `ticket` numbers a launch.
-pub fn request(s: panels.State, script: str, viewers: Viewers, ticket: u64, stop: str, move command: panels.Command) -> Option<Request> needs { std.sys.Process } {
+pub fn request(s: panels.State, script: str, places: Places, ticket: u64, stop: str, move command: panels.Command) -> Option<Request> needs { std.sys.Process } {
     let gen = s.gen
     let work: Work = match move command {
         .List { gen: asked, target } => {
             gen = asked
-            .List { argv: ssh_command(s.paths, target, omcore.agent_command(false, "", ["list"])) }
+            .List { argv: launcher_ssh(s.paths, places.folder, target, omcore.agent_command(false, "", ["list"])) }
         }
         .Icons { gen: asked, target, ids } => {
             gen = asked
@@ -184,14 +205,14 @@ pub fn request(s: panels.State, script: str, viewers: Viewers, ticket: u64, stop
             omcore.push_shell_arg(mut remote, script)
             let input = Vec.new<u8>()
             for b in std.bytes.of_str(std.text.join(ids.clone(), "\n")).view_of() { input.push(b) }
-            .Icons { argv: ssh_command(s.paths, target, remote), input: input }
+            .Icons { argv: launcher_ssh(s.paths, places.folder, target, remote), input: input }
         }
         .Probe { gen: asked, target } => {
             gen = asked
             .Probe { argv: omcore.ssh_argv(s.paths, .Ssh(target.clone()), .Probe, "") }
         }
-        .Launch { target, id, name } => .Launch { program: viewers.program.clone(), target: target.clone(), id: id.clone(), log: "${viewers.logs}/viewer-${std.sys.Process.pid()}-$ticket.log", ticket: ticket }
-        other => .Secure { command: move other, paths: s.paths.clone() }
+        .Launch { target, id, name } => .Launch { program: places.program.clone(), target: target.clone(), id: id.clone(), log: "${places.folder}/viewer-${std.sys.Process.pid()}-$ticket.log", ticket: ticket }
+        other => .Secure { command: move other, paths: s.paths.clone(), folder: places.folder.clone() }
     }
     .Some(Request { gen: gen, stop: stop.clone(), work: work })
 }
@@ -203,7 +224,7 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
         .List { argv } => .Listed(run_child(argv.view_of(), none.view_of(), LIST_SECONDS, stop))
         .Icons { argv, input } => .Icons(run_child(argv.view_of(), input.view_of(), LIST_SECONDS, stop))
         .Probe { argv } => .Probed(run_child(argv.view_of(), none.view_of(), PROBE_SECONDS, stop).code == 0)
-        .Secure { command, paths } => secure(paths, move command, stop)
+        .Secure { command, paths, folder } => secure(paths, folder, move command, stop)
         .Launch { program, target, id, log, ticket } => .Ended { ticket: ticket, why: run_viewer(program, target, id, log) }
     }
     Done { gen: gen, answer: answer }

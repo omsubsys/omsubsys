@@ -41,9 +41,9 @@ linear enum Claim {
 fn claim(folder: str, target: str) -> Claim needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
     let base = "$folder/l-${suffix(target)}"
     let socket = "$base.sock"
-    let held = try std.sys.Fs.try_lock_path("$base.lock")
+    let held = try std.sys.Fs.try_lock_path(base)
     match move held {
-        .Err(e) => .Unavailable("Could not lock $base.lock: ${e.kind}")
+        .Err(e) => .Unavailable("Could not lock $base: ${e.kind}")
         .Ok(found) => match move found {
             .None => .Running(socket)
             .Some(lock) => {

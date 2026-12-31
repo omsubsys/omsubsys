@@ -65,7 +65,7 @@ priv fn start(paths: omcore.Paths, move refused: str) -> panels.State needs { st
 priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>) -> u8
     needs { ui.WindowHost, std.sys.Fs, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Stdio, std.sys.Unix, std.sys.Net, std.sys.Signals }
 {
-    let viewers = Viewers { program: "${setup.here}/omsubsys-viewer", logs: setup.folder.clone() }
+    let places = Places { program: "${setup.here}/omsubsys-viewer", folder: setup.folder.clone() }
     let stop = "${setup.folder}/quit-${std.sys.Process.pid()}"
     let _ = try std.sys.Fs.remove(stop)
     // A logout or `kill` quits as closing the window does.
@@ -192,10 +192,9 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
                 s.started(name)
                 opening.push(Opening { ticket: ticket, name: name.clone(), at: now + OPENED_AFTER })
                 names.push(Opening { ticket: ticket, name: name.clone(), at: 0u64 })
-                if !used.contains(target) { used.push(target.clone()) }
                 changed = true
             }
-            if request(s, setup.script, viewers, ticket, stop, move command) is .Some(wanted) {
+            if request(s, setup.script, places, ticket, stop, move command) is .Some(wanted) {
                 match move std.sys.Thread.spawn(move wanted, std.sys.Thread.Options {}, perform) {
                     .Ok(thread) => if launch { watchers.push_linear(thread) } else { jobs.push_linear(thread) }
                     .Err(_) => {
@@ -265,7 +264,7 @@ priv fn serve(mut s: panels.State, setup: Setup, move instance: Option<Instance>
     jobs.drain_with({ move job => let _ = std.sys.Thread.join(move job) })
     let none = Vec.new<u8>()
     for target in used {
-        if stop_argv(s.paths, target) is .Some(argv) {
+        if exit_argv(s.paths, setup.folder, target) is .Some(argv) {
             let _ = run_child(argv.view_of(), none.view_of(), 3u64, "")
         }
     }
