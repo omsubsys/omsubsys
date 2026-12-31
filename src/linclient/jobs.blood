@@ -48,11 +48,14 @@ pub struct Done { pub gen: u64, pub answer: Answer }
 fn capabilities(paths: omcore.Paths) -> panels.Caps needs { std.sys.Fs } {
     let ssh = !paths.ssh.is_empty()
     // The agents ship beside the program, which may be reached through a link.
-    let program: str = std.sys.Fs.resolve("/proc/self/exe") catch { _ => "" }
+    let agents = match try std.sys.Fs.resolve("/proc/self/exe") {
+        .Ok(program) => agents_available(program_folder(program))
+        .Err(_) => false
+    }
     panels.Caps {
         lock: ssh
         trust: ssh && omcore.lab_transport(paths).is_none()
-        agent_install: ssh && !program.is_empty() && agents_available(program_folder(program))
+        agent_install: ssh && agents
         ssh_missing: !ssh
     }
 }

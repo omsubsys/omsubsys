@@ -85,8 +85,9 @@ pub fn install_agents(paths: omcore.Paths, folder: str, target: str, here: str, 
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     if !panels.usable(target) { return failed("This SSH address cannot be used.") }
-    let script = std.sys.Fs.read_regular_bounded("$here/$AGENT_INSTALLER", SCRIPT_LIMIT) catch { _ => std.bytes.Bytes.new() }
-    if script.is_empty() { return failed("Cannot read $AGENT_INSTALLER beside the program.") }
+    let read = try std.sys.Fs.read_regular_bounded("$here/$AGENT_INSTALLER", SCRIPT_LIMIT)
+    let .Ok(script) = move read else { return failed("Cannot read $AGENT_INSTALLER beside the program.") }
+    if script.is_empty() { return failed("$AGENT_INSTALLER beside the program is empty.") }
     let found = try std.sys.Fs.read_regular_bounded("$here/$AGENT_ARCHIVE", ARCHIVE_LIMIT)
     let .Ok(archive) = move found else { return failed("Cannot read the Linux agents beside the program.") }
     if archive.is_empty() { return failed("The Linux agents beside the program are empty.") }

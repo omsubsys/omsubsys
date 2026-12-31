@@ -17,7 +17,10 @@ tar -cf damaged.tar *-x86_64 *-aarch64 *.sha256
 mkdir riscv && printf '#!/bin/sh\n[ "$1" = -m ] && echo riscv64 || echo Linux\n' > riscv/uname && chmod 755 riscv/uname
 "#
 
-priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) catch { _ => Vec.new<u8>() } }
+priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } {
+    let .Ok(found) = move (try std.sys.Fs.read(path)) else { return Vec.new<u8>() }
+    found.clone()
+}
 
 priv fn upload(root: str, installer: str, archive: [u8], claimed: [u8], path: str) -> panels.Reply
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }

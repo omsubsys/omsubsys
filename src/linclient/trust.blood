@@ -582,10 +582,15 @@ priv fn append_known_hosts(path: str, lines: str) -> Result<(), str> needs { std
         .Err(e) => return .Err("Could not write $path: ${e.kind}")
     }
     let blob = ""
-    let ends = std.sys.Fs.read_regular_bounded(path, KNOWN_LIMIT) catch { _ => std.bytes.Bytes.new() }
+    // Without its end and length, nothing can be added safely.
+    let held = try std.sys.Fs.read_regular_bounded(path, KNOWN_LIMIT)
+    let size = try std.sys.Fs.size(fd)
+    let (.Ok(ends), .Ok(before)) = (move held, move size) else {
+        std.sys.Fs.close_quiet(move fd)
+        return .Err("Could not read $path.")
+    }
     if ends.len() > 0u64 && ends.view_of()[ends.len() - 1u64] != '\n' { blob.push("\n") }
     blob.push(lines)
-    let before: u64 = std.sys.Fs.size(fd) catch { _ => 0u64 }
     let written = try {
         std.sys.Fs.write_all(fd, std.bytes.of_str(blob).view_of())?
         std.sys.Fs.sync(fd, .Stable)?
@@ -603,7 +608,7 @@ priv fn append_known_hosts(path: str, lines: str) -> Result<(), str> needs { std
 
 /// Removes a part of `blob` left at the end of the file, and nothing else.
 priv fn take_back(fd: std.os.Fd, before: u64, blob: str) needs { std.sys.Fs } {
-    let now: u64 = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let .Ok(now) = move (try std.sys.Fs.size(fd)) else { return }
     if now > before && now - before <= blob.len() {
         let _ = try std.sys.Fs.truncate(fd, before)
     }
