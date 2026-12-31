@@ -1,4 +1,4 @@
-.PHONY: build run dev debug test test-fast test-ui check dmg
+.PHONY: build run dev debug test test-fast test-ui check dmg build-linux test-linux test-linux-shared test-linux-ui
 build:
 	./scripts/build-macos
 run: build
@@ -23,3 +23,24 @@ check:
 dmg: build
 	./scripts/make-dmg dist/omsubsys.app dist/omsubsys.dmg
 	./scripts/check-dmg dist/omsubsys.dmg
+
+# The Linux client. `check` above works on Linux too; see docs/linux-testing.md.
+build-linux:
+	./scripts/build-linux
+test-linux: test-linux-shared test-linux-ui
+test-linux-shared:
+	. scripts/blood-env && cd src && "$$BLOOD" pkg fetch && \
+		"$$BLOOD" test omcore --all-reaching && \
+		"$$BLOOD" test wininput && \
+		"$$BLOOD" test vmcontract
+# `ui` does not compile on Linux without the BLOOD_CC wrapper scripts/linux-cc.
+test-linux-ui:
+	. scripts/blood-env && \
+		export BLOOD_CC="$${BLOOD_CC:-$$PWD/scripts/linux-cc}" && \
+		{ command -v "$$BLOOD_CC" >/dev/null || { echo "No C compiler wrapper at $$BLOOD_CC" >&2; exit 1; }; } && \
+		cd src && "$$BLOOD" pkg fetch && \
+		"$$BLOOD" test panels --all-reaching && \
+		"$$BLOOD" test linwindow && \
+		"$$BLOOD" test lininput && \
+		"$$BLOOD" test linclient && \
+		"$$BLOOD" test linviewer
