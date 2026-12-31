@@ -100,6 +100,21 @@ test "Manage Machines: a click picks a row, Details opens it and Escape goes bac
     }
 }
 
+test "the back button's highlight stays inside the window's frame" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = listing()
+        s.open_machines()
+        s.update(.Plain(.Details))
+        let w = ui.Scene.open<Event>(256, MANAGE_WIDTH.to_f32(), manage_height(s).to_f32())
+        let sh = ui.FakeShell {}
+        w.prefer(.Instant)
+        let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_machines)
+        let back = w.rect_of(ui.key("machines").child("bar").child("back")) ?? ui.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+        // The frame is 2 points wide.
+        assert back.x >= 2.0 && back.w > 0.0
+    }
+}
+
 test "double clicking the partly visible row connects that machine" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = listing()
