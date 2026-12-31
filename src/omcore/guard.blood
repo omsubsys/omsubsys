@@ -30,6 +30,86 @@ pub fn start_refusal(executable: str, development_copy: bool, target: str, home:
 /// The file that marks a `HOME` as disposable.
 pub const SCRATCH_MARKER: str = ".omsubsys-test-home"
 
+/// The Linux release is the `.deb`, which installs both programs in
+/// `/usr/lib/omsubsys`. Anything run from elsewhere is a development build.
+pub fn release_linux_executable(executable: str) -> bool {
+    executable == "/usr/lib/omsubsys/omsubsys" || executable == "/usr/lib/omsubsys/omsubsys-viewer"
+}
+
+priv fn within(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+/// `start_refusal` for Linux. `target` is from `OMSUBSYS_CONFIG` or the older
+/// variable. `profiles` are the folders of the real profile:
+/// `$$XDG_DATA_HOME/omsubsys` and `~/.local/share/omsubsys`. All paths are
+/// absolute, with no links or `..` left in them. A path under a `HOME` marked
+/// as scratch is not part of a real profile.
+pub fn linux_start_refusal(executable: str, target: str, home: str, profiles: [str], scratch_home: bool) -> str {
+    if release_linux_executable(executable) { return "" }
+    if target.is_empty() { return "This is a development build: set OMSUBSYS_CONFIG to a scratch target file." }
+    if !target.starts_with("/") { return "This is a development build: OMSUBSYS_CONFIG must name a full path." }
+    // Also any other user's, or the user's own when `HOME` points elsewhere.
+    let real = target.contains("/.local/share/omsubsys/")
+    for folder in profiles {
+        if within(target, folder) { real = true }
+    }
+    if real && !(scratch_home && within(target, home)) {
+        "This is a development build: OMSUBSYS_CONFIG names a file in a real profile."
+    } else {
+        ""
+    }
+}
+
+/// `path` made absolute, with links followed as far as it exists. The rest is
+/// kept as written; a `..` left in it gives "".
+pub fn real_path(path: str) -> str needs { std.sys.Fs } {
+    if path.is_empty() { return "" }
+    let full: str = path.clone()
+    if !full.starts_with("/") {
+        let .Ok(here) = try std.sys.Fs.resolve(".") else { return "" }
+        full = "$here/$full"
+    }
+    let parts = full.split("/")
+    let kept = parts.len()
+    while kept > 0u64 {
+        let prefix = ""
+        for i in 0u64..kept {
+            let part = parts.get_cloned(i) ?? ""
+            if !part.is_empty() { prefix.push("/$part") }
+        }
+        if (try std.sys.Fs.resolve(if prefix.is_empty() { "/" } else { prefix.clone() })) is .Ok(found) {
+            let out: str = found.clone()
+            for i in kept..parts.len() {
+                let part = parts.get_cloned(i) ?? ""
+                if part == ".." { return "" }
+                if !part.is_empty() && part != "." {
+                    if !out.ends_with("/") { out.push("/") }
+                    out.push(part)
+                }
+            }
+            return out
+        }
+        kept -= 1u64
+    }
+    ""
+}
+
+/// Why the running Linux program must not start, or "". Both programs ask
+/// before they read or write anything.
+pub fn linux_refusal(executable: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let chosen = std.sys.Env.var("OMSUBSYS_CONFIG") ?? (std.sys.Env.var("OMARCHY_LAUNCHPAD_CONFIG") ?? "")
+    let home = std.sys.Env.var("HOME") ?? ""
+    let scratch = !home.is_empty() && ((try std.sys.Fs.exists("$home/$SCRATCH_MARKER")) is .Ok(true))
+    let target = real_path(chosen)
+    // A path that cannot be settled is refused as not being a full one.
+    if target.is_empty() && !chosen.is_empty() { target = "?" }
+    let profiles = Vec.new<str>()
+    if !home.is_empty() { profiles.push(real_path("$home/.local/share/omsubsys")) }
+    let data = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if data.starts_with("/") { profiles.push(real_path("$data/omsubsys")) }
+    profiles.retain({ p => !p.is_empty() })
+    linux_start_refusal(executable, target, real_path(home), profiles.view_of(), scratch)
+}
+
 /// Why the end-to-end runner must not start, or "". It needs every override,
 /// and a `HOME` that `scripts/test-blood` marked as disposable: locks, VM data,
 /// Dock bundles and VM keys live under `HOME` whatever the target file is.
