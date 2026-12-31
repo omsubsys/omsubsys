@@ -443,6 +443,28 @@ class Windows(Case):
         time.sleep(0.3)
         self.assertEqual(self.launch_messages(), b"")
 
+    def test_first_window_asks_for_the_keyboard_with_the_launch_time(self):
+        # GNOME leaves the launcher focused, and on top, when the app's window
+        # is as large as the screen, unless the window asks.
+        os.environ["DESKTOP_STARTUP_ID"] = "omsubsys-9-app_TIME%d" % 0x7000000
+        try:
+            p = self.probe()
+        finally:
+            del os.environ["DESKTOP_STARTUP_ID"]
+        self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        self.x.sync()
+        id = p.open(300, 200)
+        p.command("show %d" % id)
+        mine = self.window(p)
+        self.until(lambda: self.viewable(mine), "the window")
+        time.sleep(0.3)
+        asked = []
+        while self.x.pending_events():
+            e = self.x.next_event()
+            if e.type == X.ClientMessage and e.client_type == self.atom("_NET_ACTIVE_WINDOW"):
+                asked.append((e.window.id, list(e.data[1])[:2]))
+        self.assertIn((mine.id, [1, 0x7000000]), asked)
+
     def launch_messages(self):
         time.sleep(0.3)
         text = b""

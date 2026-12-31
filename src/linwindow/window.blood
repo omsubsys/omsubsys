@@ -300,19 +300,15 @@ fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.s
             let used = if replaces { b.server_time()? } else if b.away { 0u32 } else { b.input_time }
             b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [used])?
             b.send(x11.request(8, 0, [window]))?
-            // And asked for: GNOME gives a window as large as the maximised one
-            // it opens over no focus, yet draws it on top.
-            if used != 0 {
-                // _NET_ACTIVE_WINDOW from an application.
-                b.send_event(b.d.root, TO_MANAGER, 33, 32, [window, b.atoms.active_window, 1, used, 0, 0, 0])?
-            }
+            if used != 0 { b.ask_active(window, used)? }
         } else {
             // The window the launch was for: it says the launch has arrived,
             // and may have the keyboard the launcher was given.
             b.started = true
             let token = std.mem.replace(mut b.launch, "")
-            b.claim(window, token)?
+            let time = b.claim(window, token)?
             b.send(x11.request(8, 0, [window]))?
+            b.ask_active(window, time)?
             b.announce(token)?
         }
         x11.sync(mut b.d)?
@@ -410,11 +406,17 @@ fn Backend.activate(mut b: Backend, i: u64, token: str) needs { System, std.os.L
     // MapWindow restores a minimised window; then stack it on top.
     b.send(x11.request(8, 0, [window]))?
     b.send(x11.request(12, 0, [window, 0x40, 0]))?
-    // _NET_ACTIVE_WINDOW from an application.
-    b.send_event(b.d.root, TO_MANAGER, 33, 32, [window, b.atoms.active_window, 1, time, 0, 0, 0])?
+    b.ask_active(window, time)?
     b.announce(used)?
     if !launch.is_empty() && launch != used { b.announce(launch)? }
     x11.sync(mut b.d)?
+}
+
+/// _NET_ACTIVE_WINDOW from an application, dated `time`. Mapping is not always
+/// enough: GNOME gives a window as large as the screen no focus of its own,
+/// whether it opens over the launcher or over a maximised one.
+fn Backend.ask_active(mut b: Backend, window: u32, time: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+    b.send_event(b.d.root, TO_MANAGER, 33, 32, [window, b.atoms.active_window, 1, time, 0, 0, 0])?
 }
 
 /// Puts the token and its time on the window, before it is mapped: what Mutter
