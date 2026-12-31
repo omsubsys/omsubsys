@@ -4,14 +4,14 @@ Package {
     version: "0.1.0"
     deps: [
         Dep { name: "linwindow", allow_ffi: true }
-        // Dead key, keysym, queue and fit rules that are not Windows-specific.
+        // Dead key, keysym and wheel rules that are not Windows-specific.
         Dep { name: "wininput" }
         Dep { name: "omcore" }
         Dep {
             name: "protocol"
             source: .Git {
                 url: "https://github.com/omsubsys/x11-bridge.git"
-                rev: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
+                rev: "be60f53a4959b8ec0765e8b9a102ddee93ac7a40"
                 path: "src/protocol"
             }
         }

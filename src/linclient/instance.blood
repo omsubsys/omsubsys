@@ -1,0 +1,97 @@
+/// One launcher per user and target file. The first holds a lock and listens on
+/// a socket beside it; a later one connects, which asks the first to come
+/// forward, and leaves.
+namespace linclient
+
+/// The folder for the lock and socket: `omsubsys` in `runtime`
+/// (`XDG_RUNTIME_DIR`), else `fallback`, the private settings folder. Never a
+/// shared folder such as `/tmp`, where another user could take the name first.
+fn lock_folder(runtime: str, fallback: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if runtime.starts_with("/") && ((try std.sys.Fs.stat(runtime)) is .Ok(_)) {
+        let ours = "$runtime/omsubsys"
+        if (try omcore.create_private_directory(ours)) is .Ok(_) { return .Some(ours) }
+    }
+    if (try omcore.create_private_directory(fallback)) is .Ok(_) { return .Some(fallback.clone()) }
+    .None
+}
+
+/// A trial's target file gets a launcher of its own.
+@overflow(wrap)
+priv fn suffix(target: str) -> str {
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..target.len() { hash = (hash ^ target.byte(i).to_u64()) * 0x100000001b3 }
+    "$hash"
+}
+
+/// Held for as long as the launcher runs.
+linear struct Instance {
+    lock: std.sys.Fs.Lock
+    listener: std.os.Fd
+    socket: str
+}
+
+linear enum Claim {
+    Mine(Instance)
+    /// Another launcher has it; its socket.
+    Running(str)
+    /// No lock or socket could be made: run, but alone is not promised.
+    Unavailable(str)
+}
+
+fn claim(folder: str, target: str) -> Claim needs { std.sys.Fs, std.sys.Unix, std.sys.Net } {
+    let base = "$folder/l-${suffix(target)}"
+    let socket = "$base.sock"
+    let held = try std.sys.Fs.try_lock_path(base)
+    match move held {
+        .Err(e) => .Unavailable("Could not lock $base: ${e.kind}")
+        .Ok(found) => match move found {
+            .None => .Running(socket)
+            .Some(lock) => {
+                // Left by a launcher that did not end cleanly.
+                let _ = try std.sys.Fs.remove(socket)
+                match move (try std.sys.Unix.listen_with_mode(socket, 4, 0o600u32)) {
+                    .Ok(listener) => {
+                        let _ = try std.sys.Net.set_nonblocking(listener, true)
+                        .Mine(Instance { lock: lock, listener: listener, socket: socket })
+                    }
+                    .Err(e) => {
+                        std.sys.Fs.Lock.release(move lock)
+                        .Unavailable("Could not listen on $socket: ${e.kind}")
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Whether another launcher has asked this one to come forward.
+fn Instance.asked(i: Instance) -> bool needs { std.sys.Unix, std.sys.Net } {
+    let asked = false
+    // Bounded, so a flood cannot hold the window up.
+    for _ in 0u64..16u64 {
+        let .Ok(connection) = move (try std.sys.Unix.accept(i.listener)) else { break }
+        std.sys.Net.close_quiet(move connection)
+        asked = true
+    }
+    asked
+}
+
+fn Instance.release(move i: Instance) needs { std.sys.Fs, std.sys.Net } {
+    let Instance { lock, listener, socket } = i
+    let _ = try std.sys.Fs.remove(socket)
+    std.sys.Net.close_quiet(move listener)
+    std.sys.Fs.Lock.release(move lock)
+}
+
+/// Asks the running launcher to come forward. It may still be starting, so this
+/// tries for two seconds.
+fn notify(socket: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    for _ in 0u64..40u64 {
+        if move (try std.sys.Unix.connect(socket)) is .Ok(connection) {
+            std.sys.Net.close_quiet(move connection)
+            return true
+        }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    false
+}

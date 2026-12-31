@@ -1,0 +1,521 @@
+namespace linviewer
+
+priv fn idle(move x: u8) -> u8 { x }
+
+priv fn server() -> Server needs { std.sys.Env, std.sys.Fs } {
+    let paths = omcore.paths()
+    Server.new(Agent { paths: paths, host: .Ssh("test"), token: "0123456789abcdef0123456789abcdef", app: "org.gnome.Nautilus.desktop" })
+}
+
+/// A view whose stream the test is: it feeds `apply` and reads what is sent.
+priv fn add(mut s: Server, id: str) -> std.sync.Channel<omcore.StreamControl> needs { std.sys.Threads } {
+    let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+    let updates = std.sync.Channel.new<omcore.StreamUpdate>(1)
+    let nothing: u8 = 0
+    match std.sys.Thread.spawn(move nothing, std.sys.Thread.Options {}, idle) {
+        .Ok(thread) => s.add(id, View.new(omcore.new_delivery(controls.sink())), Link { updates: updates, thread: thread }, [])
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { .. } = error
+            std.sync.Channel.release(move updates)
+            assert false
+        }
+    }
+    controls
+}
+
+priv fn inputs_sent(controls: std.sync.Channel<omcore.StreamControl>) -> Vec<protocol.Input> {
+    let inputs = Vec.new<protocol.Input>()
+    loop {
+        let .Ok(control) = controls.try_recv() else { break }
+        if control is .Input(batch) {
+            for input in batch { inputs.push(input) }
+        }
+    }
+    inputs
+}
+
+priv fn frame(width: u32, height: u32) -> omcore.Picture {
+    omcore.Picture { width: width, height: height, pixels: Vec.filled<u8>(width.to_u64() * height.to_u64() * 4, 3u8) }
+}
+
+priv fn shows(width: u32, height: u32) -> omcore.StreamUpdate {
+    omcore.StreamUpdate { frame: .Some(frame(width, height)) }
+}
+
+priv fn popup_frame(kind: u8, parent: u32, x: i32, y: i32, width: u32, height: u32) -> omcore.StreamUpdate {
+    omcore.StreamUpdate { frame: .Some(frame(width, height)), place: .Some(omcore.Place { kind: kind, x: x, y: y, parent: parent }) }
+}
+
+priv fn window_of(s: Server, id: str) -> linwindow.WindowId {
+    if s.find_id(id) is .Some(i) {
+        if s.remotes[i].view.window is .Some(window) { return window }
+    }
+    linwindow.WindowId { raw: 0 }
+}
+
+priv fn opened_popups(calls: [linwindow.Call]) -> Vec<linwindow.Popup> {
+    let popups = Vec.new<linwindow.Popup>()
+    for call in calls {
+        if call is .OpenPopup { popup, .. } { popups.push(popup) }
+    }
+    popups
+}
+
+priv fn closed(calls: [linwindow.Call]) -> Vec<linwindow.WindowId> {
+    let windows = Vec.new<linwindow.WindowId>()
+    for call in calls {
+        if call is .Close(window) { windows.push(window) }
+    }
+    windows
+}
+
+priv fn typing(window: linwindow.WindowId, code: u32, repeat: bool) -> linwindow.Event {
+    .KeyDown { window: window, key: linwindow.Key { code: code, keysym: 0x61, modifiers: linwindow.Modifiers {} }, text: "a", repeat: repeat }
+}
+
+priv const SECOND: u64 = 1_000_000_000
+
+test "each stream has its own window, and the last to close ends the viewer" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        let two = add(mut s, "22")
+        s.apply(0, omcore.StreamUpdate { title: .Some("Files") }, 0)
+        s.apply(0, shows(40, 30), 0)
+        s.apply(1, omcore.StreamUpdate { title: .Some("Copy\u{202e}ing"), frame: .Some(frame(20, 10)) }, 0)
+        assert s.unshown().len() == 2 && s.shown().is_empty()
+        s.reveal()
+        assert s.shown() == [window_of(s, "11"), window_of(s, "22")]
+        let first = window_of(s, "11")
+        let second = window_of(s, "22")
+        assert first.raw != 0 && second.raw != 0 && first != second
+        let calls = linwindow.FakeControl.take_calls()
+        assert calls.contains(.Open { window: first, title: "Files", size: linwindow.Size { width: 40, height: 30 } })
+        // What would reorder the text is dropped.
+        assert calls.contains(.Open { window: second, title: "Copying", size: linwindow.Size { width: 20, height: 10 } })
+
+        s.apply(1, omcore.StreamUpdate { title: .Some("Done") }, 0)
+        s.apply(0, omcore.StreamUpdate { hidden: true }, 0)
+        s.apply(0, shows(40, 30), 0)
+        s.reveal()
+        let later = linwindow.FakeControl.take_calls()
+        let want: Vec<linwindow.Call> = [
+            .Title { window: second, title: "Done" },
+            .Hide(first),
+            .Draw { window: first, width: 40, height: 30, pixels: frame(40, 30).pixels.clone() },
+            .Show(first),
+        ]
+        assert later == want
+
+        // Closing one window detaches from it alone.
+        s.event(.CloseRequested { window: first }, SECOND)
+        s.turn(SECOND)
+        assert closed(linwindow.FakeControl.take_calls().view_of()) == [first]
+        assert !s.ended()
+        // Its stream's queue is closed, which is how the worker hears.
+        assert one.is_closed()
+        assert !two.is_closed()
+        s.apply(0, omcore.StreamUpdate { destroyed: true }, SECOND)
+        s.turn(SECOND)
+        assert s.ended() && s.errors.is_empty()
+        s.close()
+        std.sync.Channel.release(move one)
+        std.sync.Channel.release(move two)
+    } }
+}
+
+test "a menu and its submenu hang from their parents and take the parent's keys" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        let menu = add(mut s, "22")
+        let submenu = add(mut s, "33")
+        s.apply(0, shows(400, 300), 0)
+        s.reveal()
+        let parent = window_of(s, "11")
+        s.event(.Focus { window: parent, focused: true }, 0)
+        let _ = linwindow.FakeControl.take_calls()
+
+        s.apply(1, popup_frame(protocol.PLACE_MENU, 11, 10, 20, 100, 80), 0)
+        s.turn(0)
+        let shown = window_of(s, "22")
+        let first: linwindow.Popup = linwindow.Popup { parent: parent, at: linwindow.Point { x: 10, y: 20 }, size: linwindow.Size { width: 100, height: 80 }, kind: .Menu }
+        assert opened_popups(linwindow.FakeControl.take_calls().view_of()) == [first]
+
+        s.apply(2, popup_frame(protocol.PLACE_MENU, 22, 100, 5, 60, 40), 0)
+        s.turn(0)
+        let calls = linwindow.FakeControl.take_calls()
+        let second: linwindow.Popup = linwindow.Popup { parent: shown, at: linwindow.Point { x: 100, y: 5 }, size: linwindow.Size { width: 60, height: 40 }, kind: .Menu }
+        assert opened_popups(calls.view_of()) == [second]
+        assert calls.contains(.Show(window_of(s, "33")))
+
+        // Keys given to the focused window go to the innermost menu's stream.
+        let _ = inputs_sent(document)
+        let _ = inputs_sent(menu)
+        let _ = inputs_sent(submenu)
+        s.event(typing(parent, 1, false), 0)
+        let typed: Vec<protocol.Input> = [.Key { keysym: 0x61, pressed: true }]
+        assert inputs_sent(submenu) == typed
+        assert inputs_sent(menu).is_empty() && inputs_sent(document).is_empty()
+        // One held since before the menus is not a new press.
+        s.event(typing(parent, 2, true), 0)
+        assert inputs_sent(submenu).is_empty()
+        s.event(.KeyUp { window: parent, key: linwindow.Key { code: 1, keysym: 0x61, modifiers: linwindow.Modifiers {} } }, 0)
+        let up: Vec<protocol.Input> = [.Key { keysym: 0x61, pressed: false }]
+        assert inputs_sent(submenu) == up
+
+        // A popup is never resized, whatever its window's size becomes.
+        s.turn(SECOND)
+        s.turn(2 * SECOND)
+        assert submenu.try_recv() is .Err(_)
+
+        // Leaving for another program sends both menus Escape, innermost first.
+        let _ = inputs_sent(submenu)
+        let _ = inputs_sent(menu)
+        s.event(.Focus { window: parent, focused: false }, 2 * SECOND)
+        let escape: Vec<protocol.Input> = [.Key { keysym: 0xFF1B, pressed: true }, .Key { keysym: 0xFF1B, pressed: false }]
+        assert inputs_sent(submenu) == escape
+        assert inputs_sent(menu) == escape
+
+        // The guest closes the menu: the submenu's window goes first.
+        let inner = window_of(s, "33")
+        s.apply(1, omcore.StreamUpdate { hidden: true }, 2 * SECOND)
+        assert closed(linwindow.FakeControl.take_calls().view_of()) == [inner, shown]
+        s.turn(2 * SECOND)
+        assert linwindow.FakeControl.take_calls().is_empty()
+
+        // The same menu, reused: a new window, placed afresh.
+        s.apply(1, popup_frame(protocol.PLACE_MENU, 11, 50, 60, 100, 80), 3 * SECOND)
+        s.turn(3 * SECOND)
+        assert opened_popups(linwindow.FakeControl.take_calls().view_of())[0].at == linwindow.Point { x: 50, y: 60 }
+        s.close()
+        std.sync.Channel.release(move document)
+        std.sync.Channel.release(move menu)
+        std.sync.Channel.release(move submenu)
+    } }
+}
+
+test "a menu releases what its window holds, and a paste follows the clipboard" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        let menu = add(mut s, "22")
+        s.apply(0, shows(400, 300), 0)
+        s.reveal()
+        let parent = window_of(s, "11")
+        s.event(.Focus { window: parent, focused: true }, 0)
+        let _ = inputs_sent(document)
+
+        // The local clipboard changed unheard: it goes ahead of the key.
+        linwindow.FakeControl.copy("pasted")
+        s.event(typing(parent, 7, false), 0)
+        let .Ok(first) = document.try_recv() else { assert false; return }
+        assert first == .Clipboard("pasted")
+        let press: Vec<protocol.Input> = [.Key { keysym: 0x61, pressed: true }]
+        assert inputs_sent(document) == press
+
+        s.apply(1, popup_frame(protocol.PLACE_MENU, 11, 0, 0, 100, 80), 0)
+        s.turn(0)
+        let release: Vec<protocol.Input> = [.Key { keysym: 0x61, pressed: false }, .ReleaseAll]
+        assert inputs_sent(document) == release
+        assert inputs_sent(menu).is_empty()
+        // Still held: its repeat is no new press on the menu, nor, once the
+        // menu has gone, on the document that released it.
+        s.event(typing(parent, 7, true), 0)
+        s.apply(1, omcore.StreamUpdate { hidden: true }, 0)
+        s.event(typing(parent, 7, true), 0)
+        assert inputs_sent(menu).is_empty() && inputs_sent(document).is_empty()
+        s.close()
+        std.sync.Channel.release(move document)
+        std.sync.Channel.release(move menu)
+    } }
+}
+
+test "popups follow the display's scale and are never resized" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        let menu = add(mut s, "22")
+        s.apply(0, shows(400, 300), 0)
+        s.reveal()
+        let parent = window_of(s, "11")
+        linwindow.FakeControl.play(.ScaleChanged { window: parent, percent: 150 })
+        linwindow.FakeControl.play(.Resized { window: parent, size: linwindow.Size { width: 600, height: 450 } })
+        for event in linwindow.Desktop.wait(0) { s.event(event, 0) }
+        let _ = linwindow.FakeControl.take_calls()
+        s.apply(1, popup_frame(protocol.PLACE_MENU, 11, 10, 20, 100, 80), 0)
+        s.turn(0)
+        let opened = opened_popups(linwindow.FakeControl.take_calls().view_of())
+        assert opened.len() == 1
+        assert opened[0].at == linwindow.Point { x: 15, y: 30 }
+        assert opened[0].size == linwindow.Size { width: 150, height: 120 }
+        s.turn(SECOND)
+        s.turn(2 * SECOND)
+        assert menu.try_recv() is .Err(_)
+        s.close()
+        std.sync.Channel.release(move document)
+        std.sync.Channel.release(move menu)
+    } }
+}
+
+test "a queue too full for input ends the stream" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        s.apply(0, shows(40, 30), 0)
+        s.reveal()
+        let window = window_of(s, "11")
+        // Nothing takes from the queue, as when SSH has stopped.
+        for i in 0u64..omcore.CONTROL_QUEUE {
+            s.event(typing(window, 1, false), 0)
+            s.event(.KeyUp { window: window, key: linwindow.Key { code: 1, keysym: 0x61, modifiers: linwindow.Modifiers {} } }, 0)
+        }
+        assert s.remotes[0].view.delivery.overloaded
+        s.turn(0)
+        assert s.ended() && s.errors == ["Input queue filled. Open the app again from omsubsys."]
+        s.close()
+        std.sync.Channel.release(move document)
+    } }
+}
+
+test "closing a window takes its popups first, after a menu has heard Escape" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        let menu = add(mut s, "22")
+        let tip = add(mut s, "33")
+        s.apply(0, shows(400, 300), 0)
+        s.reveal()
+        s.apply(1, popup_frame(protocol.PLACE_MENU, 11, 0, 0, 100, 80), 0)
+        s.apply(2, popup_frame(protocol.PLACE_TOOLTIP, 11, 5, 5, 50, 20), 0)
+        s.turn(0)
+        let parent = window_of(s, "11")
+        let shown = window_of(s, "22")
+        let hint = window_of(s, "33")
+        assert opened_popups(linwindow.FakeControl.take_calls().view_of()).len() == 2
+        let _ = inputs_sent(menu)
+        let _ = inputs_sent(tip)
+
+        s.event(.CloseRequested { window: parent }, SECOND)
+        let hidden = linwindow.FakeControl.take_calls()
+        assert hidden.contains(.Hide(shown)) && hidden.contains(.Hide(hint)) && hidden.contains(.Hide(parent))
+        let escape: Vec<protocol.Input> = [.Key { keysym: 0xFF1B, pressed: true }, .Key { keysym: 0xFF1B, pressed: false }]
+        assert inputs_sent(menu) == escape
+        // A tooltip's Escape would reach the document.
+        assert inputs_sent(tip).is_empty()
+        s.turn(SECOND)
+        assert !s.ended()
+        s.turn(2 * SECOND)
+        let order = closed(linwindow.FakeControl.take_calls().view_of())
+        assert order.len() == 3 && order[2] == parent
+        assert s.ended()
+        s.close()
+        std.sync.Channel.release(move document)
+        std.sync.Channel.release(move menu)
+        std.sync.Channel.release(move tip)
+    } }
+}
+
+test "a popup is placed at the parent's scale" {
+    // Twice the guest's size, with a band either side.
+    let content = linwindow.Size { width: 1000, height: 600 }
+    let found = popup_geometry(content, (400, 300), 200, (10, -20), .None, (100, 80))
+    assert found.0 == linwindow.Point { x: 120, y: -40 }
+    assert found.1 == linwindow.Size { width: 200, height: 160 }
+    let far = popup_geometry(content, (400, 300), 100, (2147483647, -2147483647), .None, (10, 10))
+    assert far.0 == linwindow.Point { x: 131172, y: -131072 }
+    // A guest that would not take the window's size is drawn larger than the
+    // scale: the menu stays beside what opened it, at the desktop's size.
+    let fitted = popup_geometry(content, (400, 300), 100, (10, -20), .None, (100, 80))
+    assert fitted.0 == found.0 && fitted.1 == linwindow.Size { width: 100, height: 80 }
+}
+
+test "a popup with no parent the viewer has goes by the pointer" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        let two = add(mut s, "22")
+        let menu = add(mut s, "33")
+        s.apply(0, shows(400, 300), 0)
+        s.reveal()
+        s.apply(1, shows(400, 300), 0)
+        s.reveal()
+        let under = window_of(s, "22")
+        s.event(.ButtonDown { window: under, button: .Right, at: linwindow.Point { x: 70, y: 80 }, modifiers: linwindow.Modifiers {} }, 0)
+        s.apply(2, popup_frame(protocol.PLACE_MENU, 99, 3, 4, 100, 80), 0)
+        s.turn(0)
+        let opened = opened_popups(linwindow.FakeControl.take_calls().view_of())
+        assert opened.len() == 1 && opened[0].parent == under && opened[0].at == linwindow.Point { x: 70, y: 80 }
+        // The pointer moving does not take the menu with it.
+        s.event(.Motion { window: under, at: linwindow.Point { x: 5, y: 5 }, modifiers: linwindow.Modifiers {} }, 0)
+        s.turn(0)
+        assert linwindow.FakeControl.take_calls().is_empty()
+        s.close()
+        std.sync.Channel.release(move one)
+        std.sync.Channel.release(move two)
+        std.sync.Channel.release(move menu)
+    } }
+}
+
+test "an agent without placement leaves every window ordinary" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        let two = add(mut s, "22")
+        s.apply(0, shows(400, 300), 0)
+        s.reveal()
+        s.apply(1, shows(100, 80), 0)
+        s.reveal()
+        s.turn(0)
+        let calls = linwindow.FakeControl.take_calls()
+        assert opened_popups(calls.view_of()).is_empty()
+        assert window_of(s, "22").raw != 0
+        // Keys stay with the window they were given to.
+        s.event(typing(window_of(s, "11"), 1, false), 0)
+        assert s.remotes[1].view.pressed.is_empty()
+        s.close()
+        std.sync.Channel.release(move one)
+        std.sync.Channel.release(move two)
+    } }
+}
+
+test "a popup with no ordinary window at all is shown as one" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let menu = add(mut s, "22")
+        s.apply(0, popup_frame(protocol.PLACE_MENU, 11, 0, 0, 100, 80), 0)
+        s.turn(0)
+        s.reveal()
+        let calls = linwindow.FakeControl.take_calls()
+        assert opened_popups(calls.view_of()).is_empty()
+        assert calls.len() == 3 && calls[2] == .Show(window_of(s, "22"))
+        s.close()
+        std.sync.Channel.release(move menu)
+    } }
+}
+
+test "a dropped stream says so, takes no input and is given up on" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        s.apply(0, omcore.StreamUpdate { title: .Some("Files") }, 0)
+        s.apply(0, shows(40, 30), 0)
+        s.reveal()
+        let window = window_of(s, "11")
+        let _ = linwindow.FakeControl.take_calls()
+        s.apply(0, omcore.StreamUpdate { failed: "Connection reset" }, SECOND)
+        let want: Vec<linwindow.Call> = [.Title { window: window, title: "Reconnecting to test… Files" }]
+        assert linwindow.FakeControl.take_calls() == want
+        assert s.errors == ["Connection reset"]
+        assert s.remotes[0].retry_at == 2 * SECOND && s.remotes[0].view.stale
+        assert !s.ended()
+        // The agent no longer has the window: it closes, without a second word.
+        s.errors.clear()
+        s.remotes[0].retry_at = 0
+        s.apply(0, omcore.StreamUpdate { failed: "Window 11 no longer belongs to this launch." }, 3 * SECOND)
+        s.turn(3 * SECOND)
+        assert s.ended() && s.errors.is_empty()
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
+}
+
+test "what a failed stream is answered with" {
+    assert lost(true, "Connection reset", 0) == .Retry(1)
+    assert lost(true, "Connection reset", 3) == .Retry(8)
+    assert lost(true, "Connection reset", 10) == .Retry(15)
+    assert lost(true, "Connection reset", 20) == .Close(true)
+    assert lost(false, "Permission denied (publickey).", 0) == .Close(true)
+    assert lost(true, "no longer belongs", 2) == .Close(false)
+}
+
+test "a window announced twice is one window, and there are at most 32" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let controls = Vec.new<std.sync.Channel<omcore.StreamControl>>()
+        for i in 0u64..32 { controls.push(add(mut s, "$i")) }
+        s.seen(.Line(.Window("5")), 0)
+        assert s.remotes.len() == 32 && s.errors.is_empty()
+        s.seen(.Line(.Window("100")), 0)
+        s.seen(.Line(.Window("101")), 0)
+        assert s.remotes.len() == 32
+        assert s.errors == [LIMIT_NOTICE.clone()]
+        s.close()
+        for channel in move controls { std.sync.Channel.release(move channel) }
+    } }
+}
+
+test "an app with no window, and a watch that fails with some open" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let empty = server()
+        assert !empty.ended()
+        empty.seen(.Done(""), 0)
+        assert empty.ended() && empty.errors == ["No capturable windows opened for org.gnome.Nautilus.desktop."]
+        empty.close()
+
+        let s = server()
+        let one = add(mut s, "11")
+        s.apply(0, shows(40, 30), 0)
+        s.reveal()
+        s.seen(.Done("Connection to test closed."), SECOND)
+        assert s.errors.len() == 2 && s.remotes[0].view.stale && s.stranded && !s.ended()
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
+}
+
+test "the loop waits longer only once nothing is happening" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        // Still connecting.
+        assert s.wait_ms(10 * SECOND) == 8
+        s.apply(0, shows(40, 30), 10 * SECOND)
+        s.reveal()
+        assert s.wait_ms(10 * SECOND) == 8
+        assert s.wait_ms(11 * SECOND) == 16
+        s.event(typing(window_of(s, "11"), 1, false), 11 * SECOND)
+        assert s.wait_ms(11 * SECOND) == 8
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
+}
+
+test "a lost display ends everything with the reason" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        s.event(.DisplayLost { why: "the display closed" }, 0)
+        assert s.ended() && s.errors == ["the display closed"]
+        s.close()
+        std.sync.Channel.release(move one)
+    } }
+}
+
+test "the command line names one host and one app" {
+    let .Some(request) = parse_args(["--app", "a.desktop", "--host", "box"]) else { assert false; return }
+    assert request.host == "box" && request.app == "a.desktop"
+    assert parse_args(["--host", "box"]).is_none()
+    assert parse_args(["--host", "box", "--app"]).is_none()
+    assert parse_args(["--host", "box", "--host", "other", "--app", "a"]).is_none()
+    assert app_name("org.gnome.Nautilus.desktop") == "Nautilus"
+}
+
+test "a notification carries the text as text" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("oms68")?.keep()
+        let program = "$dir/notify"
+        let out = "$dir/out"
+        std.sys.write_text(program, "#!/bin/sh\nprintf '%s\\n' \"$$@\" > '$out'\n")?
+        let chmod = std.sys.command("/bin/chmod")
+        std.sys.arg(mut chmod, "+x")
+        std.sys.arg(mut chmod, program)
+        let _ = std.sys.Process.run(chmod)?
+        notify(program, "<b>&</b>\u{1b}[2J")
+        assert std.sys.Fs.read_text(out)? == "--app-name=omsubsys\n--\nomsubsys\n&lt;b&gt;&amp;&lt;/b&gt;[2J\n"
+        let remove = std.sys.command("/bin/rm")
+        std.sys.arg(mut remove, "-rf")
+        std.sys.arg(mut remove, dir)
+        let _ = std.sys.Process.run(remove)?
+    }
+}

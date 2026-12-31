@@ -15,3 +15,17 @@ test "motion is held until the pacing interval passes" {
     pacer.due(1_000_000_000, mut ready)
     assert ready.len() == 1
 }
+
+test "a window kept at its own size asks for no resize until it changes" {
+    let controls = std.sync.Channel.new<StreamControl>(4)
+    let delivery = new_delivery(controls.sink())
+    delivery.frame_size = (304, 355)
+    delivery.keep_size((320.0, 355.0))
+    delivery.sync_viewport((320.0, 355.0), false, 1_000_000_000)
+    assert controls.try_recv() is .Err(_)
+    delivery.sync_viewport((500.0, 400.0), false, 2_000_000_000)
+    delivery.sync_viewport((500.0, 400.0), false, 3_000_000_000)
+    assert controls.try_recv() is .Ok(.Resize { .. })
+    delivery.close()
+    std.sync.Channel.release(move controls)
+}

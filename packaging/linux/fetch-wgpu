@@ -1,0 +1,24 @@
+#!/bin/sh
+# Put the wgpu-native release the Linux client is built and shipped with in
+# DIRECTORY, as DIRECTORY/include and DIRECTORY/lib:
+#   packaging/linux/fetch-wgpu DIRECTORY
+# Ubuntu does not package wgpu-native. The download is checked against the
+# pinned SHA-256, and kept, so a second run downloads nothing. Needs curl,
+# unzip and sha256sum. After changing the version, regenerate the notices with
+# packaging/linux/wgpu-notices.
+set -eu
+[ $# -eq 1 ] || { echo 'Usage: packaging/linux/fetch-wgpu DIRECTORY' >&2; exit 2; }
+version=v29.0.0.0
+sha256=cf614af80f23c6364a13f6569e7ae4ca7367ebf6062e3d3d6e80e205264636b4
+mkdir -p "$1"
+zip=$1/wgpu-linux-x86_64-release-$version.zip
+if [ ! -f "$zip" ]; then
+    curl -fsSL --retry 3 -o "$zip.part" \
+        "https://github.com/gfx-rs/wgpu-native/releases/download/$version/wgpu-linux-x86_64-release.zip"
+    mv "$zip.part" "$zip"
+fi
+printf '%s  %s\n' "$sha256" "$zip" | sha256sum -c - >/dev/null || {
+    echo "$zip is not the pinned wgpu-native $version. Remove it and run again." >&2
+    exit 1
+}
+unzip -qo "$zip" 'include/*' 'lib/libwgpu_native.so' -d "$1"

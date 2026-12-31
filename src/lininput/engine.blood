@@ -1,0 +1,381 @@
+/// The keys and buttons held in one stream, and what to send it. It touches no
+/// window and sends nothing: `event` and `release` queue, `drain` takes.
+namespace lininput
+
+/// A host key being held, by its physical code.
+@derive(Copy)
+priv struct Held {
+    code: u32
+    /// 0 for a key that stands for nothing held in the guest.
+    keysym: u32
+    /// The guest was sent the press and is owed the release.
+    emitted: bool
+    /// What Shift this key needs; `.None` follows the host.
+    shift: Option<bool>
+}
+
+/// A host modifier key being held.
+@derive(Copy)
+priv struct HostKey {
+    code: u32
+    modifier: Modifier
+}
+
+/// Which of the four are down.
+@derive(Copy, Eq)
+priv struct Set {
+    shift: bool = false
+    control: bool = false
+    alt: bool = false
+    meta: bool = false
+}
+
+priv const NO_MODIFIERS: Set = Set {}
+
+priv fn Set.with(s: Set, modifier: Modifier, on: bool) -> Set {
+    match modifier {
+        .Shift => Set { shift: on, ..s }
+        .Control => Set { control: on, ..s }
+        .Alt => Set { alt: on, ..s }
+        .Super => Set { meta: on, ..s }
+    }
+}
+
+priv fn Set.has(s: Set, modifier: Modifier) -> bool {
+    match modifier {
+        .Shift => s.shift
+        .Control => s.control
+        .Alt => s.alt
+        .Super => s.meta
+    }
+}
+
+pub struct Engine {
+    priv keys: Vec<Held>
+    priv modifier_keys: Vec<HostKey>
+    /// The modifiers as the host last had them, and as the guest has them.
+    priv host: Set = Set {}
+    priv guest: Set = Set {}
+    /// The accent waiting for its letter.
+    priv dead: Option<u32> = .None
+    priv buttons: Vec<u8>
+    /// Wheel movement short of a notch.
+    priv wheel_rest: i64 = 0
+    priv position: Option<(u32, u32)> = .None
+    priv moved: Option<(u32, u32)> = .None
+    priv out: Vec<protocol.Input>
+    /// A batch was dropped: the guest may hold what it must not.
+    priv owed: bool = false
+}
+
+pub fn Engine.new() -> Engine {
+    Engine { keys: Vec.new<Held>(), modifier_keys: Vec.new<HostKey>(), buttons: Vec.new<u8>(), out: Vec.new<protocol.Input>() }
+}
+
+/// The sizes a pointer position is mapped between.
+@derive(Copy)
+pub struct Geometry {
+    /// The guest frame on show; zero by zero before the first.
+    pub frame: (u32, u32)
+    /// The window's content, in physical pixels.
+    pub content: (u32, u32)
+}
+
+/// Takes the queued input, one batch in sending order.
+pub fn Engine.drain(mut e: Engine) -> Vec<protocol.Input> {
+    let queued = std.mem.replace(mut e.out, Vec.new<protocol.Input>())
+    if !e.owed { return queued }
+    e.owed = false
+    let batch = Vec.new<protocol.Input>()
+    batch.push(.ReleaseAll)
+    for input in queued { batch.push(input) }
+    batch
+}
+
+/// The pointer position to send, coalesced by the caller.
+pub fn Engine.take_motion(mut e: Engine) -> Option<(u32, u32)> {
+    std.mem.replace(mut e.moved, .None)
+}
+
+/// The last drained batch could not be queued. Nothing is taken as held any
+/// more, and the next batch begins by releasing everything.
+pub fn Engine.dropped(mut e: Engine) {
+    e.forget()
+    e.owed = true
+}
+
+/// Whether anything is held in the guest.
+pub fn Engine.holds(e: Engine) -> bool {
+    if e.buttons.len() > 0 || e.guest != NO_MODIFIERS { return true }
+    for held in e.keys {
+        if held.emitted { return true }
+    }
+    false
+}
+
+priv fn Engine.forget(mut e: Engine) {
+    e.keys.clear()
+    e.modifier_keys.clear()
+    e.buttons.clear()
+    e.host = Set {}
+    e.guest = Set {}
+    e.dead = .None
+    e.wheel_rest = 0
+    e.position = .None
+    e.moved = .None
+}
+
+/// Releases everything held, newest first, and cancels a dead key. The engine
+/// takes input again afterwards.
+pub fn Engine.release(mut e: Engine) {
+    if e.holds() {
+        for i in 0..e.buttons.len() {
+            e.out.push(.Button { button: core_button(e.buttons[e.buttons.len() - 1 - i]), pressed: false })
+        }
+        for i in 0..e.keys.len() {
+            let held = e.keys[e.keys.len() - 1 - i]
+            if held.emitted { e.out.push(.Key { keysym: held.keysym, pressed: false }) }
+        }
+        e.sync(Set {})
+        e.out.push(.ReleaseAll)
+    }
+    e.forget()
+}
+
+/// Takes one event of the window whose stream this is.
+pub fn Engine.event(mut e: Engine, event: linwindow.Event, geometry: Geometry) {
+    match event {
+        .KeyDown { key, text, .. } => e.key_down(key, text)
+        .KeyUp { key, .. } => e.key_up(key)
+        .Motion { at, .. } => e.motion(at, geometry)
+        .ButtonDown { button, at, modifiers, .. } => e.button_down(button, at, modifiers, geometry)
+        .ButtonUp { button, at, .. } => e.button_up(button, at, geometry)
+        .Wheel { dy, at, modifiers, .. } => e.wheel(dy, at, modifiers, geometry)
+        .Focus { focused, .. } => if !focused { e.release() }
+        .Minimized { minimized, .. } => if minimized { e.release() }
+        .Resized { .. } => e.position = .None
+        .CloseRequested { .. } => e.release()
+        .DisplayLost { .. } => e.release()
+        .ScaleChanged { .. } => {}
+        .ClipboardChanged => {}
+    }
+}
+
+/// Moves the guest's modifiers to `target`.
+fn Engine.sync(mut e: Engine, target: Set) {
+    // Pressed in this order, released in the reverse one.
+    for modifier in [Modifier.Shift, .Control, .Alt, .Super] {
+        if target.has(modifier) && !e.guest.has(modifier) {
+            e.out.push(.Key { keysym: modifier_keysym(modifier), pressed: true })
+        }
+    }
+    for modifier in [Modifier.Super, .Alt, .Control, .Shift] {
+        if !target.has(modifier) && e.guest.has(modifier) {
+            e.out.push(.Key { keysym: modifier_keysym(modifier), pressed: false })
+        }
+    }
+    e.guest = target
+}
+
+/// The Shift the latest held key needs, so that a modifier released first, or
+/// a rollover, does not change what a held key types.
+priv fn Engine.wanted_shift(e: Engine) -> bool {
+    for i in 0..e.keys.len() {
+        let held = e.keys[e.keys.len() - 1 - i]
+        if !held.emitted { continue }
+        if held.shift is .Some(needed) { return needed }
+        return e.host.shift
+    }
+    e.host.shift
+}
+
+/// The guest's modifiers as the host's, under `shift`.
+priv fn Engine.follow(mut e: Engine, shift: bool) {
+    e.sync(Set { shift: shift, ..e.host })
+}
+
+fn Engine.settle(mut e: Engine) {
+    let shift = e.wanted_shift()
+    e.follow(shift)
+}
+
+/// Takes the host's modifiers from an event of a key or button that is not
+/// itself a modifier. A modifier whose release was missed is forgotten.
+fn Engine.take_modifiers(mut e: Engine, m: linwindow.Modifiers) {
+    e.host = Set { shift: m.shift, control: m.control, alt: m.alt, meta: m.meta }
+    let host = e.host
+    e.modifier_keys.retain({ k => host.has(k.modifier) })
+}
+
+priv fn Engine.tracks(e: Engine, modifier: Modifier) -> bool {
+    for k in e.modifier_keys {
+        if k.modifier == modifier { return true }
+    }
+    false
+}
+
+/// The modifiers of the keys seen to go down, for after a pointer action: one
+/// known only from the pointer event would never be seen to come up.
+fn Engine.drop_unseen_modifiers(mut e: Engine) {
+    e.host = Set { shift: e.tracks(.Shift), control: e.tracks(.Control), alt: e.tracks(.Alt), meta: e.tracks(.Super) }
+    e.settle()
+}
+
+priv fn Engine.find(e: Engine, code: u32) -> Option<u64> {
+    for i in 0..e.keys.len() {
+        if e.keys[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+priv fn Engine.is_down(e: Engine, keysym: u32) -> bool {
+    for held in e.keys {
+        if held.emitted && held.keysym == keysym { return true }
+    }
+    false
+}
+
+/// A key press, or the host repeating a held key. A held physical key stays
+/// what it was pressed as, whatever it gives now.
+priv fn Engine.key_down(mut e: Engine, key: linwindow.Key, text: str) {
+    for k in e.modifier_keys {
+        if k.code == key.code { return }
+    }
+    if e.find(key.code) is .Some(at) {
+        e.take_modifiers(key.modifiers)
+        // A repeat presses the held keysym again, which the agent repeats.
+        let held = e.keys[at]
+        if !held.emitted { return }
+        e.follow(held.shift ?? e.host.shift)
+        e.out.push(.Key { keysym: held.keysym, pressed: true })
+        return
+    }
+    let kind = classify(key.keysym, !text.is_empty())
+    if kind is .Ignored { return }
+    if kind is .Held(modifier) {
+        e.host = e.host.with(modifier, true)
+        e.modifier_keys.push(HostKey { code: key.code, modifier: modifier })
+        e.settle()
+        return
+    }
+    e.take_modifiers(key.modifiers)
+    match kind {
+        .Dead(accent) => e.dead_key(key.code, accent)
+        .Named(keysym) => {
+            e.dead = .None
+            e.press(key.code, keysym, .None)
+        }
+        _ => if e.host.control || e.host.alt || e.host.meta {
+            e.dead = .None
+            match shortcut_key(key.code, key.keysym) {
+                .Some(found) => e.press(key.code, found.keysym, found.shift)
+                .None => e.hold(key.code)
+            }
+        } else {
+            e.type_text(key, text)
+        }
+    }
+}
+
+/// A key held on the host with nothing held in the guest.
+priv fn Engine.hold(mut e: Engine, code: u32) {
+    e.keys.push(Held { code: code, keysym: 0, emitted: false, shift: .None })
+    e.settle()
+}
+
+priv fn Engine.press(mut e: Engine, code: u32, keysym: u32, shift: Option<bool>) {
+    // Another key holds the same keysym: that press serves both.
+    if e.is_down(keysym) {
+        e.keys.push(Held { code: code, keysym: keysym, emitted: false, shift: shift })
+        return
+    }
+    e.follow(shift ?? e.host.shift)
+    e.out.push(.Key { keysym: keysym, pressed: true })
+    e.keys.push(Held { code: code, keysym: keysym, emitted: true, shift: shift })
+}
+
+/// Types characters without holding them.
+priv fn Engine.tap(mut e: Engine, strokes: Vec<wininput.Stroke>) {
+    for s in strokes {
+        e.follow(s.shift)
+        e.out.push(.Key { keysym: s.keysym, pressed: true })
+        e.out.push(.Key { keysym: s.keysym, pressed: false })
+    }
+}
+
+/// The accent twice types it once; after another accent, the first is typed.
+priv fn Engine.dead_key(mut e: Engine, code: u32, accent: u32) {
+    let before = std.mem.replace(mut e.dead, .None)
+    if before is .Some(old) {
+        let strokes = Vec.new<wininput.Stroke>()
+        if character_stroke(old) is .Some(s) { strokes.push(s) }
+        e.tap(strokes)
+    }
+    let again = if before is .Some(old) { old == accent } else { false }
+    if !again { e.dead = .Some(accent) }
+    e.hold(code)
+}
+
+priv fn Engine.type_text(mut e: Engine, key: linwindow.Key, text: str) {
+    let chars = Vec.new<u32>()
+    for ch in text.chars() { chars.push(ch + 0) }
+    if chars.len() == 0 && keysym_character(key.keysym) is .Some(c) { chars.push(c) }
+    if chars.len() == 0 {
+        e.hold(key.code)
+        return
+    }
+    if std.mem.replace(mut e.dead, .None) is .Some(accent) {
+        if compose(accent, chars[0]) is .Some(made) {
+            chars[0] = made
+        } else {
+            let all = Vec.new<u32>()
+            all.push(accent)
+            for c in chars { all.push(c + 0) }
+            chars = all
+        }
+    }
+    let strokes = Vec.new<wininput.Stroke>()
+    for c in chars {
+        if character_stroke(c) is .Some(s) { strokes.push(s) }
+    }
+    if strokes.len() == 1 {
+        let only = strokes[0]
+        e.press(key.code, only.keysym, .Some(only.shift))
+        return
+    }
+    e.tap(strokes)
+    e.hold(key.code)
+}
+
+/// The release of whatever its press sent, whatever the key gives now.
+priv fn Engine.key_up(mut e: Engine, key: linwindow.Key) {
+    for i in 0..e.modifier_keys.len() {
+        if e.modifier_keys[i].code != key.code { continue }
+        let modifier = e.modifier_keys[i].modifier
+        let _ = e.modifier_keys.remove(i) catch { std.NotFound { .. } => return }
+        e.host = e.host.with(modifier, e.tracks(modifier))
+        e.settle()
+        return
+    }
+    let .Some(at) = e.find(key.code) else {
+        // A modifier that went down before this stream had the keyboard.
+        if classify(key.keysym, false) is .Held(modifier) {
+            e.host = e.host.with(modifier, e.tracks(modifier))
+            e.settle()
+        }
+        return
+    }
+    let held = e.keys[at]
+    let _ = e.keys.remove(at) catch { std.NotFound { .. } => return }
+    if held.emitted {
+        for i in 0..e.keys.len() {
+            if e.keys[i].keysym == held.keysym {
+                // The other key holding it now owns the release.
+                e.keys[i].emitted = true
+                return
+            }
+        }
+        e.out.push(.Key { keysym: held.keysym, pressed: false })
+    }
+    e.settle()
+}
