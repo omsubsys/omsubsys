@@ -1,0 +1,70 @@
+#!/bin/sh
+# Package the Linux programs and check the package in clean ubuntu:26.04
+# containers. Needs Docker, and Blood unless BUILD_DIR is given:
+#   scripts/test-deb [BUILD_DIR]
+# Without OMSUBSYS_LINUX_AGENTS, stand-ins are packed, so that a pull request
+# tests the packaging without building the agents.
+# OMSUBSYS_DOCKER_PREFIX names the images and containers.
+set -eu
+[ $# -le 1 ] || { echo 'Usage: scripts/test-deb [BUILD_DIR]' >&2; exit 2; }
+build=
+[ $# -eq 0 ] || build=$(cd "$1" && pwd)
+agents=${OMSUBSYS_LINUX_AGENTS:-}
+[ -z "$agents" ] || agents=$(cd "$agents" && pwd)
+cd "$(dirname "$0")/.."
+repo=$PWD
+prefix=${OMSUBSYS_DOCKER_PREFIX:-omsubsys-deb}
+if [ -z "$build" ]; then
+    scripts/build-linux
+    build=$repo/dist/linux
+fi
+out=$repo/dist/test-deb
+rm -rf "$out"
+mkdir -p "$out"
+
+if [ -z "$agents" ]; then
+    agents=$out/agents
+    mkdir "$agents"
+    for arch in aarch64 x86_64; do
+        for agent in x11-bridge-agent wayland-bridge-agent omsubsys-server; do
+            echo "stand-in $agent $arch" > "$agents/$agent-$arch"
+            (cd "$agents" && sha256sum "$agent-$arch" > "$agent-$arch.sha256")
+        done
+    done
+    rm "$agents"/x11-bridge-agent-*.sha256
+fi
+export OMSUBSYS_LINUX_AGENTS="$agents"
+
+epoch=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
+SOURCE_DATE_EPOCH=$((epoch - 86400)) scripts/make-deb "$build" "$out/old.deb"
+SOURCE_DATE_EPOCH=$epoch scripts/make-deb "$build" "$out/new.deb"
+# The same input gives the same bytes, whatever the files' times and the umask.
+mkdir "$out/copy"
+cp "$build"/* "$out/copy/"
+touch "$out/copy"/*
+sleep 1
+(umask 077 && SOURCE_DATE_EPOCH=$epoch scripts/make-deb "$out/copy" "$out/again.deb")
+cmp "$out/new.deb" "$out/again.deb" || { echo 'FAIL: the package is not reproducible.' >&2; exit 1; }
+echo "Reproducible: $(sha256sum < "$out/new.deb")"
+stable=$(tr - '~' < "$build/VERSION")
+OMSUBSYS_CHANNEL=stable SOURCE_DATE_EPOCH=$epoch scripts/make-deb "$build" "$out/stable.deb"
+
+# A wrong checksum is refused.
+cp -r "$agents" "$out/bad-agents"
+echo changed >> "$out/bad-agents/omsubsys-server-x86_64"
+if OMSUBSYS_LINUX_AGENTS="$out/bad-agents" scripts/make-deb "$build" "$out/bad.deb" >"$out/bad.log" 2>&1; then
+    echo 'FAIL: make-deb packed an agent that does not match its checksum.' >&2
+    exit 1
+fi
+grep -q 'omsubsys-server-x86_64: FAILED' "$out/bad.log" || { cat "$out/bad.log" >&2; exit 1; }
+
+in_container() {
+    name=$1
+    shift
+    docker run --rm --name "$prefix-test-$name-$$" --platform linux/amd64 \
+        -v "$repo/packaging/linux:/packaging:ro" -v "$out:/debs:ro" ubuntu:26.04 "$@"
+}
+in_container install /packaging/test-install /debs
+in_container checks /packaging/test-checks /debs "$stable"
+echo 'test-deb passed.'
+rm -rf "$out"

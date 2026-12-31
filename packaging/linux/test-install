@@ -1,0 +1,86 @@
+#!/bin/sh
+# Run by scripts/test-deb in a clean ubuntu:26.04 container: install the older
+# package, upgrade, remove, install again and purge. DEBS holds old.deb and
+# new.deb.
+set -eu
+[ $# -eq 1 ] || { echo 'Usage: test-install DEBS' >&2; exit 2; }
+debs=$1
+export DEBIAN_FRONTEND=noninteractive
+fail() { echo "FAIL: $*" >&2; exit 1; }
+# Recommends are left out, so that the package's own dependencies must do.
+install_deb() { apt-get install -y -qq --no-install-recommends "$1" >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; fail "apt could not install $1"; }; }
+installed() { dpkg-query -W -f '${Version}' omsubsys; }
+
+# The data of someone who has used the client, in a real home.
+useradd --create-home --shell /bin/sh someone
+data=/home/someone/.local/share/omsubsys
+su someone -c "umask 077; mkdir -p $data/ssh/vm /home/someone/.ssh /home/someone/.local/share/applications
+    echo me@machine > $data/target
+    echo key > $data/ssh/vm/id_ed25519
+    echo entry > /home/someone/.local/share/applications/omsubsys-pinned.desktop
+    echo 'Host machine' > /home/someone/.ssh/config"
+snapshot() { (cd /home && find . -printf '%p %y %m %u %s %T@\n' | sort; find . -type f -exec sha256sum {} + | sort); }
+snapshot > /tmp/home.before
+home_untouched() { snapshot | diff /tmp/home.before - || fail "$1 changed a home folder"; }
+
+# run PROGRAM...: it must start. Without a display the real programs can only
+# end with a reason, so any ordinary exit counts, and a loader failure, a signal
+# or a hang does not.
+run() {
+    status=0
+    su someone -c "cd /tmp && env -u DISPLAY -u WAYLAND_DISPLAY timeout 10 $*" >/tmp/run.log 2>&1 || status=$?
+    echo "$*: exit $status: $(head -c 300 /tmp/run.log)"
+    [ "$status" -lt 124 ] || fail "$* did not run"
+    ! grep -q 'error while loading shared libraries' /tmp/run.log || fail "$* lacks a library"
+}
+
+apt-get update -qq
+install_deb "$debs/old.deb"
+old=$(installed)
+echo "Installed $old"
+[ "$(readlink -f /usr/bin/omsubsys)" = /usr/lib/omsubsys/omsubsys ] || fail '/usr/bin/omsubsys is wrong'
+for file in omsubsys omsubsys-viewer libwgpu_native.so icons.py install-linux.sh VERSION; do
+    [ -f "/usr/lib/omsubsys/$file" ] || fail "$file is missing"
+done
+for file in omsubsys omsubsys-viewer libwgpu_native.so; do
+    ! ldd "/usr/lib/omsubsys/$file" | grep 'not found' || fail "$file has a library no dependency brings"
+done
+command -v ssh >/dev/null || fail 'ssh was not installed'
+[ -e /usr/lib/x86_64-linux-gnu/libvulkan.so.1 ] || fail 'the Vulkan loader was not installed'
+ls /usr/share/vulkan/icd.d/*.json >/dev/null 2>&1 || fail 'no Vulkan driver was installed'
+# The update triggers of the desktop's own packages see these.
+for size in 16 24 32 48 64 128 256; do
+    [ -f "/usr/share/icons/hicolor/${size}x$size/apps/omsubsys.png" ] || fail "no ${size}px icon"
+done
+run omsubsys
+run /usr/lib/omsubsys/omsubsys-viewer
+# Running them is allowed to create state; only packaging must not.
+snapshot > /tmp/home.before
+
+install_deb "$debs/new.deb"
+new=$(installed)
+echo "Upgraded to $new"
+dpkg --compare-versions "$new" gt "$old" || fail "$new does not sort above $old"
+home_untouched upgrading
+run omsubsys
+run /usr/lib/omsubsys/omsubsys-viewer
+snapshot > /tmp/home.before
+dpkg -L omsubsys > /tmp/files
+
+gone() {
+    while read -r path; do
+        [ -d "$path" ] && [ ! -L "$path" ] && continue
+        [ ! -e "$path" ] && [ ! -L "$path" ] || fail "$1 left $path"
+    done < /tmp/files
+    [ ! -e /usr/lib/omsubsys ] || fail "$1 left /usr/lib/omsubsys"
+    [ ! -e /usr/share/doc/omsubsys ] || fail "$1 left the documentation"
+}
+apt-get remove -y -qq omsubsys >/dev/null
+gone remove
+home_untouched removing
+install_deb "$debs/new.deb"
+apt-get purge -y -qq omsubsys >/dev/null
+gone purge
+! dpkg-query -W omsubsys >/dev/null 2>&1 || fail 'purge left a record'
+home_untouched purging
+echo 'Install, upgrade, remove and purge passed; home folders untouched.'
