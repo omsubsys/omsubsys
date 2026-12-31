@@ -1,4 +1,4 @@
-/// Host pointer buttons as the guest numbers them.
+/// Host pointer buttons, the wheel and where they land in the guest.
 namespace lininput
 
 /// `.None` for the buttons the agent has none for.
@@ -10,4 +10,80 @@ pub fn button_number(button: linwindow.Button) -> Option<protocol.Button> {
         .Back | .Forward | .Other(_) => return .None
     }
     protocol.Button.check(number)
+}
+
+/// A held number, which `button_number` made.
+fn core_button(number: u8) -> protocol.Button {
+    match protocol.Button.check(number) {
+        .Some(button) => button
+        .None => 1
+    }
+}
+
+/// The guest pixel under a window position, through the rectangle the picture
+/// is drawn in: `wininput.fit`, centred and keeping its shape. Outside it,
+/// `.None`, or with `clamp` the nearest edge.
+pub fn guest_point(geometry: Geometry, at: linwindow.Point, clamp: bool) -> Option<(u32, u32)> {
+    wininput.map_point(geometry.frame, geometry.content, at.x, at.y, clamp)
+}
+
+/// Only a drag is followed off the picture.
+fn Engine.motion(mut e: Engine, at: linwindow.Point, geometry: Geometry) {
+    let .Some(to) = guest_point(geometry, at, e.buttons.len() > 0) else { return }
+    if e.position is .Some(old) {
+        if old.0 == to.0 && old.1 == to.1 { return }
+    }
+    e.position = .Some(to)
+    e.moved = .Some(to)
+}
+
+/// Puts the pointer where the next button event is to happen.
+fn Engine.aim(mut e: Engine, to: (u32, u32)) {
+    e.position = .Some(to)
+    e.moved = .None
+    e.out.push(.Motion { x: to.0, y: to.1 })
+}
+
+fn Engine.button_down(mut e: Engine, button: linwindow.Button, at: linwindow.Point, modifiers: linwindow.Modifiers, geometry: Geometry) {
+    let .Some(number) = button_number(button) else { return }
+    let held: u8 = number
+    if e.buttons.contains(held) { return }
+    let .Some(to) = guest_point(geometry, at, false) else { return }
+    e.take_modifiers(modifiers)
+    e.settle()
+    e.aim(to)
+    e.out.push(.Button { button: number, pressed: true })
+    e.buttons.push(held)
+}
+
+fn Engine.button_up(mut e: Engine, button: linwindow.Button, at: linwindow.Point, geometry: Geometry) {
+    let .Some(number) = button_number(button) else { return }
+    let held: u8 = number
+    if !e.buttons.contains(held) { return }
+    e.buttons.retain({ b => b != held })
+    if guest_point(geometry, at, true) is .Some(to) { e.aim(to) }
+    e.out.push(.Button { button: number, pressed: false })
+    if e.buttons.len() == 0 { e.drop_unseen_modifiers() }
+}
+
+/// Whole notches, each a press and release of button 4 (up) or 5 (down); the
+/// rest waits. The protocol has no buttons for sideways scrolling.
+fn Engine.wheel(mut e: Engine, dy: i32, at: linwindow.Point, modifiers: linwindow.Modifiers, geometry: Geometry) {
+    if dy == 0 { return }
+    let .Some(to) = guest_point(geometry, at, e.buttons.len() > 0) else { return }
+    let total = e.wheel_rest + dy.to_i64()
+    let most = wininput.MAX_WHEEL_NOTCHES
+    let notches = std.num.clamp(total / linwindow.NOTCH.to_i64(), 0 - most, most)
+    e.wheel_rest = total - notches * linwindow.NOTCH.to_i64()
+    if notches == 0 { return }
+    let button: protocol.Button = if notches > 0 { 4 } else { 5 }
+    let count = if notches > 0 { notches } else { 0 - notches }
+    e.take_modifiers(modifiers)
+    e.settle()
+    e.aim(to)
+    for _ in 0..count.to_u64() {
+        e.out.push(.Button { button: button, pressed: true })
+        e.out.push(.Button { button: button, pressed: false })
+    }
+    if e.buttons.len() == 0 { e.drop_unseen_modifiers() }
 }

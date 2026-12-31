@@ -1,12 +1,115 @@
-/// Keys, buttons and the wheel from one window to its stream (OMS-69). The
-/// rules belong in `lininput`; nothing is sent yet.
+/// Keys, buttons and the wheel from one window to its stream. The rules are in
+/// `lininput`; this gives them the sizes and sends what they queue.
 namespace linviewer
 
-struct Input {}
+struct Input {
+    /// Made by the first event.
+    priv engine: Option<lininput.Engine> = .None
+}
+
+priv fn Input.take(mut input: Input) -> lininput.Engine {
+    std.mem.replace(mut input.engine, .None) ?? lininput.Engine.new()
+}
+
+/// Sends what is queued. A batch the full queue dropped may have carried a
+/// release, so the engine then releases everything with its next batch.
+priv fn send(mut engine: lininput.Engine, mut delivery: omcore.Delivery) {
+    if engine.take_motion() is .Some(at) { delivery.motion(at.0, at.1) }
+    let batch = engine.drain()
+    if batch.len() == 0 { return }
+    let before = delivery.overloaded
+    delivery.overloaded = false
+    delivery.input(move batch)
+    if delivery.overloaded { engine.dropped() }
+    delivery.overloaded = delivery.overloaded || before
+}
 
 fn Input.event(mut input: Input, window: linwindow.WindowId, event: linwindow.Event, mut delivery: omcore.Delivery)
     needs { linwindow.Desktop }
-{}
+{
+    let engine = input.take()
+    let size = linwindow.Desktop.size(window)
+    engine.event(event, lininput.Geometry { frame: delivery.frame_size, content: (size.width, size.height) })
+    send(mut engine, mut delivery)
+    input.engine = .Some(engine)
+}
 
 /// Releases whatever is held in the guest: before hiding or closing.
-fn Input.release(mut input: Input, mut delivery: omcore.Delivery) {}
+fn Input.release(mut input: Input, mut delivery: omcore.Delivery) {
+    let engine = input.take()
+    engine.release()
+    send(mut engine, mut delivery)
+    input.engine = .Some(engine)
+}
+
+/// The batches waiting for the stream.
+priv fn sent(controls: std.sync.Channel<omcore.StreamControl>) -> Vec<omcore.StreamControl> {
+    let all = Vec.new<omcore.StreamControl>()
+    loop {
+        let .Ok(control) = controls.try_recv() else { break }
+        all.push(control.clone())
+    }
+    all
+}
+
+priv fn key(code: u32, keysym: u32) -> linwindow.Key {
+    linwindow.Key { code: code, keysym: keysym, modifiers: linwindow.Modifiers {} }
+}
+
+priv fn batch(move inputs: Vec<protocol.Input>) -> omcore.StreamControl { .Input(inputs) }
+
+test "events are sized by the window and released into the delivery" {
+    provide { linwindow.Desktop.Fake } {
+        let controls = std.sync.Channel.new<omcore.StreamControl>(omcore.CONTROL_QUEUE)
+        let delivery = omcore.new_delivery(controls.sink())
+        delivery.frame_size = (100, 50)
+        let size = linwindow.Size { width: 200, height: 200 }
+        let opened: Option<linwindow.WindowId> = match try linwindow.Desktop.open("app", size) {
+            .Ok(window) => .Some(window)
+            .Err(_) => .None
+        }
+        let .Some(window) = opened else { assert false; return }
+        let input = Input {}
+        // Bars of 50 above and below.
+        let at = linwindow.Point { x: 100, y: 100 }
+        input.event(window, .ButtonDown { window: window, button: .Left, at: at, modifiers: linwindow.Modifiers {} }, mut delivery)
+        input.event(window, .KeyDown { window: window, key: key(38, 97), text: "a", repeat: false }, mut delivery)
+        assert sent(controls) == [
+            batch([.Motion { x: 50, y: 25 }, .Button { button: 1, pressed: true }]),
+            batch([.Key { keysym: 97, pressed: true }]),
+        ]
+        // Motion waits for the turn, or goes ahead of the next batch.
+        input.event(window, .Motion { window: window, at: linwindow.Point { x: 120, y: 100 }, modifiers: linwindow.Modifiers {} }, mut delivery)
+        assert sent(controls).len() == 0
+        delivery.flush_motion()
+        assert sent(controls) == [batch([.Motion { x: 60, y: 25 }])]
+        input.release(mut delivery)
+        assert sent(controls) == [
+            batch([.Button { button: 1, pressed: false }, .Key { keysym: 97, pressed: false }, .ReleaseAll]),
+        ]
+        input.release(mut delivery)
+        assert sent(controls).len() == 0
+        delivery.close()
+        std.sync.Channel.release(move controls)
+    }
+}
+
+test "a full queue that drops a press leaves nothing held" {
+    provide { linwindow.Desktop.Fake } {
+        let controls = std.sync.Channel.new<omcore.StreamControl>(1)
+        let delivery = omcore.new_delivery(controls.sink())
+        let window = linwindow.WindowId { raw: 1 }
+        let input = Input {}
+        input.event(window, .KeyDown { window: window, key: key(38, 97), text: "a", repeat: false }, mut delivery)
+        assert !delivery.overloaded
+        input.event(window, .KeyDown { window: window, key: key(39, 115), text: "s", repeat: false }, mut delivery)
+        assert delivery.overloaded
+        assert sent(controls) == [batch([.Key { keysym: 97, pressed: true }])]
+        input.event(window, .KeyUp { window: window, key: key(39, 115) }, mut delivery)
+        assert sent(controls) == [batch([.ReleaseAll])]
+        // It stays overloaded for whoever watches that.
+        assert delivery.overloaded
+        delivery.close()
+        std.sync.Channel.release(move controls)
+    }
+}
