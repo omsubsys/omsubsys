@@ -94,6 +94,15 @@ priv fn run() -> u8 needs { linwindow.Desktop, Services } {
         std.sys.Stdio.eprintln(USAGE)
         return 1u8
     }
+    let .Ok(program) = try std.sys.Process.self_path() else {
+        std.sys.Stdio.eprintln("omsubsys-viewer: cannot find its own program file.")
+        return 1u8
+    }
+    let refusal = omcore.linux_refusal(program)
+    if !refusal.is_empty() {
+        tell(refusal)
+        return 1u8
+    }
     let host = match destination(request) {
         .Ok(host) => host
         .Err(why) => {
