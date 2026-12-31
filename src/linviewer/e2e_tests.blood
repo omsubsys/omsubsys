@@ -243,7 +243,15 @@ test "end to end: windows, popups, detaching and a dropped connection" {
             until(mut o, mut log, "a tooltip", { calls => popup_on(calls, first, .Tooltip).is_some() })
             assert !log.contains(.Open { window: menu.0, title: "omsubsys", size: menu.1.size })
 
+            // Typed at the focused window, taken by the submenu's stream.
             linwindow.FakeControl.play(.Focus { window: first, focused: true })
+            let letter = linwindow.Key { code: 38, keysym: 0x61, modifiers: linwindow.Modifiers {} }
+            linwindow.FakeControl.play(.KeyDown { window: first, key: letter, text: "a", repeat: false })
+            linwindow.FakeControl.play(.KeyUp { window: first, key: letter })
+            turns(mut o, mut log, 500, 0)
+            assert inside(g, "cat /tmp/fixture.log").contains("key 61")
+            std.sys.Stdio.eprintln("ok: the guest took a key on a menu's stream")
+
             linwindow.FakeControl.play(.Focus { window: first, focused: false })
             until(mut o, mut log, "focus lost closes the menus", { calls => has(calls, .Close(menu.0)) && has(calls, .Close(submenu.0)) })
             assert at_of(log.view_of(), .Close(submenu.0)) < at_of(log.view_of(), .Close(menu.0))

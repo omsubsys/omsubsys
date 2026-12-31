@@ -9,7 +9,7 @@ priv const RETRIES: u32 = 20
 priv const TURN_MS: u32 = 8
 /// The same once nothing has happened for `QUIET_NS`. Input still wakes the
 /// loop at once; only a change the guest makes unprompted waits this long.
-priv const IDLE_MS: u32 = 32
+priv const IDLE_MS: u32 = 16
 priv const QUIET_NS: u64 = 500_000_000
 /// How long an Escape to a menu has to get there before its stream ends.
 priv const LEAVE_NS: u64 = 300_000_000
@@ -343,19 +343,20 @@ fn Server.event(mut s: Server, event: linwindow.Event, now: u64) needs { linwind
         .KeyDown { key, text, repeat, .. } => {
             let to = key_target(s.slots().view_of(), at)
             let .Some(target) = s.remotes[to].view.window else { return }
-            if s.remotes[to].view.popup.is_some() {
-                // A key held from before the menu appeared is not a new press.
-                if !repeat {
-                    s.remotes[to].view.pressed.push(key.code)
-                } else if !s.remotes[to].view.pressed.contains(key.code) {
-                    return
-                }
+            // A key held from before a menu appeared, or held to pick from one
+            // that has gone, is not a new press where it repeats.
+            if !repeat {
+                if !s.remotes[to].view.pressed.contains(key.code) { s.remotes[to].view.pressed.push(key.code) }
+            } else if !s.remotes[to].view.pressed.contains(key.code) {
+                return
             }
             s.remotes[to].view.event(.KeyDown { window: target, key: key, text: text.clone(), repeat: repeat })
         }
         .KeyUp { key, .. } => {
             let to = key_target(s.slots().view_of(), at)
             let .Some(target) = s.remotes[to].view.window else { return }
+            let code = key.code
+            s.remotes[to].view.pressed.retain({ pressed => pressed != code })
             s.remotes[to].view.event(.KeyUp { window: target, key: key })
         }
         .CloseRequested { .. } => {
@@ -433,16 +434,17 @@ priv fn Server.arrange(mut s: Server) needs { linwindow.Desktop } {
         let place = s.remotes[i].view.place
         let offset: (i32, i32) = if place is .Some(p) { (p.x, p.y) } else { (0, 0) }
         let pointed: Option<linwindow.Point> = if by_pointer { s.remotes[i].view.pointed } else { .None }
-        let geometry = popup_geometry(linwindow.Desktop.size(parent), s.remotes[owner].view.guest, offset, pointed, s.remotes[i].view.guest)
+        let geometry = popup_geometry(linwindow.Desktop.size(parent), s.remotes[owner].view.guest, linwindow.Desktop.scale_percent(parent), offset, pointed, s.remotes[i].view.guest)
         let popup = linwindow.Popup { parent: parent, at: geometry.0, size: geometry.1, kind: kind }
         let owner_id = s.remotes[owner].id.clone()
         if s.remotes[i].view.hang(popup, owner_id) && kind == .Menu {
             // It takes the keys: what its windows hold would never be released.
+            // A button held is released here too, so pressing on the parent and
+            // letting go over the menu does not pick the item, as on Windows.
             let slots = s.slots()
             for j in 0u64..s.remotes.len() {
                 if belongs_to(slots.view_of(), i, j) { s.remotes[j].view.let_go() }
             }
-            s.remotes[i].view.take_keys()
         }
     }
 }
@@ -450,7 +452,6 @@ priv fn Server.arrange(mut s: Server) needs { linwindow.Desktop } {
 /// Takes the view at `at` out, its popups first.
 priv fn Server.drop_at(mut s: Server, at: u64, now: u64) needs { linwindow.Desktop, std.sys.Threads } {
     let slots = s.slots()
-    let owners = Vec.new<u64>()
     // Its menus are sent away, and their streams stay long enough to say so.
     s.dismiss_under(at)
     let i = s.remotes.len()
@@ -460,13 +461,6 @@ priv fn Server.drop_at(mut s: Server, at: u64, now: u64) needs { linwindow.Deskt
         s.remotes[i].view.unmap()
         if s.remotes[i].close_at == 0 { s.remotes[i].close_at = now + LEAVE_NS }
     }
-    // The window that had a menu hears that keys are its own again.
-    if s.remotes[at].view.popup.is_some() {
-        for j in 0u64..s.remotes.len() {
-            if belongs_to(slots.view_of(), at, j) && s.remotes[j].view.focused { owners.push(j) }
-        }
-    }
-    for j in owners { s.remotes[j].view.take_keys() }
     let held = Vec.new_linear<Remote>()
     while s.remotes.len() > at + 1 {
         held.push_linear(s.remotes.pop_linear() catch { std.NotFound { .. } => break })

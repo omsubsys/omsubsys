@@ -53,31 +53,30 @@ pub fn key_target(slots: [Slot], focused: u64) -> u64 {
     target
 }
 
-/// Where a popup of `own` guest pixels goes on a parent whose content is
-/// `content` in size and shows a `guest` sized picture: at `offset` guest pixels
-/// from the picture's corner, or at the point `pointed` of the content. The
-/// window layer keeps it on the screen.
-pub fn popup_geometry(content: linwindow.Size, guest: (u32, u32), offset: (i32, i32), pointed: Option<linwindow.Point>, own: (u32, u32)) -> (linwindow.Point, linwindow.Size) {
-    let scale: f64 = 1.0
-    let inset: (i32, i32) = (0, 0)
-    if wininput.fit(guest.0, guest.1, content.width, content.height) is .Some(picture) {
-        scale = picture.width.to_f64() / guest.0.to_f64()
-        inset = (picture.x.to_i32(), picture.y.to_i32())
-    }
-    let size = linwindow.Size { width: std.num.max(length(own.0, scale), 1), height: std.num.max(length(own.1, scale), 1) }
-    let at = if pointed is .Some(point) {
-        point
-    } else {
-        linwindow.Point { x: inset.0 + distance(offset.0, scale), y: inset.1 + distance(offset.1, scale) }
+/// Where a popup of `own` guest pixels goes, and its window's size at the
+/// desktop's scale of `percent`. The parent's content is `content` in size and
+/// shows a `guest` sized picture: the popup goes `offset` guest pixels from the
+/// corner of that picture, wherever and however large it is drawn, or at the
+/// point `pointed` of the content. The window layer keeps it on the screen.
+pub fn popup_geometry(content: linwindow.Size, guest: (u32, u32), percent: u32, offset: (i32, i32), pointed: Option<linwindow.Point>, own: (u32, u32)) -> (linwindow.Point, linwindow.Size) {
+    let full = window_size(linwindow.Size { width: own.0, height: own.1 }, percent)
+    let size = linwindow.Size { width: std.num.max(full.width, 1), height: std.num.max(full.height, 1) }
+    if pointed is .Some(point) { return (point, size) }
+    let frame = omcore.PixelSize { width: guest.0, height: guest.1 }
+    let viewport = omcore.PixelSize { width: content.width, height: content.height }
+    let at = linwindow.Point { x: 0, y: 0 }
+    if omcore.aspect_fit(frame, viewport) is .Some(picture) {
+        let scale = picture.width.to_f64() / guest.0.to_f64()
+        at = linwindow.Point { x: picture.x.to_i32() + distance(offset.0, scale), y: picture.y.to_i32() + distance(offset.1, scale) }
     }
     (at, size)
 }
 
-priv fn length(v: u32, scale: f64) -> u32 { (v.to_f64() * scale + 0.5).floor().to_u32() }
-
 priv fn distance(v: i32, scale: f64) -> i32 {
     // The agent's numbers are not trusted.
     let near = std.num.clamp(v, -65536, 65536)
-    if near < 0 { return 0 - length((0 - near).to_u32(), scale).to_i32() }
-    length(near.to_u32(), scale).to_i32()
+    if near < 0 { return 0 - length((0 - near).to_u32(), scale) }
+    length(near.to_u32(), scale)
 }
+
+priv fn length(v: u32, scale: f64) -> i32 { (v.to_f64() * scale + 0.5).floor().to_u32().to_i32() }

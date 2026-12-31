@@ -6,8 +6,6 @@ Package {
     deps: [
         Dep { name: "linwindow", allow_ffi: true }
         Dep { name: "lininput" }
-        // For the letterbox rule that places popups.
-        Dep { name: "wininput" }
         Dep { name: "omcore" }
         Dep {
             name: "protocol"

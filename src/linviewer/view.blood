@@ -203,8 +203,10 @@ fn View.event(mut v: View, event: linwindow.Event) needs { linwindow.Desktop } {
     if event is .Focus { focused, .. } { v.focused = focused }
     // Nothing typed at a dropped connection may reach the next one.
     if !v.stale {
-        v.input.event(window, event, mut v.delivery)
+        // The clipboard first, so that a paste key cannot overtake a change. A
+        // popup never has the focus, which is what moves text.
         if v.popup.is_none() { v.clipboard.event(window, event, mut v.delivery) }
+        v.input.event(window, event, mut v.delivery)
     }
     match event {
         .CloseRequested { .. } => v.ended = true
@@ -216,17 +218,16 @@ fn View.event(mut v: View, event: linwindow.Event) needs { linwindow.Desktop } {
     }
 }
 
-/// Tells the input rules that keys may now come: a popup never has the focus,
-/// and a window may have to be told again after a menu or a new connection.
-fn View.take_keys(mut v: View) needs { linwindow.Desktop } {
-    let .Some(window) = v.window else { return }
-    if v.stale { return }
-    v.input.event(window, .Focus { window: window, focused: true }, mut v.delivery)
-}
-
 /// Lets go of what is held in the guest, for a menu that takes the keys.
+///
+/// The menu's stream and this one are not ordered with each other. A modifier
+/// still held is pressed again on the menu's stream by its next key; should that
+/// arrive before this release, the agent ignores the press and the release then
+/// lifts the modifier, so that one key goes without it. This runs as the menu
+/// appears, so it takes a key typed within a round trip of seeing it.
 fn View.let_go(mut v: View) {
     v.input.release(mut v.delivery)
+    v.pressed.clear()
 }
 
 /// Sends a menu away with Escape, on its own stream. Letting go first keeps a
@@ -241,6 +242,8 @@ fn View.dismiss(mut v: View) {
 fn View.lose(mut v: View, host: str) needs { linwindow.Desktop } {
     v.input.release(mut v.delivery)
     v.stale = true
+    // The next agent has not been offered the local clipboard.
+    v.clipboard = Clipboard {}
     if v.window is .Some(window) { linwindow.Desktop.set_title(window, "Reconnecting to $host… ${v.title}") }
 }
 
@@ -255,10 +258,7 @@ priv fn View.resume(mut v: View) needs { linwindow.Desktop } {
     v.stale = false
     let .Some(window) = v.window else { return }
     linwindow.Desktop.set_title(window, v.title)
-    if v.focused {
-        v.take_keys()
-        if v.popup.is_none() { v.clipboard.event(window, .Focus { window: window, focused: true }, mut v.delivery) }
-    }
+    if v.focused { v.clipboard.event(window, .Focus { window: window, focused: true }, mut v.delivery) }
 }
 
 /// What is due after a round of events. `now` is in nanoseconds.
