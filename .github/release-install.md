@@ -11,4 +11,4 @@ Needs an Apple silicon Mac with macOS 14.4 or later.
 1. Download `omsubsys-…-linux-amd64.deb` below.
 2. In the folder you saved it to, run `sudo apt install ./omsubsys-*.deb`.
 
-Needs Ubuntu 26.04 on x86-64, with an x86-64-v3 processor (most since 2013 to 2015). The package refuses to install on an older one. The Linux client is not finished yet.
+Needs Ubuntu 26.04 on x86-64, with an x86-64-v3 processor (most since 2013 to 2015). The package refuses to install on an older one. It connects to SSH machines only, with no local VMs yet. See [known limits](https://github.com/omsubsys/omsubsys#known-limits).

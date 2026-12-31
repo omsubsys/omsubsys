@@ -15,10 +15,11 @@ Everything is written in Blood and lives in the workspace under `src/`
 | `winviewer` | `omsubsys-viewer.exe`, one process per remote app | Windows |
 | `winhyperv` | Probes the host and, elevated, sets up Hyper-V | Windows |
 | `winhyperv_helper` | `omsubsys-hyperv-helper.exe`, the elevated program around `winhyperv` | Windows |
-| `linwindow` | The viewer's window interface, naming no display system, a fake of it for tests, and the real backend (not yet written) | Linux |
+| `panels` | The launcher and Manage Machines, drawn with Blood's `ui` packages, without a platform | Windows and Linux |
+| `linwindow` | The viewer's window interface, naming no display system, its X11 backend and a fake of it for tests | Linux |
 | `lininput` | Pure key and pointer rules | Linux |
-| `linclient` | `omsubsys`, the launcher (not yet ready) | Linux |
-| `linviewer` | `omsubsys-viewer`, one process per remote app (not yet ready) | Linux |
+| `linclient` | `omsubsys`, the launcher | Linux |
+| `linviewer` | `omsubsys-viewer`, one process per remote app | Linux |
 | `winvm` | Delivers the signed VM base image: resumable download, verification, cache and registry | No program yet |
 | `vmcontract` | The signed VM image manifest, disk, first-boot seed, host key pin and guest signal contracts | No program yet; see [contracts](contracts/) |
 | `smoke`, `proof` | End-to-end scenarios and AppKit checks, never packaged | macOS tests |
@@ -42,7 +43,7 @@ packages.
 
 ## Saved machines
 
-Both clients store saved machines as JSON beside the selected target
+Every client stores saved machines as JSON beside the selected target
 (`omcore/machine.blood`). Users have files written by earlier releases, so the
 layout is kept byte for byte, unknown fields survive a save, and a file that
 cannot be read in full is never written over. `src/omcore/machine_fixtures`
@@ -63,3 +64,78 @@ State lives in `%LOCALAPPDATA%\omsubsys`, which is made private to the user.
 The viewer asks the direct agent to open the application, then holds one SSH
 stream per window, up to 32. Frames, resizing and input rules are the ones in
 `omcore/window_stream.blood`, which follow the macOS client's.
+
+## Linux client
+
+The launcher draws `panels` with `ui`. It starts
+`omsubsys-viewer --host TARGET --app DESKTOP_ID` for each application, in a
+session of its own, so app windows stay open when the launcher quits. A second
+launcher shows the running one instead. It connects to SSH machines only; saved
+VMs are kept but not opened.
+
+SSH is `/usr/bin/ssh` with the user's own configuration, in batch mode with
+strict host key checking and no askpass program. For an unknown host the
+launcher shows the fingerprints and adds the key to `known_hosts` only when the
+user accepts them. **Install agent** uploads the agents shipped beside the
+program and checks their checksums. **Lock** locks the session, closes that
+machine's viewers and ends the shared SSH connections.
+
+### Windows go through X11
+
+Both programs use X11, which is Xwayland in a Wayland session:
+
+- On GNOME Wayland a `ui` window has no title bar, so the launcher unsets
+  `WAYLAND_DISPLAY` when the X display answers.
+- On Linux `ui` delivers only left clicks, and the viewer needs right clicks and
+  the wheel, so `linwindow` speaks X11 itself with x11-bridge's `x11` package.
+- The protocol numbers keys as X11 keysyms, which X11 gives directly.
+
+GNOME draws the title bars.
+
+### Viewer
+
+There is one viewer per machine and app. A second launch hands its activation
+token to the first, which raises its windows. The viewer asks the direct agent
+to open the application, then holds one SSH stream per window, up to 32, and
+reconnects a dropped one. Frames follow `omcore/window_stream.blood`, as in the
+other clients. Closing a window detaches from the guest's window.
+
+A menu or tooltip that the agent reports is an X11 override-redirect window,
+placed from its parent's content. It never takes focus, so the viewer sends an
+open menu the keys typed at its parent. A menu is sent Escape when its parent
+loses focus or is minimised.
+
+`lininput` turns window events into the agent's keys and pointer input. ASCII
+goes as the US key and Shift. Dead keys are composed here. A shortcut typed on a
+non-Latin layout uses the US key in the same place. Nothing talks to an input
+method. Only the vertical wheel is sent.
+
+Only the focused window moves clipboard text, in either direction, and only
+plain text. Text from the guest is written as soon as its window has focus,
+not on losing it as on the other clients, because Xwayland may not pass a later
+write on to Wayland apps.
+
+The scale comes from XSETTINGS, else `Xft.dpi`. The guest is asked for the
+window's size in logical pixels and its picture is scaled up to physical ones.
+At fractional scales GNOME then shrinks the Xwayland window, which softens it.
+See [what was measured](linux-feasibility.md#scaling).
+
+Each app and machine has its own window class, desktop entry and icon, so it
+groups separately in the dock and can be pinned. An entry runs the viewer
+directly. Files made this way are marked, and no unmarked file is changed or
+removed.
+
+### Files
+
+| Path | What |
+| --- | --- |
+| `~/.local/share/omsubsys/` | Saved machines, the selected target and temporary host key scans |
+| `~/.local/share/applications/io.github.omsubsys.app_*.desktop` | A remote app's desktop entry |
+| `~/.local/share/icons/hicolor/128x128/apps/io.github.omsubsys.app_*.png` | Its icon |
+| `$XDG_RUNTIME_DIR/omsubsys/` | Locks and sockets that keep one launcher and one viewer per app, the launcher's SSH sockets and viewers' error logs |
+| `~/.omarchy-launchpad-z-*` | The viewers' shared SSH sockets, kept for 2 minutes |
+
+`$XDG_DATA_HOME` replaces `~/.local/share` when set. Without a runtime folder the
+launcher uses `~/.local/share/omsubsys`, and viewers use `~/.cache/omsubsys/run`.
+Removing a saved machine removes its desktop entries and icons. Removing the
+package leaves all of these.

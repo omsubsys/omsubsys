@@ -1,13 +1,14 @@
 # The Linux package
 
 ```sh
-scripts/build-linux
-scripts/make-deb dist/linux dist/omsubsys.deb
-scripts/test-deb              # builds, packages and checks in ubuntu:26.04
+make deb                      # builds and packages dist/omsubsys.deb
+make test-deb                 # builds, packages and checks in ubuntu:26.04
 ```
 
-Both scripts need Docker unless run on Ubuntu; `scripts/make-deb` explains its
-settings. `test-deb` also needs Blood (see `scripts/blood-env`).
+Both need Blood (see `scripts/blood-env`) and wgpu-native under `/usr/local`
+(see [Linux testing](../../docs/linux-testing.md)). `make deb` packages with
+Docker unless run on Ubuntu; `make test-deb` always needs Docker.
+`scripts/make-deb` explains its settings.
 
 Install a downloaded package with `apt install ./omsubsys-*.deb`. It needs
 Ubuntu 26.04 and an x86-64-v3 processor; on an older processor the package
@@ -19,10 +20,12 @@ refuses to install and says why.
 | --- | --- |
 | `/usr/lib/omsubsys/` | Both programs, `icons.py`, `install-linux.sh`, `VERSION`, `linux-agents.tar` and `libwgpu_native.so` |
 | `/usr/bin/omsubsys` | Link to the launcher |
-| `~/.local/share/omsubsys/` | Saved machines, settings and VM SSH keys (`$XDG_DATA_HOME/omsubsys` if set) |
+| `~/.local/share/omsubsys/` | Saved machines and settings (`$XDG_DATA_HOME/omsubsys` if set) |
+| `~/.local/share/applications/`, `~/.local/share/icons/hicolor/` | An entry and icon for each remote app opened, named `io.github.omsubsys.app_*` (under `$XDG_DATA_HOME` if set) |
 
 Upgrading, removing and purging the package change nothing in a home folder. To
-forget your machines and settings too, delete `~/.local/share/omsubsys`.
+forget your machines and settings too, delete `~/.local/share/omsubsys` and the
+`io.github.omsubsys.app_*` files.
 
 ## Versions
 
