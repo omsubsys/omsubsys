@@ -7,6 +7,7 @@ pub const AGENT_INSTALLER: str = "install-linux.sh"
 
 priv const ARCHIVE_LIMIT: u64 = 536870912
 priv const SCRIPT_LIMIT: u64 = 65536
+priv const INSTALL_SECONDS: u64 = 600u64
 
 /// Runs on the machine, ahead of the installer, with the archive on stdin, its
 /// SHA256 as `$$1` and the text of the installer as `$$2`. Nothing is installed
@@ -80,7 +81,7 @@ priv fn failed(move why: str) -> panels.Reply { panels.Reply { err: why } }
 /// Installs the agents in `here` on `target`. Blocks, for up to ten minutes;
 /// see trust.blood. Installing again replaces them. `panels.State.installed`
 /// takes the reply.
-pub fn install_agents(paths: omcore.Paths, target: str, here: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> panels.Reply
+pub fn install_agents(paths: omcore.Paths, folder: str, target: str, here: str, stop: str) -> panels.Reply
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     if !panels.usable(target) { return failed("This SSH address cannot be used.") }
@@ -93,23 +94,20 @@ pub fn install_agents(paths: omcore.Paths, target: str, here: str, cancel: std.s
     if installer.is_empty() { return failed("$AGENT_INSTALLER beside the program is damaged.") }
     let digest = std.crypto.sha256(archive.view_of())
     let remote = upload_command(installer.replace("\r", ""), hex(digest))
-    let argv = omcore.ssh_argv(paths, .Ssh(target.clone()), .Interactive, remote)
-    let ran = run_bounded(argv.view_of(), archive.view_of(), 600u64, [], cancel)
-    match ran.ended {
-        .Cancelled => failed("Installing was stopped. Run it again to finish.")
-        .TimedOut => failed("Installing took too long and was stopped. Check the connection and try again.")
-        .NotStarted => failed(ran.err.clone())
-        .Done => {
-            if ran.code == 0 { return panels.Reply { code: 0 } }
-            let why = explanation(paths, target, ran.code, ran.err, cancel)
-            let words: str = if ran.code == 255 || ran.code == -1 {
-                if why.is_empty() { "The connection was lost while installing. Try again. ${said(ran.err)}".trim().clone() } else { why }
-            } else if std.text.lower(ran.err).contains("no space left") {
-                "The disk on $target is full. ${said(ran.err)}"
-            } else {
-                said(ran.err)
-            }
-            panels.Reply { code: ran.code, err: words }
-        }
+    let argv = launcher_ssh(paths, folder, target, remote)
+    let ran = run_child(argv.view_of(), archive.view_of(), INSTALL_SECONDS, stop)
+    if ran.code == 0 { return panels.Reply { code: 0 } }
+    if ran.code == -1 {
+        if stopped(stop) { return failed("Installing was stopped. Run it again to finish.") }
+        return failed("Installing did not finish and was stopped. Check the connection and try again.")
     }
+    let why = explanation(paths, target, ran.code, ran.err, stop)
+    let words: str = if ran.code == 255 {
+        if why.is_empty() { "The connection was lost while installing. Try again. ${said(ran.err)}".trim().clone() } else { why }
+    } else if std.text.lower(ran.err).contains("no space left") {
+        "The disk on $target is full. ${said(ran.err)}"
+    } else {
+        said(ran.err)
+    }
+    panels.Reply { code: ran.code, err: words }
 }

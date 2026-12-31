@@ -19,40 +19,38 @@ mkdir riscv && printf '#!/bin/sh\n[ "$1" = -m ] && echo riscv64 || echo Linux\n'
 
 priv fn read(path: str) -> Vec<u8> needs { std.sys.Fs } { std.sys.Fs.read(path) catch { _ => Vec.new<u8>() } }
 
-priv fn upload(root: str, installer: str, archive: [u8], claimed: [u8], path: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Ran
-    needs { std.sys.Process, std.sys.Clock }
+priv fn upload(root: str, installer: str, archive: [u8], claimed: [u8], path: str) -> panels.Reply
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     let remote = upload_command(installer, hex(std.crypto.sha256(claimed)))
-    run_bounded(["/bin/sh", "-c", remote], archive, 30u64, ["HOME=$root", "PATH=$path"], cancel)
+    run_child(["/usr/bin/env", "HOME=$root", "PATH=$path", "/bin/sh", "-c", remote], archive, 30u64, "")
 }
 
 @target(os: "linux")
 test "the agents are installed only when the whole upload and every checksum match" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let root = temp_root("oms72-install")
-        let cancel = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move cancel)
-        assert run_bounded(["/bin/sh", "-c", BUNDLE, "bundle", root.clone()], [], 30u64, [], cancel).code == 0
+        assert run_child(["/bin/sh", "-c", BUNDLE, "bundle", root.clone()], [], 30u64, "").code == 0
         // Tests run from src.
         let installer = std.sys.Fs.read_text("remote/install-linux.sh")?
         let good = read("$root/good.tar")
         let bin: str = "$root/.local/bin"
         let plain = "/usr/bin:/bin"
 
-        let cut = upload(root, installer, good.view_of()[0u64..good.len() / 2u64], good.view_of(), plain, cancel)
+        let cut = upload(root, installer, good.view_of()[0u64..good.len() / 2u64], good.view_of(), plain)
         assert cut.code == 5 && cut.err.contains("incomplete or damaged")
         for bad in ["damaged", "unchecked"] {
             let archive = read("$root/$bad.tar")
-            let refused = upload(root, installer, archive.view_of(), archive.view_of(), plain, cancel)
+            let refused = upload(root, installer, archive.view_of(), archive.view_of(), plain)
             assert refused.code == 6 && refused.err.contains("Nothing was installed.")
         }
-        let other = upload(root, installer, good.view_of(), good.view_of(), "$root/riscv:/usr/bin:/bin", cancel)
+        let other = upload(root, installer, good.view_of(), good.view_of(), "$root/riscv:/usr/bin:/bin")
         assert other.code == 3 && other.err.contains("this machine is riscv64")
         assert std.sys.Fs.list(bin)?.is_empty()
 
         // And again over the first.
         for _ in 0..2 {
-            let done = upload(root, installer, good.view_of(), good.view_of(), plain, cancel)
+            let done = upload(root, installer, good.view_of(), good.view_of(), plain)
             assert done.code == 0
             let installed = std.sys.Fs.list(bin)?
             assert installed.len() == 2u64

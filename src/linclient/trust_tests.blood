@@ -37,7 +37,7 @@ priv fn mode(path: str) -> u32 needs { std.sys.Fs } {
     0u32
 }
 
-priv fn shell(script: str) needs { std.sys.Process } {
+priv fn sh_do(script: str) needs { std.sys.Process } {
     let command = std.sys.argv_command(["/bin/sh", "-c", script.clone()])
     command.stdout = .Capture
     command.stderr = .Capture
@@ -54,7 +54,7 @@ priv fn temp_root(name: str) -> str needs { std.sys.Process } {
 }
 
 priv fn new_key(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
-    shell("/usr/bin/ssh-keygen -q -t ed25519 -N '' -C '' -f '$path'")
+    sh_do("/usr/bin/ssh-keygen -q -t ed25519 -N '' -C '' -f '$path'")
     let parts = get("$path.pub").trim().split(" ")
     "${parts.get_cloned(0u64) ?? ""} ${parts.get_cloned(1u64) ?? ""}"
 }
@@ -70,7 +70,7 @@ priv fn paths_in(root: str) -> omcore.Paths {
 
 priv fn stand_in(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
     put("$root/ssh", STAND_IN)?
-    shell("chmod 755 '$root/ssh'")
+    sh_do("chmod 755 '$root/ssh'")
 }
 
 @target(os: "linux")
@@ -82,10 +82,8 @@ test "an unknown host is shown, saved only on accept, exactly as scanned, and ne
         put("$root/offered", "box $key\n")?
         let known: str = "$root/home/.ssh/known_hosts"
         put("$root/config", stub_settings(known, ""))?
-        let cancel = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move cancel)
 
-        let found = scan_host_key(paths_in(root), "box", cancel)
+        let found = scan_host_key(paths_in(root), "box", "")
         assert found.error == "" && !found.on_record
         assert found.lines == "box $key\n"
         assert found.file == known
@@ -93,12 +91,12 @@ test "an unknown host is shown, saved only on accept, exactly as scanned, and ne
         assert !std.sys.Fs.exists(known)?
         assert std.sys.Fs.list("$root/state %d folder")?.is_empty()
 
-        assert save_host_key(paths_in(root), "box", known, found.lines, cancel) is .Written
+        assert save_host_key(paths_in(root), "box", known, found.lines, "") is .Written
         assert get(known) == "box $key\n"
         assert mode(known) == 0o600u32 && mode("$root/home/.ssh") == 0o700u32 && mode("$root/home") == 0o700u32
 
-        assert scan_host_key(paths_in(root), "box", cancel).on_record
-        assert save_host_key(paths_in(root), "box", known, found.lines, cancel) is .OnRecord
+        assert scan_host_key(paths_in(root), "box", "").on_record
+        assert save_host_key(paths_in(root), "box", known, found.lines, "") is .OnRecord
         assert get(known) == "box $key\n"
         std.sys.Fs.remove_tree(root)?
     }
@@ -113,22 +111,20 @@ test "another key on record, hashed or not, or a revocation of this one, is neve
         let other = new_key("$root/other")
         put("$root/offered", "box $offered\n")?
         put("$root/config", stub_settings("$root/known", ""))?
-        let cancel = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move cancel)
         for record in ["box $other\n", "@revoked * $offered\n", "@revoked elsewhere $offered\n", "@cert-authority * $other\n",
             "@revoked box $other\n"] {
             put("$root/known", record)?
-            let found = scan_host_key(paths_in(root), "box", cancel)
+            let found = scan_host_key(paths_in(root), "box", "")
             assert found.on_record && found.lines == ""
-            assert save_host_key(paths_in(root), "box", "$root/known", "box $offered\n", cancel) is .OnRecord
+            assert save_host_key(paths_in(root), "box", "$root/known", "box $offered\n", "") is .OnRecord
             assert get("$root/known") == record
         }
         put("$root/known", "box $other\n")?
-        shell("/usr/bin/ssh-keygen -q -H -f '$root/known'")
-        assert scan_host_key(paths_in(root), "box", cancel).on_record
+        sh_do("/usr/bin/ssh-keygen -q -H -f '$root/known'")
+        assert scan_host_key(paths_in(root), "box", "").on_record
         // Revoking some other key says nothing about this host.
         put("$root/known", "@revoked * $other\n")?
-        assert scan_host_key(paths_in(root), "box", cancel).lines == "box $offered\n"
+        assert scan_host_key(paths_in(root), "box", "").lines == "box $offered\n"
         std.sys.Fs.remove_tree(root)?
     }
 }
@@ -139,24 +135,22 @@ test "settings that cannot be checked or written are refused" {
         let root = temp_root("oms72-refuse")
         stand_in(root)?
         put("$root/offered", "box ${new_key("$root/key")}\n")?
-        let cancel = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move cancel)
         for config in [stub_settings("/dev/null", ""), stub_settings("none", ""), stub_settings("$root/a known", ""),
             stub_settings("$root/known", "knownhostscommand /bin/true\n"), stub_settings("$root/known", "proxyjump -oProxyCommand=x\n"),
             stub_settings("$root/known", "proxyjump hop\n")] {
             put("$root/config", config)?
             // The jump host here takes new keys without asking.
             put("$root/config.hop", "hostname hop\nport 22\nstricthostkeychecking accept-new\nuserknownhostsfile $root/known\n")?
-            let found = scan_host_key(paths_in(root), "box", cancel)
+            let found = scan_host_key(paths_in(root), "box", "")
             assert !found.error.is_empty() && found.lines == "" && !found.on_record
         }
         // A jump host that is strict but not yet known, then one that is.
         put("$root/config.hop", "hostname hop\nport 22\nstricthostkeychecking ask\nuserknownhostsfile $root/known\n")?
-        assert scan_host_key(paths_in(root), "box", cancel).error.contains("jump host hop is not in known_hosts")
+        assert scan_host_key(paths_in(root), "box", "").error.contains("jump host hop is not in known_hosts")
         put("$root/known", "hop ${new_key("$root/hop")}\n")?
-        assert !scan_host_key(paths_in(root), "box", cancel).lines.is_empty()
+        assert !scan_host_key(paths_in(root), "box", "").lines.is_empty()
         for target in ["-oProxyCommand=true", "a b", "a;true", "vm://u:22"] {
-            assert !scan_host_key(paths_in(root), target, cancel).error.is_empty()
+            assert !scan_host_key(paths_in(root), target, "").error.is_empty()
         }
         std.sys.Fs.remove_tree(root)?
     }
@@ -167,7 +161,7 @@ test "known_hosts is appended to through a link, on a line of its own, and never
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
         let root = temp_root("oms72-append")
         put("$root/real", "old line")?
-        shell("chmod 644 '$root/real' && ln -s '$root/real' '$root/link' && mkfifo '$root/pipe' && mkdir '$root/dir'")
+        sh_do("chmod 644 '$root/real' && ln -s '$root/real' '$root/link' && mkfifo '$root/pipe' && mkdir '$root/dir'")
         assert append_known_hosts("$root/link", "new ssh-ed25519 AAAA\n").is_ok()
         assert get("$root/real") == "old line\nnew ssh-ed25519 AAAA\n"
         assert std.sys.Fs.read_link("$root/link")? == "$root/real"
@@ -194,23 +188,26 @@ test "only plain key lines and plain jump hosts pass" {
 }
 
 @target(os: "linux")
-test "a job ends at its time limit or when cancelled, with everything it started" {
+test "a job can never ask, and ends at its time limit or a stop with everything it started" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
         let root = temp_root("oms72-run")
-        let cancel = std.sync.Shared.new_atomic<bool>(false)
-        defer std.sync.Shared.release_atomic(move cancel)
-        let asked = run_bounded(["/bin/sh", "-c", "echo $$SSH_ASKPASS_REQUIRE$${SSH_ASKPASS-}; echo e >&2; exit 3"], [], 10u64, [], cancel)
-        assert asked.ended == .Done && asked.code == 3 && asked.err == "e"
+        let asked = run_child(["/bin/sh", "-c", "echo $$SSH_ASKPASS_REQUIRE$${SSH_ASKPASS-}; echo e >&2; exit 3"], [], 10u64, "")
+        assert asked.code == 3 && asked.err == "e"
         assert std.sys.decode_utf8_lossy(asked.out.clone()) == "never\n"
+        // A session of its own has no terminal to prompt on.
+        let session = run_child(["/bin/sh", "-c", "read -r pid _ _ _ _ sid _ < /proc/$$$$/stat; [ $$pid = $$sid ]"], [], 10u64, "")
+        assert session.code == 0
         // A child of the child, as a jump host's ssh is.
-        let slow = run_bounded(["/bin/sh", "-c", "sleep 30 & echo $$! > '$root/pid'; wait"], [], 1u64, [], cancel)
-        assert slow.ended == .TimedOut && slow.code == -1
-        let pid = get("$root/pid").trim().clone()
-        std.sys.Clock.sleep(std.time.millis(200))
-        let state = get("/proc/$pid/stat")
-        assert !pid.is_empty() && (state.is_empty() || state.contains(") Z "))
-        cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
-        assert run_bounded(["/bin/true"], [], 10u64, [], cancel).ended == .Cancelled
+        for stop in ["", "$root/stop"] {
+            let script: str = "sleep 30 & echo $$! > '$root/pid'; [ -z '$stop' ] || : > '$stop'; wait"
+            let slow = run_child(["/bin/sh", "-c", script], [], 1u64, stop)
+            assert slow.code == -1
+            let pid = get("$root/pid").trim().clone()
+            std.sys.Clock.sleep(std.time.millis(200))
+            let state = get("/proc/$pid/stat")
+            assert !pid.is_empty() && (state.is_empty() || state.contains(") Z "))
+        }
+        assert run_child(["/bin/true"], [], 10u64, "$root/stop").code == -1
         std.sys.Fs.remove_tree(root)?
     }
 }

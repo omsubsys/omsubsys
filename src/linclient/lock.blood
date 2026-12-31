@@ -1,24 +1,26 @@
 /// Locking the Omarchy session.
 namespace linclient
 
-/// Runs `omcore.lock_session_command` on `target`. Blocks; see trust.blood.
+priv const LOCK_SECONDS: u64 = 30u64
+
+/// Runs `omcore.lock_session_command` on `target`, then ends the shared
+/// connections to it, the launcher's and the viewers'. Blocks; see trust.blood.
 /// `panels.State.lock_done` shows a failed reply's `err` as it is.
-pub fn lock_session(paths: omcore.Paths, target: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> panels.Reply
+pub fn lock_session(paths: omcore.Paths, folder: str, target: str, stop: str) -> panels.Reply
     needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
 {
     if !panels.usable(target) { return panels.Reply { err: "This SSH address cannot be used." } }
-    let argv = omcore.ssh_argv(paths, .Ssh(target.clone()), .Interactive, omcore.lock_session_command())
-    let ran = run_bounded(argv.view_of(), [], 30u64, [], cancel)
-    match ran.ended {
-        .Cancelled => panels.Reply { err: "Locking was stopped before $target confirmed it." }
-        .TimedOut => panels.Reply { err: "$target did not confirm the lock in time." }
-        .NotStarted => panels.Reply { err: ran.err.clone() }
-        .Done => {
-            if ran.code == 0 { return panels.Reply { code: 0 } }
-            let why = explanation(paths, target, ran.code, ran.err, cancel)
-            // The last line is the lock script's own; what came before is noise.
-            let words: str = if ran.code == 255 { omcore.ssh_failure_message(target, ran.code, ran.err) } else { said(omcore.last_line(ran.err)) }
-            panels.Reply { code: ran.code, err: if !why.is_empty() { why } else if words.is_empty() { "Omarchy did not confirm the lock." } else { words } }
-        }
+    let argv = launcher_ssh(paths, folder, target, omcore.lock_session_command())
+    let ran = run_child(argv.view_of(), [], LOCK_SECONDS, stop)
+    // Without an answer the session may be locked all the same.
+    if ran.code == 0 || ran.code == -1 { end_shared(paths, folder, target) }
+    if ran.code == 0 { return panels.Reply { code: 0 } }
+    if ran.code == -1 {
+        let why: str = if stopped(stop) { "Locking was stopped before $target confirmed it." } else { "$target did not confirm the lock in time." }
+        return panels.Reply { err: why }
     }
+    let why = explanation(paths, target, ran.code, ran.err, stop)
+    // The last line is the lock script's own; what came before is noise.
+    let words: str = if ran.code == 255 { omcore.ssh_failure_message(target, ran.code, ran.err) } else { said(omcore.last_line(ran.err)) }
+    panels.Reply { code: ran.code, err: if !why.is_empty() { why } else if words.is_empty() { "Omarchy did not confirm the lock." } else { words } }
 }

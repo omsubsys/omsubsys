@@ -18,7 +18,7 @@ priv fn program(dir: str, name: str, body: str) -> str needs { std.sys.Fs, std.s
 
 priv fn state(dir: str) -> panels.State {
     let paths = omcore.Paths { target: "$dir/target", directory: dir.clone(), vm_ssh: "$dir/vm", fixture_ssh_config: .None, host_dir: .None, ssh: "/usr/bin/ssh" }
-    panels.State { paths: paths.clone(), caps: capabilities(paths) }
+    panels.State { paths: paths.clone() }
 }
 
 priv fn running_programs() needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
@@ -146,10 +146,14 @@ test "a second launcher finds the first and asks it forward" {
     provide { std.sys.Host } { assert (try one_launcher()) is .Ok(_) }
 }
 
-test "commands become SSH work, and the hook is off" {
+test "commands become SSH work, and the hook is connected" {
     provide { std.sys.Host } {
         let s = state("/tmp/nowhere")
-        assert !s.caps.lock && !s.caps.trust && !s.caps.agent_install && !s.caps.ssh_missing
+        // No agents ship beside a test program.
+        let caps = capabilities(s.paths)
+        assert caps.lock && caps.trust && !caps.agent_install && !caps.ssh_missing
+        let none = capabilities(omcore.Paths { target: "/t", directory: "/t", vm_ssh: "/t", fixture_ssh_config: .None, host_dir: .None, ssh: "" })
+        assert !none.lock && !none.trust && !none.agent_install && none.ssh_missing
         let viewers = Places { here: "/usr/lib/omsubsys", folder: "/run/x" }
         let ids: Vec<str> = ["a", "b"]
         let asked = request(s, "print(1)", viewers, 1u64, "/run/stop", .Icons { gen: 4u64, target: "me@studio", ids: ids.clone() })
@@ -167,6 +171,17 @@ test "commands become SSH work, and the hook is off" {
         let .Some(hooked) = move lock else { assert false; return }
         assert hooked.work is .Secure { .. }
     }
+}
+
+test "a lock or a new key ends the viewers' shared connection too" {
+    let s = state("/tmp/nowhere")
+    let .Some(argv) = viewers_exit_argv(s.paths, "me@studio") else { assert false; return }
+    let at: u64 = 0
+    for i in 0u64..argv.len() {
+        if argv[i] == "-O" { at = i }
+    }
+    assert at > 0 && argv[at + 1u64] == "exit" && argv[at + 3u64] == "me@studio"
+    assert argv.contains("-oControlPath=~/.omarchy-launchpad-z-%C") && !argv.contains("-S")
 }
 
 test "the launcher shares a connection of its own and ends it" {
