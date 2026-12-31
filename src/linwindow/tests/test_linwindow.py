@@ -362,6 +362,26 @@ class Windows(Case):
                 p.command("close %d" % id)
                 p.command("close %d" % first)
 
+    def test_a_window_opened_after_input_asks_for_the_keyboard(self):
+        # GNOME gives none to a window as large as the maximised one it opens
+        # over, and draws it on top, so that typing goes where it cannot be seen.
+        p = self.probe()
+        first, window = self.shown(p)
+        self.click(window)
+        p.expect("ButtonUp")
+        used = self.prop(window, "_NET_WM_USER_TIME")[0]
+        self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        self.x.sync()
+        while self.x.pending_events():
+            self.x.next_event()
+        id, dialog = self.next_window(p)
+        asked = []
+        while self.x.pending_events():
+            e = self.x.next_event()
+            if e.type == X.ClientMessage and e.client_type == self.atom("_NET_ACTIVE_WINDOW"):
+                asked.append((e.window.id, list(e.data[1])[:2]))
+        self.assertIn((dialog.id, [1, used]), asked)
+
     def test_a_window_opened_after_the_user_left_does_not(self):
         p = self.probe()
         first, window = self.shown(p)
