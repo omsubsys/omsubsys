@@ -1,0 +1,7 @@
+namespace omcore
+
+test "a fingerprint shows its type and hash, whatever names the key" {
+    let listing = "256 SHA256:abc box (ED25519)\n3072 SHA256:d/+e |1|salt=|hash= (RSA)\n"
+    assert key_fingerprints(listing) == "ED25519\nSHA256:abc\nRSA\nSHA256:d/+e"
+    assert key_fingerprints("") == ""
+}

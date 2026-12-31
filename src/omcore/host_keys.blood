@@ -1,0 +1,18 @@
+/// Showing a host key, on every platform that asks about one.
+namespace omcore
+
+/// What to compare, from `ssh-keygen -l -E sha256` output, where each line is
+/// "bits SHA256:... name (TYPE)": the type and the fingerprint on lines of
+/// their own, one pair per key.
+pub fn key_fingerprints(listing: str) -> str {
+    let out = ""
+    for line in listing.lines() {
+        let fields = line.split(" ")
+        if fields.len() >= 3u64 { out.push("${(fields.get_cloned(fields.len() - 1u64) ?? "").replace("(", "").replace(")", "")}\n${fields.get_cloned(1u64) ?? ""}\n") }
+    }
+    out.trim().clone()
+}
+
+/// `path` as one file in an `-o` value, whatever it holds but `$${`, which ssh
+/// reads as an environment variable.
+pub fn quoted_path(path: str) -> str { config_path(path) }
