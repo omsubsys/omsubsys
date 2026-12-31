@@ -15,7 +15,14 @@ struct Clipboard {
     priv state: omcore.ClipboardState = omcore.ClipboardState {}
     priv focused: bool = false
     priv again: bool = false
+    /// Set from a dropped connection until the next key or button.
+    priv reconnected: bool = false
 }
+
+/// The clipboard of a window whose connection dropped. The next agent reports
+/// what the guest already held, which may be older than what was copied here
+/// meanwhile, so none of its text is taken until the user has pressed something.
+fn dropped_clipboard() -> Clipboard { Clipboard { reconnected: true } }
 
 /// This window's agent has been sent the local text.
 fn Clipboard.offered(clipboard: Clipboard) -> bool {
@@ -41,7 +48,11 @@ fn Clipboard.event(mut clipboard: Clipboard, window: linwindow.WindowId, event: 
         }
         // A press may be a paste, so it goes behind any change not yet heard
         // of. That needs this hook to run before the input one.
-        .ClipboardChanged | .KeyDown { .. } | .ButtonDown { .. } => {
+        .ClipboardChanged => {
+            if clipboard.focused { clipboard.offer(mut delivery) }
+        }
+        .KeyDown { .. } | .ButtonDown { .. } => {
+            clipboard.reconnected = false
             if clipboard.focused { clipboard.offer(mut delivery) }
         }
         _ => {}
@@ -50,7 +61,7 @@ fn Clipboard.event(mut clipboard: Clipboard, window: linwindow.WindowId, event: 
 
 /// Text the guest app copied.
 fn Clipboard.receive(mut clipboard: Clipboard, move text: str) needs { linwindow.Desktop } {
-    if text.len() > protocol.MAX_CLIPBOARD { return }
+    if clipboard.reconnected || text.len() > protocol.MAX_CLIPBOARD { return }
     clipboard.state.receive(text, linwindow.Desktop.clipboard_change())
     if clipboard.focused { clipboard.write() }
 }
