@@ -56,11 +56,21 @@ priv fn runnable(path: str) -> bool needs { std.sys.Fs } {
 /// The argument vector, program first. `remote` is the shell command to run on
 /// the host; "" adds none.
 pub fn ssh_argv(paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
-    ssh_argv_on(on_windows(), paths, host, mode, remote)
+    ssh_argv_for(on_windows(), std.os.target() is .Linux, paths, host, mode, remote)
+}
+
+/// The Windows or the Mac line, which the tests check on either.
+fn ssh_argv_on(windows: bool, paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+    ssh_argv_for(windows, false, paths, host, mode, remote)
 }
 
 /// Windows OpenSSH has no control master, so it gets no `Control*` options.
-fn ssh_argv_on(windows: bool, paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
+///
+/// Linux keeps the control socket in the home folder itself. ssh does not make
+/// the folder of a socket, and fails the connection when it is missing, as
+/// `~/.ssh` is for someone whose key is in an agent and whose host is in the
+/// system's known_hosts. The Mac keeps its socket where it has always been.
+priv fn ssh_argv_for(windows: bool, linux: bool, paths: Paths, host: Host, mode: SshMode, remote: str) -> Vec<str> {
     let null: str = if windows { "NUL" } else { "/dev/null" }
     let trial = paths.host_dir.is_some()
     // A trial's own virtual machines are all its own, so they are set up as usual.
@@ -140,7 +150,8 @@ fn ssh_argv_on(windows: bool, paths: Paths, host: Host, mode: SshMode, remote: s
     } else {
         if !is_vm && !windows {
             let shared: str = if trial { "omsubsys-try" } else { "omarchy-launchpad" }
-            for a in ["-oControlMaster=auto", "-oControlPersist=120", "-oControlPath=~/.ssh/$shared-z-%C"] {
+            let folder: str = if linux { "~/." } else { "~/.ssh/" }
+            for a in ["-oControlMaster=auto", "-oControlPersist=120", "-oControlPath=$folder$shared-z-%C"] {
                 argv.push(a.clone())
             }
         }

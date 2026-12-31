@@ -20,3 +20,18 @@ test "ssh reads the known hosts path as one file whatever HOME holds" {
         assert output.stdout.replace("\r", "").contains("\nuserknownhostsfile $seen/.ssh/seams-vm/known_hosts\n")
     }
 }
+
+/// A user whose key is in an agent may have no `~/.ssh`, and ssh will not make
+/// the folder for a socket.
+test "only Linux moves the control socket out of the ssh folder" {
+    let paths = Paths { target: "/t/target", directory: "/t", vm_ssh: "/h/vm", fixture_ssh_config: .None, host_dir: .None }
+    let host = Host.Ssh("studio")
+    let linux = ssh_argv_for(false, true, paths, host, .Interactive, "true")
+    assert linux.contains("-oControlPath=~/.omarchy-launchpad-z-%C")
+    for word in linux { assert !word.contains(".ssh/") }
+    let mac = ssh_argv_for(false, false, paths, host, .Interactive, "true")
+    assert mac.contains("-oControlPath=~/.ssh/omarchy-launchpad-z-%C")
+    for word in ssh_argv_for(true, false, paths, host, .Interactive, "true") { assert !word.contains("Control") }
+    paths.host_dir = .Some("trial")
+    assert ssh_argv_for(false, true, paths, host, .Interactive, "true").contains("-oControlPath=~/.omsubsys-try-z-%C")
+}
