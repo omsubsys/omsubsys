@@ -88,5 +88,14 @@ Lock {
       hash: "blake3:d275be61948974cf0b468b96c8951d0096cb70eac0be945800abdc2e294dfe42"
       path: "pkg/ui/tokens"
     }
+    LockedDep {
+      name: "x11"
+      url: "file:///home/scott/Documents/github/omsubsys/x11-bridge"
+      version: "0.1.0"
+      commit: "43ac703819142b402d519ad27f5955eebfc1068c"
+      hash: "blake3:3b217d0c3b76a70dfdc0d897650c5c2496c8c5f6ba07ed9297e697d6490a1d45"
+      path: "src/x11"
+      allow_ffi: true
+    }
   ]
 }

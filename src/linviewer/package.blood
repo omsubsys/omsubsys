@@ -16,4 +16,6 @@ Package {
             }
         }
     ]
+    // For the C calls main provides to the window backend.
+    ffi: Ffi {}
 }

@@ -1,26 +1,89 @@
-/// The real `Desktop` (OMS-66). Until it exists, no window can be opened and
-/// the display reports itself gone, so a program ends with the reason.
+/// The real `Desktop`: an X11 client, on Xwayland under a Wayland desktop.
+///
+/// The program provides the C calls beside it:
+///
+///     provide { linwindow.System, linwindow.Desktop.Native } { ... }
 namespace linwindow
 
-priv const NOT_READY: str = "the Linux viewer is not ready yet."
+/// The C calls the backend needs that Blood's libc service lacks: System V
+/// shared memory for MIT-SHM, the process's own ID, and signal handling.
+pub extern service System {
+    fn shmget(key: i32, size: std.ffi.CSize, flags: i32) -> i32 = "shmget";
+    fn shmat(id: i32, address: u64, flags: i32) -> std.ffi.MutPtr<u8> = "shmat";
+    fn shmdt(address: std.ffi.MutPtr<u8>) -> i32 = "shmdt";
+    fn shmctl(id: i32, command: i32, buffer: u64) -> i32 = "shmctl";
+    fn copy(to: std.ffi.MutPtr<u8>, from: [u8]) = "memcpy";
+    fn getpid() -> i32 = "getpid";
+    fn signal(number: i32, handler: u64) -> u64 = "signal";
+}
 
-pub layer Desktop.Native: Desktop {
-    fn identify(identity: Identity) {}
-    fn open(title: str, size: Size) -> WindowId fails { Failed } { fail Failed { why: NOT_READY.clone() } }
-    fn open_popup(popup: Popup) -> WindowId fails { Failed } { fail Failed { why: NOT_READY.clone() } }
-    fn place_popup(window: WindowId, popup: Popup) {}
-    fn close(window: WindowId) {}
-    fn show(window: WindowId) {}
-    fn hide(window: WindowId) {}
-    fn raise(window: WindowId, token: str) {}
-    fn set_title(window: WindowId, title: str) {}
-    fn resize(window: WindowId, size: Size) {}
-    fn size(window: WindowId) -> Size { Size { width: 0, height: 0 } }
-    fn scale_percent(window: WindowId) -> u32 { 100 }
-    fn draw(window: WindowId, picture: omcore.Picture) {}
-    fn set_icon(window: WindowId, icon: omcore.Picture) {}
-    fn clipboard() -> Option<str> { .None }
-    fn set_clipboard(text: str) -> bool { false }
-    fn clipboard_change() -> i64 { 0 }
-    fn wait(timeout_ms: u32) -> Vec<Event> { [.DisplayLost { why: NOT_READY.clone() }] }
+pub layer Desktop.Native: Desktop needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let state: std.sync.Shared<std.sync.Mutex<Backend>> = std.sync.Shared.new_mutex<Backend>(Backend.new())
+
+    fn identify(identity: Identity) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.identity = identity.clone() })
+    }
+    fn open(title: str, size: Size) -> WindowId fails { Failed } {
+        let made = std.sync.Shared.with_mutex<Backend, Result<WindowId, str>>(state, { (mut b: Backend) -> Result<WindowId, str> =>
+            b.open(title, size)
+        })
+        match made {
+            .Ok(id) => id
+            .Err(why) => fail Failed { why: why.clone() }
+        }
+    }
+    fn open_popup(popup: Popup) -> WindowId fails { Failed } {
+        let made = std.sync.Shared.with_mutex<Backend, Result<WindowId, str>>(state, { (mut b: Backend) -> Result<WindowId, str> =>
+            b.open_popup(popup)
+        })
+        match made {
+            .Ok(id) => id
+            .Err(why) => fail Failed { why: why.clone() }
+        }
+    }
+    fn place_popup(window: WindowId, popup: Popup) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.place_popup(window, popup) })
+    }
+    fn close(window: WindowId) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.close_window(window) })
+    }
+    fn show(window: WindowId) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.show(window) })
+    }
+    fn hide(window: WindowId) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.hide(window) })
+    }
+    fn raise(window: WindowId, token: str) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.raise_window(window, token) })
+    }
+    fn set_title(window: WindowId, title: str) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.set_title(window, title) })
+    }
+    fn resize(window: WindowId, size: Size) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.resize(window, size) })
+    }
+    fn size(window: WindowId) -> Size {
+        std.sync.Shared.with_mutex<Backend, Size>(state, { (mut b: Backend) -> Size => b.size(window) })
+    }
+    fn scale_percent(window: WindowId) -> u32 {
+        std.sync.Shared.with_mutex<Backend, u32>(state, { (mut b: Backend) -> u32 => b.scale })
+    }
+    fn draw(window: WindowId, picture: omcore.Picture) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.draw(window, picture) })
+    }
+    fn set_icon(window: WindowId, icon: omcore.Picture) {
+        std.sync.Shared.with_mutex<Backend, ()>(state, { (mut b: Backend) -> () => b.set_icon(window, icon) })
+    }
+    fn clipboard() -> Option<str> {
+        std.sync.Shared.with_mutex<Backend, Option<str>>(state, { (mut b: Backend) -> Option<str> => b.clipboard_text() })
+    }
+    fn set_clipboard(text: str) -> bool {
+        std.sync.Shared.with_mutex<Backend, bool>(state, { (mut b: Backend) -> bool => b.set_clipboard(text) })
+    }
+    fn clipboard_change() -> i64 {
+        std.sync.Shared.with_mutex<Backend, i64>(state, { (mut b: Backend) -> i64 => b.clipboard_change() })
+    }
+    fn wait(timeout_ms: u32) -> Vec<Event> {
+        std.sync.Shared.with_mutex<Backend, Vec<Event>>(state, { (mut b: Backend) -> Vec<Event> => b.wait(timeout_ms) })
+    }
 }

@@ -1,0 +1,347 @@
+/// The keyboard by XKB: keycode, group and modifiers to keysym and text.
+namespace linwindow
+
+priv const SHIFT: u32 = 0x01
+priv const LOCK: u32 = 0x02
+priv const CONTROL: u32 = 0x04
+
+priv const SHIFT_L: u32 = 0xffe1
+priv const SHIFT_R: u32 = 0xffe2
+priv const CONTROL_L: u32 = 0xffe3
+priv const CONTROL_R: u32 = 0xffe4
+priv const CAPS_LOCK: u32 = 0xffe5
+priv const NUM_LOCK: u32 = 0xff7f
+priv const META_L: u32 = 0xffe7
+priv const META_R: u32 = 0xffe8
+priv const ALT_L: u32 = 0xffe9
+priv const ALT_R: u32 = 0xffea
+priv const SUPER_L: u32 = 0xffeb
+priv const SUPER_R: u32 = 0xffec
+priv const LEVEL3_SHIFT: u32 = 0xfe03
+priv const MODE_SWITCH: u32 = 0xff7e
+
+struct KeyType {
+    mask: u8
+    /// Modifier combinations and the level each gives.
+    entries: Vec<(u8, u8)>
+}
+
+struct KeyMapping {
+    types: (u8, u8, u8, u8)
+    /// XkbKeyGroupInfo: the number of groups, and what a group beyond it does.
+    groups: u8
+    width: u8
+    symbols: Vec<u32>
+}
+
+struct Layout {
+    first_key: u8
+    types: Vec<KeyType>
+    keys: Vec<KeyMapping>
+}
+
+/// Which of the eight modifier bits mean what.
+@derive(Copy)
+struct Roles {
+    alt: u32 = 0x08
+    num: u32 = 0x10
+    meta: u32 = 0x40
+    alt_gr: u32 = 0x80
+}
+
+@derive(Copy)
+struct Held {
+    code: u8
+    keysym: u32
+    /// For a lock key: whether its lock was on before this press.
+    was_locked: bool
+}
+
+struct Keys {
+    /// XKB's opcode and first event.
+    major: u8 = 0
+    event: u8 = 0
+    layout: Layout
+    roles: Roles
+    held: Vec<Held>
+    /// The mapping changed; load it again before the next key.
+    stale: bool = false
+}
+
+struct Press {
+    key: Key
+    text: str
+    repeat: bool
+}
+
+fn Keys.new() -> Keys {
+    Keys { layout: Layout { first_key: 0, types: Vec.new<KeyType>(), keys: Vec.new<KeyMapping>() }, roles: Roles {}, held: Vec.new<Held>() }
+}
+
+/// Whether an event says the mapping changed.
+fn Keys.concerns(k: Keys, kind: u8, event: [u8]) -> bool {
+    // MappingNotify for the keyboard or modifiers, or XKB's new keyboard and new map.
+    (kind == 34 && event[4] != 2) || (k.event != 0 && kind == k.event && event[1] <= 1)
+}
+
+/// Releases are not heard without the focus.
+fn Keys.forget_held(mut k: Keys) {
+    k.held.clear()
+}
+
+/// An XkbGetMap reply holding the key types and symbols. `.None` when cut short.
+priv fn parse_map(reply: [u8]) -> Option<Layout> {
+    if reply.len() < 40 { return .None }
+    let type_count = reply[15].to_u64()
+    let first_key = reply[17]
+    let key_count = reply[20].to_u64()
+    let at: u64 = 40
+    let types = Vec.with_capacity<KeyType>(type_count)
+    for _ in 0..type_count {
+        if at + 8 > reply.len() { return .None }
+        let mask = reply[at]
+        let count = reply[at + 5].to_u64()
+        let preserve = reply[at + 6] != 0
+        at += 8
+        if at + count * 8 > reply.len() { return .None }
+        let entries = Vec.with_capacity<(u8, u8)>(count)
+        for n in 0..count {
+            let entry = at + n * 8
+            // An entry that uses an unbound virtual modifier is inactive.
+            if reply[entry] != 0 { entries.push((reply[entry + 1], reply[entry + 2])) }
+        }
+        at += count * 8
+        if preserve { at += count * 4 }
+        types.push(KeyType { mask: mask, entries: entries })
+    }
+    let keys = Vec.with_capacity<KeyMapping>(key_count)
+    for _ in 0..key_count {
+        if at + 8 > reply.len() { return .None }
+        let kinds = (reply[at], reply[at + 1], reply[at + 2], reply[at + 3])
+        let groups = reply[at + 4]
+        let width = reply[at + 5]
+        let count = reply.load_u16_le(at + 6).to_u64()
+        at += 8
+        if at + count * 4 > reply.len() { return .None }
+        let symbols = Vec.with_capacity<u32>(count)
+        for n in 0..count { symbols.push(reply.load_u32_le(at + n * 4)) }
+        at += count * 4
+        keys.push(KeyMapping { types: kinds, groups: groups, width: width, symbols: symbols })
+    }
+    .Some(Layout { first_key: first_key, types: types, keys: keys })
+}
+
+priv fn group_of(groups: u8, asked: u32) -> Option<u32> {
+    let count = (groups & 0x0f).to_u32()
+    if count == 0 { return .None }
+    if asked < count { return .Some(asked) }
+    match groups & 0xc0 {
+        // Clamp to the last group.
+        0x40 => .Some(count - 1)
+        // Redirect to a given group.
+        0x80 => {
+            let to = ((groups >> 4) & 0x03).to_u32()
+            .Some(if to < count { to } else { 0 })
+        }
+        _ => .Some(asked % count)
+    }
+}
+
+/// The keysym a keycode gives under a core event's state, and whether its key
+/// type has already taken Caps Lock into account.
+priv fn look_up(layout: Layout, code: u8, state: u32) -> (u32, bool) {
+    if code < layout.first_key || (code - layout.first_key).to_u64() >= layout.keys.len() { return (0, false) }
+    let i = (code - layout.first_key).to_u64()
+    // XKB puts the group in bits 13 and 14.
+    let .Some(group) = group_of(layout.keys[i].groups, (state >> 13) & 0x03) else { return (0, false) }
+    let kind = match group {
+        0 => layout.keys[i].types.0
+        1 => layout.keys[i].types.1
+        2 => layout.keys[i].types.2
+        _ => layout.keys[i].types.3
+    }.to_u64()
+    if kind >= layout.types.len() { return (0, false) }
+    let mods = (state & 0xff).to_u8() & layout.types[kind].mask
+    let level: u8 = 0
+    for entry in layout.types[kind].entries {
+        if entry.0 == mods {
+            level = entry.1
+            break
+        }
+    }
+    let width = layout.keys[i].width.to_u64()
+    let at = group.to_u64() * width + level.to_u64()
+    if level.to_u64() >= width || at >= layout.keys[i].symbols.len() { return (0, false) }
+    (layout.keys[i].symbols[at], layout.types[kind].mask.to_u32() & LOCK != 0)
+}
+
+/// The character a keysym stands for, or 0.
+priv fn keysym_char(keysym: u32) -> u32 {
+    if (keysym >= 0x20 && keysym <= 0x7e) || (keysym >= 0xa0 && keysym <= 0xff) { return keysym }
+    if keysym >= 0x01000100 && keysym <= 0x0110ffff { return keysym - 0x01000000 }
+    // The keypad: space, the operators, the digits and equals.
+    if keysym == 0xff80 { return 0x20 }
+    if (keysym >= 0xffaa && keysym <= 0xffb9) || keysym == 0xffbd { return keysym - 0xff80 }
+    legacy_char(keysym)
+}
+
+priv fn text_of(code: u32) -> str {
+    if code == 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    let _ = out.push_scalar(code)
+    out.into_str_lossy()
+}
+
+/// Caps Lock on a key whose type says nothing of it: letters are capitalised.
+priv fn capital(keysym: u32) -> u32 {
+    if (keysym >= 0x61 && keysym <= 0x7a) || (keysym >= 0xe0 && keysym <= 0xfe && keysym != 0xf7) { return keysym - 0x20 }
+    keysym
+}
+
+/// The modifier bit a modifier key's keysym stands for, or 0.
+priv fn modifier_bit(roles: Roles, keysym: u32) -> u32 {
+    match keysym {
+        SHIFT_L | SHIFT_R => SHIFT
+        CONTROL_L | CONTROL_R => CONTROL
+        ALT_L | ALT_R | META_L | META_R => roles.alt
+        SUPER_L | SUPER_R => roles.meta
+        LEVEL3_SHIFT | MODE_SWITCH => roles.alt_gr
+        _ => 0
+    }
+}
+
+priv fn modifiers_in(roles: Roles, state: u32) -> Modifiers {
+    Modifiers {
+        shift: state & SHIFT != 0
+        control: state & CONTROL != 0
+        alt: state & roles.alt != 0
+        alt_gr: state & roles.alt_gr != 0
+        meta: state & roles.meta != 0
+        caps_lock: state & LOCK != 0
+        num_lock: state & roles.num != 0
+    }
+}
+
+fn Keys.modifiers(k: Keys, state: u32) -> Modifiers {
+    modifiers_in(k.roles, state)
+}
+
+fn Keys.find(k: Keys, code: u8) -> Option<u64> {
+    for i in 0..k.held.len() {
+        if k.held[i].code == code { return .Some(i) }
+    }
+    .None
+}
+
+/// A key that is pressed again without a release is repeating.
+fn Keys.press(mut k: Keys, code: u8, state: u32) -> Press {
+    let found = look_up(k.layout, code, state)
+    let keysym = if state & LOCK != 0 && !found.1 { capital(found.0) } else { found.0 }
+    let held = k.find(code)
+    let repeat = held.is_some()
+    let lock_bit = if keysym == CAPS_LOCK { LOCK } else if keysym == NUM_LOCK { k.roles.num } else { 0u32 }
+    let was_locked = if held is .Some(i) { k.held[i].was_locked } else { state & lock_bit != 0 }
+    if held is .Some(i) { k.held[i].keysym = keysym } else {
+        k.held.push(Held { code: code, keysym: keysym, was_locked: was_locked })
+    }
+    // The event's state is from before the key: add what the key itself does.
+    let after = state | modifier_bit(k.roles, keysym) | lock_bit
+    let modifiers = modifiers_in(k.roles, after)
+    let shortcut = modifiers.control || modifiers.alt || modifiers.meta
+    Press {
+        key: Key { code: code.to_u32(), keysym: keysym, modifiers: modifiers }
+        text: if shortcut { "" } else { text_of(keysym_char(keysym)) }
+        repeat: repeat
+    }
+}
+
+fn Keys.release(mut k: Keys, code: u8, state: u32) -> Key {
+    let keysym = look_up(k.layout, code, state).0
+    let was_locked = false
+    if k.find(code) is .Some(i) {
+        // What it was pressed as, whatever has changed since.
+        keysym = k.held[i].keysym
+        was_locked = k.held[i].was_locked
+        k.held.retain({ h => h.code != code })
+    }
+    let after = state
+    let bit = modifier_bit(k.roles, keysym)
+    if bit != 0 {
+        // Still in effect while the other key of the pair is down.
+        let other = false
+        for held in k.held {
+            if modifier_bit(k.roles, held.keysym) == bit { other = true }
+        }
+        if !other { after = after & (0xffffffff ^ bit) }
+    }
+    // A lock goes off on the release of the press that found it on.
+    if was_locked {
+        if keysym == CAPS_LOCK { after = after & (0xffffffff ^ LOCK) }
+        if keysym == NUM_LOCK { after = after & (0xffffffff ^ k.roles.num) }
+    }
+    Key { code: code.to_u32(), keysym: keysym, modifiers: modifiers_in(k.roles, after) }
+}
+
+/// The modifier bits of a GetModifierMapping reply's keys, by what they are.
+priv fn roles_of(layout: Layout, reply: [u8]) -> Roles {
+    let per = reply[1].to_u64()
+    let roles = Roles { alt: 0, num: 0, meta: 0, alt_gr: 0 }
+    // Mod1 to Mod5.
+    for index in 3..8u64 {
+        let bit = 1u32 << index.to_u32()
+        for n in 0..per {
+            let at = 32 + index * per + n
+            if at >= reply.len() { break }
+            let code = reply[at]
+            if code == 0 || code < layout.first_key || (code - layout.first_key).to_u64() >= layout.keys.len() { continue }
+            let i = (code - layout.first_key).to_u64()
+            if layout.keys[i].symbols.is_empty() { continue }
+            match layout.keys[i].symbols[0] {
+                ALT_L | ALT_R => roles.alt |= bit
+                SUPER_L | SUPER_R => roles.meta |= bit
+                LEVEL3_SHIFT | MODE_SWITCH => roles.alt_gr |= bit
+                NUM_LOCK => roles.num |= bit
+                _ => {}
+            }
+        }
+    }
+    let usual = Roles {}
+    if roles.alt == 0 { roles.alt = usual.alt }
+    if roles.num == 0 { roles.num = usual.num }
+    if roles.meta == 0 { roles.meta = usual.meta }
+    if roles.alt_gr == 0 { roles.alt_gr = usual.alt_gr }
+    roles
+}
+
+fn Backend.start_keyboard(mut b: Backend) needs { std.os.Libc } fails { x11.Unavailable } {
+    b.keys.major = x11.start_xkb(mut b.d)
+    if b.keys.major == 0 {
+        b.lose_quietly("the display has no XKB extension, which the viewer needs for the keyboard.")
+        fail x11.Unavailable {}
+    }
+    b.keys.event = x11.query_extension(mut b.d, "XKEYBOARD")?.first_event
+    // PerClientFlags: detectable auto-repeat, so that a repeat is not a release.
+    let flags: Vec<u32> = [0x100, 1, 1, 0, 0, 0]
+    let _ = x11.call(mut b.d, x11.request(b.keys.major, 21, flags.view_of()))?
+    // SelectEvents: all NewKeyboardNotify and MapNotify.
+    let select = std.bytes.Bytes.with_capacity(16)
+    select.push_byte(b.keys.major)
+    select.push_byte(1)
+    select.push_u16_le(4)
+    // Core keyboard; affect both; clear none; select all; every map part.
+    for half in [0x100u16, 3, 0, 3, 0xff, 0xff] { select.push_u16_le(half) }
+    let _ = x11.send_request(mut b.d, select)?
+    b.load_keys()?
+}
+
+fn Backend.load_keys(mut b: Backend) needs { std.os.Libc } fails { x11.Unavailable } {
+    b.keys.stale = false
+    // GetMap: all key types and symbols of the core keyboard.
+    let words: Vec<u32> = [0x100 | (3 << 16), 0, 0, 0, 0, 0]
+    let .Some(reply) = x11.call(mut b.d, x11.request(b.keys.major, 8, words.view_of()))? else { fail x11.Unavailable {} }
+    let .Some(layout) = parse_map(reply.view_of()) else { fail x11.Unavailable {} }
+    b.keys.layout = layout
+    // GetModifierMapping.
+    let .Some(modifiers) = x11.call(mut b.d, x11.request(119, 0, []))? else { fail x11.Unavailable {} }
+    b.keys.roles = roles_of(b.keys.layout, modifiers.view_of())
+}

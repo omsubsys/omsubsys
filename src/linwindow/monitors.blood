@@ -1,0 +1,58 @@
+/// The monitors, so that popups stay on one.
+namespace linwindow
+
+@derive(Copy)
+struct Area { x: i32, y: i32, width: i32, height: i32 }
+
+/// RandR's opcode, or 0 without RandR 1.5.
+priv fn start_randr(mut d: x11.Display) -> u8 needs { std.os.Libc } {
+    try {
+        let randr = x11.query_extension(mut d, "RANDR")?
+        let .Some(reply) = x11.call(mut d, x11.request(randr.major, 0, [1u32, 5]))? else { fail x11.Unavailable {} }
+        let major = reply.view_of().load_u32_le(8)
+        let minor = reply.view_of().load_u32_le(12)
+        if major > 1 || (major == 1 && minor >= 5) { randr.major } else { 0u8 }
+    } catch {
+        x11.Unavailable { .. } => 0u8
+    }
+}
+
+/// Never empty: without RandR, the whole screen.
+fn Backend.monitors(mut b: Backend) -> Vec<Area> needs { std.os.Libc } fails { x11.Unavailable } {
+    let out = Vec.new<Area>()
+    if b.randr != 0 {
+        // GetMonitors, active ones only.
+        if x11.call(mut b.d, x11.request(b.randr, 42, [b.d.root, 1]))? is .Some(reply) {
+            let view = reply.view_of()
+            let count = view.load_u32_le(12)
+            let at: u64 = 32
+            for _ in 0..count {
+                if at + 24 > view.len() { break }
+                out.push(Area {
+                    x: view.load_u16_le(at + 8).to_i16().to_i32()
+                    y: view.load_u16_le(at + 10).to_i16().to_i32()
+                    width: view.load_u16_le(at + 12).to_i32()
+                    height: view.load_u16_le(at + 14).to_i32()
+                })
+                at += 24 + 4 * view.load_u16_le(at + 6).to_u64()
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(Area { x: 0, y: 0, width: b.d.screen_width.to_i32(), height: b.d.screen_height.to_i32() })
+    }
+    out
+}
+
+priv fn monitor_at(monitors: [Area], x: i32, y: i32) -> Option<Area> {
+    for m in monitors {
+        if x >= m.x && x < m.x + m.width && y >= m.y && y < m.y + m.height { return .Some(m) }
+    }
+    .None
+}
+
+/// `at`, moved so that `length` from it lies in the span, or to its start when
+/// it is longer than the span.
+priv fn keep_within(at: i32, length: i32, start: i32, span: i32) -> i32 {
+    std.num.max(std.num.min(at, start + span - length), start)
+}
