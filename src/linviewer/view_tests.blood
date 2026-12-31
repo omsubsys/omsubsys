@@ -18,6 +18,7 @@ test "a stream and its window through the fake" {
         assert linwindow.FakeControl.take_calls().is_empty()
 
         view.update(omcore.StreamUpdate { frame: .Some(picture(4, 2)) })
+        view.reveal()
         let .Some(window) = view.window else { assert false; return }
         let size = linwindow.Size { width: 4, height: 2 }
         let opened: Vec<linwindow.Call> = [

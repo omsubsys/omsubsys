@@ -36,16 +36,6 @@ pub fn lost(drew: bool, failed: str, retries: u32) -> Lost {
     .Close(!(gone && retries > 0))
 }
 
-/// What to call the app before it names a window: the desktop id's last part.
-pub fn app_name(app: str) -> str {
-    let end = if app.ends_with(".desktop") { app.len() - 8 } else { app.len() }
-    let start: u64 = 0
-    for i in 0..end {
-        if app.byte(i) == '.' { start = i + 1 }
-    }
-    app[start..end].clone()
-}
-
 /// How to reach the agent.
 pub struct Agent {
     pub paths: omcore.Paths
@@ -138,6 +128,8 @@ linear struct Server {
     priv pointer: Option<(linwindow.WindowId, linwindow.Point)>
     priv busy_at: u64
     priv limited: bool
+    /// `open` failed with windows up: no new one can appear in this viewer.
+    stranded: bool
 }
 
 fn Server.new(move agent: Agent) -> Server {
@@ -151,6 +143,7 @@ fn Server.new(move agent: Agent) -> Server {
         pointer: .None
         busy_at: 0
         limited: false
+        stranded: false
     }
 }
 
@@ -210,6 +203,7 @@ fn Server.seen(mut s: Server, move seen: omcore.Watched, now: u64) needs { std.s
             if !said.is_empty() {
                 s.errors.push(omcore.printable(said))
                 if s.remotes.len() > 0 {
+                    s.stranded = true
                     s.errors.push("New windows will not appear until you close these and open the app again.")
                     for i in 0u64..s.remotes.len() {
                         if lost(s.remotes[i].view.drew, "", s.remotes[i].retries) is .Retry(seconds) { s.lose(i, seconds, now) }
@@ -526,6 +520,40 @@ fn Server.turn(mut s: Server, now: u64) needs { std.sys.Process, std.sys.Threads
         let idle = !ordinary && popup_kind(s.remotes[i].view.place).is_some() && s.remotes[i].view.window.is_none() && s.remotes[i].view.frame.is_none() && s.remotes[i].view.drew
         if s.remotes[i].view.ended || due || idle { s.drop_at(i, now) }
     }
+}
+
+/// The new windows with a title bar, to be named before `reveal` shows them.
+fn Server.unshown(s: Server) -> Vec<linwindow.WindowId> {
+    let windows = Vec.new<linwindow.WindowId>()
+    for i in 0u64..s.remotes.len() {
+        if !s.remotes[i].view.unshown || s.remotes[i].view.hidden || s.remotes[i].close_at != 0 { continue }
+        if s.remotes[i].view.window is .Some(window) { windows.push(window) }
+    }
+    windows
+}
+
+fn Server.reveal(mut s: Server) needs { linwindow.Desktop } {
+    for i in 0u64..s.remotes.len() {
+        if s.remotes[i].close_at == 0 { s.remotes[i].view.reveal() }
+    }
+}
+
+/// The windows with a title bar that are shown, oldest first.
+fn Server.shown(s: Server) -> Vec<linwindow.WindowId> {
+    let windows = Vec.new<linwindow.WindowId>()
+    for i in 0u64..s.remotes.len() {
+        if s.remotes[i].view.unshown || s.remotes[i].view.hidden || s.remotes[i].view.popup.is_some() || s.remotes[i].close_at != 0 { continue }
+        let .Some(window) = s.remotes[i].view.window else { continue }
+        // Ids only rise, so they give the order of opening.
+        let at = windows.len()
+        windows.push(window)
+        while at > 0 && windows[at - 1].raw > window.raw {
+            windows[at] = windows[at - 1]
+            at -= 1
+        }
+        windows[at] = window
+    }
+    windows
 }
 
 /// Detaches from every window, popups first.

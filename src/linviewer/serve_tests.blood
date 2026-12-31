@@ -83,6 +83,9 @@ test "each stream has its own window, and the last to close ends the viewer" {
         s.apply(0, omcore.StreamUpdate { title: .Some("Files") }, 0)
         s.apply(0, shows(40, 30), 0)
         s.apply(1, omcore.StreamUpdate { title: .Some("Copy\u{202e}ing"), frame: .Some(frame(20, 10)) }, 0)
+        assert s.unshown().len() == 2 && s.shown().is_empty()
+        s.reveal()
+        assert s.shown() == [window_of(s, "11"), window_of(s, "22")]
         let first = window_of(s, "11")
         let second = window_of(s, "22")
         assert first.raw != 0 && second.raw != 0 && first != second
@@ -94,6 +97,7 @@ test "each stream has its own window, and the last to close ends the viewer" {
         s.apply(1, omcore.StreamUpdate { title: .Some("Done") }, 0)
         s.apply(0, omcore.StreamUpdate { hidden: true }, 0)
         s.apply(0, shows(40, 30), 0)
+        s.reveal()
         let later = linwindow.FakeControl.take_calls()
         let want: Vec<linwindow.Call> = [
             .Title { window: second, title: "Done" },
@@ -127,6 +131,7 @@ test "a menu and its submenu hang from their parents and take the parent's keys"
         let menu = add(mut s, "22")
         let submenu = add(mut s, "33")
         s.apply(0, shows(400, 300), 0)
+        s.reveal()
         let parent = window_of(s, "11")
         s.event(.Focus { window: parent, focused: true }, 0)
         let _ = linwindow.FakeControl.take_calls()
@@ -196,6 +201,7 @@ test "a menu releases what its window holds, and a paste follows the clipboard" 
         let document = add(mut s, "11")
         let menu = add(mut s, "22")
         s.apply(0, shows(400, 300), 0)
+        s.reveal()
         let parent = window_of(s, "11")
         s.event(.Focus { window: parent, focused: true }, 0)
         let _ = inputs_sent(document)
@@ -231,6 +237,7 @@ test "popups follow the display's scale and are never resized" {
         let document = add(mut s, "11")
         let menu = add(mut s, "22")
         s.apply(0, shows(400, 300), 0)
+        s.reveal()
         let parent = window_of(s, "11")
         linwindow.FakeControl.play(.ScaleChanged { window: parent, percent: 150 })
         linwindow.FakeControl.play(.Resized { window: parent, size: linwindow.Size { width: 600, height: 450 } })
@@ -256,6 +263,7 @@ test "a queue too full for input ends the stream" {
         let s = server()
         let document = add(mut s, "11")
         s.apply(0, shows(40, 30), 0)
+        s.reveal()
         let window = window_of(s, "11")
         // Nothing takes from the queue, as when SSH has stopped.
         for i in 0u64..omcore.CONTROL_QUEUE {
@@ -277,6 +285,7 @@ test "closing a window takes its popups first, after a menu has heard Escape" {
         let menu = add(mut s, "22")
         let tip = add(mut s, "33")
         s.apply(0, shows(400, 300), 0)
+        s.reveal()
         s.apply(1, popup_frame(protocol.PLACE_MENU, 11, 0, 0, 100, 80), 0)
         s.apply(2, popup_frame(protocol.PLACE_TOOLTIP, 11, 5, 5, 50, 20), 0)
         s.turn(0)
@@ -328,7 +337,9 @@ test "a popup with no parent the viewer has goes by the pointer" {
         let two = add(mut s, "22")
         let menu = add(mut s, "33")
         s.apply(0, shows(400, 300), 0)
+        s.reveal()
         s.apply(1, shows(400, 300), 0)
+        s.reveal()
         let under = window_of(s, "22")
         s.event(.ButtonDown { window: under, button: .Right, at: linwindow.Point { x: 70, y: 80 }, modifiers: linwindow.Modifiers {} }, 0)
         s.apply(2, popup_frame(protocol.PLACE_MENU, 99, 3, 4, 100, 80), 0)
@@ -352,7 +363,9 @@ test "an agent without placement leaves every window ordinary" {
         let one = add(mut s, "11")
         let two = add(mut s, "22")
         s.apply(0, shows(400, 300), 0)
+        s.reveal()
         s.apply(1, shows(100, 80), 0)
+        s.reveal()
         s.turn(0)
         let calls = linwindow.FakeControl.take_calls()
         assert opened_popups(calls.view_of()).is_empty()
@@ -372,6 +385,7 @@ test "a popup with no ordinary window at all is shown as one" {
         let menu = add(mut s, "22")
         s.apply(0, popup_frame(protocol.PLACE_MENU, 11, 0, 0, 100, 80), 0)
         s.turn(0)
+        s.reveal()
         let calls = linwindow.FakeControl.take_calls()
         assert opened_popups(calls.view_of()).is_empty()
         assert calls.len() == 3 && calls[2] == .Show(window_of(s, "22"))
@@ -386,6 +400,7 @@ test "a dropped stream says so, takes no input and is given up on" {
         let one = add(mut s, "11")
         s.apply(0, omcore.StreamUpdate { title: .Some("Files") }, 0)
         s.apply(0, shows(40, 30), 0)
+        s.reveal()
         let window = window_of(s, "11")
         let _ = linwindow.FakeControl.take_calls()
         s.apply(0, omcore.StreamUpdate { failed: "Connection reset" }, SECOND)
@@ -441,8 +456,9 @@ test "an app with no window, and a watch that fails with some open" {
         let s = server()
         let one = add(mut s, "11")
         s.apply(0, shows(40, 30), 0)
+        s.reveal()
         s.seen(.Done("Connection to test closed."), SECOND)
-        assert s.errors.len() == 2 && s.remotes[0].view.stale && !s.ended()
+        assert s.errors.len() == 2 && s.remotes[0].view.stale && s.stranded && !s.ended()
         s.close()
         std.sync.Channel.release(move one)
     } }
@@ -455,6 +471,7 @@ test "the loop waits longer only once nothing is happening" {
         // Still connecting.
         assert s.wait_ms(10 * SECOND) == 8
         s.apply(0, shows(40, 30), 10 * SECOND)
+        s.reveal()
         assert s.wait_ms(10 * SECOND) == 8
         assert s.wait_ms(11 * SECOND) == 16
         s.event(typing(window_of(s, "11"), 1, false), 11 * SECOND)

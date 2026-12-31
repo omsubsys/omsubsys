@@ -80,8 +80,14 @@ CONFIG
 printf 'guest\n' > "$work/target.local"
 export OMSUBSYS_CONFIG="$work/target.local" OMSUBSYS_FIXTURE_SSH_CONFIG="$work/config"
 export OMSUBSYS_VIEWER_E2E="$container" OMSUBSYS_VIEWER_E2E_DIR="$work"
+# The viewer's lock, socket and desktop entry stay out of the user's folders.
+export XDG_RUNTIME_DIR="$work/run" XDG_DATA_HOME="$work/data" XDG_CACHE_HOME="$work/cache"
+mkdir "$XDG_RUNTIME_DIR" "$XDG_DATA_HOME" "$XDG_CACHE_HOME"
 
 cd src
+# The program itself, for a second launch.
+"$BLOOD" build linviewer.main -o "$work/omsubsys-viewer" >/dev/null
+export OMSUBSYS_VIEWER_E2E_BIN="$work/omsubsys-viewer"
 echo '== scenarios'
 "$BLOOD" test linviewer -k 'end to end' --show-output --timeout 180
 
