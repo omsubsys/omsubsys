@@ -21,9 +21,18 @@ Currently the only supported *client* is OSX with 2 modes of running
 
 ## Install
 
+With [Homebrew](https://brew.sh):
+
+```sh
+brew install --cask omsubsys/tap/omsubsys
+```
+
+Or download it by hand:
+
 1. Download the `omsubsys-*-macos.dmg` from [Releases](https://github.com/omsubsys/omsubsys/releases).
-2. Open it and drag `omsubsys` to Applications.
-3. Open `omsubsys` from Applications. macOS blocks it the first time: allow it under System Settings → Privacy & Security → Open Anyway.
+2. Open it and drag `omsubsys` to your Applications folder.
+
+Then open `omsubsys` from Applications. macOS blocks it the first time: allow it under System Settings → Privacy & Security → Open Anyway.
 
 Releases need an Apple silicon Mac with macOS 14.4 or later. Stable releases are tagged `v*`. The `nightly` and `bleeding-edge` releases track `main`.
 
