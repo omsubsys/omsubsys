@@ -1,0 +1,216 @@
+/// The scan and save jobs against a stand-in for ssh that prints its settings
+/// and offers a key, with the real ssh-keygen and only temporary files. Real
+/// servers are not reached here.
+namespace linclient
+
+/// `-G` prints `config.DESTINATION`, else `config`; anything else writes the
+/// offered key where a scan would.
+priv const STAND_IN: str = r#"#!/bin/sh
+here=$(dirname "$0")
+get=
+for a; do
+    case $a in
+        -G) get=1 ;;
+        -oUserKnownHostsFile=*) known=${a#*=} ;;
+    esac
+    last=$a
+done
+if [ -n "$get" ]; then
+    if [ -f "$here/config.$last" ]; then cat "$here/config.$last"; else cat "$here/config"; fi
+    exit 0
+fi
+known=${known#\"}
+known=$(printf %s "${known%\"}" | sed 's/%%/%/g')
+cp "$here/offered" "$known"
+echo "u@box: Permission denied (publickey)." >&2
+exit 255
+"#
+
+priv fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(text).view_of())?
+}
+
+priv fn get(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { _ => "" } }
+
+priv fn mode(path: str) -> u32 needs { std.sys.Fs } {
+    if (try std.sys.Fs.lstat(path)) is .Ok(found) { return found.mode.to_u32() & 0o777u32 }
+    0u32
+}
+
+priv fn shell(script: str) needs { std.sys.Process } {
+    let command = std.sys.argv_command(["/bin/sh", "-c", script.clone()])
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let _ = try std.sys.Process.run_status(command)
+}
+
+priv fn temp_root(name: str) -> str needs { std.sys.Process } {
+    let command = std.sys.argv_command(["/usr/bin/mktemp", "-d", "-t", "$name.XXXXXX"])
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let made = try std.sys.Process.run_status(command)
+    let .Ok(done) = move made else { return "/nonexistent" }
+    done.stdout.trim().clone()
+}
+
+priv fn new_key(path: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    shell("/usr/bin/ssh-keygen -q -t ed25519 -N '' -C '' -f '$path'")
+    let parts = get("$path.pub").trim().split(" ")
+    "${parts.get_cloned(0u64) ?? ""} ${parts.get_cloned(1u64) ?? ""}"
+}
+
+priv fn stub_settings(known: str, extra: str) -> str {
+    "hostname box\nport 22\nstricthostkeychecking ask\nuserknownhostsfile $known\nglobalknownhostsfile /dev/null\n$extra"
+}
+
+priv fn paths_in(root: str) -> omcore.Paths {
+    omcore.Paths { target: "$root/target", directory: "$root/state %d folder", vm_ssh: "$root/vm",
+        fixture_ssh_config: .None, host_dir: .None, ssh: "$root/ssh" }
+}
+
+priv fn stand_in(root: str) needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    put("$root/ssh", STAND_IN)?
+    shell("chmod 755 '$root/ssh'")
+}
+
+@target(os: "linux")
+test "an unknown host is shown, saved only on accept, exactly as scanned, and never offered again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = temp_root("oms72-trust")
+        stand_in(root)?
+        let key = new_key("$root/key")
+        put("$root/offered", "box $key\n")?
+        let known: str = "$root/home/.ssh/known_hosts"
+        put("$root/config", stub_settings(known, ""))?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+
+        let found = scan_host_key(paths_in(root), "box", cancel)
+        assert found.error == "" && !found.on_record
+        assert found.lines == "box $key\n"
+        assert found.file == known
+        assert found.prints.starts_with("ED25519\nSHA256:")
+        assert !std.sys.Fs.exists(known)?
+        assert std.sys.Fs.list("$root/state %d folder")?.is_empty()
+
+        assert save_host_key(paths_in(root), "box", known, found.lines, cancel) is .Written
+        assert get(known) == "box $key\n"
+        assert mode(known) == 0o600u32 && mode("$root/home/.ssh") == 0o700u32 && mode("$root/home") == 0o700u32
+
+        assert scan_host_key(paths_in(root), "box", cancel).on_record
+        assert save_host_key(paths_in(root), "box", known, found.lines, cancel) is .OnRecord
+        assert get(known) == "box $key\n"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+@target(os: "linux")
+test "another key on record, hashed or not, or a revocation of this one, is never offered" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = temp_root("oms72-record")
+        stand_in(root)?
+        let offered = new_key("$root/key")
+        let other = new_key("$root/other")
+        put("$root/offered", "box $offered\n")?
+        put("$root/config", stub_settings("$root/known", ""))?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        for record in ["box $other\n", "@revoked * $offered\n", "@revoked elsewhere $offered\n", "@cert-authority * $other\n",
+            "@revoked box $other\n"] {
+            put("$root/known", record)?
+            let found = scan_host_key(paths_in(root), "box", cancel)
+            assert found.on_record && found.lines == ""
+            assert save_host_key(paths_in(root), "box", "$root/known", "box $offered\n", cancel) is .OnRecord
+            assert get("$root/known") == record
+        }
+        put("$root/known", "box $other\n")?
+        shell("/usr/bin/ssh-keygen -q -H -f '$root/known'")
+        assert scan_host_key(paths_in(root), "box", cancel).on_record
+        // Revoking some other key says nothing about this host.
+        put("$root/known", "@revoked * $other\n")?
+        assert scan_host_key(paths_in(root), "box", cancel).lines == "box $offered\n"
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+@target(os: "linux")
+test "settings that cannot be checked or written are refused" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = temp_root("oms72-refuse")
+        stand_in(root)?
+        put("$root/offered", "box ${new_key("$root/key")}\n")?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        for config in [stub_settings("/dev/null", ""), stub_settings("none", ""), stub_settings("$root/a known", ""),
+            stub_settings("$root/known", "knownhostscommand /bin/true\n"), stub_settings("$root/known", "proxyjump -oProxyCommand=x\n"),
+            stub_settings("$root/known", "proxyjump hop\n")] {
+            put("$root/config", config)?
+            // The jump host here takes new keys without asking.
+            put("$root/config.hop", "hostname hop\nport 22\nstricthostkeychecking accept-new\nuserknownhostsfile $root/known\n")?
+            let found = scan_host_key(paths_in(root), "box", cancel)
+            assert !found.error.is_empty() && found.lines == "" && !found.on_record
+        }
+        // A jump host that is strict but not yet known, then one that is.
+        put("$root/config.hop", "hostname hop\nport 22\nstricthostkeychecking ask\nuserknownhostsfile $root/known\n")?
+        assert scan_host_key(paths_in(root), "box", cancel).error.contains("jump host hop is not in known_hosts")
+        put("$root/known", "hop ${new_key("$root/hop")}\n")?
+        assert !scan_host_key(paths_in(root), "box", cancel).lines.is_empty()
+        for target in ["-oProxyCommand=true", "a b", "a;true", "vm://u:22"] {
+            assert !scan_host_key(paths_in(root), target, cancel).error.is_empty()
+        }
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+@target(os: "linux")
+test "known_hosts is appended to through a link, on a line of its own, and never a pipe" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let root = temp_root("oms72-append")
+        put("$root/real", "old line")?
+        shell("chmod 644 '$root/real' && ln -s '$root/real' '$root/link' && mkfifo '$root/pipe' && mkdir '$root/dir'")
+        assert append_known_hosts("$root/link", "new ssh-ed25519 AAAA\n").is_ok()
+        assert get("$root/real") == "old line\nnew ssh-ed25519 AAAA\n"
+        assert std.sys.Fs.read_link("$root/link")? == "$root/real"
+        assert mode("$root/real") == 0o644u32
+        assert append_known_hosts("$root/pipe", "new ssh-ed25519 AAAA\n").is_err()
+        assert append_known_hosts("$root/dir", "new ssh-ed25519 AAAA\n").is_err()
+        assert append_known_hosts("relative", "new ssh-ed25519 AAAA\n").is_err()
+        std.sys.Fs.remove_tree(root)?
+    }
+}
+
+test "only plain key lines and plain jump hosts pass" {
+    assert key_lines_sound("box ssh-ed25519 AAAA\n")
+    for bad in ["", "box ssh-ed25519 AAAA", "@revoked box ssh-ed25519 AAAA\n", "box ssh-ed25519 AA\u{1b}A\n", "box ssh-ed25519\n",
+        "#a b c\n"] {
+        assert !key_lines_sound(bad)
+    }
+    let hop = parse_hop("me@host:2200") ?? Hop { host: "", user: "", port: "" }
+    assert hop.host == "host" && hop.user == "me" && hop.port == "2200"
+    let uri = parse_hop("ssh://me@[fe80::1]:22/") ?? Hop { host: "", user: "", port: "" }
+    assert uri.host == "fe80::1" && uri.port == "22"
+    assert (parse_hop("fe80::1") ?? Hop { host: "", user: "", port: "" }).host == "fe80::1"
+    for bad in ["-oProxyCommand=x", "a b", "-l@host", "host:0", "host:x", "[h]x", ""] { assert parse_hop(bad).is_none() }
+}
+
+@target(os: "linux")
+test "a job ends at its time limit or when cancelled, with everything it started" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let root = temp_root("oms72-run")
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let asked = run_bounded(["/bin/sh", "-c", "echo $$SSH_ASKPASS_REQUIRE$${SSH_ASKPASS-}; echo e >&2; exit 3"], [], 10u64, [], cancel)
+        assert asked.ended == .Done && asked.code == 3 && asked.err == "e"
+        assert std.sys.decode_utf8_lossy(asked.out.clone()) == "never\n"
+        // A child of the child, as a jump host's ssh is.
+        let slow = run_bounded(["/bin/sh", "-c", "sleep 30 & echo $$! > '$root/pid'; wait"], [], 1u64, [], cancel)
+        assert slow.ended == .TimedOut && slow.code == -1
+        let pid = get("$root/pid").trim().clone()
+        std.sys.Clock.sleep(std.time.millis(200))
+        let state = get("/proc/$pid/stat")
+        assert !pid.is_empty() && (state.is_empty() || state.contains(") Z "))
+        cancel.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+        assert run_bounded(["/bin/true"], [], 10u64, [], cancel).ended == .Cancelled
+        std.sys.Fs.remove_tree(root)?
+    }
+}

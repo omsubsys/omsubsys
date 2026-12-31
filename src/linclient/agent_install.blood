@@ -1,0 +1,115 @@
+/// Sending the Linux agents to a machine and installing the one for its CPU.
+namespace linclient
+
+/// Both beside the program.
+pub const AGENT_ARCHIVE: str = "linux-agents.tar"
+pub const AGENT_INSTALLER: str = "install-linux.sh"
+
+priv const ARCHIVE_LIMIT: u64 = 536870912
+priv const SCRIPT_LIMIT: u64 = 65536
+
+/// Runs on the machine, ahead of the installer, with the archive on stdin, its
+/// SHA256 as `$$1` and the text of the installer as `$$2`. Nothing is installed
+/// unless the whole upload arrived and each agent matches its checksum: a
+/// dropped connection ends stdin early, which `tar` does not always notice.
+priv const UPLOAD: str = r#"
+set -eu
+want=$1
+installer=$2
+fail() { echo "$1" >&2; exit "$2"; }
+[ "$(uname -s)" = Linux ] || fail 'The bundled agents run on Linux only.' 3
+arch=$(uname -m)
+case "$arch" in
+    aarch64|x86_64) ;;
+    *) fail "The bundled agents support ARM64 and x86-64 Linux, and this machine is $arch." 3 ;;
+esac
+dir="$HOME/.local/bin"
+mkdir -p "$dir" || fail 'Could not make ~/.local/bin.' 4
+work=$(mktemp -d "$dir/.omsubsys-upload.XXXXXX") || fail 'Could not write in ~/.local/bin. Is the disk full?' 4
+trap 'rm -rf -- "$work"' EXIT
+trap 'exit 1' HUP INT PIPE TERM
+cat > "$work/bundle.tar" || fail 'Could not save the upload. Is the disk full?' 4
+sum=$(sha256sum < "$work/bundle.tar")
+[ "${sum%% *}" = "$want" ] || fail 'The upload arrived incomplete or damaged. Nothing was installed.' 5
+for program in x11-bridge-agent wayland-bridge-agent; do
+    name="$program-$arch"
+    tar -xOf "$work/bundle.tar" "$name" > "$work/agent" || fail "Could not unpack $name. Is the disk full?" 6
+    listed=$(tar -xOf "$work/bundle.tar" "$name.sha256") || fail "The bundle has no checksum for $name. Nothing was installed." 6
+    sum=$(sha256sum < "$work/agent")
+    [ "${sum%% *}" = "${listed%% *}" ] || fail "Checksum mismatch for $name. Nothing was installed." 6
+    rm -f -- "$work/agent"
+done
+sh -c "$installer" install-linux '' < "$work/bundle.tar" || fail 'The agents could not be installed. Check the free space in ~/.local/bin.' 7
+"#
+
+priv fn file_there(path: str) -> bool needs { std.sys.Fs } {
+    if (try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))) is .Ok(found) { return found.kind is .File }
+    false
+}
+
+/// Whether the agents and their installer are in `here`, the program's folder:
+/// `panels.Caps.agent_install`.
+pub fn agents_available(here: str) -> bool needs { std.sys.Fs } {
+    file_there("$here/$AGENT_ARCHIVE") && file_there("$here/$AGENT_INSTALLER")
+}
+
+priv fn hex(bytes: [u8]) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let high = (b >> 4u8).to_u64()
+        let low = (b & 15u8).to_u64()
+        out.push(digits[high..high + 1u64])
+        out.push(digits[low..low + 1u64])
+    }
+    out
+}
+
+/// The command the machine runs.
+priv fn upload_command(installer: str, checksum: str) -> str {
+    let remote: str = "exec /bin/sh -c"
+    omcore.push_shell_arg(mut remote, UPLOAD)
+    omcore.push_shell_arg(mut remote, "omsubsys-install")
+    omcore.push_shell_arg(mut remote, checksum)
+    omcore.push_shell_arg(mut remote, installer)
+    remote
+}
+
+priv fn failed(move why: str) -> panels.Reply { panels.Reply { err: why } }
+
+/// Installs the agents in `here` on `target`. Blocks, for up to ten minutes;
+/// see trust.blood. Installing again replaces them. `panels.State.installed`
+/// takes the reply.
+pub fn install_agents(paths: omcore.Paths, target: str, here: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> panels.Reply
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    if !panels.usable(target) { return failed("This SSH address cannot be used.") }
+    let script = std.sys.Fs.read_regular_bounded("$here/$AGENT_INSTALLER", SCRIPT_LIMIT) catch { _ => std.bytes.Bytes.new() }
+    if script.is_empty() { return failed("Cannot read $AGENT_INSTALLER beside the program.") }
+    let found = try std.sys.Fs.read_regular_bounded("$here/$AGENT_ARCHIVE", ARCHIVE_LIMIT)
+    let .Ok(archive) = move found else { return failed("Cannot read the Linux agents beside the program.") }
+    if archive.is_empty() { return failed("The Linux agents beside the program are empty.") }
+    let installer: str = std.text.from_utf8_slice(script.view_of()) ?? ""
+    if installer.is_empty() { return failed("$AGENT_INSTALLER beside the program is damaged.") }
+    let digest = std.crypto.sha256(archive.view_of())
+    let remote = upload_command(installer.replace("\r", ""), hex(digest))
+    let argv = omcore.ssh_argv(paths, .Ssh(target.clone()), .Interactive, remote)
+    let ran = run_bounded(argv.view_of(), archive.view_of(), 600u64, [], cancel)
+    match ran.ended {
+        .Cancelled => failed("Installing was stopped. Run it again to finish.")
+        .TimedOut => failed("Installing took too long and was stopped. Check the connection and try again.")
+        .NotStarted => failed(ran.err.clone())
+        .Done => {
+            if ran.code == 0 { return panels.Reply { code: 0 } }
+            let why = explanation(paths, target, ran.code, ran.err, cancel)
+            let words: str = if ran.code == 255 || ran.code == -1 {
+                if why.is_empty() { "The connection was lost while installing. Try again. ${said(ran.err)}".trim().clone() } else { why }
+            } else if std.text.lower(ran.err).contains("no space left") {
+                "The disk on $target is full. ${said(ran.err)}"
+            } else {
+                said(ran.err)
+            }
+            panels.Reply { code: ran.code, err: words }
+        }
+    }
+}

@@ -1,0 +1,732 @@
+/// Running the system ssh without a terminal or a password window, and asking
+/// the user about an unknown host's key.
+///
+/// Every function here blocks: run it on a worker thread. `cancel` is shared
+/// with the thread that wants to stop it; set it to end the job and everything
+/// it started.
+namespace linclient
+
+priv const SSH: str = "/usr/bin/ssh"
+priv const KEYGEN: str = "/usr/bin/ssh-keygen"
+priv const SSH_ADD: str = "/usr/bin/ssh-add"
+priv const OUTPUT_LIMIT: u64 = 1048576
+priv const ERROR_LIMIT: u64 = 16384
+priv const KNOWN_LIMIT: u64 = 8388608
+priv const SECOND: u64 = 1000000000
+/// How deep a chain of jump hosts is followed.
+priv const HOPS: u64 = 8
+
+// Running a program.
+
+@derive(Copy, Eq)
+priv enum Ended {
+    Done
+    Cancelled
+    TimedOut
+    NotStarted
+}
+
+priv struct Ran {
+    /// The exit status; -1 unless it ran to its end.
+    pub code: i32 = -1
+    pub out: Vec<u8> = Vec.new()
+    /// The end of stderr, as text.
+    pub err: str = ""
+    pub ended: Ended = Ended.Done
+}
+
+priv fn is_cancelled(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    cancel.with({ flag => std.sync.Atomic.load(flag, .SeqCst) })
+}
+
+priv fn lossy(bytes: [u8]) -> str {
+    let copy = Vec.new<u8>()
+    for b in bytes { copy.push(b) }
+    std.sys.decode_utf8_lossy(copy).trim().clone()
+}
+
+/// Ends the group that `leader` leads: ssh and any ProxyJump or ProxyCommand.
+priv fn end_group(leader: u32) needs { std.sys.Process } {
+    let command = std.sys.argv_command(["/bin/sh", "-c",
+        "kill -s TERM -- \"-$$1\" 2>/dev/null; sleep 0.2; kill -s KILL -- \"-$$1\" 2>/dev/null", "end-group", "$leader"])
+    command.stdout = .Capture
+    command.stderr = .Capture
+    let _ = try std.sys.Process.run_status(command)
+}
+
+/// Runs `argv`, writing `input` to it, for at most `seconds`.
+///
+/// Nothing it starts can ask a question: it gets a session of its own, so there
+/// is no terminal to prompt on, and ssh is told never to use an askpass program.
+/// `BatchMode` alone is not enough, because ssh does not pass it on to the ssh
+/// it starts for a jump host. `environment` adds `NAME=value` settings.
+priv fn run_bounded(argv: [str], input: [u8], seconds: u64, environment: [str], cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Ran
+    needs { std.sys.Process, std.sys.Clock }
+{
+    if is_cancelled(cancel) { return Ran { ended: .Cancelled } }
+    let full: Vec<str> = ["/usr/bin/setsid", "/usr/bin/env", "-u", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE=never"]
+    for pair in environment { full.push(pair.clone()) }
+    for word in argv { full.push(word.clone()) }
+    let options = std.sys.SpawnOptions.piped()
+    // Not a group leader, so setsid becomes the program instead of forking and
+    // leaving: its pid is then the group to end.
+    options.own_group = false
+    let spawned = try std.sys.spawn_io(std.sys.argv_command(full), options)
+    let child = match move spawned {
+        .Ok(started) => started
+        .Err(e) => return Ran { ended: .NotStarted, err: "Could not start ${argv[0u64]}: ${e.kind}" }
+    }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    let deadline = std.sys.Clock.now() + seconds * SECOND
+    let sent = 0u64
+    let closed = false
+    let status: Option<std.sys.Exit> = .None
+    let ended: Ended = .Done
+    loop {
+        if is_cancelled(cancel) { ended = .Cancelled; break }
+        if std.sys.Clock.now() >= deadline { ended = .TimedOut; break }
+        let wrote = false
+        if sent < input.len() {
+            match try child.write_some(input[sent..std.num.min(input.len(), sent + 65536u64)]) {
+                .Ok(n) => { sent += n; wrote = n > 0u64 }
+                // It stopped reading; its own words say why.
+                .Err(e) => { if !(e.kind is .WouldBlock) { sent = input.len() } }
+            }
+        }
+        if sent >= input.len() && !closed {
+            child.close_stdin()
+            closed = true
+        }
+        let _ = try child.read_stderr_within(mut err, 1000u64)
+        if err.len() > ERROR_LIMIT { err.consume(err.len() - ERROR_LIMIT) }
+        let got: u64 = match try child.read_stdout_within(mut out, 1000u64) {
+            .Ok(n) => n
+            .Err(_) => 0u64
+        }
+        if out.len() > OUTPUT_LIMIT { ended = .TimedOut; break }
+        if wrote || got > 0u64 { continue }
+        match try child.wait_within(10_000_000u64) {
+            .Ok(found) => { if found.is_some() { status = found; break } }
+            .Err(_) => break
+        }
+    }
+    if ended != .Done {
+        end_group(child.pid())
+        child.abort()
+        return Ran { ended: ended, err: lossy(err.view_of()) }
+    }
+    // What is left in the pipes. A helper that outlives ssh may hold them open.
+    let drain = std.sys.Clock.now() + SECOND / 5u64
+    while std.sys.Clock.now() < drain {
+        let e: u64 = match try child.read_stderr_within(mut err, 10_000_000u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        let o: u64 = match try child.read_stdout_within(mut out, 10_000_000u64) { .Ok(n) => n, .Err(_) => 0u64 }
+        if e == 0u64 && o == 0u64 { break }
+    }
+    child.abort()
+    if err.len() > ERROR_LIMIT { err.consume(err.len() - ERROR_LIMIT) }
+    let code: i32 = match status {
+        .Some(.Code { code }) => code.to_i32()
+        _ => -1
+    }
+    let bytes = Vec.new<u8>()
+    for b in out.view_of() { bytes.push(b) }
+    Ran { code: code, out: bytes, err: lossy(err.view_of()), ended: .Done }
+}
+
+priv fn run(argv: [str], cancel: std.sync.Shared<std.sync.Atomic<bool>>, seconds: u64) -> Ran needs { std.sys.Process, std.sys.Clock } {
+    run_bounded(argv, [], seconds, [], cancel)
+}
+
+/// A whole ssh command, as `omcore.ssh_argv` builds it, as a reply for `panels`.
+/// For any connection the launcher makes, so that none can open a window.
+pub fn run_ssh(argv: [str], input: [u8], seconds: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> panels.Reply
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let ran = run_bounded(argv, input, seconds, [], cancel)
+    panels.Reply { code: ran.code, out: ran.out.clone(), err: ran.err.clone() }
+}
+
+// The user's configuration.
+
+priv fn ssh_program(paths: omcore.Paths) -> str {
+    if paths.ssh.is_empty() { SSH.clone() } else { paths.ssh.clone() }
+}
+
+/// ssh and the `-F` of a test configuration, if any.
+priv fn ssh_base(paths: omcore.Paths) -> Vec<str> {
+    let argv: Vec<str> = [ssh_program(paths)]
+    if paths.fixture_ssh_config is .Some(config) {
+        argv.push("-F")
+        argv.push(config.clone())
+    }
+    argv
+}
+
+/// `ssh -G`: what ssh will really use. `options` come before the destination.
+priv fn configuration(paths: omcore.Paths, destination: str, options: [str], cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Ran
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let argv = ssh_base(paths)
+    argv.push("-G")
+    for option in options { argv.push(option.clone()) }
+    argv.push("--")
+    argv.push(destination.clone())
+    run(argv.view_of(), cancel, 15u64)
+}
+
+/// The home folder of the account database, which is what ssh expands `~` to,
+/// whatever `HOME` says.
+priv fn account_home(cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let id = run(["/usr/bin/id", "-u"], cancel, 5u64)
+    if id.code != 0 { return .None }
+    let entry = run(["/usr/bin/getent", "passwd", lossy(id.out.view_of())], cancel, 5u64)
+    if entry.code != 0 { return .None }
+    let home = lossy(entry.out.view_of()).split(":").get_cloned(5u64) ?? ""
+    if home.starts_with("/") { .Some(home.clone()) } else { .None }
+}
+
+priv fn expanded(path: str, home: str) -> str {
+    if path.starts_with("~/") { "$home${path[1u64..path.len()]}" } else { path.clone() }
+}
+
+/// The file a new key belongs in: the first of UserKnownHostsFile, which is
+/// where ssh itself would put it. None when that keeps no record.
+priv fn write_target(config: str, home: str) -> Option<str> {
+    let list: str = omcore.ssh_setting(config, "userknownhostsfile")
+    if !home.is_empty() { list = list.replace("$home/", "~/") }
+    let first = list.split(" ").get_cloned(0u64) ?? ""
+    let lower = std.text.lower(first)
+    if lower.is_empty() || lower == "none" || lower == "/dev/null" { return .None }
+    let path = expanded(first, home)
+    if path.starts_with("/") { .Some(path) } else { .None }
+}
+
+/// One machine of a ProxyJump list.
+priv struct Hop { host: str, user: str, port: str }
+
+priv fn plain_word(word: str) -> bool {
+    if word.is_empty() || word.starts_with("-") { return false }
+    for i in 0..word.len() {
+        let b = word.byte(i)
+        if b <= 32u8 || b == 127u8 { return false }
+    }
+    true
+}
+
+/// `[user@]host[:port]` or an `ssh://` URI, as ProxyJump takes them.
+priv fn parse_hop(spec: str) -> Option<Hop> {
+    let rest: str = spec.trim().clone()
+    if rest.starts_with("ssh://") {
+        rest = rest[6u64..rest.len()].clone()
+        if rest.ends_with("/") { rest = rest[0u64..rest.len() - 1u64].clone() }
+    }
+    let user = ""
+    for i in 0..rest.len() {
+        // The last '@': a user name may hold one.
+        if rest.byte(rest.len() - 1u64 - i) == '@' {
+            let at = rest.len() - 1u64 - i
+            user = rest[0u64..at].clone()
+            rest = rest[at + 1u64..rest.len()].clone()
+            break
+        }
+    }
+    let host: str = rest.clone()
+    let port = ""
+    if rest.starts_with("[") {
+        let inner: str = rest[1u64..rest.len()].clone()
+        let parts = inner.split("]")
+        if parts.len() != 2u64 { return .None }
+        host = parts.get_cloned(0u64) ?? ""
+        let tail = parts.get_cloned(1u64) ?? ""
+        if tail.starts_with(":") { port = tail[1u64..tail.len()].clone() } else if !tail.is_empty() { return .None }
+    } else {
+        let parts = rest.split(":")
+        // More than one colon is a bare IPv6 address.
+        if parts.len() == 2u64 {
+            host = parts.get_cloned(0u64) ?? ""
+            port = parts.get_cloned(1u64) ?? ""
+        }
+    }
+    if !plain_word(host) || (!user.is_empty() && !plain_word(user)) { return .None }
+    if !port.is_empty() && omcore.port_from(std.num.parse_u64(port) ?? 0u64).is_none() { return .None }
+    .Some(Hop { host: host, user: user, port: port })
+}
+
+priv fn jump_list(config: str) -> Vec<str> {
+    let jump = omcore.ssh_setting(config, "proxyjump")
+    if jump.is_empty() || jump == "none" { return Vec.new() }
+    jump.split(",")
+}
+
+priv fn hop_options(hop: Hop) -> Vec<str> {
+    let options = Vec.new<str>()
+    if !hop.port.is_empty() { options.push("-p"); options.push(hop.port.clone()) }
+    if !hop.user.is_empty() { options.push("-l"); options.push(hop.user.clone()) }
+    options
+}
+
+// known_hosts.
+
+priv enum Listing {
+    Unlisted
+    Listed
+    /// This file could not be checked.
+    Unchecked(str)
+}
+
+/// A file's text, "" when there is none. None when it is there and cannot be
+/// read as a file.
+priv fn file_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    match try std.sys.Fs.read_regular_bounded(path, KNOWN_LIMIT) {
+        .Ok(found) => .Some(lossy(found.view_of()))
+        .Err(e) => if e.kind is .NotFound { .Some("") } else { .None }
+    }
+}
+
+/// Whether `ssh-keygen -F` output names this host. A revocation for a pattern,
+/// such as `@revoked *`, is about a key and not about this host; `revoked`
+/// checks those against the key offered.
+priv fn names_the_host(found: str) -> bool {
+    for line in found.lines() {
+        let line = line.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let fields = line.split(" ")
+        if (fields.get_cloned(0u64) ?? "") != "@revoked" { return true }
+        let pattern = fields.get_cloned(1u64) ?? ""
+        if !pattern.contains("*") && !pattern.contains("?") { return true }
+    }
+    false
+}
+
+/// Whether any of `files` lists any of `names`, hashed or not and with any key
+/// or marker.
+priv fn listing(names: [str], files: [str], cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Listing
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    for file in files {
+        // Looked at first: ssh-keygen would wait forever on a pipe.
+        let .Some(contents) = file_text(file) else { return .Unchecked(file.clone()) }
+        if contents.is_empty() { continue }
+        for name in names {
+            let found = run([KEYGEN, "-F", name.clone(), "-f", file.clone()], cancel, 10u64)
+            let said = lossy(found.out.view_of())
+            match omcore.lookup_verdict(found.code, said) {
+                .Some(listed) => { if listed && names_the_host(said) { return .Listed } }
+                .None => return .Unchecked(file.clone())
+            }
+        }
+    }
+    .Unlisted
+}
+
+/// Whether any of `files` revokes a key in `lines`, under whatever name.
+priv fn revoked(files: [str], lines: str) -> bool needs { std.sys.Fs } {
+    for file in files {
+        let contents: str = file_text(file) ?? ""
+        for known in contents.lines() {
+            let known = known.trim()
+            if !known.starts_with("@revoked") { continue }
+            for line in lines.lines() {
+                let key = line.split(" ").get_cloned(2u64) ?? ""
+                if !key.is_empty() && known.contains(key) { return true }
+            }
+        }
+    }
+    false
+}
+
+/// Key lines are three printable words, none of them a marker or comment.
+priv fn key_lines_sound(lines: str) -> bool {
+    let count = 0u64
+    for line in lines.lines() {
+        for i in 0..line.len() {
+            let b = line.byte(i)
+            if b < 32u8 || b > 126u8 { return false }
+        }
+        if line.split(" ").len() != 3u64 || line.starts_with("@") || line.starts_with("#") || line.starts_with(" ") { return false }
+        count += 1u64
+    }
+    count > 0u64 && count <= 4u64 && lines.ends_with("\n")
+}
+
+// A private folder for the scan.
+
+priv fn scratch_folder(parent: str) -> Option<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let _ = try std.sys.Fs.make_dir_all(parent)
+    let folder: str = "$parent/scan-${std.sys.Process.pid()}-${std.sys.Clock.now()}"
+    if (try std.sys.Fs.create_dir_mode(folder, 448u32)).is_err() { return .None }
+    .Some(folder)
+}
+
+// Saying why.
+
+/// `text` from ssh or a machine, fit to show: one or two short lines.
+priv fn said(text: str) -> str { omcore.alert_text(text) }
+
+/// The private key files of `config` that need a passphrase the agent has not
+/// been given, or that ssh ignores for their permissions, as a sentence.
+priv fn key_trouble(config: str, home: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    let agent = omcore.ssh_setting(config, "identityagent")
+    let environment = Vec.new<str>()
+    if !agent.is_empty() && agent != "SSH_AUTH_SOCK" { environment.push("SSH_AUTH_SOCK=${expanded(agent, home)}") }
+    for line in config.lines() {
+        if !line.starts_with("identityfile ") { continue }
+        let path = expanded(line[13u64..line.len()].trim().clone(), home)
+        if !path.starts_with("/") || (try std.sys.Fs.lstat(path)).is_err() { continue }
+        // An empty passphrase, given outright, so it never asks.
+        let tried = run([KEYGEN, "-y", "-P", "", "-f", path.clone()], cancel, 10u64)
+        if tried.code == 0 { continue }
+        let why = std.text.lower(tried.err)
+        if why.contains("unprotected private key file") || why.contains("are too open") {
+            return .Some("The SSH key $path can be read by others, so ssh ignores it. Run chmod 600 on it, then try again.")
+        }
+        if !why.contains("incorrect passphrase") { continue }
+        let shown = run([KEYGEN, "-l", "-E", "sha256", "-f", path.clone()], cancel, 10u64)
+        let print = lossy(shown.out.view_of()).split(" ").get_cloned(1u64) ?? ""
+        let held = run_bounded([SSH_ADD, "-l", "-E", "sha256"], [], 5u64, environment.view_of(), cancel)
+        if !print.is_empty() && lossy(held.out.view_of()).contains(print) { continue }
+        return .Some("The SSH key $path needs a passphrase and is not in ssh-agent, so it could not be used. Run ssh-add $path, then try again.")
+    }
+    .None
+}
+
+/// `key_trouble` for `target`, then for each of its jump hosts.
+priv fn any_key_trouble(paths: omcore.Paths, config: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Option<str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    let home: str = account_home(cancel) ?? ""
+    if key_trouble(config, home, cancel) is .Some(why) { return .Some(why.clone()) }
+    for spec in jump_list(config) {
+        let .Some(hop) = parse_hop(spec) else { continue }
+        let through = configuration(paths, hop.host, hop_options(hop).view_of(), cancel)
+        if through.code != 0 { continue }
+        if key_trouble(lossy(through.out.view_of()), home, cancel) is .Some(why) { return .Some(why.clone()) }
+    }
+    .None
+}
+
+priv fn settings(paths: omcore.Paths, target: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let asked = configuration(paths, target, [], cancel)
+    if asked.code == 0 { lossy(asked.out.view_of()) } else { "" }
+}
+
+/// Why the account was refused, from the methods the server offered.
+priv fn refusal(paths: omcore.Paths, target: str, stderr: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    let lower = std.text.lower(stderr)
+    let offered: str = (lower.split("permission denied (").get_cloned(1u64) ?? "").split(")").get_cloned(0u64) ?? ""
+    if !offered.is_empty() && !offered.contains("publickey") {
+        return "$target accepts only a password, and omsubsys signs in with SSH keys. Turn on public key login there and add your key with ssh-copy-id."
+    }
+    if any_key_trouble(paths, settings(paths, target, cancel), cancel) is .Some(why) { return why.clone() }
+    "$target accepted none of your SSH keys. Add your public key to ~/.ssh/authorized_keys there, or load the right key with ssh-add."
+}
+
+/// The way through a jump host or ProxyCommand failed. ssh throws away what
+/// that program says when it keeps the connection for sharing, so only the
+/// settings can tell why.
+priv fn blocked(paths: omcore.Paths, target: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    if any_key_trouble(paths, settings(paths, target, cancel), cancel) is .Some(why) { return why.clone() }
+    "Could not get through the jump host or proxy to $target. Run ssh $target in a terminal to see why."
+}
+
+/// What a failed connection to `target` means, in a sentence, or "" when ssh's
+/// own words say it best.
+priv fn explanation(paths: omcore.Paths, target: str, code: i32, stderr: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    // ssh's own failures are 255; anything else came from the machine.
+    if code != 255 && code != -1 { return "" }
+    let lower = std.text.lower(stderr)
+    if lower.contains("could not resolve hostname") {
+        return "The name of $target, or of a machine on the way to it, was not found. Check the spelling, your DNS and your VPN."
+    }
+    if lower.contains("remote host identification has changed") || lower.contains("host key has changed") {
+        return "A host key for $target, or for a machine on the way to it, has changed, so the connection was refused."
+    }
+    if lower.contains("connection refused") { return "$target refused the connection. Check that the machine is running SSH on that port." }
+    if lower.contains("no route to host") || lower.contains("network is unreachable") { return "There is no network route to $target." }
+    if lower.contains("timed out") || lower.contains("timeout, server") { return "$target did not answer in time." }
+    if lower.contains("permission denied (") { return refusal(paths, target, stderr, cancel) }
+    if lower.contains("unknown port 65535") { return blocked(paths, target, cancel) }
+    ""
+}
+
+/// A failed reply with a clear first line added, keeping ssh's words after it so
+/// that `panels` still tells the failures apart. For the replies of `List`.
+pub fn explain_reply(paths: omcore.Paths, target: str, move reply: panels.Reply, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> panels.Reply
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    if reply.code == 0 || !panels.usable(target) { return reply }
+    let why = explanation(paths, target, reply.code, reply.err, cancel)
+    if !why.is_empty() { reply.err = "$why\n${reply.err}" }
+    reply
+}
+
+// Scan.
+
+/// What `panels.State.scanned` takes.
+pub struct Scanned {
+    /// The type and SHA256 fingerprint of each key, on lines of their own.
+    pub prints: str = ""
+    /// The known_hosts lines to save if the user accepts.
+    pub lines: str = ""
+    pub file: str = ""
+    pub error: str = ""
+    /// The host has a key on record, or the one offered is revoked: there is
+    /// nothing to accept.
+    pub on_record: bool = false
+}
+
+priv fn refused(move error: str) -> Scanned { Scanned { error: error } }
+
+priv const NOT_HERE: str = "This host key cannot be checked safely here. Connect once with ssh in a terminal and compare its fingerprint."
+
+/// What the configuration says about known_hosts for `target`.
+priv struct Record {
+    names: Vec<str>
+    files: Vec<str>
+    file: str
+    config: str
+}
+
+priv enum Looked {
+    Found(Record)
+    Refused(str)
+}
+
+priv fn look(paths: omcore.Paths, target: str, home: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Looked
+    needs { std.sys.Process, std.sys.Clock }
+{
+    let asked = configuration(paths, target, [], cancel)
+    if asked.ended == .Cancelled { return .Refused("Cancelled.") }
+    if asked.code != 0 { return .Refused("Could not read your SSH settings for $target. ${said(asked.err)}") }
+    let config = lossy(asked.out.view_of())
+    let names = omcore.lookup_names(config)
+    let .Some(files) = omcore.known_files(config, home, "") else {
+        return .Refused("Your SSH settings name known_hosts in a way that cannot be checked (KnownHostsCommand, or a path with a space). $NOT_HERE")
+    }
+    if names.is_empty() || files.is_empty() { return .Refused("Your SSH settings name no host or no known_hosts file. $NOT_HERE") }
+    let .Some(file) = write_target(config, home) else {
+        return .Refused("Your SSH settings keep no known_hosts file for $target (UserKnownHostsFile), so a key cannot be saved.")
+    }
+    if files[0u64] != file { return .Refused("Could not tell which known_hosts file to write. $NOT_HERE") }
+    .Found(Record { names: names, files: files, file: file, config: config })
+}
+
+/// Why the key cannot be read through the jump hosts of `config`, or "". ssh
+/// checks each of them as the user's settings say, so those settings must be
+/// strict and the key of each must already be known.
+priv fn jumps_refused(paths: omcore.Paths, config: str, home: str, depth: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    for spec in jump_list(config) {
+        let .Some(hop) = parse_hop(spec) else { return "A jump host in your SSH settings cannot be read. $NOT_HERE" }
+        if depth >= HOPS { return "Your SSH settings chain too many jump hosts. $NOT_HERE" }
+        let asked = configuration(paths, hop.host, hop_options(hop).view_of(), cancel)
+        if asked.code != 0 { return "Could not read your SSH settings for the jump host ${hop.host}. $NOT_HERE" }
+        let through = lossy(asked.out.view_of())
+        let strict = omcore.ssh_setting(through, "stricthostkeychecking")
+        if strict != "ask" && strict != "true" {
+            return "Your SSH settings let the jump host ${hop.host} be accepted without checking its key (StrictHostKeyChecking), so no key can be trusted through it."
+        }
+        let names = omcore.lookup_names(through)
+        let .Some(files) = omcore.known_files(through, home, "") else { return "The known_hosts files of the jump host ${hop.host} cannot be checked. $NOT_HERE" }
+        match listing(names.view_of(), files.view_of(), cancel) {
+            .Listed => {}
+            .Unlisted => return "The jump host ${hop.host} is not in known_hosts yet. Connect to it once with ssh in a terminal, check its key, then try again."
+            .Unchecked(file) => return "Could not check $file for the jump host ${hop.host}."
+        }
+        let further = jumps_refused(paths, through, home, depth + 1u64, cancel)
+        if !further.is_empty() { return further }
+    }
+    ""
+}
+
+/// The one connection that is not strict: it records the key in `scratch`, which
+/// nothing else reads, offers no way to sign in, and shares and forwards
+/// nothing. ssh makes it, not ssh-keyscan, so that the user's address, port,
+/// alias, jump hosts and algorithms all apply.
+priv fn scan_argv(paths: omcore.Paths, target: str, scratch: str, hashed: bool) -> Vec<str> {
+    let argv = ssh_base(paths)
+    let known: str = "-oUserKnownHostsFile=${omcore.quoted_path(scratch)}"
+    argv.push(known)
+    argv.push(if hashed { "-oHashKnownHosts=yes" } else { "-oHashKnownHosts=no" })
+    for a in ["-T", "-a", "-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=accept-new", "-oGlobalKnownHostsFile=/dev/null",
+        "-oKnownHostsCommand=none", "-oVerifyHostKeyDNS=no", "-oCheckHostIP=no", "-oUpdateHostKeys=no",
+        "-oPreferredAuthentications=none", "-oPubkeyAuthentication=no", "-oPasswordAuthentication=no",
+        "-oKbdInteractiveAuthentication=no", "-oGSSAPIAuthentication=no", "-oHostbasedAuthentication=no",
+        "-oClearAllForwardings=yes", "-oPermitLocalCommand=no", "-oRemoteCommand=none", "-oControlMaster=no",
+        "-oControlPath=none", "-oConnectTimeout=8", "-oConnectionAttempts=1", "-oLogLevel=ERROR", "--"] {
+        argv.push(a.clone())
+    }
+    argv.push(target.clone())
+    argv.push("exit")
+    argv
+}
+
+/// Reads an unknown host's key without trusting it.
+pub fn scan_host_key(paths: omcore.Paths, target: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Scanned
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    if !panels.usable(target) { return refused("This SSH address cannot be used.") }
+    if omcore.lab_transport(paths).is_some() { return refused("A lab transport has no host keys.") }
+    let .Some(home) = account_home(cancel) else { return refused("Could not find your home folder. $NOT_HERE") }
+    let record = match look(paths, target, home, cancel) {
+        .Found(record) => record
+        .Refused(why) => return refused(why.clone())
+    }
+    match listing(record.names.view_of(), record.files.view_of(), cancel) {
+        .Listed => return Scanned { on_record: true }
+        .Unlisted => {}
+        .Unchecked(file) => return refused("Could not check $file, so no key can be trusted here.")
+    }
+    let lax = jumps_refused(paths, record.config, home, 0u64, cancel)
+    if !lax.is_empty() { return refused(lax) }
+    let .Some(folder) = scratch_folder(paths.directory) else { return refused("Could not make a temporary folder in ${paths.directory}.") }
+    let scratch: str = "$folder/known_hosts"
+    let found = if scratch.contains("$${") {
+        refused(NOT_HERE.clone())
+    } else {
+        learn(paths, target, record, scratch, cancel)
+    }
+    let _ = try std.sys.Fs.remove_tree(folder)
+    found
+}
+
+priv fn learn(paths: omcore.Paths, target: str, record: Record, scratch: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> Scanned
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    let hashed = omcore.ssh_setting(record.config, "hashknownhosts") == "yes"
+    let asked = run(scan_argv(paths, target, scratch, hashed).view_of(), cancel, 30u64)
+    if asked.ended == .Cancelled { return refused("Cancelled.") }
+    let lines = omcore.host_key_lines(file_text(scratch) ?? "")
+    if lines.is_empty() {
+        if std.text.lower(asked.err).contains("revoked") { return Scanned { on_record: true } }
+        if asked.ended == .TimedOut { return refused("$target did not answer in time.") }
+        let why = explanation(paths, target, asked.code, asked.err, cancel)
+        return refused(if why.is_empty() { "The machine did not give its host key. ${said(asked.err)}" } else { why })
+    }
+    if !key_lines_sound(lines) { return refused("The machine’s key could not be read. $NOT_HERE") }
+    if !kept_under(record.names.view_of(), scratch, cancel) { return refused("ssh filed the key under an unexpected name. $NOT_HERE") }
+    if revoked(record.files.view_of(), lines) { return Scanned { on_record: true } }
+    let listed = run_bounded([KEYGEN, "-l", "-E", "sha256", "-f", "-"], std.bytes.of_str(lines).view_of(), 10u64, [], cancel)
+    let prints = omcore.key_fingerprints(lossy(listed.out.view_of()))
+    if listed.code != 0 || prints.lines().len() != lines.lines().len() * 2u64 { return refused("Could not fingerprint the key. $NOT_HERE") }
+    Scanned { prints: prints, lines: lines, file: record.file.clone() }
+}
+
+/// Whether the key file at `path` lists one of `names`.
+priv fn kept_under(names: [str], path: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+    needs { std.sys.Process, std.sys.Clock }
+{
+    for name in names {
+        if run([KEYGEN, "-F", name.clone(), "-f", path.clone()], cancel, 10u64).code == 0 { return true }
+    }
+    false
+}
+
+// Save.
+
+/// Adds the accepted `lines`, exactly as scanned, to `file`, after looking the
+/// host up again: the settings or the files may have changed since.
+pub fn save_host_key(paths: omcore.Paths, target: str, file: str, lines: str, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> panels.Saved
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs }
+{
+    if !panels.usable(target) || omcore.lab_transport(paths).is_some() { return .Failed("This SSH address cannot be used.") }
+    if !key_lines_sound(lines) { return .Failed("There is no host key to save.") }
+    let .Some(home) = account_home(cancel) else { return .Failed("Could not find your home folder.") }
+    let record = match look(paths, target, home, cancel) {
+        .Found(record) => record
+        .Refused(why) => return .Failed(why.clone())
+    }
+    if record.file != file { return .Failed("The SSH settings changed. Try again.") }
+    match listing(record.names.view_of(), record.files.view_of(), cancel) {
+        .Listed => return .OnRecord
+        .Unlisted => {}
+        .Unchecked(unread) => return .Failed("Could not check $unread, so the key was not saved.")
+    }
+    if revoked(record.files.view_of(), lines) { return .OnRecord }
+    let .Some(folder) = scratch_folder(paths.directory) else { return .Failed("Could not make a temporary folder in ${paths.directory}.") }
+    let scratch: str = "$folder/accepted"
+    let matching = (try std.sys.Fs.write_atomic(scratch, std.bytes.of_str(lines).view_of())).is_ok() &&
+        kept_under(record.names.view_of(), scratch, cancel)
+    let _ = try std.sys.Fs.remove_tree(folder)
+    if !matching { return .Failed("The SSH settings changed. Try again.") }
+    if is_cancelled(cancel) { return .Failed("Cancelled.") }
+    match append_known_hosts(file, lines) {
+        .Ok(_) => .Written
+        .Err(why) => .Failed(why.clone())
+    }
+}
+
+/// The folders of `path` that are missing, made owner-only.
+priv fn make_private_parents(path: str) -> bool needs { std.sys.Fs } {
+    let prefix = ""
+    let parts = path.split("/")
+    if parts.len() < 2u64 { return false }
+    for i in 1u64..parts.len() - 1u64 {
+        prefix.push("/")
+        prefix.push(parts.get_cloned(i) ?? "")
+        match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(prefix)) {
+            .Ok(found) => { if !(found.kind is .Dir) { return false } }
+            .Err(e) => {
+                if !(e.kind is .NotFound) { return false }
+                if (try std.sys.Fs.create_dir_mode(prefix, 448u32)).is_err() { return false }
+            }
+        }
+    }
+    true
+}
+
+/// Appends `lines` to the known_hosts file `path`, making it with mode 0600 and
+/// its folder with 0700 when missing. The file is only ever appended to, so a
+/// link to it stays a link, its mode stays the user's, and what someone else
+/// appends meanwhile is kept. A write that fails part way is taken back.
+priv fn append_known_hosts(path: str, lines: str) -> Result<(), str> needs { std.sys.Fs } {
+    if !path.starts_with("/") || !make_private_parents(path) { return .Err("Could not make the folder for $path.") }
+    // Looked at before opening, which would wait forever on a pipe.
+    match try std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) {
+        .Ok(found) => { if !(found.kind is .File) { return .Err("$path is not a file.") } }
+        .Err(e) => { if !(e.kind is .NotFound) { return .Err("Could not look at $path: ${e.kind}") } }
+    }
+    let .Some(existing) = file_text(path) else { return .Err("Could not read $path.") }
+    let fd = match try std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .Append, 384u32) {
+        .Ok(opened) => opened
+        .Err(e) => return .Err("Could not write $path: ${e.kind}")
+    }
+    let blob = ""
+    let ends = std.sys.Fs.read_regular_bounded(path, KNOWN_LIMIT) catch { _ => std.bytes.Bytes.new() }
+    if ends.len() > 0u64 && ends.view_of()[ends.len() - 1u64] != '\n' { blob.push("\n") }
+    blob.push(lines)
+    let before: u64 = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    let written = try {
+        std.sys.Fs.write_all(fd, std.bytes.of_str(blob).view_of())?
+        std.sys.Fs.sync(fd, .Stable)?
+    }
+    let out: Result<(), str> = match move written {
+        .Ok(_) => .Ok(())
+        .Err(e) => {
+            take_back(fd, before, blob)
+            .Err("Could not save the host key to $path: ${e.kind}")
+        }
+    }
+    std.sys.Fs.close_quiet(move fd)
+    out
+}
+
+/// Removes a part of `blob` left at the end of the file, and nothing else.
+priv fn take_back(fd: std.os.Fd, before: u64, blob: str) needs { std.sys.Fs } {
+    let now: u64 = std.sys.Fs.size(fd) catch { _ => 0u64 }
+    if now > before && now - before <= blob.len() {
+        let _ = try std.sys.Fs.truncate(fd, before)
+    }
+}
