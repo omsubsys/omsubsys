@@ -8,6 +8,9 @@ priv const IPC_REMOVE: i32 = 0
 priv const OWNER_ONLY: i32 = 0o600
 /// Segments grow in steps, so that a drag does not make one per pixel.
 priv const SEGMENT_STEP: u64 = 1_048_576
+/// No window is drawn larger than this, about two 8K screens: a size the guest
+/// chose must not run the viewer out of memory.
+priv const MAX_FRAME_BYTES: u64 = 268_435_456
 /// The most a request can be without BIG-REQUESTS.
 priv const MAX_REQUEST: u64 = 262140
 
@@ -141,6 +144,7 @@ fn Backend.present(mut b: Backend, i: u64) needs { System, std.os.Libc } fails {
     let .Some(picture) = b.windows[i].picture else { return }
     let exact = picture.width == size.width && picture.height == size.height
     let bytes = size.width.to_u64() * size.height.to_u64() * 4
+    if bytes > MAX_FRAME_BYTES { return }
     b.windows[i].fitted = if exact { Vec.new<u8>() } else { fit_pixels(picture, size) }
     b.put(i, bytes)?
 }
