@@ -50,8 +50,9 @@ pub struct Modifiers {
 
 @derive(Copy, Eq, Show)
 pub struct Key {
-    /// The physical key: the same for a press and its release, whatever the
-    /// modifiers or layout did in between.
+    /// The physical key, as the X keycode (the evdev code plus 8), which
+    /// shortcuts from non-Latin layouts rely on: the same for a press and its
+    /// release, whatever the modifiers or layout did in between.
     pub code: u32
     /// What the key gives under the current layout and modifiers, numbered as
     /// the guest agent numbers keys. A dead key gives its dead symbol.

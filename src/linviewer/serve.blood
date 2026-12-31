@@ -44,9 +44,17 @@ pub struct Agent {
     pub app: str
 }
 
+/// `argv`, an ssh line, without a password window. `BatchMode` is not enough:
+/// ssh does not pass it on to the ssh it starts for a jump host.
+fn unasking(argv: [str]) -> Vec<str> {
+    let quiet: Vec<str> = ["/usr/bin/env", "-u", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE=never"]
+    for word in argv { quiet.push(word.clone()) }
+    quiet
+}
+
 pub fn Agent.argv(a: Agent, args: [str]) -> Vec<str> {
     let command = omcore.agent_command(false, "", args)
-    omcore.ssh_argv(a.paths, a.host, .Interactive, command)
+    unasking(omcore.ssh_argv(a.paths, a.host, .Interactive, command).view_of())
 }
 
 /// The worker of one SSH stream.

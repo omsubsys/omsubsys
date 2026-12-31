@@ -1,0 +1,169 @@
+/// Drives the real window from lines on standard input, and says what comes
+/// back on standard error. `tests/test_linwindow.py` talks to it.
+namespace linwindow.probe
+
+priv const STDIN: i32 = 0
+priv const POLL_IN: i16 = 1
+
+pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    provide { linwindow.System, linwindow.Desktop.Native } { drive() }
+    0u8
+}
+
+/// What has arrived on standard input, without waiting. `.None` once it ends.
+priv fn read_input(mut pending: std.bytes.Bytes) -> bool needs { std.os.Libc } {
+    loop {
+        let fds = std.os.poll_batch(STDIN, POLL_IN)
+        let ready = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), 0) catch { std.os.Errno { .. } => 0 }
+        if ready <= 0 { return true }
+        let chunk = std.bytes.Bytes.zeroed(4096)
+        let count = std.os.Libc.read(STDIN, mut chunk.slice_mut(0, 4096)) catch { std.os.Errno { .. } => 0i64 }
+        if count <= 0 { return false }
+        pending.push_bytes(chunk.view_range(0, count.to_u64()))
+    }
+}
+
+priv fn take_line(mut pending: std.bytes.Bytes) -> Option<str> {
+    for i in 0..pending.len() {
+        if pending.byte(i) != '\n' { continue }
+        let line = std.bytes.Bytes.new()
+        line.push_bytes(pending.view_range(0, i))
+        pending.consume(i + 1)
+        return .Some(line.into_str_lossy())
+    }
+    .None
+}
+
+priv fn number(parts: Vec<str>, i: u64) -> i64 {
+    if i >= parts.len() { return 0 }
+    std.num.parse_i64(parts[i]) catch { std.Malformed { .. } | std.Overflow { .. } => 0 }
+}
+
+priv fn word(parts: Vec<str>, i: u64) -> str {
+    if i < parts.len() { parts[i].clone() } else { "" }
+}
+
+priv fn window_of(parts: Vec<str>) -> linwindow.WindowId {
+    linwindow.WindowId { raw: number(parts, 1).to_u32() }
+}
+
+priv fn size_of(parts: Vec<str>, from: u64) -> linwindow.Size {
+    linwindow.Size { width: number(parts, from).to_u32(), height: number(parts, from + 1).to_u32() }
+}
+
+/// Every pixel says where it is, so a reading back can tell: blue is x, green
+/// is y, red their high bits; `seed` flips the blue.
+priv fn pattern(size: linwindow.Size, seed: u32) -> omcore.Picture {
+    let out = std.bytes.Bytes.with_capacity(size.width.to_u64() * size.height.to_u64() * 4)
+    for y in 0..size.height {
+        for x in 0..size.width {
+            let red = ((x >> 8) & 0x0f) | (((y >> 8) & 0x0f) << 4)
+            out.push_u32_le(0xff000000 | (red << 16) | ((y & 0xff) << 8) | ((x & 0xff) ^ seed))
+        }
+    }
+    omcore.Picture { width: size.width, height: size.height, pixels: out.into_vec() }
+}
+
+priv fn popup_of(parts: Vec<str>) -> linwindow.Popup {
+    linwindow.Popup {
+        parent: window_of(parts)
+        at: linwindow.Point { x: number(parts, 2).to_i32(), y: number(parts, 3).to_i32() }
+        size: size_of(parts, 4)
+        kind: if word(parts, 6) == "tooltip" { .Tooltip } else { .Menu }
+    }
+}
+
+priv fn report(id: Result<linwindow.WindowId, str>) needs { std.sys.Stdio } {
+    match id {
+        .Ok(window) => std.sys.Stdio.eprintln("opened ${window.raw}")
+        .Err(why) => std.sys.Stdio.eprintln("failed $why")
+    }
+}
+
+priv fn run(line: str) needs { linwindow.Desktop, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let parts = line.split(" ")
+    let window = window_of(parts)
+    match word(parts, 0) {
+        "identify" => linwindow.Desktop.identify(linwindow.Identity { id: word(parts, 1), name: word(parts, 1) })
+        "open" => {
+            let title = if parts.len() > 3 { parts[3].clone() } else { "probe" }
+            match try linwindow.Desktop.open(title.replace("_", " "), size_of(parts, 1)) {
+                .Ok(id) => report(.Ok(id))
+                .Err(e) => report(.Err(e.why.clone()))
+            }
+        }
+        "popup" => match try linwindow.Desktop.open_popup(popup_of(parts)) {
+            .Ok(id) => report(.Ok(id))
+            .Err(e) => report(.Err(e.why.clone()))
+        }
+        "place" => linwindow.Desktop.place_popup(window, linwindow.Popup {
+            parent: linwindow.WindowId { raw: number(parts, 2).to_u32() }
+            at: linwindow.Point { x: number(parts, 3).to_i32(), y: number(parts, 4).to_i32() }
+            size: size_of(parts, 5)
+            kind: .Menu
+        })
+        "show" => linwindow.Desktop.show(window)
+        "hide" => linwindow.Desktop.hide(window)
+        "close" => linwindow.Desktop.close(window)
+        "raise" => linwindow.Desktop.raise(window, word(parts, 2))
+        "title" => linwindow.Desktop.set_title(window, word(parts, 2).replace("_", " "))
+        "resize" => linwindow.Desktop.resize(window, size_of(parts, 2))
+        "size" => {
+            let size = linwindow.Desktop.size(window)
+            std.sys.Stdio.eprintln("size ${size.width} ${size.height}")
+        }
+        "scale" => std.sys.Stdio.eprintln("scale ${linwindow.Desktop.scale_percent(window)}")
+        "draw" => linwindow.Desktop.draw(window, pattern(size_of(parts, 2), number(parts, 4).to_u32()))
+        "icon" => linwindow.Desktop.set_icon(window, pattern(size_of(parts, 2), 0))
+        // bench WINDOW WIDTH HEIGHT TIMES
+        "bench" => {
+            let picture = pattern(size_of(parts, 2), 0)
+            let times = number(parts, 4).to_u64()
+            linwindow.Desktop.draw(window, picture)
+            let began = std.sys.Clock.now()
+            for _ in 0..times { linwindow.Desktop.draw(window, picture) }
+            std.sys.Stdio.eprintln("bench ${(std.sys.Clock.now() - began) / std.num.max(times, 1) / 1000} us")
+        }
+        "getclip" => match linwindow.Desktop.clipboard() {
+            .Some(text) => {
+                let data = std.bytes.Bytes.new()
+                data.push_str(text)
+                try { std.sys.Fs.write(word(parts, 1), data.into_vec())? } catch {
+                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("cannot write")
+                }
+                std.sys.Stdio.eprintln("clip ${text.len()}")
+            }
+            .None => std.sys.Stdio.eprintln("clip none")
+        }
+        "setclip" => {
+            let data = std.sys.Fs.read(word(parts, 1)) catch { std.sys.IoError { .. } => Vec.new<u8>() }
+            let text = std.bytes.Bytes.from_vec(data).into_str_lossy()
+            std.sys.Stdio.eprintln("set ${linwindow.Desktop.set_clipboard(text)}")
+        }
+        "change" => std.sys.Stdio.eprintln("change ${linwindow.Desktop.clipboard_change()}")
+        other => std.sys.Stdio.eprintln("unknown $other")
+    }
+}
+
+priv fn drive() needs { linwindow.Desktop, std.sys.Stdio, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    let pending = std.bytes.Bytes.new()
+    let open = true
+    let waits: u64 = 0
+    while open {
+        for event in linwindow.Desktop.wait(20) {
+            std.sys.Stdio.eprintln("event $event")
+            if event is .DisplayLost { .. } { open = false }
+        }
+        waits += 1
+        if !read_input(mut pending) { open = false }
+        while take_line(mut pending) is .Some(line) {
+            if line == "quit" {
+                open = false
+                break
+            }
+            // waits N: how often `wait` has returned, to show it sleeps.
+            if line == "waits" { std.sys.Stdio.eprintln("waits $waits") } else { run(line) }
+            std.sys.Stdio.eprintln("done")
+        }
+    }
+}

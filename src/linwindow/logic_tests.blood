@@ -1,0 +1,91 @@
+/// The backend's rules that need no X server.
+namespace linwindow
+
+/// Pixel `n` has `n` as its blue and green.
+priv fn numbered(width: u32, height: u32) -> omcore.Picture {
+    let out = std.bytes.Bytes.new()
+    for n in 0..width * height { out.push_u32_le(0xff000000 | (n << 8) | n) }
+    omcore.Picture { width: width, height: height, pixels: out.into_vec() }
+}
+
+priv fn pixel(pixels: Vec<u8>, width: u64, x: u64, y: u64) -> u32 {
+    pixels.view_of().load_u32_le((y * width + x) * 4)
+}
+
+test "an enlargement by a whole number repeats pixels inside aspect_fit's rectangle" {
+    let picture = numbered(3, 2)
+    let size = Size { width: 10, height: 4 }
+    let out = fit_pixels(picture, size)
+    // 6 by 4, two pixels of bar each side.
+    for y in 0..4u64 {
+        assert pixel(out, 10, 1, y) == 0xff000000 && pixel(out, 10, 8, y) == 0xff000000
+        for x in 2..8u64 {
+            let n = ((y / 2) * 3 + (x - 2) / 2).to_u32()
+            assert pixel(out, 10, x, y) == (0xff000000 | (n << 8) | n)
+        }
+    }
+    assert nearly_whole(3839, 1920) && !nearly_whole(2880, 1920) && !nearly_whole(1920, 1920)
+}
+
+test "shrinking to under half averages before sampling" {
+    let pixels = std.bytes.Bytes.new()
+    for y in 0..8u32 {
+        for x in 0..8u32 { pixels.push_u32_le(if (x + y) % 2 == 0 { 0xff000000u32 } else { 0xffffffffu32 }) }
+    }
+    let board = omcore.Picture { width: 8, height: 8, pixels: pixels.into_vec() }
+    let out = fit_pixels(board, Size { width: 2, height: 2 })
+    // Skipping pixels would give black or white.
+    let grey = pixel(out, 2, 0, 0) & 0xff
+    assert grey > 100 && grey < 160
+}
+
+test "settings are read in either byte order and cut short safely" {
+    let data = std.bytes.Bytes.new()
+    data.push_bytes([1u8, 0, 0, 0])
+    data.push_u32_be(1)
+    data.push_u32_be(1)
+    data.push_bytes([0u8, 0])
+    data.push_u16_be(7)
+    data.push_str("Xft/DPI")
+    data.push_byte(0)
+    data.push_u32_be(0)
+    data.push_u32_be(196608)
+    assert setting(data.view_of(), "Xft/DPI") == .Some(196608)
+    assert setting(data.view_of(), "Xft/DPX").is_none()
+    for length in 0..data.len() { assert setting(data.view_range(0, length), "Xft/DPI").is_none() }
+    assert percent(196608) == 200 && percent(1) == 50 && percent(100_000_000) == 500
+    assert resource_dpi("Xft.antialias:\t1\nXft.dpi:\t144\n") == .Some(147456)
+    assert resource_dpi("Xft.dpi: many").is_none() && resource_dpi("").is_none()
+}
+
+test "a key map that is cut short is refused" {
+    let reply = std.bytes.Bytes.zeroed(40)
+    reply.set(15, 2)
+    reply.set(17, 8)
+    reply.set(20, 5)
+    for length in 0..reply.len() + 1 { assert parse_map(reply.view_range(0, length)).is_none() }
+}
+
+test "a group beyond the key's wraps, clamps or redirects" {
+    assert group_of(2, 1) == .Some(1) && group_of(2, 3) == .Some(1)
+    assert group_of(0x42, 3) == .Some(1) && group_of(0x81, 3) == .Some(0)
+    assert group_of(0, 0).is_none()
+}
+
+test "keysyms give their characters" {
+    assert keysym_char(0x61) == 0x61 && keysym_char(0x06c1) == 0x430 && keysym_char(0x07e1) == 0x3b1
+    assert keysym_char(0x01002603) == 0x2603 && keysym_char(0x20ac) == 0x20ac
+    assert keysym_char(0xffb7) == 0x37
+    // Dead and named keys type nothing.
+    assert keysym_char(0xfe51) == 0 && keysym_char(0xff0d) == 0 && keysym_char(0xffe1) == 0
+}
+
+test "tokens and the message that completes them" {
+    assert token_time("host/app/1-2_TIME99999") == .Some(99999)
+    assert token_time("a-wayland-token").is_none() && token_time("x_TIME0").is_none()
+    let message = startup_remove("a\"b\\c")
+    assert message.byte(message.len() - 1) == 0
+    message.truncate(message.len() - 1)
+    assert message.into_str_lossy() == r#"remove: ID="a\"b\\c""#
+    assert clean_title("a\nb\u{0}c") == "abc"
+}

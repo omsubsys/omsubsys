@@ -1,0 +1,171 @@
+/// The rules for popup windows (menus, tooltips, combo lists), apart from
+/// Win32. An agent says which windows are popups; one that cannot leaves every
+/// window ordinary.
+namespace winviewer
+
+/// One viewer window, as the rules need it.
+pub struct Slot {
+    pub id: str
+    /// The parent's id for a popup, "" for an ordinary window.
+    pub parent: str
+    /// It has a window on screen.
+    pub shown: bool
+    /// A menu or the like: it takes keys. A click outside it is the guest's to
+    /// handle, as on Linux.
+    pub menu: bool
+}
+
+/// Where a popup goes: the window that owns it, and whether it is placed by the
+/// pointer because the agent named no window the viewer has.
+pub struct Owner {
+    pub id: str
+    pub by_pointer: bool
+}
+
+/// Anything but an ordinary window is drawn as a popup.
+pub fn is_popup(place: Option<omcore.Place>) -> bool {
+    if place is .Some(p) { p.kind != protocol.PLACE_WINDOW } else { false }
+}
+
+/// A tooltip is a popup that takes no keys and is sent no Escape.
+pub fn is_menu(place: Option<omcore.Place>) -> bool {
+    if place is .Some(p) { p.kind == protocol.PLACE_MENU } else { false }
+}
+
+/// What a shown popup hangs from: its owner's id, Win32 window and guest size,
+/// and where the pointer was if the agent named no owner.
+pub struct Attach {
+    pub parent: str
+    pub owner: u64
+    pub guest: (u32, u32)
+    pub by_pointer: Option<(i32, i32)>
+}
+
+/// `old` is what it hung from before, `.None` for a new showing.
+pub fn attach(place: Option<omcore.Place>, anchors: [(str, u64, (u32, u32))], old: Option<Attach>, pointer: (i32, i32)) -> Option<Attach> {
+    let ids = Vec.new<str>()
+    for anchor in anchors {
+        if anchor.1 != 0 { ids.push(anchor.0.clone()) }
+    }
+    let .Some(found) = popup_owner(place, ids.view_of()) else { return .None }
+    let at: Option<(i32, i32)> = if !found.by_pointer {
+        .None
+    } else if old is .Some(kept) {
+        if kept.by_pointer is .Some(was) { .Some(was) } else { .Some(pointer) }
+    } else {
+        .Some(pointer)
+    }
+    for anchor in anchors {
+        if anchor.0 == found.id { return .Some(Attach { parent: found.id.clone(), owner: anchor.1, guest: anchor.2, by_pointer: at }) }
+    }
+    .None
+}
+
+/// What a loop turn does about where one window hangs.
+pub enum Step {
+    Stay
+    /// Nothing to hang from: a new popup opens as an ordinary window.
+    Ordinary
+    Hang(Attach)
+}
+
+/// The decision `Remote.adopt_owner` applies. `window` is the Win32 window or 0,
+/// `parent` what it last hung from, and `old` the whole of that while it still
+/// stands for this showing.
+pub fn step(id: str, place: Option<omcore.Place>, window: u64, parent: str, has_frame: bool, old: Option<Attach>, anchors: [(str, u64, (u32, u32))], pointer: (i32, i32)) -> Step {
+    // A window already open as an ordinary one stays one.
+    if !is_popup(place) || (window != 0 && parent.is_empty()) { return .Stay }
+    // Hidden: a window with no frame waits for its next showing, unowned.
+    if window != 0 && !has_frame { return .Stay }
+    let others = Vec.new<(str, u64, (u32, u32))>()
+    for anchor in anchors {
+        if anchor.0 != id { others.push((anchor.0.clone(), anchor.1, anchor.2)) }
+    }
+    if attach(place, others.view_of(), old, pointer) is .Some(found) { return .Hang(found) }
+    if window == 0 { .Ordinary } else { .Stay }
+}
+
+/// Whether a popup with a frame is to be shown this turn: it has no window yet,
+/// or its window is hidden. Windows hides an owned window while its owner is
+/// minimised, and that one is left alone.
+pub fn popup_to_show(window: u64, has_parent: bool, hidden: bool, owner_minimised: bool) -> bool {
+    !(has_parent && owner_minimised) && (window == 0 || (has_parent && hidden))
+}
+
+/// The parent the other rules see: none while a popup waits to be shown again.
+pub fn slot_parent(decided: bool, parent: str) -> str {
+    if decided { parent.clone() } else { "" }
+}
+
+/// The owner of a window the agent calls a popup, from `ids`, the ordinary
+/// windows the viewer has. `.None` for an ordinary window. The agent is not
+/// trusted: a parent the viewer does not have counts as none.
+pub fn popup_owner(place: Option<omcore.Place>, ids: [str]) -> Option<Owner> {
+    let .Some(p) = place else { return .None }
+    if p.kind == protocol.PLACE_WINDOW || ids.len() == 0 { return .None }
+    let named = "${p.parent}"
+    for id in ids {
+        if id == named { return .Some(Owner { id: named.clone(), by_pointer: false }) }
+    }
+    .Some(Owner { id: ids[0].clone(), by_pointer: true })
+}
+
+/// Whether the popup at `at` belongs to window `of`, directly or through other
+/// popups.
+pub fn belongs_to(slots: [Slot], at: u64, of: u64) -> bool {
+    let id: str = slots[at].parent.clone()
+    for _ in 0..slots.len() {
+        if id.is_empty() { return false }
+        if id == slots[of].id { return true }
+        let above: str = ""
+        for slot in slots {
+            if slot.id == id { above = slot.parent.clone() }
+        }
+        id = above
+    }
+    false
+}
+
+/// The window whose stream takes a key that Windows gave to window `focused`:
+/// its newest open popup, else itself. Never another ordinary window.
+pub fn key_target(slots: [Slot], focused: u64) -> u64 {
+    let target = focused
+    for i in 0..slots.len() {
+        if slots[i].shown && slots[i].menu && belongs_to(slots, i, focused) { target = i }
+    }
+    target
+}
+
+/// A popup's place on screen: `left`, `top`, `width`, `height`. `origin` is the
+/// parent's client area, `parent` its guest and client sizes, which give the
+/// scale, and `work` the monitor's work area as left, top, right, bottom.
+pub fn popup_rect(origin: (i32, i32), guest: (u32, u32), client: (u32, u32), offset: (i32, i32), size: (u32, u32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let scale: f64 = 1.0
+    let inset: (i32, i32) = (0, 0)
+    if wininput.fit(guest.0, guest.1, client.0, client.1) is .Some(picture) {
+        scale = picture.width.to_f64() / guest.0.to_f64()
+        inset = (picture.x.to_i32(), picture.y.to_i32())
+    }
+    let width = std.num.min((size.0.to_f64() * scale + 0.5).floor().to_u32().to_i32(), work.2 - work.0)
+    let height = std.num.min((size.1.to_f64() * scale + 0.5).floor().to_u32().to_i32(), work.3 - work.1)
+    let left = origin.0 + inset.0 + scaled(offset.0, scale)
+    let top = origin.1 + inset.1 + scaled(offset.1, scale)
+    on_monitor((left, top), (width, height), work)
+}
+
+/// A rectangle of `size` at `at`, or as near as the work area allows.
+pub fn on_monitor(at: (i32, i32), size: (i32, i32), work: (i32, i32, i32, i32)) -> (i32, i32, i32, i32) {
+    let width = std.num.min(size.0, work.2 - work.0)
+    let height = std.num.min(size.1, work.3 - work.1)
+    (std.num.max(work.0, std.num.min(at.0, work.2 - width)), std.num.max(work.1, std.num.min(at.1, work.3 - height)), width, height)
+}
+
+priv fn scaled(v: i32, scale: f64) -> i32 {
+    // The agent's numbers are not trusted.
+    let v = std.num.clamp(v, -65536, 65536)
+    if v < 0 { return 0 - magnitude(0 - v, scale) }
+    magnitude(v, scale)
+}
+
+priv fn magnitude(v: i32, scale: f64) -> i32 { (v.to_f64() * scale + 0.5).floor().to_u32().to_i32()
+}

@@ -29,9 +29,9 @@ pub fn parse_args(args: [str]) -> Option<Request> {
     .Some(Request { host: host, app: app })
 }
 
-pub fn main() -> u8 needs { std.sys.Threads } {
+pub fn main() -> u8 needs { std.sys.Threads, std.os.Libc } {
     provide { std.sys.Host } {
-        provide { linwindow.Desktop.Native } { run() }
+        provide { linwindow.System, linwindow.Desktop.Native } { run() }
     }
 }
 

@@ -73,3 +73,66 @@ test "a failed clipboard write is tried again" {
     clipboard.receive(text.clone(), 1)
     assert clipboard.take_remote(1, .Some("local")) == .Some("guest")
 }
+
+priv fn holding(keys: bool, button: bool) -> wininput.Engine {
+    let engine = wininput.Engine.new(64)
+    engine.focus_gained()
+    engine.set_view((100, 100), (100, 100))
+    if keys {
+        let _ = engine.set_modifiers(wininput.Modifiers { alt: true })
+    }
+    if button {
+        let _ = engine.button(.Left, true, 10, 10)
+    }
+    let _ = engine.drain()
+    engine
+}
+
+test "a menu taking over really releases a held key" {
+    let engine = holding(true, false)
+    let want: Vec<protocol.Input> = [.Key { keysym: wininput.ALT_L, pressed: false }, .ReleaseAll]
+    assert release_held(mut engine, true) == want
+}
+
+test "a menu taking over really releases a held button" {
+    let engine = holding(false, true)
+    let want: Vec<protocol.Input> = [.Button { button: 1, pressed: false }, .ReleaseAll]
+    assert release_held(mut engine, true) == want
+}
+
+test "a dismissed menu lets go first, then gets Escape" {
+    let engine = holding(true, false)
+    let want: Vec<protocol.Input> = [.Key { keysym: wininput.ALT_L, pressed: false }, .ReleaseAll, .Key { keysym: 0xFF1B, pressed: true }, .Key { keysym: 0xFF1B, pressed: false }]
+    assert dismissal(mut engine) == want
+}
+
+test "a key held while a menu appears does not repeat into it" {
+    let menu = wininput.Engine.new(64)
+    menu.focus_gained()
+    let enter = wininput.KeyEvent { vkey: 0x0D, scancode: 0x1C, extended: false }
+    assert ignored_repeat(menu, enter, 0x401C0001i64)
+    // The first press is not a repeat.
+    assert !ignored_repeat(menu, enter, 0x001C0001i64)
+}
+
+test "a key held in a document still repeats" {
+    let document = wininput.Engine.new(64)
+    document.focus_gained()
+    let w = wininput.KeyEvent { vkey: 0x57, scancode: 0x11, extended: false }
+    let _ = document.key_down(w, .Text("w"))
+    let _ = document.drain()
+    assert !ignored_repeat(document, w, 0x40110001i64)
+    let _ = document.key_down(w, .Text("w"))
+    let want: Vec<protocol.Input> = [.Key { keysym: 0x77, pressed: true }]
+    assert document.drain() == want
+}
+
+test "a held input method key keeps reaching the input method" {
+    let engine = wininput.Engine.new(64)
+    engine.focus_gained()
+    // VK_PROCESSKEY and VK_PACKET are never held by the engine.
+    for vkey in [0xE5u16, 0xE7u16] {
+        let key = wininput.KeyEvent { vkey: vkey, scancode: 0x1E, extended: false }
+        assert !ignored_repeat(engine, key, 0x401E0001i64)
+    }
+}

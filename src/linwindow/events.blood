@@ -1,0 +1,286 @@
+/// The server's events, turned into the interface's, and the sleep between.
+namespace linwindow
+
+priv const POLL_IN: i16 = 1
+priv const MILLISECOND: u64 = 1_000_000
+
+/// Sleep until `fd` can be read, or for `ms`. An `fd` of -1 only sleeps.
+priv fn sleep_on(fd: i32, ms: i32) needs { std.os.Libc } {
+    let fds = std.os.poll_batch(fd, POLL_IN)
+    let _ = std.os.Libc.poll(mut fds, std.ffi.CNfds.from_u64(1), ms) catch {
+        // A signal: the caller looks again.
+        std.os.Errno { .. } => 0
+    }
+}
+
+/// Milliseconds from now to `deadline`, rounded up; 0 once it has passed.
+priv fn remaining(deadline: u64) -> i32 needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return 0 }
+    std.num.min((deadline - now + MILLISECOND - 1) / MILLISECOND, 3_600_000).to_u32().to_i32()
+}
+
+fn Backend.wait(mut b: Backend, timeout_ms: u32) -> Vec<Event>
+    needs { System, std.os.Libc, std.sys.Env, std.sys.Fs, std.sys.Clock }
+{
+    let deadline = std.sys.Clock.now() + timeout_ms.to_u64() * MILLISECOND
+    let _ = b.connect()
+    loop {
+        if b.lost.is_empty() {
+            try { b.pump()? } catch {
+                x11.Unavailable { .. } => b.lose(LOST)
+            }
+        }
+        if !b.out.is_empty() { break }
+        let left = remaining(deadline)
+        if left == 0 { break }
+        sleep_on(if b.lost.is_empty() { b.d.socket() } else { -1 }, left)
+    }
+    std.mem.replace(mut b.out, Vec.new<Event>())
+}
+
+/// Handle everything the server has sent, without waiting for more.
+fn Backend.pump(mut b: Backend) needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    loop {
+        let _ = x11.poll_events(mut b.d)?
+        if !b.d.has_events() {
+            // Repainting talks to the server, which can bring more.
+            b.repaint()?
+            let _ = x11.poll_events(mut b.d)?
+            if !b.d.has_events() { break }
+        }
+        for event in x11.take_events(mut b.d) { b.handle(event.view_of())? }
+    }
+    b.expire_transfers()
+}
+
+/// Waits until `deadline` for the first event `wanted` picks, handling the
+/// others as they come.
+fn Backend.await_event(mut b: Backend, deadline: u64, wanted: [u8] -> bool) -> Option<std.bytes.Bytes>
+    needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable }
+{
+    loop {
+        let _ = x11.poll_events(mut b.d)?
+        let taken = x11.take_events(mut b.d)
+        let found: Option<std.bytes.Bytes> = .None
+        let later = Vec.new<std.bytes.Bytes>()
+        for event in taken {
+            if found.is_some() {
+                later.push(event.clone())
+            } else if wanted(event.view_of()) {
+                found = .Some(event.clone())
+            } else {
+                b.handle(event.view_of())?
+            }
+        }
+        if found.is_some() {
+            x11.return_events(mut b.d, later)
+            return found
+        }
+        let left = remaining(deadline)
+        if left == 0 { return .None }
+        if !b.d.has_events() { sleep_on(b.d.socket(), left) }
+    }
+}
+
+/// The server's clock, which selections and activation are timed by.
+fn Backend.server_time(mut b: Backend) -> u32 needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let helper = b.helper
+    let stamp = b.atoms.stamp
+    let _ = x11.set_property(mut b.d, helper, stamp, stamp, 8, std.bytes.of_str("").view_of())?
+    let found = b.await_event(std.sys.Clock.now() + 1000 * MILLISECOND, { event =>
+        x11.event_kind(event) == 28 && event.load_u32_le(4) == helper && event.load_u32_le(8) == stamp
+    })?
+    if found is .Some(event) { b.time = event.view_of().load_u32_le(12) }
+    b.time
+}
+
+fn Backend.handle(mut b: Backend, event: [u8]) needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    if event.len() < 32 { return }
+    let kind = x11.event_kind(event)
+    if b.keys.concerns(kind, event) {
+        b.keys.stale = true
+        return
+    }
+    if b.clip.xfixes_event != 0 && kind == b.clip.xfixes_event {
+        b.owner_changed(event)
+        return
+    }
+    match kind {
+        2 | 3 => b.key_event(event, kind == 2)?
+        4 | 5 => b.button_event(event, kind == 4)?
+        6 => b.motion_event(event)
+        9 | 10 => b.focus_event(event, kind == 9)
+        // Expose.
+        12 => if b.find_x(event.load_u32_le(4)) is .Some(i) { b.windows[i].exposed = true }
+        17 => b.destroyed(event.load_u32_le(8))?
+        22 => b.configured(event)?
+        28 => b.property_changed(event)?
+        29 => b.selection_cleared(event)?
+        30 => b.selection_asked(event)?
+        33 => b.message(event)?
+        _ => {}
+    }
+}
+
+/// The window's state bits as the interface's modifiers.
+fn Backend.input_window(mut b: Backend, event: [u8]) -> Option<u64> needs { std.os.Libc } fails { x11.Unavailable } {
+    b.time = event.load_u32_le(4)
+    let .Some(i) = b.find_x(event.load_u32_le(12)) else { return .None }
+    if b.keys.stale { b.load_keys()? }
+    .Some(i)
+}
+
+priv fn at_of(event: [u8]) -> Point {
+    Point { x: event.load_u16_le(24).to_i16().to_i32(), y: event.load_u16_le(26).to_i16().to_i32() }
+}
+
+/// Lets the window manager know the user was here, for its focus rules.
+fn Backend.used(mut b: Backend, i: u64) needs { std.os.Libc } fails { x11.Unavailable } {
+    if b.windows[i].popup.is_none() {
+        b.set_words(b.windows[i].window, b.atoms.user_time, ATOM_CARDINAL, [b.time])?
+    }
+}
+
+fn Backend.key_event(mut b: Backend, event: [u8], down: bool) needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(i) = b.input_window(event)? else { return }
+    let window = b.windows[i].id
+    let code = event[1]
+    let state = event.load_u16_le(28).to_u32()
+    if down {
+        let press = b.keys.press(code, state)
+        b.out.push(.KeyDown { window: window, key: press.key, text: press.text.clone(), repeat: press.repeat })
+        if !press.repeat { b.used(i)? }
+    } else {
+        b.out.push(.KeyUp { window: window, key: b.keys.release(code, state) })
+    }
+}
+
+priv fn button_of(number: u8) -> Button {
+    match number {
+        1 => .Left
+        2 => .Middle
+        3 => .Right
+        8 => .Back
+        9 => .Forward
+        n => .Other(n.to_u32())
+    }
+}
+
+fn Backend.button_event(mut b: Backend, event: [u8], down: bool) needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(i) = b.input_window(event)? else { return }
+    let window = b.windows[i].id
+    let number = event[1]
+    let at = at_of(event)
+    let modifiers = b.keys.modifiers(event.load_u16_le(28).to_u32())
+    if number >= 4 && number <= 7 {
+        // The wheel is a press and release per notch.
+        if !down { return }
+        let dx: i32 = if number == 6 { -NOTCH } else if number == 7 { NOTCH } else { 0 }
+        let dy: i32 = if number == 4 { NOTCH } else if number == 5 { -NOTCH } else { 0 }
+        b.out.push(.Wheel { window: window, dx: dx, dy: dy, at: at, modifiers: modifiers })
+    } else if down {
+        b.out.push(.ButtonDown { window: window, button: button_of(number), at: at, modifiers: modifiers })
+        b.used(i)?
+    } else {
+        b.out.push(.ButtonUp { window: window, button: button_of(number), at: at, modifiers: modifiers })
+    }
+}
+
+fn Backend.motion_event(mut b: Backend, event: [u8]) {
+    b.time = event.load_u32_le(4)
+    let .Some(i) = b.find_x(event.load_u32_le(12)) else { return }
+    let modifiers = b.keys.modifiers(event.load_u16_le(28).to_u32())
+    b.out.push(.Motion { window: b.windows[i].id, at: at_of(event), modifiers: modifiers })
+}
+
+fn Backend.focus_event(mut b: Backend, event: [u8], focused: bool) {
+    let detail = event[1]
+    let mode = event[8]
+    // Grabs (modes 1 and 2) and what follows the pointer (5 to 7) or an inner
+    // window (2) do not move the focus between windows.
+    if mode == 1 || mode == 2 || detail == 2 || detail >= 5 { return }
+    let .Some(i) = b.find_x(event.load_u32_le(4)) else { return }
+    if b.windows[i].focused == focused || b.windows[i].popup.is_some() { return }
+    b.windows[i].focused = focused
+    // Releases go elsewhere from here on.
+    if !focused { b.keys.forget_held() }
+    b.out.push(.Focus { window: b.windows[i].id, focused: focused })
+}
+
+/// DestroyNotify.
+fn Backend.destroyed(mut b: Backend, window: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+    if window == b.settings_owner { b.read_scale()? }
+    // Someone else destroyed one of ours; the viewer is to `close` it.
+    if b.find_x(window) is .Some(i) { b.out.push(.CloseRequested { window: b.windows[i].id }) }
+}
+
+/// ConfigureNotify: a new size, or a move that popups follow.
+fn Backend.configured(mut b: Backend, event: [u8]) needs { std.os.Libc } fails { x11.Unavailable } {
+    let .Some(i) = b.find_x(event.load_u32_le(8)) else { return }
+    if b.windows[i].popup.is_some() { return }
+    let size = Size { width: event.load_u16_le(20).to_u32(), height: event.load_u16_le(22).to_u32() }
+    if size != b.windows[i].size || b.windows[i].asked { b.resized(i, size) }
+    let parent = b.windows[i].id
+    for n in 0..b.windows.len() {
+        if b.windows[n].popup is .Some(popup) {
+            if popup.parent == parent && b.windows[n].mapped { b.move_popup(n)? }
+        }
+    }
+}
+
+/// The first 32-bit values of a property.
+fn Backend.words(mut b: Backend, window: u32, property: u32) -> Vec<u32> needs { std.os.Libc } fails { x11.Unavailable } {
+    let out = Vec.new<u32>()
+    if x11.get_property(mut b.d, window, property, 0, 64, false)? is .Some(found) {
+        if found.format == 32 {
+            for n in 0..found.value.len() / 4 { out.push(found.value.view_of().load_u32_le(n * 4)) }
+        }
+    }
+    out
+}
+
+fn Backend.property_changed(mut b: Backend, event: [u8]) needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
+    let window = event.load_u32_le(4)
+    let atom = event.load_u32_le(8)
+    // State 1 is Deleted: an INCR requestor is ready for more.
+    if event[16] == 1 { b.transfer_on(window, atom)? }
+    if (window == b.d.root && atom == ATOM_RESOURCE_MANAGER) || (window == b.settings_owner && atom == b.atoms.xsettings) {
+        b.read_scale()?
+        return
+    }
+    if atom != b.atoms.net_wm_state && atom != b.atoms.wm_state { return }
+    let .Some(i) = b.find_x(window) else { return }
+    if !b.windows[i].mapped { return }
+    // _NET_WM_STATE_HIDDEN says minimised; WM_STATE Iconic does where the
+    // manager keeps no _NET_WM_STATE.
+    let states = b.words(window, b.atoms.net_wm_state)?
+    let iconic = b.words(window, b.atoms.wm_state)?
+    let minimized = states.contains(b.atoms.state_hidden) ||
+        (states.is_empty() && !iconic.is_empty() && iconic[0] == 3)
+    if minimized != b.windows[i].minimized {
+        b.windows[i].minimized = minimized
+        b.out.push(.Minimized { window: b.windows[i].id, minimized: minimized })
+    }
+}
+
+/// ClientMessage.
+fn Backend.message(mut b: Backend, event: [u8]) needs { std.os.Libc } fails { x11.Unavailable } {
+    let window = event.load_u32_le(4)
+    let kind = event.load_u32_le(8)
+    if kind == b.atoms.manager && event.load_u32_le(16) == b.atoms.xsettings_selection {
+        b.read_scale()?
+        return
+    }
+    if kind != b.atoms.wm_protocols || event[1] != 32 { return }
+    let protocol = event.load_u32_le(12)
+    if protocol == b.atoms.net_wm_ping {
+        // Send it back to the root, unchanged but for the window.
+        let words = Vec.with_capacity<u32>(7)
+        words.push(b.d.root)
+        for n in 0..6 { words.push(event.load_u32_le(8 + n * 4)) }
+        b.send_event(b.d.root, TO_MANAGER, 33, 32, words.view_of())?
+    } else if protocol == b.atoms.wm_delete {
+        if b.find_x(window) is .Some(i) { b.out.push(.CloseRequested { window: b.windows[i].id }) }
+    }
+}

@@ -1,0 +1,30 @@
+/// Finding the display and the cookie that admits us to it.
+namespace linwindow
+
+/// The server `DISPLAY` names, with this user's authority.
+priv fn open_display() -> Option<x11.Display> needs { std.os.Libc, std.sys.Env, std.sys.Fs } {
+    let display = std.sys.Env.var("DISPLAY") ?? ""
+    let number = x11.display_number(display)?
+    // One wait limit for every request: a server that says nothing for long is gone.
+    x11.open_with(display, cookie(number), true)
+}
+
+priv fn cookie(number: u64) -> Option<Vec<u8>> needs { std.sys.Env, std.sys.Fs } {
+    let path = match std.sys.Env.var("XAUTHORITY") {
+        .Some(path) => path.clone()
+        .None => std.path.join(std.sys.Env.var("HOME")?, ".Xauthority")
+    }
+    let file = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return .None }
+    x11.find_cookie(file.view_of(), hostname().view_of(), number)
+}
+
+/// The kernel's node name; empty when unreadable.
+priv fn hostname() -> Vec<u8> needs { std.sys.Fs } {
+    let name = std.sys.Fs.read("/proc/sys/kernel/hostname") catch {
+        std.sys.IoError { .. } => return Vec.new<u8>()
+    }
+    if name.len() > 0 && name[name.len() - 1] == '\n' {
+        let _ = name.pop() ?? 0u8
+    }
+    name
+}
