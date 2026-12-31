@@ -274,6 +274,10 @@ fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.s
             b.move_popup(i)?
             b.send(x11.request(8, 0, [window]))?
             b.send(x11.request(12, 0, [window, 0x40, 0]))?
+        } else if !std.mem.replace(mut b.started, true) && b.launch.is_empty() {
+            // The first window is the launch itself: the window manager treats
+            // it as it would any program that has just been started.
+            b.send(x11.request(8, 0, [window]))?
         } else if b.launch.is_empty() {
             // A user time of 0 asks the window manager not to focus it.
             b.set_words(window, b.atoms.user_time, ATOM_CARDINAL, [0])?
@@ -281,6 +285,7 @@ fn Backend.show(mut b: Backend, id: WindowId) needs { System, std.os.Libc, std.s
         } else {
             // The window the launch was for: it says the launch has arrived,
             // and may have the keyboard the launcher was given.
+            b.started = true
             let token = std.mem.replace(mut b.launch, "")
             b.claim(window, token)?
             b.send(x11.request(8, 0, [window]))?
@@ -371,6 +376,7 @@ fn Backend.activate(mut b: Backend, i: u64, token: str) needs { System, std.os.L
         x11.sync(mut b.d)?
         return
     }
+    b.started = true
     // The launch this process came from is complete once a window is up.
     let launch = std.mem.replace(mut b.launch, "")
     let used = if token.len() > 512 { "" } else if token.is_empty() { launch.clone() } else { token.clone() }

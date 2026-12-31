@@ -120,10 +120,6 @@ class Case(unittest.TestCase):
         self.probes = []
 
     def tearDown(self):
-        # A server that ended by itself says why.
-        if self.server.poll() is not None and not self.server_killed:
-            with open("/tmp/xvfb.log", errors="replace") as f:
-                print("\nXvfb ended with %d:\n%s" % (self.server.returncode, f.read()[-3000:]))
         for p in self.probes:
             p.close()
         # Ended politely, so that the server removes its socket and lock.
@@ -135,6 +131,10 @@ class Case(unittest.TestCase):
                 except subprocess.TimeoutExpired:
                     p.kill()
                     p.wait()
+        # A server that ended by itself says why.
+        if self.server.returncode not in (0, -signal.SIGTERM) and not self.server_killed:
+            with open("/tmp/xvfb.log", errors="replace") as f:
+                print("\nXvfb ended with %d:\n%s" % (self.server.returncode, f.read()[-3000:]))
         try:
             self.x.display.socket.close()
         except Exception:
@@ -299,6 +299,14 @@ class Windows(Case):
         self.assertEqual(len(focus), 2, focus)
         self.assertIn("raw: %d }, focused: true" % second, focus[1])
         self.assertEqual(self.prop(other, "_NET_STARTUP_ID").decode(), "probe-1_TIME%d" % 0x7000000)
+
+    def test_a_plain_start_focuses_its_first_window(self):
+        p = self.probe()
+        id = p.open(300, 200)
+        p.command("show %d" % id)
+        window = self.window(p)
+        self.until(lambda: self.active() == window.id, "the first window to be focused")
+        p.expect(r"Focus \{ window: WindowId \{ raw: %d \}, focused: true" % id)
 
     def test_first_window_completes_the_launch(self):
         other = self.probe()

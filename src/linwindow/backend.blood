@@ -73,6 +73,8 @@ struct Backend {
     /// The startup notification this process was launched with, until the
     /// first window shown completes it.
     launch: str = ""
+    /// Whether any ordinary window has been shown yet.
+    started: bool = false
     /// The server time of the latest event that carried one.
     time: u32 = 0
 }
