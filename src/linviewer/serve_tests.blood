@@ -231,6 +231,34 @@ test "a menu releases what its window holds, and a paste follows the clipboard" 
     } }
 }
 
+test "a window that closes does not take the clipboard with it" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        let dialog = add(mut s, "22")
+        s.apply(0, shows(400, 300), 0)
+        s.apply(1, shows(200, 100), 0)
+        s.reveal()
+        let parent = window_of(s, "11")
+        let child = window_of(s, "22")
+        linwindow.FakeControl.copy("pasted")
+        s.event(.Focus { window: parent, focused: true }, 0)
+        s.event(.Focus { window: parent, focused: false }, 0)
+        s.event(.Focus { window: child, focused: true }, 0)
+        let _ = inputs_sent(document)
+
+        // The dialog's agent owns the guest clipboard, and leaves with it.
+        s.apply(1, omcore.StreamUpdate { destroyed: true }, 0)
+        s.turn(0)
+        s.event(.Focus { window: parent, focused: true }, 0)
+        let .Ok(first) = document.try_recv() else { assert false; return }
+        assert first == .Clipboard("pasted")
+        s.close()
+        std.sync.Channel.release(move document)
+        std.sync.Channel.release(move dialog)
+    } }
+}
+
 test "popups follow the display's scale and are never resized" {
     provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
         let s = server()
@@ -313,6 +341,26 @@ test "closing a window takes its popups first, after a menu has heard Escape" {
         std.sync.Channel.release(move document)
         std.sync.Channel.release(move menu)
         std.sync.Channel.release(move tip)
+    } }
+}
+
+test "closing the last window on screen leaves hidden ones behind too" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        let dialog = add(mut s, "22")
+        s.apply(0, shows(40, 30), 0)
+        s.apply(1, shows(20, 10), 0)
+        s.reveal()
+        // The app closes its dialog by hiding it, as GTK does with About.
+        s.apply(1, omcore.StreamUpdate { hidden: true }, 0)
+        s.event(.CloseRequested { window: window_of(s, "11") }, SECOND)
+        s.turn(SECOND)
+        assert s.ended() && s.errors.is_empty()
+        assert document.is_closed() && dialog.is_closed()
+        s.close()
+        std.sync.Channel.release(move document)
+        std.sync.Channel.release(move dialog)
     } }
 }
 
@@ -512,7 +560,7 @@ test "a notification carries the text as text" {
         std.sys.arg(mut chmod, program)
         let _ = std.sys.Process.run(chmod)?
         notify(program, "<b>&</b>\u{1b}[2J")
-        assert std.sys.Fs.read_text(out)? == "--app-name=omsubsys\n--\nomsubsys\n&lt;b&gt;&amp;&lt;/b&gt;[2J\n"
+        assert std.sys.Fs.read_text(out)? == "--app-name=Omarchy Subsystem\n--icon=omsubsys\n--\nomsubsys\n&lt;b&gt;&amp;&lt;/b&gt;[2J\n"
         let remove = std.sys.command("/bin/rm")
         std.sys.arg(mut remove, "-rf")
         std.sys.arg(mut remove, dir)

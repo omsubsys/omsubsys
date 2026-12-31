@@ -279,6 +279,15 @@ fn View.turn(mut v: View, now: u64) needs { linwindow.Desktop } {
     v.delivery.flush_motion()
 }
 
+fn View.offered_clipboard(v: View) -> bool {
+    v.clipboard.offered()
+}
+
+/// Another view that was offered the local clipboard is leaving.
+fn View.repeat_clipboard(mut v: View) {
+    v.clipboard.repeat()
+}
+
 /// Detaches from the guest's window, which stays open there.
 fn View.close(move v: View) needs { linwindow.Desktop } {
     v.input.release(mut v.delivery)

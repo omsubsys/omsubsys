@@ -45,7 +45,8 @@ priv fn tell(text: str) needs { std.sys.Stdio, std.sys.Process } {
 /// The daemon may read markup, and the text may be the guest's.
 fn notify(program: str, text: str) needs { std.sys.Process } {
     let body = omcore.printable(text).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-    let argv: Vec<str> = [program.clone(), "--app-name=omsubsys", "--", "omsubsys", body]
+    // Not `omsubsys`: GNOME 50 shows nothing sent under the desktop entry's name.
+    let argv: Vec<str> = [program.clone(), "--app-name=Omarchy Subsystem", "--icon=omsubsys", "--", "omsubsys", body]
     let .Ok(child) = try std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions.piped()) else { return }
     child.close_stdin()
     // The windows wait meanwhile, so not for long.
