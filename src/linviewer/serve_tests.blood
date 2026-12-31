@@ -560,7 +560,7 @@ test "a notification carries the text as text" {
         std.sys.arg(mut chmod, program)
         let _ = std.sys.Process.run(chmod)?
         notify(program, "<b>&</b>\u{1b}[2J")
-        assert std.sys.Fs.read_text(out)? == "--app-name=omsubsys\n--\nomsubsys\n&lt;b&gt;&amp;&lt;/b&gt;[2J\n"
+        assert std.sys.Fs.read_text(out)? == "--app-name=Omarchy Subsystem\n--icon=omsubsys\n--\nomsubsys\n&lt;b&gt;&amp;&lt;/b&gt;[2J\n"
         let remove = std.sys.command("/bin/rm")
         std.sys.arg(mut remove, "-rf")
         std.sys.arg(mut remove, dir)
