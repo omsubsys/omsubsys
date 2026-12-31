@@ -231,6 +231,34 @@ test "a menu releases what its window holds, and a paste follows the clipboard" 
     } }
 }
 
+test "a window that closes does not take the clipboard with it" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let document = add(mut s, "11")
+        let dialog = add(mut s, "22")
+        s.apply(0, shows(400, 300), 0)
+        s.apply(1, shows(200, 100), 0)
+        s.reveal()
+        let parent = window_of(s, "11")
+        let child = window_of(s, "22")
+        linwindow.FakeControl.copy("pasted")
+        s.event(.Focus { window: parent, focused: true }, 0)
+        s.event(.Focus { window: parent, focused: false }, 0)
+        s.event(.Focus { window: child, focused: true }, 0)
+        let _ = inputs_sent(document)
+
+        // The dialog's agent owns the guest clipboard, and leaves with it.
+        s.apply(1, omcore.StreamUpdate { destroyed: true }, 0)
+        s.turn(0)
+        s.event(.Focus { window: parent, focused: true }, 0)
+        let .Ok(first) = document.try_recv() else { assert false; return }
+        assert first == .Clipboard("pasted")
+        s.close()
+        std.sync.Channel.release(move document)
+        std.sync.Channel.release(move dialog)
+    } }
+}
+
 test "popups follow the display's scale and are never resized" {
     provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
         let s = server()

@@ -480,11 +480,14 @@ priv fn Server.drop_at(mut s: Server, at: u64, now: u64) needs { linwindow.Deskt
         held.drain_with({ move r => r.close() })
         return
     } }
+    let offered = gone.view.offered_clipboard()
     gone.close()
     while held.len() > 0 {
         s.remotes.push_linear(held.pop_linear() catch { std.NotFound { .. } => break })
     }
     held.drain_with({ move r => r.close() })
+    if !offered { return }
+    for j in 0u64..s.remotes.len() { s.remotes[j].view.repeat_clipboard() }
 }
 
 priv fn Server.reconnect(mut s: Server, at: u64, now: u64) needs { std.sys.Process, std.sys.Threads, std.sys.Clock } {
