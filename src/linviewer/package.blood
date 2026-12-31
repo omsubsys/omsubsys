@@ -11,7 +11,7 @@ Package {
             name: "protocol"
             source: .Git {
                 url: "https://github.com/omsubsys/x11-bridge.git"
-                rev: "f84a12b28f047d3e583aa8e8ac08bc38b830d13b"
+                rev: "be60f53a4959b8ec0765e8b9a102ddee93ac7a40"
                 path: "src/protocol"
             }
         }
