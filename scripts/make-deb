@@ -1,0 +1,88 @@
+#!/bin/sh
+# Package the Linux programs that scripts/build-linux built as a .deb:
+#   scripts/make-deb BUILD_DIR DEB
+# Runs directly on Ubuntu and through Docker elsewhere.
+#
+# BUILD_DIR holds omsubsys, omsubsys-viewer, icons.py, install-linux.sh and
+# VERSION. The Linux agents are packed if OMSUBSYS_LINUX_AGENTS names a folder
+# of them (NAME-ARCH and NAME-ARCH.sha256, as the release builds them), or if
+# BUILD_DIR holds linux-agents.tar.
+#
+# The version is VERSION when OMSUBSYS_CHANNEL is "stable". Otherwise it is a
+# rolling build, VERSION~gitTIME.COMMIT, which sorts below that release, so
+# VERSION has to name the next release. The time is SOURCE_DATE_EPOCH, or the
+# commit's.
+#
+# wgpu-native is downloaded to OMSUBSYS_WGPU, by default dist/wgpu.
+# OMSUBSYS_DOCKER_PREFIX names the tool image and container.
+set -eu
+[ $# -eq 2 ] || { echo 'Usage: scripts/make-deb BUILD_DIR DEB' >&2; exit 2; }
+build=$(cd "$1" && pwd)
+mkdir -p "$(dirname "$2")"
+deb=$(cd "$(dirname "$2")" && pwd)/$(basename "$2")
+agents=${OMSUBSYS_LINUX_AGENTS:-}
+[ -z "$agents" ] || agents=$(cd "$agents" && pwd)
+wgpu=${OMSUBSYS_WGPU:-}
+[ -z "$wgpu" ] || { mkdir -p "$wgpu" && wgpu=$(cd "$wgpu" && pwd); }
+cd "$(dirname "$0")/.."
+repo=$PWD
+wgpu=${wgpu:-$repo/dist/wgpu}
+
+version=$(cat "$build/VERSION")
+printf '%s\n' "$version" | grep -Eqx '[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?' ||
+    { echo "Not a version a package can have: $version" >&2; exit 1; }
+# A pre-release such as 1.0.0-rc.1 sorts below 1.0.0.
+version=$(printf '%s\n' "$version" | tr - '~')
+epoch=${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct)}
+printf '%s\n' "$epoch" | grep -Eqx '[0-9]+' || { echo "Not a time: $epoch" >&2; exit 1; }
+if [ "${OMSUBSYS_CHANNEL:-}" != stable ]; then
+    commit=$(git rev-parse --short=12 HEAD)
+    version="$version~git$(date -u -d "@$epoch" +%Y%m%d%H%M%S).$commit"
+fi
+
+packaging/linux/fetch-wgpu "$wgpu"
+
+work=$(mktemp -d "${TMPDIR:-/tmp}/omsubsys-deb.XXXXXX")
+trap 'rm -rf "$work"' EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+mkdir "$work/input" "$work/output"
+for file in omsubsys omsubsys-viewer icons.py install-linux.sh VERSION; do
+    cp "$build/$file" "$work/input/"
+done
+cp "$wgpu/lib/libwgpu_native.so" "$work/input/"
+cp packaging/omarchy-icon.png "$work/input/icon.png"
+if [ -n "$agents" ]; then
+    mkdir "$work/input/agents"
+    cp "$agents"/x11-bridge-agent-* "$agents"/wayland-bridge-agent-* "$agents"/omsubsys-server-* \
+        "$work/input/agents/"
+elif [ -f "$build/linux-agents.tar" ]; then
+    cp "$build/linux-agents.tar" "$work/input/"
+fi
+
+# Ubuntu with every tool builds here; anything else uses the tool image.
+direct=false
+if (. /etc/os-release && [ "${ID:-}" = ubuntu ]) 2>/dev/null; then
+    direct=true
+    for tool in chrpath convert dpkg-deb dpkg-shlibdeps readelf strip xz; do
+        command -v "$tool" >/dev/null || direct=false
+    done
+fi
+if $direct; then
+    packaging/linux/build-deb "$work/input" "$work/output/omsubsys.deb" "$version" "$epoch"
+else
+    command -v docker >/dev/null || {
+        echo 'Needs Docker, or Ubuntu with what packaging/linux/Dockerfile installs.' >&2
+        exit 1
+    }
+    prefix=${OMSUBSYS_DOCKER_PREFIX:-omsubsys-deb}
+    image=$prefix-tools:$(sha256sum packaging/linux/Dockerfile | cut -c1-12)
+    docker image inspect "$image" >/dev/null 2>&1 ||
+        docker build -q --platform linux/amd64 -t "$image" - < packaging/linux/Dockerfile >/dev/null
+    docker run --rm --name "$prefix-build-$$" --platform linux/amd64 --network none \
+        --user "$(id -u):$(id -g)" \
+        -v "$repo/packaging/linux:/packaging:ro" -v "$work:/work" \
+        "$image" /packaging/build-deb /work/input /work/output/omsubsys.deb "$version" "$epoch"
+fi
+mv -f "$work/output/omsubsys.deb" "$deb"
+echo "Built $deb ($version)"

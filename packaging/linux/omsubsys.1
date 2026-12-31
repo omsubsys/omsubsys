@@ -1,0 +1,20 @@
+.TH OMSUBSYS 1 "" "omsubsys" "User Commands"
+.SH NAME
+omsubsys \- run Omarchy Linux apps from another machine in their own windows
+.SH SYNOPSIS
+.B omsubsys
+.SH DESCRIPTION
+Opens the launcher, from which you connect to an Omarchy machine over SSH and
+start its apps.
+.SH FILES
+.TP
+.I ~/.local/share/omsubsys
+Saved machines, settings and the SSH keys for virtual machines, or
+.I $XDG_DATA_HOME/omsubsys
+if that variable is set. Upgrading and removing the package leave this folder
+alone; delete it yourself to forget everything.
+.TP
+.I /usr/lib/omsubsys
+The programs and the files they use.
+.SH SEE ALSO
+.BR ssh (1)
