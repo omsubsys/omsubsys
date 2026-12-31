@@ -343,6 +343,24 @@ class Windows(Case):
         time.sleep(0.3)
         return id, window
 
+    def test_a_plain_start_asks_for_the_keyboard_too(self):
+        # Open App passes no launch token, and the window may be as large as
+        # the screen, which GNOME does not focus by itself.
+        p = self.probe()
+        self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        self.x.sync()
+        id = p.open(300, 200)
+        p.command("show %d" % id)
+        mine = self.window(p)
+        self.until(lambda: self.viewable(mine), "the window")
+        time.sleep(0.3)
+        asked = []
+        while self.x.pending_events():
+            e = self.x.next_event()
+            if e.type == X.ClientMessage and e.client_type == self.atom("_NET_ACTIVE_WINDOW"):
+                asked.append((e.window.id, e.data[1][0], e.data[1][1] != 0))
+        self.assertIn((mine.id, 1, True), asked)
+
     def test_a_window_opened_after_input_takes_the_keyboard(self):
         for input_ in ("click", "key"):
             with self.subTest(input_):
@@ -361,6 +379,26 @@ class Windows(Case):
                                  list(self.prop(window, "_NET_WM_USER_TIME")))
                 p.command("close %d" % id)
                 p.command("close %d" % first)
+
+    def test_a_window_opened_after_input_asks_for_the_keyboard(self):
+        # GNOME gives none to a window as large as the maximised one it opens
+        # over, and draws it on top, so that typing goes where it cannot be seen.
+        p = self.probe()
+        first, window = self.shown(p)
+        self.click(window)
+        p.expect("ButtonUp")
+        used = self.prop(window, "_NET_WM_USER_TIME")[0]
+        self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        self.x.sync()
+        while self.x.pending_events():
+            self.x.next_event()
+        id, dialog = self.next_window(p)
+        asked = []
+        while self.x.pending_events():
+            e = self.x.next_event()
+            if e.type == X.ClientMessage and e.client_type == self.atom("_NET_ACTIVE_WINDOW"):
+                asked.append((e.window.id, list(e.data[1])[:2]))
+        self.assertIn((dialog.id, [1, used]), asked)
 
     def test_a_window_opened_after_the_user_left_does_not(self):
         p = self.probe()
@@ -392,9 +430,13 @@ class Windows(Case):
         self.until(lambda: self.active() == window.id, "the user back here")
         self.click(window)
         p.expect("ButtonUp")
+        clicked = self.prop(window, "_NET_WM_USER_TIME")[0]
         p.command("close %d" % first)
         id, dialog = self.next_window(p)
         self.assertEqual(self.active(), dialog.id)
+        # GNOME refuses the focus to a window dated before it moved the focus
+        # on from the one that closed, so the click's time is too old.
+        self.assertGreater(self.prop(dialog, "_NET_WM_USER_TIME")[0], clicked)
 
     def test_first_window_completes_the_launch(self):
         other = self.probe()
@@ -418,6 +460,28 @@ class Windows(Case):
         p.command("show %d" % second)
         time.sleep(0.3)
         self.assertEqual(self.launch_messages(), b"")
+
+    def test_first_window_asks_for_the_keyboard_with_the_launch_time(self):
+        # GNOME leaves the launcher focused, and on top, when the app's window
+        # is as large as the screen, unless the window asks.
+        os.environ["DESKTOP_STARTUP_ID"] = "omsubsys-9-app_TIME%d" % 0x7000000
+        try:
+            p = self.probe()
+        finally:
+            del os.environ["DESKTOP_STARTUP_ID"]
+        self.root.change_attributes(event_mask=X.SubstructureNotifyMask)
+        self.x.sync()
+        id = p.open(300, 200)
+        p.command("show %d" % id)
+        mine = self.window(p)
+        self.until(lambda: self.viewable(mine), "the window")
+        time.sleep(0.3)
+        asked = []
+        while self.x.pending_events():
+            e = self.x.next_event()
+            if e.type == X.ClientMessage and e.client_type == self.atom("_NET_ACTIVE_WINDOW"):
+                asked.append((e.window.id, list(e.data[1])[:2]))
+        self.assertIn((mine.id, [1, 0x7000000]), asked)
 
     def launch_messages(self):
         time.sleep(0.3)
