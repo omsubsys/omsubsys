@@ -116,7 +116,7 @@ shlibs=$(cd "$work" && dpkg-shlibdeps -O -l"$private" \
     debian/omsubsys/usr/lib/omsubsys/libwgpu_native.so)
 depends=$(printf '%s\n' "$shlibs" | sed -n 's/^shlibs:Depends=//p')
 [ -n "$depends" ] || { echo 'dpkg-shlibdeps named no libraries.' >&2; exit 1; }
-depends="$depends, libvulkan1, mesa-vulkan-drivers | vulkan-icd, openssh-client"
+depends="$depends, libvulkan1, mesa-vulkan-drivers | vulkan-icd, openssh-client, libnotify-bin"
 
 install -m 755 "$here/preinst" "$root/DEBIAN/preinst"
 # Installed-Size as Debian policy counts it, the same on every filesystem.
