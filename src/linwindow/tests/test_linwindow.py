@@ -4,7 +4,7 @@ its standard input, the keyboard and mouse with xdotool."""
 
 import os, queue, re, signal, struct, subprocess, sys, threading, time, unittest
 import Xlib.ext
-from Xlib import X, display as xdisplay
+from Xlib import X, Xatom, display as xdisplay
 from Xlib.protocol import event as xevent
 
 # python-xlib's support for these breaks a process's second connection.
@@ -320,6 +320,82 @@ class Windows(Case):
         self.until(lambda: self.active() == window.id, "the first window to be focused")
         p.expect(r"Focus \{ window: WindowId \{ raw: %d \}, focused: true" % id)
 
+    def another_client(self):
+        """A window of a different program, which dates its input as programs do."""
+        window = self.root.create_window(700, 500, 200, 150, 0, X.CopyFromParent,
+                                         event_mask=X.ButtonPressMask)
+        window.map()
+        self.x.sync()
+        self.until(lambda: self.viewable(window), "the other program")
+        time.sleep(0.2)
+        return window
+
+    def click(self, window):
+        x, y = self.origin(window)
+        run("xdotool", "mousemove", str(x + 20), str(y + 20))
+        run("xdotool", "click", "1")
+
+    def next_window(self, p):
+        id = p.open(200, 100, "dialog")
+        p.command("show %d" % id)
+        window = self.window(p, -1)
+        self.until(lambda: self.viewable(window), "the new window")
+        time.sleep(0.3)
+        return id, window
+
+    def test_a_window_opened_after_input_takes_the_keyboard(self):
+        for input_ in ("click", "key"):
+            with self.subTest(input_):
+                p = self.probe()
+                first, window = self.shown(p)
+                if input_ == "click":
+                    self.click(window)
+                    p.expect("ButtonUp")
+                else:
+                    run("xdotool", "key", "a")
+                    p.expect("KeyUp")
+                self.assertNotEqual(list(self.prop(window, "_NET_WM_USER_TIME")), [0])
+                id, dialog = self.next_window(p)
+                self.assertEqual(self.active(), dialog.id)
+                self.assertEqual(list(self.prop(dialog, "_NET_WM_USER_TIME")),
+                                 list(self.prop(window, "_NET_WM_USER_TIME")))
+                p.command("close %d" % id)
+                p.command("close %d" % first)
+
+    def test_a_window_opened_after_the_user_left_does_not(self):
+        p = self.probe()
+        first, window = self.shown(p)
+        self.click(window)
+        p.expect("ButtonUp")
+        other = self.another_client()
+        time.sleep(0.3)
+        self.click(other)
+        while True:
+            event = self.x.next_event()
+            if event.type == X.ButtonPress:
+                break
+        other.change_property(self.atom("_NET_WM_USER_TIME"), Xatom.CARDINAL, 32, [event.time])
+        other.set_input_focus(X.RevertToParent, event.time)
+        self.x.sync()
+        self.until(lambda: self.active() == other.id, "the user to be in the other program")
+        id, dialog = self.next_window(p)
+        self.assertEqual(self.active(), other.id)
+        self.assertEqual(p.take("Focus .*focused: true"), [])
+        self.assertEqual(list(self.prop(dialog, "_NET_WM_USER_TIME")), [0])
+
+    def test_a_window_that_replaces_a_closed_one_takes_the_keyboard(self):
+        # A sign-in window that gives way to the program's main window.
+        p = self.probe()
+        first, window = self.shown(p)
+        self.another_client()
+        p.command("raise %d" % first)
+        self.until(lambda: self.active() == window.id, "the user back here")
+        self.click(window)
+        p.expect("ButtonUp")
+        p.command("close %d" % first)
+        id, dialog = self.next_window(p)
+        self.assertEqual(self.active(), dialog.id)
+
     def test_first_window_completes_the_launch(self):
         other = self.probe()
         first, window = self.shown(other)
@@ -337,11 +413,10 @@ class Windows(Case):
         self.until(lambda: self.active() == mine.id, "the launched window to be focused")
         self.assertEqual(self.prop(mine, "_NET_STARTUP_ID").decode(), token)
         self.assertEqual(self.launch_messages(), b'remove: ID="%s"' % token.encode())
-        # Only the first: the next does not take the keyboard.
+        # Only the first window completes the launch.
         second = p.open(200, 100)
         p.command("show %d" % second)
         time.sleep(0.3)
-        self.assertEqual(self.active(), mine.id)
         self.assertEqual(self.launch_messages(), b"")
 
     def launch_messages(self):

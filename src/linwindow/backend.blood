@@ -73,6 +73,12 @@ struct Backend {
     /// The startup notification this process was launched with, until the
     /// first window shown completes it.
     launch: str = ""
+    /// The server time of the user's latest key or button press in any window,
+    /// or of the launch or raise that asked for one; 0 before any.
+    input_time: u32 = 0
+    /// The keyboard was taken from a window that is still on screen, and none
+    /// of this process's has it: the user is in another program.
+    away: bool = false
     /// Whether any ordinary window has been shown yet.
     started: bool = false
     /// The server time of the latest event that carried one.

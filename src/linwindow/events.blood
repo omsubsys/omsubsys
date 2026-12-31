@@ -135,10 +135,18 @@ priv fn at_of(event: [u8]) -> Point {
     Point { x: event.load_u16_le(24).to_i16().to_i32(), y: event.load_u16_le(26).to_i16().to_i32() }
 }
 
-/// Lets the window manager know the user was here, for its focus rules.
+/// Lets the window manager know the user was here, for its focus rules. A
+/// popup never has the focus, so input in one counts for the window under it.
 fn Backend.used(mut b: Backend, i: u64) needs { std.os.Libc } fails { x11.Unavailable } {
-    if b.windows[i].popup.is_none() {
-        b.set_words(b.windows[i].window, b.atoms.user_time, ATOM_CARDINAL, [b.time])?
+    b.input_time = b.time
+    let at = i
+    for _ in 0..b.windows.len() {
+        let .Some(popup) = b.windows[at].popup else {
+            b.set_words(b.windows[at].window, b.atoms.user_time, ATOM_CARDINAL, [b.time])?
+            return
+        }
+        let .Some(parent) = b.find(popup.parent) else { return }
+        at = parent
     }
 }
 
@@ -203,6 +211,8 @@ fn Backend.focus_event(mut b: Backend, event: [u8], focused: bool) {
     let .Some(i) = b.find_x(event.load_u32_le(4)) else { return }
     if b.windows[i].focused == focused || b.windows[i].popup.is_some() { return }
     b.windows[i].focused = focused
+    // Not when this process is the one that hid the window.
+    b.away = !focused && b.windows[i].mapped
     // Releases go elsewhere from here on.
     if !focused { b.keys.forget_held() }
     b.out.push(.Focus { window: b.windows[i].id, focused: focused })
