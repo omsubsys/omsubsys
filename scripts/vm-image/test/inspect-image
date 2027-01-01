@@ -1,0 +1,64 @@
+#!/bin/bash
+# Runs in the live system (see lib.sh inspect) against the shipped image, mounted
+# read-only: what the image must and must not contain.
+exec >/run/report/checks.txt 2>&1
+d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
+mkdir -p /mnt/i
+# norecovery, as the disk itself is read-only.
+mount -o ro,subvol=@ "${d}2" /mnt/i
+mount -o ro,subvol=@home "${d}2" /mnt/i/home
+mount -o ro,subvol=@log "${d}2" /mnt/i/var/log
+mount -o ro "${d}1" /mnt/i/boot
+check() {
+    local name=$1
+    shift
+    if "$@" >/dev/null 2>&1; then echo "PASS $name"; else echo "FAIL $name"; fi
+}
+empty() { [[ -z $("$@" 2>/dev/null) ]]; }
+unsigned_pe() {
+    python3 -c '
+import struct, sys
+data = open(sys.argv[1], "rb").read()
+header = struct.unpack_from("<I", data, 0x3c)[0] + 24
+assert struct.unpack_from("<H", data, header)[0] == 0x20b
+# The certificate table is the fifth data directory.
+assert struct.unpack_from("<II", data, header + 112 + 4 * 8) == (0, 0)
+' "$1"
+}
+cd /mnt/i || exit 1
+check 'GPT partition table' test "$(blkid -o value -s PTTYPE "$d")" = gpt
+check 'EFI system partition' test "$(lsblk -nro PARTTYPE "${d}1")" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+check 'fallback UEFI loader' test -s boot/EFI/BOOT/BOOTX64.EFI
+check 'the boot loader is unsigned (Secure Boot must be off)' unsigned_pe boot/EFI/BOOT/BOOTX64.EFI
+check 'machine-id empty' test -e etc/machine-id -a ! -s etc/machine-id
+check 'no SSH host key' empty find etc/ssh -name 'ssh_host_*'
+check 'no authorized_keys' empty find . -name 'authorized_keys*'
+check 'no account for a person' awk -F: '$3 >= 1000 && $3 < 60000 { exit 1 }' etc/passwd
+check 'no usable password' awk -F: '$2 !~ /^[!*]/ { exit 1 }' etc/shadow
+check 'no pacman private key' test ! -e etc/pacman.d/gnupg
+check 'no LUKS' empty blkid -t TYPE=crypto_LUKS -o device
+check 'no random seed' test ! -e var/lib/systemd/random-seed -a ! -e boot/loader/random-seed
+check 'no logs' empty find var/log -type f
+check 'no NetworkManager state' empty find var/lib/NetworkManager etc/NetworkManager/system-connections -type f
+check 'sshd not enabled' test ! -e etc/systemd/system/multi-user.target.wants/sshd.service
+check 'interactive setup disarmed' test ! -e etc/systemd/system/multi-user.target.wants/omarchy-provision-owner.service
+check 'hv_kvp_daemon installed' test -x usr/bin/hv_kvp_daemon
+check 'hv_kvp_daemon enabled' test -L etc/systemd/system/multi-user.target.wants/hv_kvp_daemon.service
+check 'hv_vss_daemon enabled' test -L etc/systemd/system/multi-user.target.wants/hv_vss_daemon.service
+# Private key blocks anywhere a person's or a machine's key would sit.
+grep -rlI -E -e '-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----' etc root home var boot >/run/report/private-key-hits.txt 2>/dev/null
+echo "INFO files mentioning a private key block: $(wc -l </run/report/private-key-hits.txt)"
+btrfs subvolume list . >/run/report/subvolumes.txt
+check 'no snapshots' empty grep -E '@factory|/snapshot$' /run/report/subvolumes.txt
+uki=$(compgen -G 'boot/EFI/Linux/*.efi')
+name=$(basename "$uki")
+check 'one boot image, placeholder identity' test "${name:0:17}" = omarchy-00000000-
+objcopy -O binary --only-section=.initrd "$uki" /tmp/initrd.img
+objcopy -O binary --only-section=.cmdline "$uki" /run/report/cmdline.txt
+lsinitcpio /tmp/initrd.img >/run/report/initramfs.txt
+for m in hv_vmbus hv_storvsc sd_mod hv_netvsc hyperv-keyboard hyperv_drm hv_utils; do
+    pattern="/${m//[-_]/[-_]}\\.ko"
+    if grep -qE "$pattern(\\.[a-z]+)?\$" /run/report/initramfs.txt; then echo "PASS initramfs has $m"
+    elif grep -qE "$pattern\$" usr/lib/modules/*/modules.builtin; then echo "PASS $m is built into the kernel"
+    else echo "FAIL initramfs lacks $m"; fi
+done
