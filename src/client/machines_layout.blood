@@ -98,7 +98,7 @@ priv fn Machines.layout_screen(mut m: Machines, detail: bool, creating: bool, vm
     show(c.footer_rule, detail)
     show(c.operation_title, busy && detail)
     MachineWidgets.place(c.operation_title, at(28.0, 175.0, 464.0, 24.0))
-    MachineWidgets.place(c.progress, if detail { at(28.0, 151.0, 464.0, 14.0) } else { at(28.0, 76.0, 464.0, 8.0) })
+    MachineWidgets.place(c.progress, at(28.0, 151.0, 464.0, 14.0))
     MachineWidgets.place(c.vm_status, if busy { at(28.0, 28.0, 464.0, 36.0) } else { at(28.0, 222.0, 464.0, 45.0) })
     m.layout_fields(vm)
     m.layout_actions()
@@ -308,9 +308,11 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
         }
         set_field(c.vm_status, "VM status: $name\nAccess: $access")
     }
-    if busy == hidden(c.progress) {
-        show(c.progress, busy)
-        if busy {
+    // The list has no room for the bar; its feedback line says what is happening.
+    let progressing = busy && showing
+    if progressing == hidden(c.progress) {
+        show(c.progress, progressing)
+        if progressing {
             MachineWidgets.start_animation(c.progress, 0)
         } else {
             MachineWidgets.stop_animation(c.progress, 0)
