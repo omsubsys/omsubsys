@@ -147,13 +147,20 @@ launcher was driven, and nothing has run on Hyper-V on physical hardware.
 - The real viewer opened a window for a program in the guest. What it drew could
   not be seen.
 - The helper's `--status` and `--enable-hyperv`, then a restart. That found the
-  DISM restart code reported as a failure, fixed and run again at `5400aec`.
+  DISM restart code reported as a failure.
 
-Found there and fixed since, with unit tests but not run on real Hyper-V again:
-a VM could not be removed while another account had one; the agents were lost by
-a power cut just after Ready; a power cut in first boot and a paused VM were
-described with internal names; and the image was copied before Hyper-V access
-was checked.
+#### Fixes made from that run
+
+What was run again on the same VM the same day, and with which version:
+
+| Fix | Run again on real Hyper-V | Not run there |
+| --- | --- | --- |
+| DISM restart code (`5400aec`) | The helper built with it: Hyper-V disabled, restart, `--enable-hyperv` asked for a restart, and `--status` was ready after it. | Enabling with the later `Servicing` seam. With Hyper-V already on, that build's `--enable-hyperv` answered `already_enabled`, which does not reach `DismEnableFeature`. |
+| Agents lost by a power cut just after Ready (`e61a500`, `sync -f`) | Two VMs cut off as soon as setup said Ready kept the agents; with the installer without the flush, two lost them. | The plain `sync` fallback added in `9816863`. |
+| Removal with a VM in another account (`616f9d8`, which passed over any unreadable disk of another omsubsys VM) | One account removed its VM, with two checkpoints, while another account had VMs; before the fix this was refused. | The narrower rule of `a212208`, which passes over only that VM's `disk.vhdx` or `seed.vhdx`. |
+
+The two messages (power cut in first boot, paused VM) and the Hyper-V access
+check before the image copy have unit tests only.
 
 ### Still to prove
 
