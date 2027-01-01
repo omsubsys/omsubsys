@@ -21,6 +21,8 @@ def output(*argv):
 pins = output("bash", "-c", '. "$0"; printf "%s\\n" "$iso_url" "$iso_sha256" "$iso_signer" "$image_version" "${packages[@]}"',
               str(scripts / "pins")).splitlines()
 iso_url, iso_sha256, signer, version, *packages = pins
+commit = output("git", "-C", str(scripts), "rev-parse", "HEAD")
+changes = output("git", "-C", str(scripts), "status", "--porcelain", "--", str(scripts))
 record = {
     "schema_version": 1,
     "image": {"file": image.name, "architecture": "x86_64", "image_version": version,
@@ -31,8 +33,9 @@ record = {
     + [dict(zip(("sha256", "url"), p.split()[1:]), signature="Arch Linux keyring from the ISO") for p in packages],
     "build_scripts": {str(p.relative_to(scripts)): digest(p)
                       for p in sorted(scripts.rglob("*")) if p.is_file() and "__pycache__" not in p.parts},
-    "source_commit": output("git", "-C", str(scripts), "rev-parse", "HEAD"),
-    "source_dirty": bool(output("git", "-C", str(scripts), "status", "--porcelain", "--", str(scripts))),
+    # Both null when the scripts were copied out of the repository.
+    "source_commit": commit,
+    "source_dirty": None if changes is None else bool(changes),
     "tools": {"qemu": output("qemu-system-x86_64", "--version").splitlines()[0],
               "qemu_img": output("qemu-img", "--version").splitlines()[0],
               "host_kernel": platform.release()},

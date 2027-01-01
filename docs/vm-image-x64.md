@@ -1,0 +1,137 @@
+# x86-64 Omarchy VM image for Hyper-V
+
+The x64 half of OMS-4: a dynamic VHDX meant to boot as a Hyper-V generation 2
+guest. It has been booted under QEMU/KVM only. It has **not** been booted on
+Hyper-V, and nothing here covers ARM64.
+
+## Build
+
+On an x86-64 Linux host with KVM: `qemu-system-x86_64`, `qemu-img`, OVMF
+(`edk2-ovmf`), `bsdtar`, `gpg`, `curl` and Python 3. No root on the host. The
+build needs about 30 GB of disk.
+
+```sh
+scripts/vm-image/build OUTPUT_DIRECTORY
+scripts/vm-image/test/boot-test OUTPUT_DIRECTORY --keep   # also needs docker or mtools
+scripts/vm-image/test/bridge-test OUTPUT_DIRECTORY        # needs docker and network access
+python3 scripts/vm-image/test/test_first_boot.py          # anywhere
+```
+
+`--keep` leaves the seeded VM running on `127.0.0.1:12322` for the bridge test.
+Stop it afterwards with `kill "$(cat OUTPUT_DIRECTORY/test/seeded/vm.pid)"`.
+
+`scripts/vm-image/pins` fixes every input. The ISO is checked against its
+SHA-256 and the Omarchy signing key; the two extra packages (`hyperv` and
+`xorg-xdpyinfo`) against their SHA-256 and the Arch signatures. The installer
+runs in a QEMU guest with no network, from the ISO's own package mirror.
+
+Next to the image the build writes `*.provenance.json` (inputs, script hashes,
+source commit, tool versions, image hash), `*.packages.txt` and
+`*.licenses.tsv`.
+
+Builds are repeatable, with the same inputs and package list, but not
+bit-identical: filesystem identifiers and timestamps differ.
+
+## What Hyper-V needs
+
+| Setting | Value |
+| --- | --- |
+| Generation | 2 (UEFI) |
+| Secure Boot | **Off.** The boot loader and kernel image are unsigned. |
+| Disk | The VHDX on the SCSI controller. It is 64 GiB virtual, about 5 GB on disk. |
+| Seed media | A second VHDX, see below. |
+| Memory | Tested with 6 GiB and 4 virtual CPUs. The minimum was not measured. |
+| Network | Any switch the host can reach the guest on. The guest uses DHCP. |
+| Integration services | Data Exchange (the host reads the IPv4 address through it), Shutdown, Time Synchronization and Backup. |
+
+Graphics are software rendered (llvmpipe) on a single virtual display, so no
+GPU is needed.
+
+## Seed media
+
+[The first boot contract](contracts/first-boot-seed.md) names the two files but
+not what carries them. This guest reads:
+
+- a FAT filesystem labelled `OMSSEED`, holding `seed.json` and
+  `ssh_host_ed25519_key` at its root;
+- attached as a **VHDX** (`seed.vhdx`), which is what the tests do. An ISO is
+  refused: the contract requires the guest to delete the seed files, which it
+  cannot do on read-only media.
+
+The Windows client has to create that VHDX. Creating it is not part of this
+change.
+
+After provisioning the guest deletes both files. Deleting does not erase the
+blocks, so the host should still detach and destroy the seed disk.
+
+## What the guest does
+
+First boot validates the seed, installs the pinned host key, creates the
+account, authorizes the SSH key, sets the sudo password, enables key-only sshd
+and writes `complete.json` or `error.json` under
+`/var/lib/omsubsys/first-boot/`. Without seed media it provisions nothing and
+tries again on the next boot.
+
+Choices a reader might not expect:
+
+- The root filesystem is not encrypted. Omarchy normally uses LUKS, which needs
+  a passphrase at every boot.
+- The seeded user is logged in to Hyprland automatically on every boot, because
+  the session must exist with nobody at the console. The Hyper-V console
+  therefore shows an unlocked desktop. The idle lock is off and sleep is masked.
+- The seeded user may run `sudo -n /usr/bin/systemctl poweroff` and `reboot`
+  without a password, for a graceful stop over SSH. Everything else this adds
+  needs the seeded password. Omarchy ships its own narrow `NOPASSWD` rules for
+  `wheel` (theme, DNS, locale, time zone and similar); they are unchanged.
+- Omarchy's factory reset does not work: its factory snapshot is removed.
+- Omarchy ignores the power button. Hyper-V's Shutdown service does not use it,
+  but that path has not been tested.
+- The firewall stays on. It allows SSH, and keeps Omarchy's LocalSend port
+  (53317) and Docker DNS rules.
+
+## What has been proven, and only in QEMU
+
+`boot-test` and `bridge-test` check these on a VM with UEFI, virtio disks and
+network, no GPU and no window:
+
+- The shipped image has GPT and an EFI system partition and no account,
+  password, SSH host key, authorized key, machine-id, random seed, log or
+  pacman private key. The initramfs holds the Hyper-V drivers.
+- Seeded first boot, SSH with the pinned host key, password login refused, the
+  signals, reboot, power-off, and refusal of a missing seed or a mismatched
+  host key.
+- Hyprland with Xwayland and the Composite, DAMAGE, X-Resource and XTEST
+  extensions.
+- The x86-64 bridge agents install, list apps, and stream an X11 window and a
+  native Wayland terminal to `omsubsys-viewer` (Linux build, on a virtual
+  display), with typed input arriving in both.
+
+Not proven by anything here:
+
+- Any boot on Hyper-V, including the synthetic disk, network, keyboard and
+  display drivers actually binding.
+- IP address reporting. `hv_kvp_daemon` is enabled, skipped while
+  `/dev/vmbus/hv_kvp` is absent, and starts once something exists at that path.
+  The test uses a stand-in, not a KVP channel.
+- The Shutdown, Time Synchronization and Backup services.
+- The Windows viewer and client against this guest.
+
+## Before an image can be published
+
+- Boot it on Hyper-V.
+- Have the client create the seed VHDX.
+- Decide about Secure Boot: signing, or requiring it off.
+- Settle redistribution. `*.licenses.tsv` lists every package. These need a
+  decision:
+  - proprietary: `google-chrome`, `obsidian`, `superwhisper-bin`;
+  - `libfdk-aac` (Fraunhofer licence, no patent grant);
+  - `intel-ucode`, `amd-ucode` and `linux-firmware-*`: redistributable on
+    conditions, and of no use in a VM;
+  - patent-encumbered codecs (`x264`, `x265`, FFmpeg);
+  - the GPL and LGPL packages, Qt among them, which bring a source offer and
+    other duties;
+  - the Omarchy name and artwork.
+
+Publishing also needs the manifest and hosting of
+[the image manifest contract](contracts/vm-image-manifest.md), which this change
+does not do.
