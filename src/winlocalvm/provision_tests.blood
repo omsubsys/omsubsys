@@ -539,7 +539,7 @@ test "nothing is made for a VM that is on, a taken name or lost credentials" {
         let on = run(s)
         assert on.outcome.error.contains("Stop the VM") && !there(in_vm(s.lab, SECRETS_FILE))
         turn_off()
-        for name in ["root", "docker", "Not Valid"] {
+        for name in ["root", "docker", "greeter", "cups", "games", "Not Valid"] {
             assert !run_as(s, name).outcome.error.is_empty()
             assert !there(in_vm(s.lab, SECRETS_FILE))
         }

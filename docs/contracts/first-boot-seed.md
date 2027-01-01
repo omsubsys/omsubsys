@@ -305,7 +305,7 @@ fingerprint does not match the seed's host key.
 **Not approved.** Nothing above is changed by this section. It records what the
 Windows client (`src/vmseed`, `src/winlocalvm/provision.blood`) does where the
 contract is silent, one addition the guest would need, and the places where this
-disagrees with the text above.
+disagrees with the text above or with the security review.
 
 ### The OMSSEED disk
 
@@ -315,7 +315,7 @@ disagrees with the text above.
 | Partitioning | MBR, one partition, type `0x0E`, from sector 2048, 14336 sectors. |
 | Filesystem | FAT16, one sector per cluster, two FATs, 512 root entries. Label `OMSSEED` in the boot sector and the root directory. |
 | Files | `seed.json` and `ssh_host_ed25519_key` in the root, with long names, dated 1980-01-01, not read-only (the guest overwrites and deletes them). Nothing else. |
-| Attachment | A second virtual hard disk on the SCSI controller, attached while the VM is off. Detached and deleted by the host once the completion signal is verified, which can be while the VM runs. |
+| Attachment | A second virtual hard disk on the SCSI controller, attached while the VM is off. Detached and deleted by the host once the completion signal is verified (which can be while the VM runs), or once a run ends with the VM off. |
 | Host protection | Created with an owner-only DACL (current user and SYSTEM). Hyper-V is expected to add the VM's own SID when it attaches the disk; that is unverified. |
 
 **File modes.** FAT stores none, so "mode 0600" cannot be a property of the file
@@ -333,57 +333,97 @@ through a mounted volume.
 * A VM has one identity (provisioning id, client key, host key, sudo
   credential) for its whole life, sealed with DPAPI in `provision.dpapi`.
 * The host keeps the guest's private host key in that record **until the
-  completion signal is verified**, so that every start before then can attach
-  the very same seed and an interrupted first boot can resume. It is then erased
-  from the record.
+  completion signal is verified**, so that every retry can attach the very same
+  seed. It is then erased from the record.
 * The client SSH key is written to an owner-only file only while `ssh` needs it.
-* The guest is expected to keep both files until every step is done, to resume
-  an interrupted first boot from the same seed, and to refuse a different seed
-  on a part-provisioned or finished disk.
+* The guest (`docs/vm-image-x64.md`, "Interruption and retry") keeps both files
+  until every step is done, resumes a boot that was cut off from the same seed,
+  and refuses another seed. A step that *fails* is final.
+* The guest tries once per start. A retry that finds the VM on and unfinished
+  reports that it must be turned off, and cuts its power only when the caller
+  confirms it.
+* The seed disk does not outlive a VM that is off: it is destroyed when a run
+  ends with the VM off, by the client's stop operations, and by `reconcile`. An
+  explicit retry writes the same bytes again. While the VM is still on after a
+  timeout it stays attached, and the host says so. A VM started by other means
+  in that state boots without the seed, which the guest treats as not final
+  (`seed-missing`).
 * A guest that finished while the host was not watching needs no seed: the host
   connects with the pinned key, reads `complete.json` and carries on.
 
 ### Learning about a failed first boot
 
-sshd stays off after a failure and `error.json` is inside the guest, so today
-the host only sees a timeout.
+sshd stays off until `complete.json` exists and `error.json` is inside the
+guest, so the host only sees a timeout: a failure and a boot still in progress
+look the same.
 
 | | Hyper-V KVP exchange | Status file on the seed disk |
 | --- | --- | --- |
 | Read by the host | While the VM runs, through WMI, with the rights it already has | Only after detaching, by parsing a VHDX the guest wrote (log replay) or mounting it as administrator |
-| Guest work | One record appended to a file | Keep the disk mounted and unread by the host until the end |
+| Guest work | One small record in a file | Keep the disk mounted and unread by the host until the end |
 | Fits "destroy the seed" | Independent of it | The channel is the thing to be destroyed |
 | Testable under QEMU | No | Yes |
 
-**Proposed: KVP.** The guest would, after writing `error.json` (and it may do
-the same for `complete.json`):
+**Proposed: KVP**, with one small fixed record and no free text. The kernel
+passes at most 1022 UTF-16 units of a value to the host, so the contract's JSON
+signals could arrive cut short.
 
-1. Put one record in `/var/lib/hyperv/.kvp_pool_1`, the guest-to-host pool: a
-   512-byte NUL-padded key `omsubsys.first-boot`, then a 2048-byte NUL-padded
-   value holding the signal as one line of JSON, with `message` cut so that the
-   value stays under 2048 bytes.
-2. Replace an existing record with that key, holding an `fcntl` write lock, as
-   `hv_kvp_daemon` does. Create the folder (0755) and file (0644) if needed. The
-   daemon need not be running yet.
-3. Put nothing secret there.
+The value is one ASCII line of at most 200 characters, seven fields separated by
+`;`:
 
-The host would read `GuestExchangeItems` of the VM's
-`Msvm_KvpExchangeComponent` while it waits, and accept it only through
-`parse_seed_signal_for` with the expected provisioning id. It would act only on
-an error: success is still proven over the pinned SSH connection. Neither side
-is implemented.
+| Field | Value |
+| --- | --- |
+| version | `1` |
+| `provisioning_id` | The seed's. |
+| boot id | `/proc/sys/kernel/random/boot_id`. |
+| attempt | Decimal, counted up by the guest at every boot that runs first boot, and kept on its disk. |
+| stage | One of the contract's stage names. |
+| code | One of a fixed list of codes, at most 40 characters. |
+| outcome | `retryable` (`seed-missing`, `other-seed-in-progress`) or `final`. |
 
-### Conflicts with the text above
+The guest would keep it in `/var/lib/hyperv/.kvp_pool_1` (the guest-to-host
+pool: a 512-byte NUL-padded key `omsubsys.first-boot`, a 2048-byte NUL-padded
+value), taking the `fcntl` write lock `hv_kvp_daemon` takes. It **removes the
+record before anything else in each attempt**, and writes it only for a failure.
+Nothing secret goes in it.
 
-1. "mode 0600" for the key on the seed media cannot be stored on FAT (see above).
+The host would read it from `GuestExchangeItems` of the VM's
+`Msvm_KvpExchangeComponent` while it waits, and treat it as untrusted text from
+the guest:
+
+* Anything that does not match the fields above exactly is ignored.
+* So is a record with another `provisioning_id`, or with an attempt or boot id
+  the host had already seen before the start it is waiting on (left from an
+  earlier boot).
+* The host shows its own wording for a code, never text from the guest.
+* A record can only end a wait early and say why. It never proves success: only
+  the SSH connection with the pinned key does. `final` means the seed disk is
+  destroyed and the VM should be removed and created again.
+
+Neither side is implemented.
+
+### Conflicts with the existing rules
+
+1. "mode 0600" for the key on the seed media (above, and in the security
+   review's trust table) cannot be stored on FAT.
 2. "The host keeps the public key/fingerprint for verification; it does not need
    the private key after writing the seed." The host keeps it, sealed, until
    completion, so that a retry can attach the same seed.
 3. Guest sequence steps 2 and 3: removing the seed's key copy at import prevents
-   resuming. It would stay until every step is done.
-4. The host is to destroy the media after an error signal, but has no way to
-   receive one until something like the above exists. Until then it keeps the
-   seed attached after a timeout, says so, and removes it with the VM.
-5. The pin example uses `[127.0.0.1]:port` from `pin_from_seed`. Hyper-V VMs
+   resuming. The files stay until every step is done.
+4. Guest sequence step 5, "on any failure write `error.json` with the stage/code
+   and still remove usable seed secret material": a boot that is cut off writes
+   nothing and removes nothing, and `seed-missing` and `other-seed-in-progress`
+   leave the original seed usable.
+5. Guest sequence step 6 and the security review, "Seed media one-use and
+   cleanup" ("delete the seed files in both success and failure paths", "On
+   `complete.json` or `error.json` the host destroys the seed media"): the host
+   cannot receive an error signal until something like the above exists, so on
+   the failure path it destroys the media when the VM is off or removed, not on
+   the signal.
+6. The same section and the trust tables call the media "one-use" and
+   "short-lived". One seed is written again for each retry, and it lives as long
+   as the attempt: over an interrupted boot, and while a timed-out VM stays on.
+7. The pin example uses `[127.0.0.1]:port` from `pin_from_seed`. Hyper-V VMs
    are pinned as `omsubsys-<vm id>` with `HostKeyAlias`, as the lifecycle
    backend already does, because their address changes.

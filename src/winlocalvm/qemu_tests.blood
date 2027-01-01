@@ -115,7 +115,8 @@ test "qemu: a first boot cut short resumes, and a wrong host key is refused" {
 
         // Another host key pinned than the guest has: nothing is sent to it.
         let secrets = saved(s)?
-        let random = Vec.filled<u8>(vmseed.RANDOM_BYTES, 7u8)
+        let random = Vec.new<u8>()
+        for i in 0u64..vmseed.RANDOM_BYTES { random.push(((i * 13u64 + 5u64) & 255u64).to_u8()) }
         let other = vmseed.identity(random.view_of(), "dev", "omarchy")?
         let real_key = secrets.host_public.clone()
         secrets.host_public = other.host_public.clone()

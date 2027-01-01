@@ -31,11 +31,17 @@ priv const SEED_DONE: str = "ready"
 priv const RETRY_MS: u32 = 2000
 priv const ARCHIVE_LIMIT: u64 = 536870912
 
-/// Account and group names the image already has: the guest refuses them, and a
-/// refused first boot cannot be seeded again.
-priv const TAKEN_NAMES: [str; 27] = [
-    "root", "bin", "daemon", "mail", "ftp", "http", "nobody", "dbus", "adm", "wheel", "users", "sys", "tty", "disk",
-    "lp", "kmem", "log", "uucp", "optical", "storage", "network", "docker", "audio", "video", "input", "sshd", "git"
+/// Every account and group name of the x86-64 image (/etc/passwd and
+/// /etc/group, image 2027.1.0-dev, sha256 0a1744e9...): the guest refuses them,
+/// and a refused first boot cannot be seeded again. Read them again when the
+/// image's packages change.
+priv const TAKEN_NAMES: [str; 63] = [
+    "_talkd", "adm", "alpm", "audio", "avahi", "bin", "clock", "cups", "cups-browsed", "daemon", "dbus", "disk",
+    "docker", "empower", "floppy", "ftp", "games", "git", "greeter", "http", "i2c", "input", "kmem", "kvm", "locate",
+    "lock", "log", "lp", "mail", "mem", "network", "nobody", "optical", "pcscd", "polkitd", "power", "proc", "render",
+    "rfkill", "root", "rtkit", "scanner", "seat", "sgx", "smmsp", "storage", "sys", "systemd-coredump", "systemd-imds",
+    "systemd-journal", "systemd-journal-remote", "systemd-network", "systemd-oom", "systemd-resolve",
+    "systemd-timesync", "tss", "tty", "users", "utmp", "uucp", "uuidd", "video", "wheel"
 ]
 
 @derive(Copy, Eq, Show)
@@ -349,10 +355,11 @@ priv fn paced(from: u64) -> u64 needs { HyperV, std.sys.Clock } {
     std.num.max(RETRY_MS.to_u64(), (std.sys.Clock.now() - from) / 1_000_000u64)
 }
 
-/// The seconds the next ssh run may take: no more than is left of its wait.
+/// The seconds the next ssh run may take: what is left of its wait, but enough
+/// (5 s) for the last run to say why it failed.
 priv fn within(timeout_ms: u64, waited: u64, most: u64) -> u64 {
     let left: u64 = if timeout_ms > waited { timeout_ms - waited } else { 0 }
-    std.num.max(1u64, std.num.min(most, (left + 999u64) / 1000u64))
+    std.num.max(5u64, std.num.min(most, (left + 999u64) / 1000u64))
 }
 
 /// Whether the time spent, with the attempt that began at `from`, is used up.
