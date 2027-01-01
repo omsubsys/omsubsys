@@ -574,3 +574,24 @@ pub fn vm_ssh_argv(paths: omcore.Paths, id: str, user: str, mode: omcore.SshMode
         .Err(e) => .Err(e.message())
     }
 }
+
+/// The VM's address as it is now, with its key written for the viewer.
+pub fn vm_address(paths: omcore.Paths, id: str, user: str) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure }
+{
+    let found = try keyed_address(paths, id, user)
+    match move found {
+        .Ok(address) => .Ok(address.clone())
+        .Err(e) => .Err(e.message())
+    }
+}
+
+priv fn keyed_address(paths: omcore.Paths, id: str, user: str) -> str
+    needs { winlocalvm.HyperV, std.sys.Fs, win.Secure }
+    fails { winlocalvm.VmError }
+{
+    let store = open_store(paths)?
+    let endpoint = winlocalvm.resolve_endpoint(store, id, user)?
+    let _ = winlocalvm.write_client_key(store, id)?
+    endpoint.address.clone()
+}

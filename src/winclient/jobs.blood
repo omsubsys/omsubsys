@@ -210,20 +210,14 @@ priv fn scan(ssh: Vec<str>, tools: str, home: str, program_data: str, scratch: s
     .Scanned { prints: omcore.key_fingerprints(text(prints.out.view_of())), lines: lines, file: files[0u64].clone(), error: "", on_record: false }
 }
 
-/// The viewer's way in to a local VM, as its command line gives it.
-priv fn viewer_arguments(vm: VmTarget, app: str) -> Result<Vec<str>, str> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure } {
-    let argv = vm_ssh_argv(vm.paths, vm.id, vm.user, .Interactive, "")?
-    // The address is the one the SSH run would use.
-    let login = "${vm.user}@"
-    for word in argv {
-        if word.starts_with(login) {
-            let address: str = word.replace(login, "")
-            let out: Vec<str> = ["--host", "vm://${vm.user}:22", "--vm", vm.id.clone(), "--address", address.clone(), "--app", app.clone()]
-            return .Ok(out)
-        }
-    }
-    let why: str = "The VM's address is not known."
-    .Err(why)
+/// The viewer's way in to a local VM, as its command line gives it. The port
+/// only satisfies the target's form.
+pub fn viewer_arguments(vm: VmTarget, app: str) -> Result<Vec<str>, str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure }
+{
+    let address = vm_address(vm.paths, vm.id, vm.user)?
+    let out: Vec<str> = ["--host", "vm://${vm.user}:22", "--vm", vm.id.clone(), "--address", address.clone(), "--app", app.clone()]
+    .Ok(out)
 }
 
 /// What a run that never started answers, as ssh would on a dead line.

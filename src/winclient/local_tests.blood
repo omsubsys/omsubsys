@@ -172,6 +172,16 @@ test "a job makes a VM from a verified image, retries, and removes it in two ste
         assert !built_error(carry(l, build(), l.digest, false)).is_empty()
         winlocalvm.FakeHost.fail_at("")
         assert !password_of(carry(l, .Password { id: ID.clone(), copy: false }, l.digest, false)).is_empty()
+        // Running, it is reached by its own key and pin, and the viewer is told
+        // the same way in.
+        assert acted_error(carry(l, .Start { id: ID.clone() }, l.digest, false)) == ""
+        winlocalvm.FakeHost.answer(winlocalvm.HvGuest { heartbeat: true, addresses: ["172.20.0.5"] })
+        let vm = VmTarget { paths: l.paths.clone(), id: ID.clone(), user: "sam" }
+        let route = omcore.local_vm_route(l.paths, ID, "sam", "172.20.0.5")
+        assert vm_ssh_argv(l.paths, ID, "sam", .Interactive, "true") is .Ok(argv)
+            && argv == omcore.vm_endpoint_argv(route.paths, route.endpoint, .Interactive, "true")
+        assert (try std.sys.Fs.exists("${route.paths.vm_ssh}\\client")) is .Ok(true)
+        assert viewer_arguments(vm, "a.desktop") is .Ok(words) && words.contains("172.20.0.5")
         assert acted_error(carry(l, .ForceOff { id: ID.clone() }, l.digest, false)) == ""
         // Hyper-V no longer lists it: only the second confirmation's request removes it.
         if (try winlocalvm.HyperV.machines()) is .Ok(found) {
