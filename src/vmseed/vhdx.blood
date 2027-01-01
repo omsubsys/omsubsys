@@ -1,0 +1,115 @@
+/// A VHDX (MS-VHDX version 1) around a raw disk: dynamic, no parent, every
+/// block present and an empty log.
+namespace vmseed
+
+priv const KIB: u64 = 1024
+priv const MIB: u64 = 1048576
+priv const BLOCK: u64 = 1048576
+priv const LOG_AT: u64 = 1048576
+priv const METADATA_AT: u64 = 2097152
+priv const BAT_AT: u64 = 3145728
+priv const PAYLOAD_AT: u64 = 4194304
+/// PAYLOAD_BLOCK_FULLY_PRESENT.
+priv const PRESENT: u64 = 6
+
+// GUIDs in the byte order they are stored in.
+priv const BAT_REGION: str = "6677c22d23f600429d64115e9bfd4a08"
+priv const METADATA_REGION: str = "06a27c8b90479a4bb8fe575f050f886e"
+priv const FILE_PARAMETERS: str = "3767a1ca36fa434db3b633f0aa44e76b"
+priv const VIRTUAL_DISK_SIZE: str = "2442a52f1bcd7648b2115dbed83bf4b8"
+priv const VIRTUAL_DISK_ID: str = "ab12cabee6b2234593efc309e000c746"
+priv const LOGICAL_SECTOR: str = "1dbf41816fa90947ba47f233a8faab5f"
+priv const PHYSICAL_SECTOR: str = "c748a3cd5d4471449cc9e9885251c556"
+
+priv fn put_guid(mut file: Vec<u8>, at: u64, guid: str) {
+    for i in 0u64..16u64 { file[at + i] = (nibble(guid.byte(i * 2u64)) << 4u8) | nibble(guid.byte(i * 2u64 + 1u64)) }
+}
+
+/// A GUID that is the same for the same seed.
+priv fn put_own_guid(mut file: Vec<u8>, at: u64, purpose: str, id: str) {
+    let digest = std.crypto.sha256(std.bytes.of_str("omsubsys-seed $purpose $id").view_of())
+    for i in 0u64..16u64 { file[at + i] = digest[i] }
+}
+
+/// The CRC-32C of `size` bytes from `at`, whose checksum field is still zero.
+priv fn checksum(mut file: Vec<u8>, at: u64, size: u64) {
+    let sum = std.hash.crc32c(file.view_of()[at..at + size])
+    put32(mut file, at + 4u64, sum.to_u64())
+}
+
+priv fn header(mut file: Vec<u8>, at: u64, sequence: u64, id: str) {
+    put_str(mut file, at, "head")
+    put64(mut file, at + 8u64, sequence)
+    put_own_guid(mut file, at + 16u64, "file", id)
+    put_own_guid(mut file, at + 32u64, "data", id)
+    // A zero LogGuid: nothing to replay. Then LogVersion 0, Version 1.
+    put16(mut file, at + 66u64, 1u64)
+    put32(mut file, at + 68u64, MIB)
+    put64(mut file, at + 72u64, LOG_AT)
+    checksum(mut file, at, 4u64 * KIB)
+}
+
+priv fn region_table(mut file: Vec<u8>, at: u64) {
+    put_str(mut file, at, "regi")
+    put32(mut file, at + 8u64, 2u64)
+    let regions: [(str, u64); 2] = [(BAT_REGION, BAT_AT), (METADATA_REGION, METADATA_AT)]
+    for i in 0u64..2u64 {
+        let entry = at + 16u64 + i * 32u64
+        put_guid(mut file, entry, regions[i].0)
+        put64(mut file, entry + 16u64, regions[i].1)
+        put32(mut file, entry + 24u64, MIB)
+        // Required.
+        put32(mut file, entry + 28u64, 1u64)
+    }
+    checksum(mut file, at, 64u64 * KIB)
+}
+
+/// Writes entry `index` of the metadata table; the item is at `offset` in the
+/// region. `flags`: 2 belongs to the virtual disk, 4 is required.
+priv fn item(mut file: Vec<u8>, index: u64, guid: str, offset: u64, length: u64, flags: u64) {
+    let entry = METADATA_AT + 32u64 + index * 32u64
+    put_guid(mut file, entry, guid)
+    put32(mut file, entry + 16u64, offset)
+    put32(mut file, entry + 20u64, length)
+    put32(mut file, entry + 24u64, flags)
+}
+
+priv fn metadata(mut file: Vec<u8>, size: u64, id: str) {
+    put_str(mut file, METADATA_AT, "metadata")
+    put16(mut file, METADATA_AT + 10u64, 5u64)
+    // Items start 64 KiB into the region, after the table.
+    let items = 64u64 * KIB
+    item(mut file, 0u64, FILE_PARAMETERS, items, 8u64, 4u64)
+    item(mut file, 1u64, VIRTUAL_DISK_SIZE, items + 8u64, 8u64, 6u64)
+    item(mut file, 2u64, VIRTUAL_DISK_ID, items + 16u64, 16u64, 6u64)
+    item(mut file, 3u64, LOGICAL_SECTOR, items + 32u64, 4u64, 6u64)
+    item(mut file, 4u64, PHYSICAL_SECTOR, items + 36u64, 4u64, 6u64)
+    let at = METADATA_AT + items
+    put32(mut file, at, BLOCK)
+    put64(mut file, at + 8u64, size)
+    put_own_guid(mut file, at + 16u64, "disk", id)
+    put32(mut file, at + 32u64, 512u64)
+    put32(mut file, at + 36u64, 4096u64)
+}
+
+/// `raw`, whose length is a whole number of MiB and under 4 GiB, as a VHDX.
+priv fn vhdx(raw: [u8], id: str) -> Vec<u8> {
+    let blocks = raw.len() / BLOCK
+    let file = Vec.filled<u8>(PAYLOAD_AT + blocks * BLOCK, 0u8)
+    put_str(mut file, 0u64, "vhdxfile")
+    // The creator, UTF-16.
+    let creator = "omsubsys"
+    for i in 0u64..creator.len() { file[8u64 + i * 2u64] = creator.byte(i) }
+    header(mut file, 64u64 * KIB, 1u64, id)
+    header(mut file, 128u64 * KIB, 2u64, id)
+    region_table(mut file, 192u64 * KIB)
+    region_table(mut file, 256u64 * KIB)
+    metadata(mut file, raw.len(), id)
+    // Fewer blocks than a chunk, so no sector bitmap entries among them.
+    for i in 0u64..blocks {
+        let megabyte = (PAYLOAD_AT + i * BLOCK) / MIB
+        put64(mut file, BAT_AT + i * 8u64, PRESENT | (megabyte << 20u64))
+    }
+    for i in 0u64..raw.len() { file[PAYLOAD_AT + i] = raw[i] }
+    file
+}

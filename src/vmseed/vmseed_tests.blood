@@ -1,0 +1,180 @@
+/// The disk is read back here by a reader that shares no code with the writer:
+/// it follows the VHDX region table, metadata and BAT, then the MBR, the BPB,
+/// the directory and the FAT. scripts/vm-seed/check-seed does the same with
+/// qemu-img and fsck.vfat.
+namespace vmseed
+
+priv fn random() -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0u64..RANDOM_BYTES { out.push(((i * 37u64 + 11u64) & 255u64).to_u8()) }
+    out
+}
+
+priv fn made() -> Identity fails { vmcontract.ContractError } { identity(random().view_of(), "dev", "omarchy")? }
+
+priv fn le(d: [u8], at: u64, size: u64) -> u64 {
+    let out: u64 = 0
+    for i in 0u64..size { out = out | (d[at + i].to_u64() << (i * 8u64)) }
+    out
+}
+
+priv fn text_at(d: [u8], at: u64, size: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    for i in 0u64..size { b.push_byte(d[at + i]) }
+    (try b.to_str()).ok() ?? ""
+}
+
+priv fn guid_at(d: [u8], at: u64) -> str { vmcontract.encode_lower_hex(d[at..at + 16u64]) }
+
+priv fn crc_ok(file: [u8], at: u64, size: u64) -> bool {
+    let copy = Vec.new<u8>()
+    for i in 0u64..size { copy.push(file[at + i]) }
+    let stored = le(copy.view_of(), 4u64, 4u64)
+    for i in 4u64..8u64 { copy[i] = 0u8 }
+    std.hash.crc32c(copy.view_of()).to_u64() == stored
+}
+
+/// The virtual disk inside the VHDX, or nothing if a structure is wrong.
+priv fn unwrap_disk(file: [u8]) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    if text_at(file, 0u64, 8u64) != "vhdxfile" { return out }
+    let sizes: [(u64, u64); 4] = [(65536u64, 4096u64), (131072u64, 4096u64), (196608u64, 65536u64), (262144u64, 65536u64)]
+    for i in 0u64..4u64 {
+        if !crc_ok(file, sizes[i].0, sizes[i].1) { return out }
+    }
+    let bat: u64 = 0
+    let meta: u64 = 0
+    for i in 0u64..le(file, 196616u64, 4u64) {
+        let entry = 196624u64 + i * 32u64
+        if guid_at(file, entry) == BAT_REGION { bat = le(file, entry + 16u64, 8u64) }
+        if guid_at(file, entry) == METADATA_REGION { meta = le(file, entry + 16u64, 8u64) }
+    }
+    if bat == 0u64 || meta == 0u64 || text_at(file, meta, 8u64) != "metadata" { return out }
+    let block: u64 = 0
+    let size: u64 = 0
+    for i in 0u64..le(file, meta + 10u64, 2u64) {
+        let entry = meta + 32u64 + i * 32u64
+        let at = meta + le(file, entry + 16u64, 4u64)
+        if guid_at(file, entry) == FILE_PARAMETERS { block = le(file, at, 4u64) }
+        if guid_at(file, entry) == VIRTUAL_DISK_SIZE { size = le(file, at, 8u64) }
+    }
+    if block == 0u64 { return out }
+    for i in 0u64..size / block {
+        let entry = le(file, bat + i * 8u64, 8u64)
+        if entry & 7u64 != 6u64 { return Vec.new<u8>() }
+        let from = (entry >> 20u64) * 1048576u64
+        for k in 0u64..block { out.push(file[from + k]) }
+    }
+    out
+}
+
+priv struct Found { name: str, data: Vec<u8> }
+
+/// The root directory's files by long name, following each FAT chain.
+priv fn files_on(disk: [u8]) -> Vec<Found> {
+    let part = le(disk, 454u64, 4u64) * 512u64
+    let sector = le(disk, part + 11u64, 2u64)
+    let per = le(disk, part + 13u64, 1u64)
+    let fat = part + le(disk, part + 14u64, 2u64) * sector
+    let root = fat + le(disk, part + 16u64, 1u64) * le(disk, part + 22u64, 2u64) * sector
+    let entries = le(disk, part + 17u64, 2u64)
+    let data = root + entries * 32u64
+    let out = Vec.new<Found>()
+    let long = ""
+    let offsets: [u64; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+    for i in 0u64..entries {
+        let at = root + i * 32u64
+        if disk[at] == 0u8 { break }
+        let attr = disk[at + 11u64]
+        if attr == 0x0fu8 {
+            let piece = ""
+            for k in 0u64..13u64 {
+                let unit = le(disk, at + offsets[k], 2u64)
+                if unit == 0u64 || unit == 0xffffu64 { break }
+                piece.push(text_at(disk, at + offsets[k], 1u64))
+            }
+            long = "$piece$long"
+            continue
+        }
+        if attr == 0x08u8 { continue }
+        let cluster = le(disk, at + 26u64, 2u64)
+        let left = le(disk, at + 28u64, 4u64)
+        let bytes = Vec.new<u8>()
+        while left > 0u64 && cluster >= 2u64 && cluster < 0xfff8u64 {
+            let from = data + (cluster - 2u64) * per * sector
+            let take = std.num.min(left, per * sector)
+            for k in 0u64..take { bytes.push(disk[from + k]) }
+            left -= take
+            cluster = le(disk, fat + cluster * 2u64, 2u64)
+        }
+        out.push(Found { name: long.clone(), data: bytes })
+        long = ""
+    }
+    out
+}
+
+test "sha512-crypt matches the reference vectors" {
+    // Drepper's specification, and `openssl passwd -6`.
+    assert sha512_crypt(std.bytes.of_str("Hello world!").view_of(), "saltstring")
+        == "$$6$$saltstring$$svn8UoSVapNtMuq1ukKS4tPQd8iKwSMHWjl/O817G3uBnIFNjnQJuesI68u4OTLiBFdcbYEdFCoEOfaS35inz1"
+    // A password as long as the generated ones, longer than a digest block.
+    let long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    assert sha512_crypt(std.bytes.of_str(long).view_of(), "abcdefgh01234567")
+        == "$$6$$abcdefgh01234567$$1od7QcU0eeBlzHm/cq6vM1ip4qCRTBWcRA/JZ4LCnhvo9oQOQ/74i9WZMMZjV4IZ3xeIcJnhyU88xCIF93u9f/"
+}
+
+test "CRC-32C is Castagnoli's" {
+    assert std.hash.crc32c(std.bytes.of_str("123456789").view_of()) == 0xe3069283u32
+}
+
+test "an identity makes a valid seed with distinct keys" {
+    let i = made()?
+    let seed = i.seed()?
+    seed.validate()?
+    assert seed.authorized_ssh_public_key != seed.host_public_key
+    assert i.password.len() == 64u64
+    assert seed.password_hash.starts_with("$$6$$${i.salt}$$")
+    assert !seed.to_json().contains(i.password)
+    assert !seed.to_json().contains(i.client_seed)
+    assert !seed.to_json().contains(i.host_seed)
+}
+
+test "the disk holds exactly the contract's files on a partition labelled OMSSEED" {
+    let i = made()?
+    let file = i.seed_disk()?
+    let disk = unwrap_disk(file.view_of())
+    assert disk.len() == DISK_BYTES
+    assert le(disk.view_of(), 510u64, 2u64) == 0xaa55u64
+    assert le(disk.view_of(), 454u64, 4u64) == 2048u64
+    assert text_at(disk.view_of(), 1048576u64 + 43u64, 11u64) == "OMSSEED    "
+    assert text_at(disk.view_of(), 1048576u64 + 54u64, 8u64) == "FAT16   "
+    let found = files_on(disk.view_of())
+    assert found.len() == 2u64
+    assert found[0u64].name == "seed.json"
+    assert found[1u64].name == "ssh_host_ed25519_key"
+    let parsed = vmcontract.parse_seed(found[0u64].data.view_of())?
+    assert parsed.provisioning_id == i.provisioning_id
+    let key = std.text.from_utf8_slice(found[1u64].data.view_of()) ?? ""
+    assert key.starts_with("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    assert key.ends_with("-----END OPENSSH PRIVATE KEY-----\n")
+}
+
+test "the same identity gives the same disk, and another identity another" {
+    let i = made()?
+    let first = i.seed_disk()?
+    let again = i.seed_disk()?
+    assert std.crypto.sha256(first.view_of()) == std.crypto.sha256(again.view_of())
+    let other = random()
+    other[0u64] = 0u8
+    other[104u64] = 0u8
+    let second = identity(other.view_of(), "dev", "omarchy")?.seed_disk()?
+    assert std.crypto.sha256(first.view_of()) != std.crypto.sha256(second.view_of())
+}
+
+test "no disk is made once the host key is gone, and a bad name is refused" {
+    let i = made()?
+    i.host_seed = ""
+    assert (try i.seed_disk()) is .Err(_)
+    assert (try identity(random().view_of(), "root", "omarchy")) is .Err(_)
+    assert (try identity(random().view_of(), "dev", "-bad")) is .Err(_)
+}
