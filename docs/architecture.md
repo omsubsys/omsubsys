@@ -12,10 +12,11 @@ Everything is written in Blood and lives in the workspace under `src/`
 | `win` | Win32 bindings: windows, Direct2D, clipboard, tray and taskbar, and the security primitives (owner-only files, DPAPI, named pipes, Job Objects) | Windows |
 | `wininput` | Pure key and pointer mapping | Windows |
 | `winclient` | `omsubsys.exe`, the launcher | Windows |
+| `winclient_dev` | The launcher with the local-VM development switch; never released | Windows |
 | `winviewer` | `omsubsys-viewer.exe`, one process per remote app | Windows |
 | `winhyperv` | Probes the host and, elevated, sets up Hyper-V | Windows |
 | `winhyperv_helper` | `omsubsys-hyperv-helper.exe`, the elevated program around `winhyperv` | Windows |
-| `winlocalvm` | The Hyper-V VM lifecycle: records, state, removal, recovery and the guest's address; first-boot provisioning | No program yet |
+| `winlocalvm` | The Hyper-V VM lifecycle: records, state, removal, recovery and the guest's address; first-boot provisioning | `winclient` |
 | `panels` | The launcher and Manage Machines, drawn with Blood's `ui` packages, without a platform | Windows and Linux |
 | `linwindow` | The viewer's window interface, naming no display system, its X11 backend and a fake of it for tests | Linux |
 | `lininput` | Pure key and pointer rules | Linux |
@@ -55,8 +56,8 @@ holds the golden copies the tests check.
 
 The launcher draws with Blood's `ui` packages and runs `ssh.exe` on worker
 threads. It starts `omsubsys-viewer.exe --host TARGET --app DESKTOP_ID` for
-each application, and a second launcher shows the running one instead. It
-connects to SSH machines only; saved VMs are kept but not opened.
+each application, and a second launcher shows the running one instead. As
+released it connects to SSH machines only; saved VMs are kept but not opened.
 
 SSH is Windows OpenSSH with the user's own configuration, in batch mode with
 strict host key checking. For an unknown host the launcher shows the
@@ -71,8 +72,7 @@ stream per window, up to 32. Frames, resizing and input rules are the ones in
 
 `winlocalvm` drives Hyper-V through WMI (`root\virtualization\v2`, in
 `win/wmi.blood`). The operations ask the `HyperV` service, which `HyperV.Wmi`
-answers from Windows and `HyperV.Fake` from memory in tests. Nothing calls it
-yet.
+answers from Windows and `HyperV.Fake` from memory in tests.
 
 Each VM has a folder, `<store>\<workspace id>`, with `vm.json`, `disk.vhdx`,
 `seed.iso` or `seed.vhdx`, `known_hosts` and, during a guest command, `ssh.log`. The VM's notes carry
@@ -107,6 +107,29 @@ Secure boot is off, because the guest's boot loader is unsigned.
 
 The guest image must run the Hyper-V KVP daemon, which reports its addresses,
 and let its user power it off without a password.
+
+### In the launcher (development only)
+
+The screens and decisions are in `panels` (`local.blood`, `local_view.blood`)
+and show only when the platform sets `Caps.local_vms`. The release program,
+`winclient.main`, never does: only `winclient_dev.main` can, and only with
+[the development switch](windows-testing.md#local-vms-in-the-launcher-development-only).
+Linux does not set it.
+
+`panels` asks with `LocalCommand`s and is told what happened; `winclient`
+(`local.blood`) carries them out on worker threads with `winhyperv`,
+`winlocalvm` and `winvm`. The launcher never runs elevated: Hyper-V setup starts
+`omsubsys-hyperv-helper.exe` through UAC, and it never restarts Windows.
+`reconcile` runs when the launcher starts, when Manage Machines opens and after
+an operation.
+
+A VM's apps open in `omsubsys-viewer.exe --host vm://USER:22 --vm ID --address IP
+--app DESKTOP_ID`. The launcher resolves the address and writes the VM's client
+key first; the viewer uses that key and the VM's pinned host key, and asks
+Hyper-V nothing. The key stays on disk while the VM may be connected and is
+removed on Stop or forced off, whenever the VM is next found off, and with the
+VM. A copied guest password is kept out of clipboard history and marked so that
+only that VM's viewers paste it.
 
 ## Linux client
 

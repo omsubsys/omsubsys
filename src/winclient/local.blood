@@ -1,0 +1,623 @@
+/// Carries out `panels`' local VM commands on worker threads: Hyper-V, the
+/// image cache and first-boot setup.
+///
+/// Only reached with the development switch on; see `dev.blood`.
+namespace winclient
+
+/// The guest's host name. It stays the same for every retry of a setup.
+priv const HOSTNAME: str = "omarchy"
+priv const COPY_CHUNK: u64 = 1048576u64
+priv const GIB: u64 = 1073741824u64
+
+/// Where the image comes from: a local file and its SHA-256, or a signed
+/// manifest and the key that signs it. There is no hosted image to default to.
+pub struct ImageSource {
+    pub file: str = ""
+    pub sha256: str = ""
+    pub manifest: str = ""
+    pub key_id: str = ""
+    pub key: str = ""
+}
+
+pub fn image_source() -> ImageSource needs { std.sys.Env } {
+    ImageSource {
+        file: (std.sys.Env.var("OMSUBSYS_LOCAL_VM_IMAGE") ?? "").trim().clone()
+        sha256: (std.sys.Env.var("OMSUBSYS_LOCAL_VM_IMAGE_SHA256") ?? "").trim().clone()
+        manifest: (std.sys.Env.var("OMSUBSYS_LOCAL_VM_MANIFEST") ?? "").trim().clone()
+        key_id: (std.sys.Env.var("OMSUBSYS_LOCAL_VM_KEY_ID") ?? "").trim().clone()
+        key: (std.sys.Env.var("OMSUBSYS_LOCAL_VM_KEY") ?? "").trim().clone()
+    }
+}
+
+pub fn ImageSource.duplicate(s: ImageSource) -> ImageSource {
+    ImageSource { file: s.file.clone(), sha256: s.sha256.clone(), manifest: s.manifest.clone(), key_id: s.key_id.clone(), key: s.key.clone() }
+}
+
+/// A local file is used only with the hash it must have.
+pub fn source_problem(s: ImageSource) -> str {
+    if !s.file.is_empty() {
+        if s.sha256.len() != 64u64 { return "Set OMSUBSYS_LOCAL_VM_IMAGE_SHA256 to the image's SHA-256, in 64 lowercase hexadecimal characters." }
+        return ""
+    }
+    if !s.manifest.is_empty() && !s.key_id.is_empty() && !s.key.is_empty() { return "" }
+    "No Omarchy image is set up. Set OMSUBSYS_LOCAL_VM_IMAGE and OMSUBSYS_LOCAL_VM_IMAGE_SHA256."
+}
+
+/// A guest user name made from the Windows one.
+pub fn suggested_user(windows_name: str, taken: [str]) -> str {
+    let out = Vec.new<u8>()
+    for i in 0u64..windows_name.len() {
+        let b = windows_name.byte(i)
+        let lower: u8 = if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+        let letter = (lower >= 'a' && lower <= 'z') || lower == '_'
+        let later = (lower >= '0' && lower <= '9') || lower == '-'
+        if out.len() < 31u64 && (letter || (later && out.len() > 0u64)) { out.push(lower) }
+    }
+    let name: str = std.sys.decode_utf8_lossy(out)
+    if panels.user_problem(name, taken).is_empty() { name.clone() } else { "omarchy" }
+}
+
+priv fn has_issue(report: winhyperv.CapabilityReport, code: winhyperv.IssueCode) -> bool {
+    for found in report.issues {
+        if found.code == code { return true }
+    }
+    false
+}
+
+/// What the probe means for a local VM, from the report's first issue.
+pub fn host_kind(report: winhyperv.CapabilityReport) -> panels.HostKind {
+    match report.status {
+        .Ready => if report.local_vms_available && report.can_manage_vms { .Ready } else { .Unknown }
+        .SetupRequired => if has_issue(report, .HyperVFeaturesMissing) || has_issue(report, .RequiredServiceNotRunning) { .FeatureOff } else { .NoRights }
+        .RebootRequired => .RestartPending
+        .SignOutRequired => .SignOutPending
+        .Unsupported => if has_issue(report, .WindowsEditionHome) {
+            .HomeEdition
+        } else if has_issue(report, .VmCreationDeniedByPolicy) || has_issue(report, .AppLockerBlocksHyperV) {
+            .Policy
+        } else if has_issue(report, .FirmwareVirtualizationDisabled) {
+            .VirtualizationOff
+        } else {
+            .Unsupported
+        }
+        .Unknown => .Unknown
+    }
+}
+
+/// The state of a VM whose record is at `phase` and whose machine is `state`.
+pub fn vm_kind(phase: str, state: winlocalvm.VmState) -> (panels.VmKind, str, str) {
+    if phase != winlocalvm.PHASE_READY {
+        let why: str = "Its $phase step was interrupted. Retry setup, or remove it."
+        return (.NeedsRepair, why.clone(), "")
+    }
+    match state {
+        .Missing => (.Missing, "", "")
+        .Stopped => (.Stopped, "", "")
+        .Saved => (.Saved, "", "")
+        .Paused => (.Paused, "", "")
+        .Starting => (.Starting, "", "")
+        .Running { address } => (.Running, "", address.clone())
+        .ToolsUnavailable => (.Offline, "The VM is on, but its integration services are not answering yet.", "")
+        .AddressUnavailable => (.Offline, "The VM is on, but has no network address yet.", "")
+        .PermissionDenied { why } => (.PermissionDenied, why.clone(), "")
+        .HyperVError { message } => (.NeedsRepair, message.clone(), "")
+    }
+}
+
+pub fn stage_of(stage: winlocalvm.ProvisionStage) -> Option<panels.Stage> {
+    match stage {
+        .Preparing => .Some(.Preparing)
+        .WaitingForBoot => .Some(.Boot)
+        .WaitingForSsh => .Some(.Ssh)
+        .WaitingForDesktop => .Some(.Desktop)
+        .WaitingForBridge => .Some(.Bridge)
+        .NeedsPowerOff | .Ready => .None
+    }
+}
+
+// ---- Jobs -------------------------------------------------------------------
+
+/// What the worker threads are given.
+pub bundle LocalApis = { winhyperv.Probing, winlocalvm.HyperV, winlocalvm.GuestLink, win.HttpApi, winvm.DiskApi }
+
+/// How far the image has got.
+pub struct Progressed { pub id: str, pub stage: panels.Stage, pub done: u64, pub total: u64 }
+
+pub enum LocalAnswer {
+    Host(panels.HostReport)
+    Setup(str)
+    Built { id: str, error: str, warning: str, needs_power_off: bool }
+    Status(Vec<panels.VmInfo>)
+    Acted { id: str, error: str }
+    Removed { id: str, removal: panels.Removal }
+    Password { id: str, copy: bool, password: str, error: str }
+    /// The ssh command a console is to run, or why there is none.
+    Terminal { argv: Vec<str>, error: str }
+}
+
+pub struct LocalJob {
+    pub command: panels.LocalCommand
+    pub paths: omcore.Paths
+    /// The folder the program is in.
+    pub here: str
+    pub source: ImageSource
+    /// This machine's architecture, `USERNAME`, `NUMBER_OF_PROCESSORS` and an
+    /// unused workspace id: a worker thread cannot read the environment.
+    pub arch: Option<vmcontract.Architecture> = Option.None
+    pub windows_user: str = ""
+    pub processors: str = ""
+    pub fresh_id: str = ""
+    pub progress: std.sync.Sink<Progressed>
+    pub stages: std.sync.Sink<winlocalvm.ProvisionStage>
+    /// Set to give the job up, where that is safe.
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn set(flag: std.sync.Shared<std.sync.Atomic<bool>>) -> bool {
+    flag.with({ f => std.sync.Atomic.load(f, .SeqCst) })
+}
+
+priv fn store_root(paths: omcore.Paths) -> str { "${paths.directory}\\vms" }
+
+priv fn open_store(paths: omcore.Paths) -> winlocalvm.VmStore needs { winlocalvm.HyperV, std.sys.Fs } fails { winlocalvm.VmError } {
+    try { std.sys.Fs.make_dir_all(paths.directory)? } catch {
+        std.sys.IoError { kind, .. } => fail winlocalvm.VmError.Storage { message: "Could not make ${paths.directory}. $kind" }
+    }
+    winlocalvm.VmStore.open(store_root(paths))?
+}
+
+priv fn probe(windows_user: str, processors: str, fresh_id: str) -> panels.HostReport needs { winhyperv.Probing } {
+    let taken = winlocalvm.taken_user_names()
+    let user = suggested_user(windows_user, taken.view_of())
+    let found = try winhyperv.probe_host()
+    let snapshot = match move found {
+        .Ok(snapshot) => snapshot
+        .Err(e) => return panels.HostReport { kind: .Unknown, explanation: "Could not check what this PC can do. ${e.message}", next: "Check again.", user: user.clone(), taken: move taken, fresh_id: fresh_id.clone() }
+    }
+    let report = winhyperv.evaluate_host(snapshot)
+    let kind = host_kind(report)
+    let explanation: str = ""
+    let next: str = ""
+    if kind != .Ready && !report.issues.is_empty() {
+        explanation = report.issues[0u64].explanation.clone()
+        next = report.issues[0u64].next_action.clone()
+    }
+    let cpus = (std.num.parse_u64(processors) ?? 0u64).to_u32()
+    panels.HostReport {
+        kind: kind
+        explanation: explanation.clone()
+        next: next.clone()
+        specs: omcore.HostSpecs {
+            cpus: std.num.min(cpus, 240u32)
+            // Firmware keeps a little of what is fitted.
+            memory_gib: ((snapshot.memory.total_bytes + GIB / 2u64) / GIB).to_u32()
+            free_disk_gib: (snapshot.disk.available_bytes / GIB).to_u32()
+        }
+        user: user.clone()
+        taken: move taken
+        fresh_id: fresh_id.clone()
+    }
+}
+
+// ---- The Hyper-V setup helper -----------------------------------------------
+
+/// Raises the helper's UAC prompt. The caller waits for it off the UI thread.
+pub fn launch_setup(here: str) -> winhyperv.ElevatedProcess
+    needs { winhyperv.UacApi, win.Secure, win.Kernel, std.Unsafe }
+    fails { winhyperv.UacError }
+{
+    // What runs elevated must not be something another account could replace.
+    let problem = helper_problem(here)
+    if !problem.is_empty() { fail winhyperv.UacError.InvalidProgram { why: problem.clone() } }
+    winhyperv.build_uac_launch("$here\\omsubsys-hyperv-helper.exe", .Setup)?.launch()?
+}
+
+/// Why the setup helper in `here` must not be run elevated, or "".
+pub fn helper_problem(here: str) -> str needs { win.Secure } {
+    for path in [here.clone(), "$here\\omsubsys-hyperv-helper.exe"] {
+        match try win.writable_by_others(path) {
+            .Ok(open) => if open {
+                return "other users can write to $path. Put omsubsys in a folder only you can write, such as one under %LOCALAPPDATA%"
+            }
+            .Err(e) => return "could not check who can write to $path. $e"
+        }
+    }
+    ""
+}
+
+pub fn setup_not_started(e: winhyperv.UacError) -> str {
+    match e {
+        .Cancelled => "The Windows prompt was declined. Nothing was changed."
+        _ => "Hyper-V setup did not run: ${e.message()}"
+    }
+}
+
+/// A helper that was started. It is waited for until the launcher closes, and
+/// then carries on by itself.
+pub struct Waiting {
+    pub process: winhyperv.ElevatedProcess
+    pub cancel: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn helper_result(code: i32) -> str {
+    match try winhyperv.decode_exit_code(code) {
+        .Ok(status) => if status.success { "" } else { "Hyper-V setup did not succeed." }
+        .Err(e) => "Hyper-V setup did not succeed: ${e.message()}"
+    }
+}
+
+pub fn wait_for_setup(move waiting: Waiting) -> LocalAnswer needs { winhyperv.UacApi, win.Kernel } {
+    let Waiting { process, cancel } = waiting
+    let said: str = ""
+    loop {
+        if set(cancel) { break }
+        match try process.exit_code_within(500u32) {
+            .Ok(found) => if found is .Some(code) {
+                said = helper_result(code)
+                break
+            }
+            .Err(e) => {
+                said = setup_not_started(e)
+                break
+            }
+        }
+    }
+    process.close()
+    std.sync.Shared.release_atomic(move cancel)
+    .Setup(said.clone())
+}
+
+// ---- The image --------------------------------------------------------------
+
+priv fn image_failed(message: str) -> winlocalvm.VmError { .Storage { message: message.clone() } }
+
+/// An image cache answer, its failure in this client's terms.
+priv fn image_result<T: std.Portable>(move found: Result<T, winvm.ImageError>) -> T fails { winlocalvm.VmError } {
+    match move found {
+        .Ok(value) => value
+        .Err(e) => fail image_failed(e.message())
+    }
+}
+
+/// Copies the local image into the cache and activates it if it has the hash it
+/// was given.
+priv fn import_file(cache: winvm.BaseImageCache, source: ImageSource, arch: vmcontract.Architecture, id: str, progress: std.sync.Sink<Progressed>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> vmcontract.BaseImageRef
+    needs { win.Secure, std.sys.Fs, std.sys.Clock }
+    fails { winlocalvm.VmError }
+{
+    let size: u64 = try { std.sys.Fs.lstat(source.file)?.len } catch {
+        std.sys.IoError { kind, .. } => fail image_failed("Could not read ${source.file}. $kind")
+    }
+    let base = vmcontract.BaseImageRef {
+        image_version: "0.0.0", architecture: arch, download_url: "https://local.invalid/image.vhdx",
+        size_bytes: size, sha256: source.sha256.clone()
+    }
+    if !there(image_result(try cache.base_path(base.sha256))?)? {
+        let staging = image_result(try cache.staging_path(base.sha256))?
+        let why = copy_image(source.file, staging, size, id, progress, cancel)
+        if !why.is_empty() { fail image_failed(why) }
+        let _ = progress.try_send(Progressed { id: id.clone(), stage: .Verify, done: 0u64, total: 0u64 })
+        // Checks the size and the hash before anything can use it.
+        let _ = image_result(try cache.activate_verified(base, .ReuseExisting, cancel))?
+    }
+    base
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } fails { winlocalvm.VmError } {
+    match try std.sys.Fs.exists(path) {
+        .Ok(found) => found
+        .Err(e) => fail image_failed("Could not look for $path. ${e.kind}")
+    }
+}
+
+/// "" when the image was copied, else why not.
+priv fn copy_image(from: str, to: str, total: u64, id: str, progress: std.sync.Sink<Progressed>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { std.sys.Fs }
+{
+    let copied = try copy_file(from, to, total, id, progress, cancel)
+    match move copied {
+        .Ok(stopped) => if stopped { "Cancelled." } else { "" }
+        .Err(e) => {
+            let why: str = "Could not copy the image. ${e.kind}"
+            why
+        }
+    }
+}
+
+/// True when it was told to stop.
+priv fn copy_file(from: str, to: str, total: u64, id: str, progress: std.sync.Sink<Progressed>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> bool
+    needs { std.sys.Fs }
+    fails { std.sys.IoError }
+{
+    if std.sys.Fs.exists(to)? { std.sys.Fs.remove(to)? }
+    let source = std.sys.Fs.open(from, .Read)?
+    defer std.sys.Fs.close_quiet(move source)
+    let target = std.sys.Fs.open(to, .ReadWriteCreate)?
+    defer std.sys.Fs.close_quiet(move target)
+    let chunk = std.bytes.Bytes.with_capacity(COPY_CHUNK)
+    let at: u64 = 0
+    let told: u64 = 0
+    loop {
+        if set(cancel) { return true }
+        chunk.clear()
+        let n = std.sys.Fs.read_at(source, at, COPY_CHUNK, mut chunk)?
+        if n == 0u64 { return false }
+        std.sys.Fs.write_all(target, chunk.view_of())?
+        at += n
+        if at - told >= 64u64 * COPY_CHUNK || at == total {
+            told = at
+            let _ = progress.try_send(Progressed { id: id.clone(), stage: .Copy, done: at, total: total })
+        }
+    }
+}
+
+/// Downloads the image a signed manifest names.
+priv fn download(cache: winvm.BaseImageCache, source: ImageSource, arch: vmcontract.Architecture, id: str, progress: std.sync.Sink<Progressed>,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> vmcontract.BaseImageRef
+    needs { win.Secure, win.HttpApi, winvm.DiskApi, std.sys.Fs, std.sys.Clock }
+    fails { winlocalvm.VmError }
+{
+    let trusted = vmcontract.TrustedKeys.new()
+    try { trusted.insert(source.key_id, source.key)? } catch {
+        e => fail image_failed(e.message())
+    }
+    let _ = progress.try_send(Progressed { id: id.clone(), stage: .Download, done: 0u64, total: 0u64 })
+    let verified = image_result(try winvm.fetch_verified_manifest(source.manifest, trusted, winvm.ManifestPolicy {}, winvm.RetryPolicy {}, cancel, false))?
+    let base = image_result(try winvm.select_image(verified.manifest, arch))?
+    let told: u64 = 0
+    let installed = try cache.install_checked(base, winvm.DownloadOptions {}, cancel,
+        { p =>
+            if p.downloaded == p.total || p.downloaded >= told + 16u64 * COPY_CHUNK {
+                told = p.downloaded
+                let _ = progress.try_send(Progressed { id: id.clone(), stage: .Download, done: p.downloaded, total: p.total })
+            }
+        },
+        { _ => Option<u64>.None })
+    let _ = image_result(move installed)?
+    base
+}
+
+/// What this client asks of an image it was given no requirements for.
+priv fn requirements() -> vmcontract.CompatibilityRequirements {
+    vmcontract.CompatibilityRequirements {
+        hyperv_generation: 2u64, min_windows_build: winhyperv.MIN_WINDOWS_BUILD.to_u64(),
+        windows_editions: [.Professional, .Enterprise, .Education],
+        integration_services: true, xwayland: true, software_rendering: true
+    }
+}
+
+// ---- Setting a VM up --------------------------------------------------------
+
+priv struct Built { error: str = "", warning: str = "", needs_power_off: bool = false }
+
+priv fn build_vm(job: LocalJob, id: str, name: str, user: str, specs: omcore.VmSpecs, force_off: bool) -> Built
+    needs { winlocalvm.HyperV, winlocalvm.GuestLink, win.Secure, win.HttpApi, winvm.DiskApi, std.sys.Fs, std.sys.Clock }
+    fails { winlocalvm.VmError }
+{
+    let store = open_store(job.paths)?
+    // Clears what a creation that was cut short left behind.
+    let _ = try winlocalvm.reconcile(store)
+    if winlocalvm.read_record(store, id)? is .None {
+        let problem = source_problem(job.source)
+        if !problem.is_empty() { fail image_failed(problem) }
+        let cache = image_result(try winvm.BaseImageCache.open("${job.paths.directory}\\images"))?
+        let .Some(arch) = job.arch else { fail image_failed("This processor is not supported.") }
+        let base = if job.source.file.is_empty() {
+            download(cache, job.source, arch, id, job.progress, job.cancel)?
+        } else {
+            import_file(cache, job.source, arch, id, job.progress, job.cancel)?
+        }
+        if set(job.cancel) { fail image_failed("Cancelled.") }
+        let _ = job.progress.try_send(Progressed { id: id.clone(), stage: .Create, done: 0u64, total: 0u64 })
+        let request = winlocalvm.CreateRequest {
+            id: id.clone(), name: name.clone(), cpus: specs.cpus ?? 4u32,
+            memory_mib: (specs.memory_gib ?? 8u32).to_u64() * 1024u64, disk_gib: specs.disk_gib ?? 0u32
+        }
+        let _ = winlocalvm.create(store, cache, base, requirements(), request, job.cancel)?
+        if set(job.cancel) { fail image_failed("Cancelled.") }
+    }
+    let confirmed: winlocalvm.ForceStop = if force_off { .DiscardUnsavedGuestData } else { .NotConfirmed }
+    let request = winlocalvm.ProvisionRequest { id: id.clone(), username: user.clone(), hostname: HOSTNAME.clone(), force_off: confirmed }
+    let agents = winlocalvm.AgentBundle { installer: "${job.here}\\install-linux.sh", archive: "${job.here}\\linux-agents.tar" }
+    let tries = 0u64
+    let outcome = loop {
+        let outcome = winlocalvm.provision(store, request, job.paths, agents, winlocalvm.provision_timeouts(), job.stages, job.cancel)
+        tries += 1u64
+        // A look at the VM's state holds the same lock for a moment.
+        if !(outcome.stage == .Preparing && outcome.error.contains("busy")) || tries >= 20u64 || set(job.cancel) { break outcome }
+        win.Kernel.sleep(500u32)
+    }
+    Built { error: outcome.error.clone(), warning: outcome.seed_media.clone(), needs_power_off: outcome.stage == .NeedsPowerOff }
+}
+
+// ---- Looking and acting -----------------------------------------------------
+
+priv fn info_of(store: winlocalvm.VmStore, id: str) -> panels.VmInfo needs { winlocalvm.HyperV, std.sys.Fs, win.Secure } {
+    let read = try winlocalvm.read_record(store, id)
+    let found = match move read {
+        .Ok(found) => found
+        .Err(e) => return panels.VmInfo { id: id.clone(), kind: .NeedsRepair, why: e.message() }
+    }
+    let .Some(record) = move found else { return panels.VmInfo { id: id.clone(), kind: .NotCreated } }
+    let state = if record.phase == winlocalvm.PHASE_READY { winlocalvm.status(store, id) } else { winlocalvm.VmState.Missing }
+    let (kind, why, address) = vm_kind(record.phase, state)
+    // Its key is on disk only while the VM may be reached. A failure leaves it
+    // for the next look.
+    if kind == .Stopped || kind == .Saved || kind == .Missing { let _ = try winlocalvm.remove_client_key(store, id) }
+    let set_up = match try winlocalvm.setup_finished(store, id) {
+        .Ok(done) => done
+        .Err(_) => false
+    }
+    panels.VmInfo { id: id.clone(), kind: kind, why: why.clone(), address: address.clone(), set_up: set_up }
+}
+
+priv fn look(paths: omcore.Paths, ids: Vec<str>, reconcile: bool) -> Vec<panels.VmInfo> needs { winlocalvm.HyperV, std.sys.Fs, win.Secure } {
+    let out = Vec.new<panels.VmInfo>()
+    let opened = try open_store(paths)
+    let store = match move opened {
+        .Ok(store) => store
+        .Err(e) => {
+            for id in ids { out.push(panels.VmInfo { id: id.clone(), kind: .NeedsRepair, why: e.message() }) }
+            return out
+        }
+    }
+    // What it cannot finish shows in the VM's own state.
+    if reconcile { let _ = try winlocalvm.reconcile(store) }
+    for id in ids { out.push(info_of(store, id)) }
+    out
+}
+
+/// A shutdown, over SSH with the VM's own key, which is removed again.
+priv fn with_key(paths: omcore.Paths, store: winlocalvm.VmStore, id: str) -> omcore.Paths
+    needs { winlocalvm.HyperV, std.sys.Fs, win.Secure }
+    fails { winlocalvm.VmError }
+{
+    let keys = winlocalvm.write_client_key(store, id)?
+    winlocalvm.client_paths(paths, keys)
+}
+
+priv fn power(paths: omcore.Paths, command: panels.LocalCommand)
+    needs { winlocalvm.HyperV, std.sys.Fs, win.Secure }
+    fails { winlocalvm.VmError }
+{
+    let store = open_store(paths)?
+    match command {
+        .Start { id } => winlocalvm.start(store, id)?
+        .Stop { id, user } => {
+            winlocalvm.stop_gracefully(store, id, with_key(paths, store, id)?, user)?
+            let _ = try winlocalvm.remove_client_key(store, id)
+        }
+        .Restart { id, user } => winlocalvm.restart(store, id, with_key(paths, store, id)?, user)?
+        // Only `panels`' confirmations send this.
+        .ForceOff { id } => {
+            winlocalvm.force_stop(store, id, .DiscardUnsavedGuestData)?
+            let _ = try winlocalvm.remove_client_key(store, id)
+        }
+        _ => {}
+    }
+}
+
+priv fn remove(paths: omcore.Paths, id: str, anyway: bool) -> panels.Removal needs { winlocalvm.HyperV, std.sys.Fs } {
+    let removed = try delete(paths, id, anyway)
+    match move removed {
+        .Ok(_) => .Removed
+        .Err(e) => match e {
+            .NotFound { .. } => .Removed
+            .MachineMissing { .. } => .NotListed
+            other => .Failed(other.message())
+        }
+    }
+}
+
+priv fn delete(paths: omcore.Paths, id: str, anyway: bool) needs { winlocalvm.HyperV, std.sys.Fs } fails { winlocalvm.VmError } {
+    let store = open_store(paths)?
+    // Saved but never made: there is nothing to ask Hyper-V about.
+    if !there(store.directory(id)?)? { return }
+    let missing: winlocalvm.MissingVm = if anyway { .RemoveAnyway } else { .Refuse }
+    winlocalvm.remove(store, id, missing)?
+}
+
+priv fn password(paths: omcore.Paths, id: str) -> str needs { winlocalvm.HyperV, std.sys.Fs, win.Secure } fails { winlocalvm.VmError } {
+    winlocalvm.guest_password(open_store(paths)?, id)?
+}
+
+/// An ssh command to the VM where it is now, writing its key first.
+priv fn endpoint_argv(paths: omcore.Paths, id: str, user: str, mode: omcore.SshMode, remote: str) -> Vec<str>
+    needs { winlocalvm.HyperV, std.sys.Fs, win.Secure }
+    fails { winlocalvm.VmError }
+{
+    let store = open_store(paths)?
+    let endpoint = winlocalvm.resolve_endpoint(store, id, user)?
+    let keyed = with_key(paths, store, id)?
+    omcore.vm_endpoint_argv(keyed, endpoint, mode, remote)
+}
+
+priv fn answer(job: LocalJob) -> LocalAnswer
+    needs { winlocalvm.HyperV, winlocalvm.GuestLink, winhyperv.Probing, win.HttpApi, winvm.DiskApi, std.sys.Fs, std.sys.Clock }
+{
+    match job.command {
+        .CheckHost => .Host(probe(job.windows_user, job.processors, job.fresh_id))
+        // Launched on the main thread, and waited for by `wait_for_setup`.
+        .SetupHyperV => .Setup("")
+        .Build { id, name, user, specs, force_off } => {
+            let built = try build_vm(job, id, name, user, specs, force_off)
+            match move built {
+                .Ok(b) => .Built { id: id.clone(), error: b.error.clone(), warning: b.warning.clone(), needs_power_off: b.needs_power_off }
+                .Err(e) => .Built { id: id.clone(), error: e.message(), warning: "", needs_power_off: false }
+            }
+        }
+        // `panels` keeps the flag and sets it; nothing to run.
+        .Cancel { id } => .Acted { id: id.clone(), error: "" }
+        .Status { ids, reconcile } => .Status(look(job.paths, ids.clone(), reconcile))
+        .Start { id } | .Stop { id, .. } | .Restart { id, .. } | .ForceOff { id } => {
+            let done = try power(job.paths, job.command)
+            match move done {
+                .Ok(_) => .Acted { id: id.clone(), error: "" }
+                .Err(e) => .Acted { id: id.clone(), error: e.message() }
+            }
+        }
+        .Remove { id, anyway } => .Removed { id: id.clone(), removal: remove(job.paths, id, anyway) }
+        .Password { id, copy } => {
+            let read = try password(job.paths, id)
+            match move read {
+                .Ok(secret) => .Password { id: id.clone(), copy: copy, password: secret.clone(), error: "" }
+                .Err(e) => .Password { id: id.clone(), copy: copy, password: "", error: e.message() }
+            }
+        }
+        .Terminal { id, user } => {
+            let found = try endpoint_argv(job.paths, id, user, .Tty, "")
+            match move found {
+                .Ok(argv) => .Terminal { argv: argv.clone(), error: "" }
+                .Err(e) => .Terminal { argv: Vec.new<str>(), error: e.message() }
+            }
+        }
+    }
+}
+
+/// Runs one job against the real Hyper-V, on its own thread.
+pub fn local_perform(move job: LocalJob) -> LocalAnswer
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, LocalApis }
+{
+    // The watcher that stops a blocked ssh has to run beside it.
+    let answered = answer(job)
+    let LocalJob { progress, stages, cancel, .. } = job
+    std.sync.Sink.release(move progress)
+    std.sync.Sink.release(move stages)
+    std.sync.Shared.release_atomic(move cancel)
+    answered
+}
+
+/// The argv for an ssh run to a local VM, or why there can be none now.
+pub fn vm_ssh_argv(paths: omcore.Paths, id: str, user: str, mode: omcore.SshMode, remote: str) -> Result<Vec<str>, str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure }
+{
+    let found = try endpoint_argv(paths, id, user, mode, remote)
+    match move found {
+        .Ok(argv) => .Ok(argv.clone())
+        .Err(e) => .Err(e.message())
+    }
+}
+
+/// The VM's address as it is now, with its key written for the viewer.
+pub fn vm_address(paths: omcore.Paths, id: str, user: str) -> Result<str, str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure }
+{
+    let found = try keyed_address(paths, id, user)
+    match move found {
+        .Ok(address) => .Ok(address.clone())
+        .Err(e) => .Err(e.message())
+    }
+}
+
+priv fn keyed_address(paths: omcore.Paths, id: str, user: str) -> str
+    needs { winlocalvm.HyperV, std.sys.Fs, win.Secure }
+    fails { winlocalvm.VmError }
+{
+    let store = open_store(paths)?
+    let endpoint = winlocalvm.resolve_endpoint(store, id, user)?
+    let _ = winlocalvm.write_client_key(store, id)?
+    endpoint.address.clone()
+}

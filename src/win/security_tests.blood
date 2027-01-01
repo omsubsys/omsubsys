@@ -155,3 +155,42 @@ test "the command line is quoted as Windows reads it" {
     let nul: Vec<str> = ["has\u{0}nul"]
     assert (try command_line("p", nul.view_of())).is_err()
 }
+
+priv fn granting(sid: str, mask: u32, kind: u8, flags: u8) -> Dacl {
+    let entries = Vec.new<Ace>()
+    entries.push(Ace { sid: "S-1-5-18", kind: 0u8, flags: 0u8, mask: 0x001F01FF })
+    entries.push(Ace { sid: sid.clone(), kind: kind, flags: flags, mask: mask })
+    Dacl { owner: "S-1-5-21-1", protected: false, entries: entries }
+}
+
+test "a folder or file another account may change is told apart" {
+    let me = "S-1-5-21-1"
+    let users = "S-1-5-32-545"
+    // Read and execute.
+    assert !dacl_lets_others_write(granting(users, 0x001200A9, 0u8, 0u8), me)
+    assert !dacl_lets_others_write(granting(me, 0x001F01FF, 0u8, 0u8), me)
+    assert !dacl_lets_others_write(granting("S-1-5-32-544", 0x001F01FF, 0u8, 0u8), me)
+    // Modify, add a file, delete a child, change permissions, generic write.
+    for mask in [0x001301BFu32, 0x2u32, 0x40u32, 0x40000u32, 0x40000000u32] {
+        assert dacl_lets_others_write(granting(users, mask, 0u8, 0u8), me)
+    }
+    // Only for what is made inside it later, or a refusal.
+    assert !dacl_lets_others_write(granting(users, 0x001301BF, 0u8, 0x0Bu8), me)
+    assert !dacl_lets_others_write(granting(users, 0x001301BF, 1u8, 0u8), me)
+    // An entry this cannot read counts.
+    assert dacl_lets_others_write(granting(users, 0, 9u8, 0u8), me)
+    assert dacl_lets_others_write(Dacl { owner: users, protected: false, entries: Vec.new<Ace>() }, me)
+}
+
+test "a secret for one VM is pasted into no other machine" {
+    assert may_paste_into(.None, "") && may_paste_into(.None, "a")
+    assert may_paste_into(.Some("a"), "a")
+    assert !may_paste_into(.Some("a"), "b") && !may_paste_into(.Some("a"), "") && !may_paste_into(.Some(""), "")
+}
+
+test "nothing cmd reads as its own survives unmarked" {
+    assert escaped_for_cmd("a&b|c<d>e^f(g)h%i!j\"k") == "a^&b^|c^<d^>e^^f^(g^)h^%i^!j^\"k"
+    let argv: Vec<str> = ["C:\\a b\\ssh.exe", "x & y"]
+    assert held_line("C:\\cmd.exe", argv.view_of()) is .Some(line)
+        && line.starts_with("\"C:\\cmd.exe\" /d /v:off /s /c \"") && line.contains("& pause)")
+}

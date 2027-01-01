@@ -1,0 +1,327 @@
+/// "Create an Omarchy VM" and a local VM's page, in the Mac's words and places.
+namespace panels
+
+priv const COLUMNS: u64 = 70u64
+
+/// `text` as at most `rows` lines of `columns`, ending in "…" when there was
+/// more. A word longer than a line is broken.
+pub fn fitted(text: str, columns: u64, rows: u64) -> Vec<str> {
+    let spaced = ""
+    let run = 0u64
+    for c in text.chars() {
+        if c == 32u32 || c == 10u32 {
+            run = 0u64
+        } else if run == columns {
+            spaced.push(" ")
+            run = 0u64
+        }
+        spaced.push_char(c)
+        run += 1u64
+    }
+    let wrapped = omcore.wrap(spaced, columns)
+    if wrapped.len() <= rows { return wrapped }
+    let out = Vec.new<str>()
+    for i in 0u64..rows { out.push(wrapped[i].clone()) }
+    if rows > 0u64 {
+        let last = ""
+        let taken = 0u64
+        for c in out[rows - 1u64].chars() {
+            if taken + 2u64 > columns { break }
+            last.push_char(c)
+            taken += 1u64
+        }
+        last.push("…")
+        out[rows - 1u64] = last.clone()
+    }
+    out
+}
+
+/// Text in a box of `height`, cut short rather than drawn over what follows.
+priv fn words(mut v: ui.View<Event>, key: str, height: f32, text: str, color: u32) {
+    let lines = fitted(text, COLUMNS, ((height + 2.0) / 18.0).to_u64())
+    let clipped = v.style(ui.Style { clip_children: true })
+    v.col(key, ui.Box { h: .Fixed(height), gap: 2.0, style: clipped }) { mut v =>
+        for i in 0u64..lines.len() {
+            v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", lines[i], 12.0, ui.FACE_REGULAR, color) }
+        }
+    }
+}
+
+/// A bar `done` of `total` long, or a moving one when that is not known.
+priv fn job_bar(s: State, mut v: ui.View<Event>, done: u64, total: u64) {
+    if total == 0u64 {
+        progress(s, mut v)
+        return
+    }
+    let track = v.style(ui.Style { bg: .Some(rgb(SELECTION)), radius: 3.0, clip_children: true })
+    let bar = v.style(ui.Style { bg: .Some(rgb(GREEN)), radius: 3.0 })
+    let width = (std.num.min(done, total) * 464u64 / total).to_f32()
+    v.row("progress", ui.Box { h: .Fixed(6.0), style: track }) { mut v =>
+        v.col("bar", ui.Box { w: .Fixed(width), h: .Fixed(6.0), style: bar }) { mut v => gap(mut v, "g", 1.0) }
+    }
+}
+
+priv fn stepper(mut v: ui.View<Event>, key: str, caption: str, value: str, spec: Spec) {
+    v.col(key, ui.Box { w: .Fixed(150.0), h: .Hug, gap: 4.0 }) { mut v =>
+        label(mut v, "caption", caption, 12.0, ui.FACE_REGULAR, MUTED)
+        v.row("steps", ui.Box { h: .Fixed(30.0), gap: 4.0, align: .Center }) { mut v =>
+            bordered(mut v, "less", "−", 30.0, .Step { spec: spec, up: false })
+            v.row("value", ui.Box { w: .Fixed(74.0), h: .Fixed(30.0), align: .Center, justify: .Center }) { mut v =>
+                label(mut v, "l", value, 13.0, ui.FACE_REGULAR, TEXT)
+            }
+            bordered(mut v, "more", "+", 30.0, .Step { spec: spec, up: true })
+        }
+    }
+}
+
+/// The bottom of a page: a rule, then a button at each side.
+priv fn foot(mut v: ui.View<Event>, actions: |mut ui.View<Event>|) {
+    rule(mut v)
+    gap(mut v, "foot", 15.0)
+    v.row("actions", ui.Box { h: .Fixed(34.0), gap: 6.0, align: .Center }) { mut v => actions(mut v) }
+}
+
+priv fn setup_waiting(s: State, mut v: ui.View<Event>) {
+    gap(mut v, "above", 5.0)
+    line_of(mut v, "phase", 34.0, "Setting up Hyper-V", 60u64, 16.0, ui.FACE_SEMIBOLD, HEADING)
+    progress(s, mut v)
+    gap(mut v, "between", 17.0)
+    words(mut v, "waiting", 60.0, "Approve the Windows prompt if it asks. Turning Hyper-V on can take a few minutes.", MUTED)
+}
+
+/// Why this PC cannot make a VM yet, and what to do about it.
+priv fn not_ready(s: State, mut v: ui.View<Event>) {
+    let host = s.local.host
+    if s.local.setting_up {
+        setup_waiting(s, mut v)
+        return
+    }
+    gap(mut v, "above", 4.0)
+    if host.kind == .Checking {
+        words(mut v, "why", 100.0, "Checking what this PC can do…", TEXT)
+        words(mut v, "next", 50.0, "", MUTED)
+    } else {
+        words(mut v, "why", 72.0, host.explanation, TEXT)
+        words(mut v, "next", 50.0, "Next: ${host.next}", MUTED)
+    }
+    words(mut v, "failed", 36.0, s.local.setup_error, ERROR)
+    foot(mut v) { mut v =>
+        plain(mut v, "check", "Check again", 152.0, .CheckHost)
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        if setup_offered(host.kind) { bordered(mut v, "setup", "Set up Hyper-V", 186.0, .SetupHyperV) }
+    }
+}
+
+priv fn create_page(s: State, mut v: ui.View<Event>) {
+    if s.local.host.kind != .Ready {
+        not_ready(s, mut v)
+        return
+    }
+    gap(mut v, "above", 6.0)
+    input(mut v, "input", "VM name", "Name", s.name, { move text => Event.Name(text) })
+    if s.local.advanced {
+        gap(mut v, "between", 8.0)
+        input(mut v, "user", "Guest username", "Username", s.local.user, { move text => Event.User(text) })
+        gap(mut v, "between-specs", 12.0)
+        v.row("specs", ui.Box { h: .Fixed(52.0), gap: 7.0 }) { mut v =>
+            stepper(mut v, "cpus", "CPUs", "${s.local.cpus}", .Cpus)
+            stepper(mut v, "memory", "Memory", "${s.local.memory_gib} GB", .Memory)
+            stepper(mut v, "disk", "Disk", "${s.local.disk_gib} GB", .Disk)
+        }
+        gap(mut v, "between-hint", 10.0)
+        words(mut v, "hint", 36.0, "This PC has ${s.local.host.specs.cpus} CPUs, ${s.local.host.specs.memory_gib} GB of memory and ${s.local.host.specs.free_disk_gib} GB of disk free. The disk is at least ${IMAGE_DISK_GIB} GB and grows as it is used.", MUTED)
+    } else {
+        gap(mut v, "between", 10.0)
+        words(mut v, "identity", 20.0, "Guest username: ${s.local.user}", TEXT)
+        words(mut v, "summary", 20.0, summary(s), TEXT)
+        words(mut v, "hint", 36.0, "omsubsys will generate a guest password. You can show it once the VM is set up.", MUTED)
+    }
+    words(mut v, "feedback", 36.0, s.manage.message, if s.manage.bad { ERROR } else { MUTED })
+    gap(mut v, "above-foot", 4.0)
+    foot(mut v) { mut v =>
+        plain(mut v, "options", if s.local.advanced { "Hide settings" } else { "Customize settings…" }, 164.0, .Customize)
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        bordered(mut v, "create", "Create and start VM", 186.0, .CreateVm)
+    }
+}
+
+/// Progress of the setup or power change under way.
+priv fn working(s: State, mut v: ui.View<Event>, id: str) {
+    gap(mut v, "above", 5.0)
+    if acting_on(s, id) is .Some(action) {
+        line_of(mut v, "phase", 34.0, action.title(), 60u64, 16.0, ui.FACE_SEMIBOLD, HEADING)
+        progress(s, mut v)
+        gap(mut v, "between", 17.0)
+        words(mut v, "feedback", 72.0, s.manage.message, MUTED)
+        rule(mut v)
+        return
+    }
+    let .Some(job) = s.local.job else { return }
+    line_of(mut v, "phase", 34.0, job.stage.title(), 60u64, 16.0, ui.FACE_SEMIBOLD, HEADING)
+    job_bar(s, mut v, job.done, job.total)
+    gap(mut v, "between", 17.0)
+    words(mut v, "line", 36.0, if job.cancelling { "Cancelling…" } else { stage_line(job.stage, job.done, job.total) }, MUTED)
+    words(mut v, "note", 36.0, "This carries on if you close this window.", MUTED)
+    foot(mut v) { mut v =>
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        if can_cancel(job.stage) && !job.cancelling { bordered(mut v, "cancel", "Cancel", 186.0, .CancelJob) }
+    }
+}
+
+priv fn hint_of(s: State, info: VmInfo) -> str {
+    if failure_for(s, info.id) is .Some(f) {
+        if !f.error.is_empty() { return f.error.clone() }
+    }
+    if info.kind == .PermissionDenied && !s.local.host.explanation.is_empty() {
+        return "${s.local.host.explanation} Next: ${s.local.host.next}"
+    }
+    if !info.why.is_empty() { return info.why.clone() }
+    match info.kind {
+        .Checking => ""
+        .NotCreated => "Setup did not get as far as creating the VM. Choose Retry setup."
+        .Stopped => if info.set_up { "Start this VM before connecting." } else { "Setup has not finished. Choose Retry setup." }
+        .Starting => ""
+        .Running => if info.set_up { "" } else { "Setup has not finished. Choose Retry setup." }
+        .Paused => "The VM is paused. Resume it to carry on."
+        .Saved => "The VM is saved to disk. Start it to carry on where it left off. It must be shut down before it can be removed."
+        .Offline => "The VM is on but not answering. Connect tries again; Force off cuts its power."
+        .NeedsRepair => "Something this VM needs is missing or unfinished. Retry setup, or remove it."
+        .PermissionDenied => "This account may not manage Hyper-V, so nothing is known about this VM."
+        .Missing => "Hyper-V does not list this VM. It may still be loading after a restart."
+    }
+}
+
+priv fn primary_label(primary: Primary, kind: VmKind) -> str {
+    match primary {
+        .Nothing => ""
+        .Connect => "Connect"
+        .Start => if kind == .Paused { "Resume VM" } else { "Start VM" }
+        .Retry => "Retry setup"
+        .Check => "Check again"
+    }
+}
+
+priv fn primary_msg(primary: Primary) -> Msg {
+    match primary {
+        .Nothing => .Tick
+        .Connect => .Connect
+        .Start => .StartVm
+        .Retry => .RetrySetup
+        .Check => .CheckHost
+    }
+}
+
+priv const PASSWORD_COLUMNS: u64 = 32u64
+
+priv fn password_row(s: State, mut v: ui.View<Event>, info: VmInfo) {
+    let shown = s.local.password_for == info.id && !s.local.password.is_empty()
+    v.row("password", ui.Box { h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+        if !has_password(info) { return }
+        if shown {
+            // A generated password is 64 characters: two lines beside the buttons.
+            let parts = fitted(s.local.password, PASSWORD_COLUMNS, 2u64)
+            v.col("value", ui.Box { w: .Hug, h: .Hug }) { mut v =>
+                for i in 0u64..parts.len() {
+                    v.row_ix(i, ui.Box { w: .Hug }) { mut v => label(mut v, "l", parts[i], 12.0, ui.FACE_MONO, TEXT) }
+                }
+            }
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            plain(mut v, "hide", "Hide", 70.0, .HidePassword)
+        } else {
+            label(mut v, "caption", "Guest password, for sign-in and sudo", 12.0, ui.FACE_REGULAR, MUTED)
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            plain(mut v, "show", "Show", 70.0, .ShowPassword)
+        }
+        plain(mut v, "copy", "Copy", 70.0, .CopyPassword)
+    }
+}
+
+priv fn hint_height(s: State, id: str) -> f32 { if failure_for(s, id).is_some() { 100.0 } else { 64.0 } }
+
+/// A destructive question, laid out as the VM's page is, so that Cancel lies
+/// where the button that asked was and the destructive button does not: asked
+/// from the row of power buttons, Cancel fills that row; from the foot, it
+/// takes that side of the foot.
+priv fn question_page(s: State, mut v: ui.View<Event>, id: str) {
+    let confirm = s.local.confirm
+    let from_row = confirm == .ForceOff || confirm == .DiscardSaved || confirm == .PowerOffRetry
+    // "Confirm remove" is at the foot's right, and "Remove anyway" follows it.
+    let cancel_right = confirm == .RemoveAnyway
+    gap(mut v, "above", 2.0)
+    // The state lines, the password row and the gap under it.
+    words(mut v, "question", 40.0 + hint_height(s, id) + 38.0, question(s), TEXT)
+    if from_row {
+        v.row("answer", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
+            bordered(mut v, "cancel", "Cancel", 464.0, .CancelVm)
+        }
+    } else {
+        gap(mut v, "row", 30.0)
+    }
+    gap(mut v, "above-feedback", 8.0)
+    gap(mut v, "feedback-space", 40.0)
+    rule(mut v)
+    gap(mut v, "foot", 15.0)
+    let red = confirm_button(confirm)
+    if from_row {
+        v.row("actions", ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            button(mut v, "confirm", red, 13.0, 150.0, RED, 0u32, .ConfirmVm)
+        }
+    } else if cancel_right {
+        v.row("answer", ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+            button(mut v, "confirm", red, 13.0, 150.0, RED, 0u32, .ConfirmVm)
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            bordered(mut v, "cancel", "Cancel", 220.0, .CancelVm)
+        }
+    } else {
+        v.row("answer", ui.Box { h: .Fixed(34.0), align: .Center }) { mut v =>
+            bordered(mut v, "cancel", "Cancel", 220.0, .CancelVm)
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            button(mut v, "confirm", red, 13.0, 150.0, RED, 0u32, .ConfirmVm)
+        }
+    }
+}
+
+priv fn vm_page(s: State, mut v: ui.View<Event>) {
+    let .Some(id) = local_id(s, s.manage.at) else { return }
+    if s.local.setting_up {
+        setup_waiting(s, mut v)
+        return
+    }
+    if s.local.confirm != .Nothing {
+        question_page(s, mut v, id)
+        return
+    }
+    if job_for(s, id) || acting_on(s, id).is_some() {
+        working(s, mut v, id)
+        return
+    }
+    let info = vm_info(s, s.manage.at)
+    gap(mut v, "above", 2.0)
+    words(mut v, "state", 18.0, "VM status: ${info.kind.title()}", TEXT)
+    words(mut v, "access", 22.0, if info.set_up { "Access: Automatic setup" } else { "Access: Not set up" }, TEXT)
+    words(mut v, "hint", hint_height(s, id), hint_of(s, info), if failure_for(s, id).is_some() { ERROR } else { MUTED })
+    password_row(s, mut v, info)
+    gap(mut v, "between", 8.0)
+    v.row("power", ui.Box { h: .Fixed(30.0), gap: 6.0, align: .Center }) { mut v =>
+        if can_open_terminal(info) { plain(mut v, "terminal", "Open terminal", 118.0, .OpenTerminal) }
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        if primary_of(info) != .Retry && can_retry(info) { plain(mut v, "retry", "Retry setup", 104.0, .RetrySetup) }
+        if failure_for(s, id) is .Some(f) {
+            if f.needs_power_off { bordered(mut v, "power-off-retry", "Turn off and retry…", 160.0, .PowerOffRetry) }
+        }
+        if info.kind == .Saved { plain(mut v, "discard", "Discard saved state…", 160.0, .DiscardSaved) }
+        if can_restart(info) { plain(mut v, "restart", "Restart", 76.0, .RestartVm) }
+        if can_stop(info) { plain(mut v, "stop", "Stop", 60.0, .StopVm) }
+        if can_force_off(info.kind) { plain(mut v, "force", "Force off…", 92.0, .ForceOffVm) }
+    }
+    gap(mut v, "above-feedback", 8.0)
+    words(mut v, "feedback", 40.0, s.manage.message, if s.manage.bad { ERROR } else { MUTED })
+    foot(mut v) { mut v =>
+        if can_remove(info.kind) { button(mut v, "remove", "Remove…", 13.0, 104.0, MUTED, 0u32, .RemoveVm) }
+        if setup_offered(s.local.host.kind) && info.kind == .PermissionDenied { plain(mut v, "setup", "Set up Hyper-V", 154.0, .SetupHyperV) }
+        v.spacer("fill", .Fill, .Fixed(1.0))
+        let primary = primary_of(info)
+        if primary != .Nothing { bordered(mut v, "primary", primary_label(primary, info.kind), 186.0, primary_msg(primary)) }
+    }
+}

@@ -198,6 +198,22 @@ pub struct VmEndpoint {
     pub known_hosts: str
 }
 
+/// A local VM as the Windows programs reach it: `paths` with its own key, and
+/// the endpoint with its own pin. The layout is `winlocalvm`'s, for the viewer,
+/// which does not ask Hyper-V.
+pub struct LocalVmRoute { pub paths: Paths, pub endpoint: VmEndpoint }
+
+pub fn local_vm_route(paths: Paths, id: str, user: str, address: str) -> LocalVmRoute {
+    let directory = "${paths.directory}\\vms\\$id"
+    LocalVmRoute {
+        paths: Paths {
+            target: paths.target.clone(), directory: paths.directory.clone(), vm_ssh: "$directory\\keys",
+            fixture_ssh_config: paths.fixture_ssh_config.clone(), host_dir: paths.host_dir.clone(), ssh: paths.ssh.clone()
+        }
+        endpoint: VmEndpoint { address: address.clone(), user: user.clone(), alias: "omsubsys-$id", known_hosts: "$directory\\known_hosts" }
+    }
+}
+
 /// The argument vector for a `VmEndpoint`, with the options of
 /// `docs/contracts/first-boot-seed.md`. Only the pinned key is accepted.
 pub fn vm_endpoint_argv(paths: Paths, endpoint: VmEndpoint, mode: SshMode, remote: str) -> Vec<str> {

@@ -35,7 +35,7 @@ test "each Hyper-V and guest answer has one structured state" {
     assert classify(2, 600000, silent) == VmState.ToolsUnavailable
     assert classify(2, 600000, addresses(["169.254.1.1"])) == VmState.AddressUnavailable
     assert classify(2, 600000, addresses(["172.20.1.5"])) == VmState.Running { address: "172.20.1.5" }
-    assert classify(9, 0, silent) is .HyperVError { .. }
+    for paused in [9u16, 32768u16, 32776u16] { assert classify(paused, 0, silent) == VmState.Paused }
     assert classify(999, 0, silent) is .HyperVError { .. }
 }
 

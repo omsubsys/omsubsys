@@ -1,0 +1,964 @@
+/// Local VMs on this computer: what is known about the PC and its VMs, and what
+/// each press does. The view is in `local_view.blood`.
+///
+/// Nothing here runs unless `Caps.local_vms` is on. The platform carries out the
+/// `LocalCommand`s and answers with the `State.local_*` methods.
+namespace panels
+
+/// What this PC can do about local VMs.
+@derive(Copy, Eq, Show)
+pub enum HostKind {
+    Checking
+    Ready
+    HomeEdition
+    /// Another reason no setup can change: architecture, build, memory or disk.
+    Unsupported
+    Policy
+    VirtualizationOff
+    FeatureOff
+    /// Hyper-V is on, but this account may not manage it.
+    NoRights
+    RestartPending
+    SignOutPending
+    Unknown
+}
+
+pub struct HostReport {
+    pub kind: HostKind = HostKind.Checking
+    pub explanation: str = ""
+    pub next: str = ""
+    pub specs: omcore.HostSpecs = omcore.HostSpecs { cpus: 0u32, memory_gib: 0u32, free_disk_gib: 0u32 }
+    /// The guest user name to suggest.
+    pub user: str = ""
+    /// Names the guest image has taken.
+    pub taken: Vec<str> = Vec.new()
+    /// An unused workspace id for the next VM.
+    pub fresh_id: str = ""
+}
+
+/// Only these have something the setup helper can do.
+pub fn setup_offered(kind: HostKind) -> bool { kind == .FeatureOff || kind == .NoRights }
+
+@derive(Copy, Eq, Show)
+pub enum VmKind {
+    Checking
+    /// Saved here, but its VM was never made.
+    NotCreated
+    Stopped
+    Starting
+    Running
+    /// Held in memory, until resumed.
+    Paused
+    Saved
+    /// On, but not answering.
+    Offline
+    NeedsRepair
+    PermissionDenied
+    /// Made, but Hyper-V does not list it.
+    Missing
+}
+
+pub fn VmKind.title(k: VmKind) -> str {
+    match k {
+        .Checking => "Checking…"
+        .NotCreated => "Not created"
+        .Stopped => "Stopped"
+        .Starting => "Starting"
+        .Running => "Running"
+        .Paused => "Paused"
+        .Saved => "Saved"
+        .Offline => "Offline"
+        .NeedsRepair => "Needs repair"
+        .PermissionDenied => "Permission denied"
+        .Missing => "Missing from Hyper-V"
+    }
+}
+
+pub struct VmInfo {
+    pub id: str
+    pub kind: VmKind
+    /// Why, for the states that need explaining.
+    pub why: str = ""
+    /// The VM's present address; "" unless it is running.
+    pub address: str = ""
+    /// First-boot setup finished.
+    pub set_up: bool = false
+}
+
+/// A step of making and setting up a VM.
+@derive(Copy, Eq, Show)
+pub enum Stage {
+    Preparing
+    Download
+    Copy
+    Verify
+    Create
+    Boot
+    Ssh
+    Desktop
+    Bridge
+}
+
+/// The Mac's words for the same parts.
+pub fn Stage.title(s: Stage) -> str {
+    match s {
+        .Preparing | .Download | .Copy | .Verify | .Create => "Preparing your VM"
+        .Boot | .Ssh | .Desktop => "Starting Omarchy"
+        .Bridge => "Setting up app access"
+    }
+}
+
+pub fn stage_line(stage: Stage, done: u64, total: u64) -> str {
+    match stage {
+        .Preparing => "Preparing the Omarchy disk and guest account…"
+        .Download => if total == 0u64 { "Downloading the Omarchy image…" } else { omcore.download_line(done, total) }
+        .Copy => {
+            let megabyte: u64 = 1048576u64
+            "Copying the Omarchy image… ${done / megabyte} of ${total / megabyte} MB"
+        }
+        .Verify => "Checking the Omarchy image…"
+        .Create => "Creating the VM in Hyper-V…"
+        .Boot => "Waiting for the VM to boot…"
+        .Ssh => "Waiting for first boot to finish…"
+        .Desktop => "Waiting for the Omarchy desktop…"
+        .Bridge => "Installing the bridge agent…"
+    }
+}
+
+/// Hyper-V finishes what it was asked even if the client stops waiting, so
+/// creation cannot be cancelled.
+pub fn can_cancel(stage: Stage) -> bool { stage != .Create }
+
+/// The one VM being made or set up.
+pub struct Job {
+    pub id: str
+    pub stage: Stage = Stage.Preparing
+    pub done: u64 = 0u64
+    pub total: u64 = 0u64
+    pub cancelling: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Action { Starting, Stopping, Restarting, ForcingOff, Removing }
+
+pub fn Action.title(a: Action) -> str {
+    match a {
+        .Starting => "Starting VM…"
+        .Stopping => "Shutting down your VM"
+        .Restarting => "Restarting your VM"
+        .ForcingOff => "Turning your VM off"
+        .Removing => "Removing your VM"
+    }
+}
+
+/// The one power change or removal under way.
+pub struct Acting { pub id: str, pub action: Action }
+
+/// What the confirmation on screen would do.
+@derive(Copy, Eq, Show)
+pub enum Confirm { Nothing, Remove, RemoveAnyway, ForceOff, DiscardSaved, PowerOffRetry, Quit }
+
+/// Says plainly what is lost.
+pub fn confirm_text(confirm: Confirm, name: str, kind: VmKind) -> str {
+    match confirm {
+        .Nothing => ""
+        .Remove => if kind == .NotCreated {
+            "Remove $name from omsubsys’s saved machines? It has no VM yet, so no files are lost."
+        } else {
+            "Remove $name? The VM and its virtual disk are permanently deleted, with every file, app and setting inside it. This cannot be undone."
+        }
+        .RemoveAnyway => "Hyper-V does not list $name. It may only be slow to load after a restart. Removing it anyway permanently deletes its virtual disk, with every file inside it. This cannot be undone."
+        .ForceOff => "Force $name off? This cuts its power, like pulling the plug. Anything not saved inside the VM is lost, and files being written may be damaged."
+        .DiscardSaved => "Discard the saved state of $name? Its open apps and the unsaved work it was holding in memory are lost. Its disk is kept, and it starts fresh next time."
+        .PowerOffRetry => "$name is on, but its first boot has not finished. Turn it off and retry setup? Anything not saved inside the VM is lost. A VM that has only just finished setup can briefly look unfinished: if in doubt, cancel and retry in a few minutes."
+        .Quit => "Quit omsubsys? $name is still being set up, and quitting cancels that. You can choose Retry setup later."
+    }
+}
+
+pub fn confirm_button(confirm: Confirm) -> str {
+    match confirm {
+        .Nothing => ""
+        .Remove => "Confirm remove"
+        .RemoveAnyway => "Remove anyway"
+        .ForceOff => "Force off"
+        .DiscardSaved => "Discard state"
+        .PowerOffRetry => "Turn off and retry"
+        .Quit => "Quit and cancel"
+    }
+}
+
+/// What a setup that ended came to, kept until the next one.
+pub struct Failure {
+    pub id: str
+    pub error: str
+    /// The VM is on with an unfinished first boot.
+    pub needs_power_off: bool = false
+}
+
+pub struct Local {
+    pub host: HostReport = HostReport {}
+    /// The setup helper is running.
+    pub setting_up: bool = false
+    /// What the last run of the helper said, if it failed.
+    pub setup_error: str = ""
+    pub vms: Vec<VmInfo> = Vec.new()
+    pub job: Option<Job> = Option.None
+    pub acting: Option<Acting> = Option.None
+    pub failures: Vec<Failure> = Vec.new()
+    pub confirm: Confirm = Confirm.Nothing
+    /// The VM and the state the question was asked about; it is dropped when
+    /// either changes.
+    pub confirm_id: str = ""
+    pub confirm_kind: VmKind = VmKind.Checking
+    pub confirm_set_up: bool = false
+    /// When the question was first on screen, and whether its buttons answer
+    /// yet: not to the second press of the double click that asked it.
+    pub confirm_since: u64 = 0u64
+    pub confirm_ready: bool = false
+    /// Quitting was confirmed.
+    pub quit_now: bool = false
+    /// Shown on request only, and dropped on leaving the page.
+    pub password: str = ""
+    pub password_for: str = ""
+    // The "Create an Omarchy VM" form; its name is `State.name`.
+    pub user: str = ""
+    pub cpus: u32 = 0u32
+    pub memory_gib: u32 = 0u32
+    pub disk_gib: u32 = 0u32
+    pub advanced: bool = false
+    pub next_status: u64 = 0u64
+    pub asking_status: bool = false
+}
+
+/// Work for the platform that only a local VM needs.
+pub enum LocalCommand {
+    CheckHost
+    /// Runs the elevated setup helper, which raises a UAC prompt.
+    SetupHyperV
+    /// Makes the VM if there is none, then sets it up. `force_off` lets it turn
+    /// off a VM whose first boot has not finished.
+    Build { id: str, name: str, user: str, specs: omcore.VmSpecs, force_off: bool }
+    Cancel { id: str }
+    /// `reconcile` first finishes or undoes what a crash or a stopped setup
+    /// left, which is also what removes a leftover seed disk with the VM's
+    /// private host key.
+    Status { ids: Vec<str>, reconcile: bool }
+    Start { id: str }
+    Stop { id: str, user: str }
+    Restart { id: str, user: str }
+    /// Cuts the power, also of a saved VM. Only ever after a confirmation.
+    ForceOff { id: str }
+    /// `anyway` removes a VM Hyper-V does not list, after its own confirmation.
+    Remove { id: str, anyway: bool }
+    Password { id: str, copy: bool }
+    Terminal { id: str, user: str }
+}
+
+/// How a removal ended.
+pub enum Removal {
+    Removed
+    /// Hyper-V does not list the VM; nothing was deleted.
+    NotListed
+    Failed(str)
+}
+
+/// The workspace of the saved VM at `at`, if this client can run it.
+pub fn local_id(s: State, at: u64) -> Option<str> {
+    if !s.caps.local_vms || at >= s.machines.len() { return .None }
+    match s.machines[at].connection {
+        .Vm { workspace, .. } => if omcore.valid_vm_workspace(workspace) { .Some(workspace.clone()) } else { .None }
+        .Remote { .. } => .None
+    }
+}
+
+pub fn vm_user(s: State, at: u64) -> str {
+    if at >= s.machines.len() { return "" }
+    match s.machines[at].connection {
+        .Vm { user, .. } => user.clone()
+        .Remote { .. } => ""
+    }
+}
+
+priv fn vm_specs(s: State, at: u64) -> omcore.VmSpecs {
+    if at >= s.machines.len() { return omcore.VmSpecs {} }
+    match s.machines[at].connection {
+        .Vm { specs, .. } => specs
+        .Remote { .. } => omcore.VmSpecs {}
+    }
+}
+
+priv fn saved_at(s: State, id: str) -> Option<u64> {
+    for i in 0u64..s.machines.len() {
+        if local_id(s, i) is .Some(other) {
+            if other == id { return .Some(i) }
+        }
+    }
+    .None
+}
+
+priv fn name_of(s: State, id: str) -> str {
+    if saved_at(s, id) is .Some(i) { return s.machines[i].name.clone() }
+    "The VM"
+}
+
+pub fn job_for(s: State, id: str) -> bool {
+    match s.local.job {
+        .Some(job) => job.id == id
+        .None => false
+    }
+}
+
+pub fn acting_on(s: State, id: str) -> Option<Action> {
+    match s.local.acting {
+        .Some(acting) => if acting.id == id { .Some(acting.action) } else { .None }
+        .None => .None
+    }
+}
+
+pub fn failure_for(s: State, id: str) -> Option<Failure> {
+    for f in s.local.failures {
+        if f.id == id { return .Some(Failure { id: f.id.clone(), error: f.error.clone(), needs_power_off: f.needs_power_off }) }
+    }
+    .None
+}
+
+priv fn State.drop_failure(mut s: State, id: str) {
+    s.local.failures.retain({ f => f.id != id })
+}
+
+priv fn State.fail_vm(mut s: State, id: str, error: str, needs_power_off: bool) {
+    s.drop_failure(id)
+    s.local.failures.push(Failure { id: id.clone(), error: error.clone(), needs_power_off: needs_power_off })
+}
+
+/// What is known of the VM, and what the launcher's own probe adds to it.
+pub fn vm_info(s: State, at: u64) -> VmInfo {
+    let .Some(id) = local_id(s, at) else { return VmInfo { id: "", kind: .Checking } }
+    for known in s.local.vms {
+        if known.id != id { continue }
+        let kind = if known.kind == .Running && at == s.selected && s.connection == .Offline { VmKind.Offline } else { known.kind }
+        return VmInfo { id: id.clone(), kind: kind, why: known.why.clone(), address: known.address.clone(), set_up: known.set_up }
+    }
+    VmInfo { id: id.clone(), kind: .Checking }
+}
+
+/// The address to reach the selected VM at, or "".
+pub fn vm_address(s: State) -> str { vm_info(s, s.selected).address }
+
+// ---- The actions a state allows ---------------------------------------------
+
+/// The button at the bottom right of a VM's page.
+@derive(Copy, Eq, Show)
+pub enum Primary { Nothing, Connect, Start, Retry, Check }
+
+pub fn primary_of(info: VmInfo) -> Primary {
+    match info.kind {
+        .Checking | .Starting => .Nothing
+        .NotCreated | .NeedsRepair => .Retry
+        .Stopped | .Saved | .Paused => .Start
+        .Running | .Offline => if info.set_up { .Connect } else { .Retry }
+        .PermissionDenied | .Missing => .Check
+    }
+}
+
+pub fn can_stop(info: VmInfo) -> bool { (info.kind == .Running || info.kind == .Offline) && info.set_up }
+
+pub fn can_restart(info: VmInfo) -> bool { can_stop(info) }
+
+pub fn can_force_off(kind: VmKind) -> bool { kind == .Running || kind == .Offline || kind == .Starting || kind == .Paused }
+
+pub fn can_open_terminal(info: VmInfo) -> bool { can_stop(info) }
+
+/// A stopped VM whose setup never finished can be set up instead of only
+/// started.
+pub fn can_retry(info: VmInfo) -> bool {
+    !info.set_up && (info.kind == .Stopped || info.kind == .Saved || info.kind == .Running || info.kind == .Offline
+        || info.kind == .Starting)
+}
+
+/// A VM that is on or saved is stopped first, as the lifecycle requires.
+pub fn can_remove(kind: VmKind) -> bool {
+    kind == .NotCreated || kind == .Stopped || kind == .NeedsRepair || kind == .Missing
+}
+
+pub fn has_password(info: VmInfo) -> bool { info.kind != .NotCreated && info.kind != .Checking }
+
+// ---- The form ---------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+pub enum Spec { Cpus, Memory, Disk }
+
+/// The virtual size of the Omarchy image's disk. A smaller one cannot be made
+/// from it.
+pub const IMAGE_DISK_GIB: u32 = 64u32
+
+pub fn spec_range(s: State, spec: Spec) -> omcore.SpecRange {
+    let ranges = s.local.host.specs.ranges()
+    let range = ranges[match spec { .Cpus => 0u64, .Memory => 1u64, .Disk => 2u64 }]
+    if spec != .Disk { return range }
+    // The disk starts small on the PC, so the image's size is offered even
+    // where less than that is free.
+    let most = std.num.max(range.max, IMAGE_DISK_GIB)
+    omcore.SpecRange { min: IMAGE_DISK_GIB, suggested: std.num.clamp(range.suggested, IMAGE_DISK_GIB, most), max: most }
+}
+
+priv fn spec_step(spec: Spec) -> u32 {
+    match spec {
+        .Cpus => 1u32
+        .Memory => 1u32
+        .Disk => 16u32
+    }
+}
+
+pub fn State.step_spec(mut s: State, spec: Spec, up: bool) {
+    let range = spec_range(s, spec)
+    let now = match spec {
+        .Cpus => s.local.cpus
+        .Memory => s.local.memory_gib
+        .Disk => s.local.disk_gib
+    }
+    let step = spec_step(spec)
+    let moved = if up { now + step } else if now > step { now - step } else { 0u32 }
+    let next = std.num.clamp(moved, range.min, range.max)
+    match spec {
+        .Cpus => s.local.cpus = next
+        .Memory => s.local.memory_gib = next
+        .Disk => s.local.disk_gib = next
+    }
+}
+
+pub fn summary(s: State) -> str {
+    "${s.local.cpus} CPUs · ${s.local.memory_gib} GB memory · ${s.local.disk_gib} GB disk"
+}
+
+priv fn suggest_name(s: State) -> str {
+    let number = 1u64
+    loop {
+        let name: str = if number == 1u64 { "Omarchy" } else { "Omarchy $number" }
+        let used = false
+        for m in s.machines {
+            if m.name == name { used = true }
+        }
+        if !used { return name }
+        number += 1u64
+    }
+}
+
+priv fn State.suggest_specs(mut s: State) {
+    s.local.cpus = spec_range(s, .Cpus).suggested
+    s.local.memory_gib = spec_range(s, .Memory).suggested
+    s.local.disk_gib = spec_range(s, .Disk).suggested
+}
+
+/// Opens "Create an Omarchy VM" with suggestions, and reads the PC again.
+priv fn State.open_create(mut s: State) {
+    s.manage.creating = true
+    s.manage.details = true
+    s.manage.confirming = false
+    s.local.confirm = .Nothing
+    s.local.advanced = false
+    s.local.setup_error = ""
+    s.manage.say("", false)
+    s.name = suggest_name(s)
+    s.local.user = s.local.host.user.clone()
+    s.suggest_specs()
+    s.focus = "input"
+    s.check_host()
+}
+
+pub fn State.check_host(mut s: State) {
+    if !s.caps.local_vms || s.local.setting_up { return }
+    s.wanted.push(.Local(.CheckHost))
+}
+
+priv fn valid_name(name: str) -> bool {
+    if name.is_empty() || name.len() > 80u64 { return false }
+    for c in name.chars() {
+        if c < 32u32 || c == 127u32 { return false }
+    }
+    true
+}
+
+/// The guest's rule, so that a name it would refuse never reaches it.
+pub fn user_problem(user: str, taken: [str]) -> str {
+    let good = !user.is_empty() && user.len() <= 31u64
+    if good {
+        for i in 0u64..user.len() {
+            let b = user.byte(i)
+            let letter = (b >= 'a' && b <= 'z') || b == '_'
+            if !(letter || (i > 0u64 && ((b >= '0' && b <= '9') || b == '-'))) { good = false }
+        }
+    }
+    if !good { return "Enter a guest username of lowercase letters, digits, - or _, starting with a letter." }
+    for name in taken {
+        if name == user { return "The user name $user is taken in the VM. Choose another." }
+    }
+    ""
+}
+
+/// Why this PC cannot make the VM as filled in; "" when it can.
+pub fn create_problem(s: State) -> str {
+    if s.local.host.kind != .Ready { return "This PC is not ready to run a local VM." }
+    if !valid_name(s.name.trim().clone()) { return "Enter a VM name of 1 to 80 characters." }
+    let user = user_problem(s.local.user, s.local.host.taken.view_of())
+    if !user.is_empty() { return user }
+    let specs = s.local.host.specs
+    if specs.memory_gib < 8u32 { return "A local VM needs a PC with at least 8 GB of memory." }
+    if specs.free_disk_gib < 32u32 { return "Free at least 32 GB of disk space before creating a VM. This PC has ${specs.free_disk_gib} GB free." }
+    for spec in [Spec.Cpus, Spec.Memory, Spec.Disk] {
+        let range = spec_range(s, spec)
+        let value = match spec { .Cpus => s.local.cpus, .Memory => s.local.memory_gib, .Disk => s.local.disk_gib }
+        if value < range.min || value > range.max { return "Choose settings within what this PC has." }
+    }
+    if s.local.job.is_some() { return "Another VM is being set up. Wait for it to finish, or cancel it." }
+    ""
+}
+
+/// Ports are unused on this computer's VMs, but tell saved ones apart, as on
+/// the Mac.
+priv fn free_port(s: State) -> Option<omcore.Port> {
+    for number: u64 in 2222..65536 {
+        let .Some(candidate) = omcore.port_from(number) else { continue }
+        let used = false
+        for m in s.machines {
+            if m.connection is .Vm { port, .. } {
+                if port == candidate { used = true }
+            }
+        }
+        if !used { return .Some(candidate) }
+    }
+    .None
+}
+
+priv fn State.build(mut s: State, id: str, force_off: bool) {
+    let .Some(at) = saved_at(s, id) else { return }
+    if s.local.job.is_some() {
+        s.manage.say("Another VM is being set up. Wait for it to finish, or cancel it.", true)
+        return
+    }
+    s.drop_failure(id)
+    s.manage.say("", false)
+    // Nothing else asks the VM anything while it is being set up.
+    if at == s.selected {
+        s.gen += 1u64
+        s.load = .NoMachine
+        s.probing = false
+    }
+    s.local.job = .Some(Job { id: id.clone() })
+    s.wanted.push(.Local(.Build { id: id.clone(), name: s.machines[at].name.clone(), user: vm_user(s, at), specs: vm_specs(s, at), force_off: force_off }))
+}
+
+/// Saves the machine first, so that a setup that stops part way has a page to
+/// be retried from.
+priv fn State.create_local(mut s: State) needs { std.sys.Fs } {
+    let problem = create_problem(s)
+    if !problem.is_empty() {
+        s.manage.say(problem, true)
+        return
+    }
+    let id: str = s.local.host.fresh_id.clone()
+    if !omcore.valid_vm_workspace(id) || saved_at(s, id).is_some() {
+        s.manage.say("Still reading this PC. Try again.", false)
+        s.check_host()
+        return
+    }
+    let .Some(port) = free_port(s) else { return }
+    let specs = omcore.VmSpecs { cpus: .Some(s.local.cpus), memory_gib: .Some(s.local.memory_gib), disk_gib: .Some(s.local.disk_gib) }
+    let next = Vec.new<omcore.Machine>()
+    for m in s.machines { next.push(m.clone()) }
+    next.push(omcore.Machine {
+        name: s.name.trim().clone()
+        connection: .Vm { workspace: id.clone(), user: s.local.user.clone(), port: port, unattended: true, specs: specs }
+    })
+    let added = s.machines.len()
+    // With nothing selected, the launcher turns to the new VM.
+    let current = if s.selected >= added { added } else { s.selected }
+    if !s.save(move next, current) { return }
+    s.manage.creating = false
+    s.manage.at = added
+    s.manage.details = true
+    s.local.host.fresh_id = ""
+    s.local.vms.push(VmInfo { id: id.clone(), kind: .NotCreated })
+    s.build(id, false)
+    s.check_host()
+}
+
+// ---- Messages ---------------------------------------------------------------
+
+pub fn State.forget_password(mut s: State) {
+    s.local.password = ""
+    s.local.password_for = ""
+}
+
+pub fn State.end_confirm(mut s: State) {
+    s.manage.confirming = false
+    s.local.confirm = .Nothing
+    s.local.confirm_id = ""
+    if s.focus == "cancel" { s.focus = "" }
+    s.manage.say("", false)
+}
+
+priv fn State.ask(mut s: State, confirm: Confirm, id: str) {
+    let info = vm_info(s, s.manage.at)
+    s.forget_password()
+    s.local.confirm = confirm
+    s.local.confirm_id = id.clone()
+    s.local.confirm_kind = info.kind
+    s.local.confirm_set_up = info.set_up
+    s.local.confirm_since = 0u64
+    s.local.confirm_ready = false
+    s.manage.confirming = true
+    s.manage.say("", false)
+    // Return and Space answer no.
+    s.focus = "cancel"
+}
+
+/// The question on screen, in full. It is drawn from the confirmation, so that
+/// no other message can stand in for it.
+pub fn question(s: State) -> str {
+    confirm_text(s.local.confirm, name_of(s, s.local.confirm_id), s.local.confirm_kind)
+}
+
+/// Whether the question still fits what is there.
+priv fn confirm_stands(s: State) -> bool {
+    let .Some(id) = local_id(s, s.manage.at) else { return false }
+    if id != s.local.confirm_id { return false }
+    if s.local.confirm == .Quit { return job_for(s, id) }
+    let info = vm_info(s, s.manage.at)
+    if info.kind != s.local.confirm_kind || info.set_up != s.local.confirm_set_up { return false }
+    if s.local.confirm == .PowerOffRetry {
+        let .Some(f) = failure_for(s, id) else { return false }
+        return f.needs_power_off
+    }
+    true
+}
+
+/// Drops a question about a VM, or a state, that is no longer the one shown.
+pub fn State.check_confirm(mut s: State) {
+    if s.local.confirm == .Nothing || confirm_stands(s) { return }
+    s.end_confirm()
+    s.manage.say("The VM changed, so nothing was done.", false)
+}
+
+priv const DOUBLE_CLICK_NS: u64 = 600000000u64
+
+/// Call each turn.
+pub fn State.settle_confirm(mut s: State, now: u64) {
+    if s.local.confirm == .Nothing { return }
+    if s.local.confirm_since == 0u64 {
+        s.local.confirm_since = now
+    } else if now >= s.local.confirm_since + DOUBLE_CLICK_NS {
+        s.local.confirm_ready = true
+    }
+    s.check_confirm()
+}
+
+/// True when the launcher may quit at once. While a VM is being set up it asks
+/// first, on that VM's page, and `quit_now` is set by the answer.
+pub fn State.request_quit(mut s: State) -> bool {
+    if !s.caps.local_vms { return true }
+    let .Some(job) = s.local.job else { return true }
+    let .Some(at) = saved_at(s, job.id) else { return true }
+    s.manage.open = true
+    s.manage.raise = true
+    s.manage.connecting = .None
+    s.manage.adding = false
+    s.manage.editing = false
+    s.manage.creating = false
+    s.manage.details = true
+    s.manage.at = at
+    s.ask(.Quit, job.id.clone())
+    false
+}
+
+priv fn State.begin_action(mut s: State, id: str, action: Action, move command: LocalCommand) {
+    if s.local.acting.is_some() {
+        s.manage.say("Wait for the other VM to finish first.", false)
+        return
+    }
+    s.drop_failure(id)
+    s.manage.say("", false)
+    s.forget_password()
+    s.local.acting = .Some(Acting { id: id.clone(), action: action })
+    // An ssh run would race the VM going down.
+    if (action == .Stopping || action == .Restarting || action == .ForcingOff || action == .Removing)
+        && saved_at(s, id) == .Some(s.selected)
+    {
+        s.gen += 1u64
+        s.load = .NoMachine
+        s.probing = false
+        s.visible = false
+        s.show_pending = false
+    }
+    s.wanted.push(.Local(move command))
+}
+
+/// The confirmation on screen was accepted.
+priv fn State.confirmed(mut s: State) {
+    let confirm = s.local.confirm
+    if !confirm_stands(s) {
+        s.check_confirm()
+        return
+    }
+    let .Some(id) = local_id(s, s.manage.at) else { return }
+    let info = vm_info(s, s.manage.at)
+    s.end_confirm()
+    match confirm {
+        .Nothing => {}
+        .Remove => if can_remove(info.kind) && !job_for(s, id) {
+            s.begin_action(id, .Removing, .Remove { id: id.clone(), anyway: false })
+        }
+        .RemoveAnyway => s.begin_action(id, .Removing, .Remove { id: id.clone(), anyway: true })
+        .ForceOff => if can_force_off(info.kind) {
+            s.begin_action(id, .ForcingOff, .ForceOff { id: id.clone() })
+        }
+        .DiscardSaved => if info.kind == .Saved {
+            s.begin_action(id, .ForcingOff, .ForceOff { id: id.clone() })
+        }
+        // `force_off` is only ever set here, from this press: a retry asks
+        // again.
+        .PowerOffRetry => s.build(id, true)
+        .Quit => s.local.quit_now = true
+    }
+}
+
+/// The VM page's and the create page's messages.
+pub fn State.local_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
+    if !s.caps.local_vms { return }
+    let shown = screen(s)
+    if msg == .AddLocal {
+        if (shown == .List || shown == .Empty) && s.manage.load_error.is_empty() && s.manage.connecting is .None { s.open_create() }
+        return
+    }
+    if shown == .Create {
+        match msg {
+            .Customize => s.local.advanced = !s.local.advanced
+            .Step { spec, up } => s.step_spec(spec, up)
+            .CreateVm => s.create_local()
+            .CheckHost => s.check_host()
+            .SetupHyperV => s.setup_hyperv()
+            _ => {}
+        }
+        return
+    }
+    if shown != .Details { return }
+    let .Some(id) = local_id(s, s.manage.at) else { return }
+    if s.manage.confirming {
+        // A button press only: the keys that answer no do so at once.
+        if !s.local.confirm_ready { return }
+        if msg == .ConfirmVm { s.confirmed() }
+        if msg == .CancelVm { s.end_confirm() }
+        return
+    }
+    let info = vm_info(s, s.manage.at)
+    let busy = job_for(s, id) || acting_on(s, id).is_some() || s.manage.connecting is .Some(_)
+    if msg == .CancelJob {
+        if s.local.job is .Some(job) {
+            if job.id == id && can_cancel(job.stage) && !job.cancelling {
+                s.local.job = .Some(Job { id: job.id.clone(), stage: job.stage, done: job.done, total: job.total, cancelling: true })
+                s.wanted.push(.Local(.Cancel { id: id.clone() }))
+            }
+        }
+        return
+    }
+    if busy { return }
+    match msg {
+        .StartVm => if info.kind == .Stopped || info.kind == .Saved || info.kind == .Paused {
+            s.begin_action(id, .Starting, .Start { id: id.clone() })
+        }
+        .StopVm => if can_stop(info) {
+            s.begin_action(id, .Stopping, .Stop { id: id.clone(), user: vm_user(s, s.manage.at) })
+        }
+        .RestartVm => if can_restart(info) {
+            s.begin_action(id, .Restarting, .Restart { id: id.clone(), user: vm_user(s, s.manage.at) })
+        }
+        .ForceOffVm => if can_force_off(info.kind) { s.ask(.ForceOff, id) }
+        .DiscardSaved => if info.kind == .Saved { s.ask(.DiscardSaved, id) }
+        .RemoveVm => if can_remove(info.kind) { s.ask(.Remove, id) }
+        .RetrySetup => if info.kind == .NotCreated || info.kind == .NeedsRepair || can_retry(info) {
+            s.build(id, false)
+        }
+        .PowerOffRetry => if failure_for(s, id) is .Some(f) {
+            if f.needs_power_off { s.ask(.PowerOffRetry, id) }
+        }
+        .OpenTerminal => if can_open_terminal(info) {
+            s.wanted.push(.Local(.Terminal { id: id.clone(), user: vm_user(s, s.manage.at) }))
+        }
+        .ShowPassword => if has_password(info) { s.wanted.push(.Local(.Password { id: id.clone(), copy: false })) }
+        .HidePassword => s.forget_password()
+        .CopyPassword => if has_password(info) { s.wanted.push(.Local(.Password { id: id.clone(), copy: true })) }
+        .CheckHost => {
+            s.check_host()
+            s.ask_status()
+        }
+        .SetupHyperV => s.setup_hyperv()
+        _ => {}
+    }
+}
+
+priv fn State.setup_hyperv(mut s: State) {
+    if s.local.setting_up || !setup_offered(s.local.host.kind) { return }
+    s.local.setting_up = true
+    s.local.setup_error = ""
+    s.wanted.push(.Local(.SetupHyperV))
+}
+
+// ---- Asking about the VMs ---------------------------------------------------
+
+/// Asks for the state of every saved local VM.
+pub fn State.ask_status(mut s: State) { s.status(false) }
+
+/// The same, after bringing the records back in step.
+pub fn State.reconcile_vms(mut s: State) { s.status(true) }
+
+priv fn State.status(mut s: State, reconcile: bool) {
+    if !s.caps.local_vms { return }
+    let ids = Vec.new<str>()
+    for i in 0u64..s.machines.len() {
+        if local_id(s, i) is .Some(id) {
+            if !job_for(s, id) && acting_on(s, id).is_none() { ids.push(id.clone()) }
+        }
+    }
+    if ids.is_empty() && !reconcile { return }
+    s.local.asking_status = true
+    // Reconcile takes each VM's setup lock, so it is not run beside a setup.
+    s.wanted.push(.Local(.Status { ids: ids, reconcile: reconcile && s.local.job is .None }))
+}
+
+/// Call each turn: watches the VM on screen.
+pub fn State.watch_vms(mut s: State, now: u64) {
+    if !s.caps.local_vms || !s.manage.open || s.local.asking_status || now < s.local.next_status { return }
+    if screen(s) != .Details || local_id(s, s.manage.at).is_none() { return }
+    s.local.next_status = now + 3_000_000_000u64
+    s.ask_status()
+}
+
+// ---- Answers ----------------------------------------------------------------
+
+pub fn State.local_host(mut s: State, move report: HostReport) {
+    // A form opened before the PC was read takes the suggestions now.
+    let first = s.local.host.specs.cpus == 0u32
+    s.local.host = move report
+    if first && screen(s) == .Create {
+        if s.local.user.is_empty() { s.local.user = s.local.host.user.clone() }
+        s.suggest_specs()
+    }
+}
+
+/// The setup helper ended; `error` is "" when it succeeded.
+pub fn State.local_setup(mut s: State, error: str) {
+    s.local.setting_up = false
+    s.local.setup_error = error.clone()
+    s.check_host()
+}
+
+/// True when that changes what is shown.
+pub fn State.local_progress(mut s: State, id: str, stage: Stage, done: u64, total: u64) -> bool {
+    let .Some(job) = s.local.job else { return false }
+    if job.id != id || (job.stage == stage && job.done == done && job.total == total) { return false }
+    let cancelling = job.cancelling
+    s.local.job = .Some(Job { id: id.clone(), stage: stage, done: done, total: total, cancelling: cancelling })
+    true
+}
+
+/// The setup of `id` ended; `error` is "" when the VM is ready. `warning` is
+/// what is left on the PC, if anything, and is shown however the setup ended.
+pub fn State.local_built(mut s: State, id: str, error: str, warning: str, needs_power_off: bool) needs { std.sys.Fs } {
+    let .Some(job) = s.local.job else { return }
+    if job.id != id { return }
+    let cancelled = job.cancelling
+    s.local.job = .None
+    let watching = s.manage.open && screen(s) == .Details && saved_at(s, id) == .Some(s.manage.at)
+    if !error.is_empty() || needs_power_off {
+        let said: str = if cancelled && !needs_power_off { "Setup was cancelled. Choose Retry setup to carry on." } else { error.clone() }
+        // First, so that a long error cannot push it off the page.
+        let why: str = if warning.is_empty() { said.clone() } else { "$warning $said" }
+        s.fail_vm(id, why, needs_power_off)
+        s.reconcile_vms()
+        return
+    }
+    s.drop_failure(id)
+    if s.local.vms.any({ v => v.id == id }) { s.local.vms.retain({ v => v.id != id }) }
+    // Apps open when the VM is ready, if the user is still on its page.
+    if watching && !s.manage.confirming {
+        s.local.vms.push(VmInfo { id: id.clone(), kind: .Running, set_up: true })
+        s.connect_vm()
+    } else if saved_at(s, id) == .Some(s.selected) {
+        s.connect()
+    }
+    s.reconcile_vms()
+}
+
+pub fn State.local_status(mut s: State, move found: Vec<VmInfo>) {
+    s.local.asking_status = false
+    for info in found {
+        if saved_at(s, info.id).is_none() { continue }
+        s.local.vms.retain({ v => v.id != info.id })
+        s.local.vms.push(VmInfo { id: info.id.clone(), kind: info.kind, why: info.why.clone(), address: info.address.clone(), set_up: info.set_up })
+    }
+    s.check_confirm()
+}
+
+/// A start, stop, restart or forced off ended; `error` is "" on success.
+pub fn State.local_acted(mut s: State, id: str, error: str) {
+    let .Some(acting) = s.local.acting else { return }
+    if acting.id != id { return }
+    s.local.acting = .None
+    if !error.is_empty() { s.fail_vm(id, error, false) }
+    // What was known is out of date.
+    s.local.vms.retain({ v => v.id != id })
+    s.reconcile_vms()
+    if saved_at(s, id) == .Some(s.selected) { s.connect() }
+}
+
+pub fn State.local_removed(mut s: State, id: str, removal: Removal) needs { std.sys.Fs } {
+    let .Some(acting) = s.local.acting else { return }
+    if acting.id != id { return }
+    s.local.acting = .None
+    let .Some(at) = saved_at(s, id) else { return }
+    let watching = s.manage.open && screen(s) == .Details && s.manage.at == at
+    match removal {
+        .Removed => {
+            s.drop_failure(id)
+            s.local.vms.retain({ v => v.id != id })
+            s.forget_machine(at)
+        }
+        .NotListed => {
+            s.local.vms.retain({ v => v.id != id })
+            s.local.vms.push(VmInfo { id: id.clone(), kind: .Missing })
+            // Only ever asked over the page it is about.
+            if watching && !s.manage.confirming {
+                s.ask(.RemoveAnyway, id)
+            } else {
+                s.fail_vm(id, "Hyper-V does not list ${name_of(s, id)}, so nothing was removed. Choose Remove again to decide.", false)
+            }
+        }
+        .Failed(why) => {
+            s.fail_vm(id, why, false)
+            s.reconcile_vms()
+        }
+    }
+}
+
+/// The password of `id` was read, to be shown. Dropped if its page has gone.
+pub fn State.local_password(mut s: State, id: str, password: str, error: str) {
+    if !error.is_empty() {
+        s.manage.say(error.clone(), true)
+        return
+    }
+    if !s.manage.open || screen(s) != .Details || s.manage.confirming || saved_at(s, id) != .Some(s.manage.at) { return }
+    s.local.password = password.clone()
+    s.local.password_for = id.clone()
+}
+
+pub fn State.local_copied(mut s: State, error: str) {
+    if error.is_empty() {
+        s.manage.say("Password copied.", false)
+    } else {
+        s.manage.say(error.clone(), true)
+    }
+}
+
+pub fn State.local_terminal(mut s: State, error: str) {
+    if !error.is_empty() { s.manage.say(error.clone(), true) }
+}

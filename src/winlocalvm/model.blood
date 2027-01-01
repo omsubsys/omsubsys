@@ -104,6 +104,8 @@ pub enum VmState {
     Stopped
     /// Suspended to disk. `start` resumes it.
     Saved
+    /// Held in memory. `start` resumes it.
+    Paused
     Starting
     Running { address: str }
     /// Running, but the integration services do not answer.
@@ -177,6 +179,9 @@ pub struct CreateRequest {
     pub name: str
     pub cpus: u32
     pub memory_mib: u64
+    /// The size to grow the VM's disk to; 0, or less than the image's, leaves
+    /// it as the image's.
+    pub disk_gib: u32 = 0
 }
 
 /// What `reconcile` found or did for one VM.

@@ -282,7 +282,7 @@ fn check_target(path: str) needs { Secure } fails { WinError } {
 }
 
 @derive(Eq)
-pub struct Ace { pub sid: str, pub kind: u8, pub flags: u8 }
+pub struct Ace { pub sid: str, pub kind: u8, pub flags: u8, pub mask: u32 = 0 }
 
 pub struct Dacl { pub owner: str, pub protected: bool, pub entries: Vec<Ace> }
 
@@ -315,11 +315,13 @@ pub fn parse_acl(b: [u8]) -> Vec<Ace> fails { WinError } {
         if size < 4u64 || at + size > b.len() { fail .Invalid { why: "ACL entry exceeds ACL bounds" } }
         let kind = b[at]
         let sid: str = ""
+        let mask = 0u32
         if kind == 0u8 {
             if size < 12u64 { fail .Invalid { why: "ACL entry too small for an allow ACE" } }
             sid = sid_of(b[at + 8u64..at + size])?
+            mask = (le16(b, at + 4u64) | (le16(b, at + 6u64) << 16u64)).to_u32()
         }
-        out.push(Ace { sid: sid, kind: kind, flags: b[at + 1u64] })
+        out.push(Ace { sid: sid, kind: kind, flags: b[at + 1u64], mask: mask })
         at += size
     }
     out
@@ -387,4 +389,35 @@ pub fn path_has_owner_only_acl(path: str) -> bool needs { Secure } fails { WinEr
 
 pub fn verify_owner_only(path: str) needs { Secure } fails { WinError } {
     if !path_has_owner_only_acl(path)? { fail .Denied { why: "file does not have an owner-only protected DACL" } }
+}
+
+/// Writing, appending, deleting a child, deleting, changing the permissions or
+/// the owner, and the generic forms of these.
+priv const CHANGES: u32 = 0x500D0046
+
+/// Accounts that can change anything anyway: the system, administrators and the
+/// component installer; and the owner's own placeholders.
+priv fn trusted(sid: str, user: str) -> bool {
+    sid == user || sid == "S-1-5-18" || sid == "S-1-5-32-544" || sid == "S-1-3-0" || sid == "S-1-3-4"
+        || sid == "S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464"
+}
+
+/// Whether an account other than `user` and the trusted ones is given a way to
+/// change what `dacl` protects. An entry this cannot read counts as one.
+pub fn dacl_lets_others_write(dacl: Dacl, user: str) -> bool {
+    if !trusted(dacl.owner, user) { return true }
+    for ace in dacl.entries {
+        // Inherit-only entries say nothing about this object.
+        if ace.flags & 0x08u8 != 0u8 { continue }
+        // Deny, and deny for an object or a condition, only take away.
+        if ace.kind == 1u8 || ace.kind == 6u8 || ace.kind == 10u8 { continue }
+        if ace.kind != 0u8 { return true }
+        if ace.mask & CHANGES != 0u32 && !trusted(ace.sid, user) { return true }
+    }
+    false
+}
+
+/// `dacl_lets_others_write` of the file or folder at `path`.
+pub fn writable_by_others(path: str) -> bool needs { Secure } fails { WinError } {
+    dacl_lets_others_write(inspect_dacl(path)?, current_user_sid()?)
 }

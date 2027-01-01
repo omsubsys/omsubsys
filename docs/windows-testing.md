@@ -167,6 +167,98 @@ hangs, so a Windows client must leave the control options out.
 
 A window stays attached only while `open`'s standard input stays open.
 
+## Local VMs in the launcher (development only)
+
+Local VMs are off. None of this has run on real Hyper-V, and no signed hosted
+image exists. Both of these are needed to turn them on:
+
+1. The development program, which is never released or uploaded. Build the
+   viewer and the Hyper-V helper first, then put the development launcher over
+   the release one, in a folder only you can write:
+
+       $dev = "$env:LOCALAPPDATA\omsubsys-dev"
+       scripts\windows\build.ps1 -Out $dev
+       scripts\windows\build.ps1 -Out $dev -Program winclient_dev.main=omsubsys.exe
+
+   A folder made under `C:\` is usually writable by every signed-in account;
+   from one of those the helper is not started. The development launcher also
+   refuses to run as administrator.
+
+2. `OMSUBSYS_LOCAL_VMS=1` in its environment.
+
+The release program, `winclient.main`, passes `false` in code, so the variable
+does nothing to it.
+
+For the image, set either a local generation-2 VHDX and its hash, which is
+checked before use:
+
+| Variable | Value |
+| --- | --- |
+| `OMSUBSYS_LOCAL_VM_IMAGE` | The `.vhdx` file. |
+| `OMSUBSYS_LOCAL_VM_IMAGE_SHA256` | Its SHA-256, 64 lowercase hexadecimal characters. |
+
+or a signed manifest (untried, as no image is hosted):
+`OMSUBSYS_LOCAL_VM_MANIFEST`, `OMSUBSYS_LOCAL_VM_KEY_ID` and
+`OMSUBSYS_LOCAL_VM_KEY`.
+
+Take the hash from the `*.provenance.json` the image build wrote
+([vm-image-x64.md](vm-image-x64.md), on OMS-4), not from `Get-FileHash` of the
+file you are about to check:
+
+    $image = 'C:\path\to\omarchy-VERSION-x86_64.vhdx'
+    $env:OMSUBSYS_LOCAL_VMS = '1'
+    $env:OMSUBSYS_LOCAL_VM_IMAGE = $image
+    $env:OMSUBSYS_LOCAL_VM_IMAGE_SHA256 = (Get-Content "$image.provenance.json" | ConvertFrom-Json).image.sha256
+    & "$env:LOCALAPPDATA\omsubsys-dev\omsubsys.exe"
+
+VM records and disks are under `%LOCALAPPDATA%\omsubsys\vms`, images under
+`%LOCALAPPDATA%\omsubsys\images`.
+
+The disk is offered from 64 GiB (shown as GB), the smallest the image supports,
+and a disk is only ever enlarged, never shrunk. An image from OMS-4 at dfd2ecd
+or later grows its partition and filesystem at boot to fill a larger disk. That
+has been tested in QEMU only, not on Hyper-V; check 4 below.
+
+### To check by hand on real Hyper-V
+
+None of these has been done. Use a test PC with Windows 11 Pro, Enterprise or
+Education, signed in to its desktop, a throwaway VM, a shell that is **not**
+elevated, and the folder above.
+
+1. The release build with `OMSUBSYS_LOCAL_VMS=1` set shows no **On this
+   computer** and no **+ Create VM**.
+2. The development build run as administrator says why and stops.
+3. With Hyper-V off: **On this computer** names the reason and the next step.
+   **Set up Hyper-V** asks through UAC; declining it says so. From a folder
+   others can write, it refuses before any prompt. No restart happens by
+   itself. **Check again** follows the state after a restart or sign-out.
+4. Create a VM. Each stage shows, and progress is still there after closing the
+   window and reopening it from the tray. Create another with a larger disk and
+   compare `df -h /` with the size chosen.
+5. Cancel during the image copy and during first boot, then **Retry setup**.
+   After a cancel during first boot, use **Turn off and retry…** if it is
+   offered.
+6. **Connect** opens apps; **Open terminal**, **Restart**, **Stop** and **Start**
+   work. After a restart that changed the VM's address, **Connect** still works.
+7. Make `ssh` fail in **Open terminal** (for example, restart the guest's sshd
+   badly or block its port): the window stays open with the error.
+8. **Show** gives the password `sudo` in the VM accepts, and it fits on the
+   page. After **Copy**, Win+V does not list it; it pastes into that VM, and not
+   into an app of another VM or SSH machine.
+9. Double-click **Remove…**, **Force off…**, **Discard saved state…** and
+   **Turn off and retry…**: each ends on its question with nothing done. With a
+   question open, Space and Return answer no. **Cancel** does nothing else.
+10. Pause the VM in Hyper-V Manager: it shows as paused, and **Resume VM**
+    carries it on.
+11. Quit during a setup: it asks first. Quit during **Stop**: the windows close,
+    and the program ends when the VM is off. Start it again in each case and
+    check the VM's state.
+12. `%LOCALAPPDATA%\omsubsys\vms\ID\keys\client` is gone after **Stop**, after
+    shutting the guest down from inside, and after restarting the PC (once the
+    launcher has looked).
+13. Delete the VM in Hyper-V Manager: the launcher says it is missing, and
+    **Remove…** asks twice.
+
 ## Where release evidence is recorded
 
 Hosted Windows results are the GitHub Actions run logs on the pull request or

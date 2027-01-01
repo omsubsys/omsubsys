@@ -51,3 +51,16 @@ test "a hostile app id stays one argument of the relaunch command" {
         }
     } }
 }
+
+test "a local VM is named by its id and address, which must both be given and well formed" {
+    let id: str = "0123456789abcdef0123456789abcdef"
+    let args: Vec<str> = ["--host", "vm://sam:22", "--vm", id.clone(), "--address", "172.20.0.5", "--app", "a.desktop"]
+    let .Some(request) = parse_args(args.view_of()) else { assert false; return }
+    assert request.vm == id && request.address == "172.20.0.5" && machine_key(request) == "vm:$id"
+    for (vm, address) in [("short", "172.20.0.5"), (id.clone(), "172.20.0.256"), (id.clone(), "-oProxyCommand=x"), (id.clone(), "1.2.3"), (id.clone(), "a.b.c.d")] {
+        let bad: Vec<str> = ["--host", "vm://sam:22", "--vm", vm.clone(), "--address", address.clone(), "--app", "a.desktop"]
+        assert parse_args(bad.view_of()) is .None
+    }
+    let alone: Vec<str> = ["--host", "vm://sam:22", "--vm", id.clone(), "--app", "a.desktop"]
+    assert parse_args(alone.view_of()) is .None
+}

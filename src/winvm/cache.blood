@@ -406,14 +406,24 @@ pub fn BaseImageCache.install(c: BaseImageCache, base: vmcontract.BaseImageRef, 
     needs { win.Secure, win.HttpApi, DiskApi, std.sys.Fs, std.sys.Clock, std.sys.Env }
     fails { ImageError }
 {
-    check_cancel(cancel)?
-    check_base(base)?
     if options.require_host_architecture {
         let .Some(host) = native_host_architecture() else { fail ImageError.UnsupportedArchitecture }
         if base.architecture != host {
             fail ImageError.WrongArchitecture { requested: base.architecture.name(), host: host.name() }
         }
     }
+    c.install_checked(base, options, cancel, progress, space)?
+}
+
+/// `install` for a caller that has already checked the image is for this
+/// machine, such as a worker thread, which cannot read the environment.
+pub fn BaseImageCache.install_checked(c: BaseImageCache, base: vmcontract.BaseImageRef, options: DownloadOptions,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>, progress: Progress -> (), space: str -> Option<u64>) -> InstallOutcome
+    needs { win.Secure, win.HttpApi, DiskApi, std.sys.Fs, std.sys.Clock }
+    fails { ImageError }
+{
+    check_cancel(cancel)?
+    check_base(base)?
     if base.size_bytes > options.max_download_bytes {
         fail ImageError.ExceedsMaximumSize { size_bytes: base.size_bytes, max_bytes: options.max_download_bytes }
     }

@@ -59,6 +59,8 @@ pub linear struct Remote {
     /// The window is finished.
     priv closed: bool
     priv has_icon: bool
+    /// The local VM's id, or "": what may be pasted into it.
+    priv guest: str
     /// Word of a copy not passed on, until the loop shows it.
     pub notice: str
 }
@@ -96,7 +98,7 @@ priv fn Link.close(move l: Link) needs { std.sys.Threads } {
     std.sync.Channel.release(move updates)
 }
 
-pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64, own_size: bool, move id: str) -> Option<Remote>
+pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner: u64, own_size: bool, move id: str, guest: str) -> Option<Remote>
     needs { std.sys.Process, std.sys.Threads, std.sys.Clock, win.Kernel, std.Unsafe }
 {
     let .Some(link) = connect(argv.clone()) else { return .None }
@@ -135,6 +137,7 @@ pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner
         focused: false
         closed: false
         has_icon: false
+        guest: guest.clone()
         notice: ""
     })
 }
@@ -158,9 +161,9 @@ pub fn Remote.reconnect(move r: Remote) -> Remote
 {
     if r.retry_at == 0 || win.Kernel.tick_count() * 1000000u64 < r.retry_at { return r }
     let .Some(fresh) = connect(r.argv.clone()) else { return r }
-    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, own_size, id, place, parent, owner, owner_guest, by_pointer, decided, taken, asked, close_at, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
+    let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, own_size, id, place, parent, owner, owner_guest, by_pointer, decided, taken, asked, close_at, engine, clipboard, frame, title, name, focused, closed, has_icon, guest, .. } = r
     link.close()
-    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, own_size: own_size, id: id, place: place, parent: parent, owner: owner, owner_guest: owner_guest, by_pointer: by_pointer, decided: decided, taken: taken, asked: asked, close_at: close_at, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon, notice: "" }
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, own_size: own_size, id: id, place: place, parent: parent, owner: owner, owner_guest: owner_guest, by_pointer: by_pointer, decided: decided, taken: taken, asked: asked, close_at: close_at, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon, guest: guest, notice: "" }
 }
 
 /// Once there is a window: lets a second launch find it.
@@ -407,7 +410,7 @@ priv fn Remote.offer_clipboard(mut r: Remote) needs { Desktop, std.Unsafe } {
     // Not marked as seen until there is a connection to take it.
     if !input_open(r.retry_at, r.stale) { return }
     if r.clipboard.focus(win.clipboard_sequence()) {
-        if win.clipboard_read(r.window) is .Some(text) { r.link.delivery.clipboard(text.clone()) }
+        if win.clipboard_read_for(r.window, r.guest) is .Some(text) { r.link.delivery.clipboard(text.clone()) }
     }
 }
 

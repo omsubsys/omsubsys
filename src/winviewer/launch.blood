@@ -4,6 +4,9 @@ namespace winviewer
 pub struct Request {
     pub host: str
     pub app: str
+    /// A local VM's id and the address it has now, both "" otherwise.
+    pub vm: str = ""
+    pub address: str = ""
 }
 
 pub const USAGE: str = "Usage: omsubsys-viewer.exe --host TARGET --app DESKTOP_ID"
@@ -11,6 +14,8 @@ pub const USAGE: str = "Usage: omsubsys-viewer.exe --host TARGET --app DESKTOP_I
 pub fn parse_args(args: [str]) -> Option<Request> {
     let host = ""
     let app = ""
+    let vm = ""
+    let address = ""
     let i: u64 = 0
     while i < args.len() {
         if i + 1 >= args.len() { return .None }
@@ -18,13 +23,44 @@ pub fn parse_args(args: [str]) -> Option<Request> {
             host = args[i + 1].clone()
         } else if args[i] == "--app" && app.is_empty() {
             app = args[i + 1].clone()
+        } else if args[i] == "--vm" && vm.is_empty() && omcore.valid_vm_workspace(args[i + 1]) {
+            vm = args[i + 1].clone()
+        } else if args[i] == "--address" && address.is_empty() && is_ipv4(args[i + 1]) {
+            address = args[i + 1].clone()
         } else {
             return .None
         }
         i += 2
     }
-    if host.is_empty() || app.is_empty() { return .None }
-    .Some(Request { host: host, app: app })
+    if host.is_empty() || app.is_empty() || vm.is_empty() != address.is_empty() { return .None }
+    .Some(Request { host: host, app: app, vm: vm, address: address })
+}
+
+priv fn is_ipv4(text: str) -> bool {
+    let parts = 0u64
+    let digits = 0u64
+    let value = 0u64
+    for i in 0u64..text.len() {
+        let b = text.byte(i)
+        if b >= '0' && b <= '9' {
+            digits += 1u64
+            value = value * 10u64 + (b - '0').to_u64()
+            if digits > 3u64 || value > 255u64 { return false }
+        } else if b == '.' && digits > 0u64 {
+            parts += 1u64
+            digits = 0u64
+            value = 0u64
+        } else {
+            return false
+        }
+    }
+    parts == 3u64 && digits > 0u64
+}
+
+/// What tells one machine's apps from another's: every local VM of a user has
+/// the same `vm://` target.
+pub fn machine_key(request: Request) -> str {
+    if request.vm.is_empty() { request.host.clone() } else { "vm:${request.vm}" }
 }
 
 /// The taskbar identity of one app of one host, at most 128 characters.

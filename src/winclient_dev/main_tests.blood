@@ -1,0 +1,6 @@
+namespace winclient_dev
+
+test "only the exact switch value turns local VMs on, and an elevated launcher says why it stops" {
+    assert dev_switch("1") && !dev_switch("") && !dev_switch("true") && !dev_switch(" 1")
+    assert refusal(false).is_empty() && refusal(true).contains("administrator")
+}

@@ -39,17 +39,38 @@ priv struct Agent {
     icons: str
     /// What a pinned taskbar button runs.
     relaunch: str
+    /// A local VM's own key and pin, in place of `host`.
+    vm: Option<omcore.LocalVmRoute> = Option.None
 }
+
+/// An SSH run of `remote` on the machine.
+priv fn Agent.run(a: Agent, remote: str) -> Vec<str> {
+    match a.vm {
+        .Some(route) => omcore.vm_endpoint_argv(route.paths, route.endpoint, .Interactive, remote)
+        .None => omcore.ssh_argv(a.paths, a.host, .Interactive, remote)
+    }
+}
+
+/// The local VM's id, or "".
+priv fn Agent.guest(a: Agent) -> str {
+    match a.vm {
+        .Some(route) => route.endpoint.alias.replace("omsubsys-", "")
+        .None => ""
+    }
+}
+
+/// What a person is told the machine is.
+priv fn Agent.machine(a: Agent) -> str { if a.vm is .Some(_) { "your VM" } else { a.host.name() } }
 
 priv fn Agent.argv(a: Agent, args: [str]) -> Vec<str> {
     let command = omcore.agent_command(false, "", args)
-    omcore.ssh_argv(a.paths, a.host, .Interactive, command)
+    a.run(command)
 }
 
 priv fn Agent.icon_argv(a: Agent) -> Vec<str> {
     let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
     omcore.push_shell_arg(mut remote, a.icons)
-    omcore.ssh_argv(a.paths, a.host, .Interactive, remote)
+    a.run(remote)
 }
 
 priv fn icon_script() -> str needs { std.sys.Process, std.sys.Fs } {
@@ -78,20 +99,29 @@ priv fn run() -> str
         .Ok(host) => host.clone()
         .Err(e) => return e.message.clone()
     }
-    if host is .LocalVm { .. } { return "Local VMs are not supported on Windows." }
+    // The launcher resolves a local VM's address and writes its key first.
+    if (host is .LocalVm { .. }) != !request.vm.is_empty() { return USAGE }
+    let paths = omcore.paths()
+    let route: Option<omcore.LocalVmRoute> = match host {
+        .LocalVm { user, .. } => .Some(omcore.local_vm_route(paths, request.vm, user, request.address))
+        _ => .None
+    }
     if omcore.find_windows_ssh().is_none() { return omcore.SSH_NOT_FOUND.clone() }
     let agent = Agent {
-        paths: omcore.paths()
+        paths: paths
+        vm: route
         host: host
         token: token()
         icons: icon_script()
-        relaunch: relaunch_command(request.host, request.app)
+        // A pinned button would keep an address the VM may not have again.
+        relaunch: if request.vm.is_empty() { relaunch_command(request.host, request.app) } else { "" }
     }
     if agent.token.len() != 32 { return "Cannot read random bytes." }
-    win.app_user_model_id(app_model_id(request.host, request.app))
+    let key = machine_key(request)
+    win.app_user_model_id(app_model_id(key, request.app))
     let factory = win.d2d_factory()
     if factory == 0u64 || !win.register_window_class(Symbols.viewer_proc().raw()) { return "Cannot start Direct2D." }
-    let name = app_model_id(request.host, request.app)
+    let name = app_model_id(key, request.app)
     // A second open shows the first, as on the Mac.
     let lock = win.claim_instance(name)
     if lock == 0u64 {
@@ -109,7 +139,7 @@ priv fn view(agent: Agent, app: str, factory: u64, name: str, lock: u64) -> str
     let stop = std.sync.Channel.new<u8>(0)
     let stopper = stop.sink()
     let open: Vec<str> = ["open", agent.token.clone(), app.clone()]
-    let args = omcore.WindowWatch { argv: agent.argv(open.view_of()), host: agent.host.name(), found: found.sink(), stop: stop }
+    let args = omcore.WindowWatch { argv: agent.argv(open.view_of()), host: agent.machine(), found: found.sink(), stop: stop }
     match std.sys.Thread.spawn(move args, std.sys.Thread.Options {}, watch_thread) {
         .Ok(watch) => {
             // The icon arrives when it arrives; nothing waits for it.
@@ -283,7 +313,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                             errors.push(LIMIT_NOTICE.clone())
                         } else {
                             let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
-                            if open_remote(agent.argv(attach.view_of()), agent.host.name(), app, factory, owner, windows.len() > 0, id.clone()) is .Some(remote) {
+                            if open_remote(agent.argv(attach.view_of()), agent.machine(), app, factory, owner, windows.len() > 0, id.clone(), agent.guest()) is .Some(remote) {
                                 windows.push_linear(remote)
                                 opened = true
                             } else {

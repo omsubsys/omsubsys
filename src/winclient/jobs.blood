@@ -10,9 +10,16 @@ pub enum Work {
     Install { argv: Vec<str>, archive: str }
     Lock { argv: Vec<str> }
     Probe { argv: Vec<str> }
+    /// Finds a local VM and writes its key, before the viewer is started.
+    VmLaunch { app: str, name: str }
 }
 
-pub struct Request { pub gen: u64, pub work: Work }
+/// A local VM, whose address is read again for every connection.
+pub struct VmTarget { pub paths: omcore.Paths, pub id: str, pub user: str }
+
+/// With `vm`, the work's `argv` is the remote command alone, and the SSH run to
+/// it is made on the worker thread.
+pub struct Request { pub gen: u64, pub work: Work, pub vm: Option<VmTarget> = Option.None }
 
 pub enum Answer {
     Listed(panels.Reply)
@@ -23,6 +30,8 @@ pub enum Answer {
     /// `lines` go into `file` if the user accepts the fingerprints.
     Scanned { prints: str, lines: str, file: str, error: str, on_record: bool }
     Trusted(panels.Saved)
+    /// `argv` is empty when `error` says why the VM cannot be reached.
+    VmReady { argv: Vec<str>, app: str, name: str, error: str }
 }
 
 pub struct Done { pub gen: u64, pub answer: Answer }
@@ -201,8 +210,67 @@ priv fn scan(ssh: Vec<str>, tools: str, home: str, program_data: str, scratch: s
     .Scanned { prints: omcore.key_fingerprints(text(prints.out.view_of())), lines: lines, file: files[0u64].clone(), error: "", on_record: false }
 }
 
-pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
-    let Request { gen, work } = request
+/// The viewer's way in to a local VM, as its command line gives it. The port
+/// only satisfies the target's form.
+pub fn viewer_arguments(vm: VmTarget, app: str) -> Result<Vec<str>, str>
+    needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure }
+{
+    let address = vm_address(vm.paths, vm.id, vm.user)?
+    let out: Vec<str> = ["--host", "vm://${vm.user}:22", "--vm", vm.id.clone(), "--address", address.clone(), "--app", app.clone()]
+    .Ok(out)
+}
+
+/// What a run that never started answers, as ssh would on a dead line.
+priv fn unreachable(why: str) -> panels.Reply { panels.Reply { code: 255, err: why.clone() } }
+
+/// `work` with the SSH run to the VM in place of its remote command.
+priv fn through(vm: VmTarget, move work: Work) -> Result<Work, Answer> needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure } {
+    let mode: omcore.SshMode = match work { .Probe { .. } => .Probe, _ => .Interactive }
+    let remote: str = match work {
+        .List { argv } | .Icons { argv, .. } | .Install { argv, .. } | .Lock { argv } => if argv.is_empty() { "" } else { argv[0u64].clone() }
+        _ => ""
+    }
+    let found = vm_ssh_argv(vm.paths, vm.id, vm.user, mode, remote)
+    match move found {
+        .Ok(argv) => .Ok(match move work {
+            .List { .. } => .List { argv: argv }
+            .Icons { input, .. } => .Icons { argv: argv, input: input }
+            .Install { archive, .. } => .Install { argv: argv, archive: archive }
+            .Lock { .. } => .Lock { argv: argv }
+            .Probe { .. } => .Probe { argv: argv }
+            other => other
+        })
+        .Err(why) => .Err(match move work {
+            .Icons { .. } => .Icons(unreachable(why))
+            .Install { .. } => .Installed(unreachable(why))
+            .Lock { .. } => .Locked(unreachable(why))
+            .Probe { .. } => .Probed(false)
+            _ => .Listed(unreachable(why))
+        })
+    }
+}
+
+pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs, winlocalvm.HyperV, win.Secure } {
+    let Request { gen, work, vm } = request
+    if move vm is .Some(target) {
+        return match move work {
+            .VmLaunch { app, name } => {
+                let answer: Answer = match viewer_arguments(target, app) {
+                    .Ok(argv) => .VmReady { argv: argv.clone(), app: app.clone(), name: name.clone(), error: "" }
+                    .Err(why) => .VmReady { argv: Vec.new<str>(), app: app.clone(), name: name.clone(), error: why.clone() }
+                }
+                Done { gen: gen, answer: answer }
+            }
+            other => match through(target, move other) {
+                .Ok(found) => carry_out(gen, move found)
+                .Err(answer) => Done { gen: gen, answer: answer }
+            }
+        }
+    }
+    carry_out(gen, move work)
+}
+
+priv fn carry_out(gen: u64, move work: Work) -> Done needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
     let answer: Answer = match move work {
         .List { argv } => {
             let none = Vec.new<u8>()
@@ -224,6 +292,7 @@ pub fn perform(move request: Request) -> Done needs { std.sys.Process, std.sys.C
                 .Err(_) => false
             })
         }
+        .VmLaunch { app, name } => .VmReady { argv: Vec.new<str>(), app: app.clone(), name: name.clone(), error: "This VM is not saved here." }
     }
     Done { gen: gen, answer: answer }
 }

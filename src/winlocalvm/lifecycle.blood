@@ -210,6 +210,8 @@ priv fn check_request(request: CreateRequest) fails { VmError } {
     if request.memory_mib < 1024u64 || request.memory_mib % 2u64 != 0u64 {
         fail VmError.Invalid { message: "Choose at least 1024 MiB of memory, in multiples of 2." }
     }
+    // A VHDX holds 64 TiB.
+    if request.disk_gib > 65536u32 { fail VmError.Invalid { message: "Choose a smaller disk." } }
 }
 
 priv fn check_host(required: vmcontract.CompatibilityRequirements) needs { HyperV } fails { VmError } {
@@ -230,8 +232,13 @@ priv fn check_host(required: vmcontract.CompatibilityRequirements) needs { Hyper
     }
 }
 
-priv fn build(store: VmStore, mut record: VmRecord, disk: str, parent: str) needs { HyperV, std.sys.Fs } fails { VmError } {
-    try { HyperV.create_differencing_disk(disk, parent)? } catch {
+priv fn build(store: VmStore, mut record: VmRecord, disk: str, parent: str, disk_gib: u32) needs { HyperV, std.sys.Fs } fails { VmError } {
+    try {
+        HyperV.create_differencing_disk(disk, parent)?
+        // Only ever grown, and only before anything has started from it.
+        let wanted = disk_gib.to_u64() * 1073741824u64
+        if wanted > 0u64 && wanted > HyperV.disk_size(disk)? { HyperV.resize_disk(disk, wanted)? }
+    } catch {
         e => fail hv(e)
     }
     record.phase = PHASE_DEFINING.clone()
@@ -304,7 +311,7 @@ priv fn create_locked(store: VmStore, cache: winvm.BaseImageCache, base: vmcontr
     }
     write_record(store, record)?
     let made = record.clone()
-    let built = try build(store, mut made, disk, parent)
+    let built = try build(store, mut made, disk, parent, request.disk_gib)
     if built is .Err(e) {
         // Undo what was made. What cannot be undone now, `reconcile` retries.
         // A VM Hyper-V may still be making keeps its record, to be found by.
@@ -358,7 +365,7 @@ pub fn wait_for_tools(store: VmStore, id: str, timeout_ms: u64, cancel: std.sync
     loop {
         let state = status(store, id)
         match state {
-            .Running { .. } | .Missing | .Stopped | .Saved | .PermissionDenied { .. } => return state
+            .Running { .. } | .Missing | .Stopped | .Saved | .Paused | .PermissionDenied { .. } => return state
             _ => {}
         }
         if waited >= timeout_ms || cancel.with({ flag => std.sync.Atomic.load(flag, .SeqCst) }) { return state }
@@ -670,7 +677,9 @@ pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.s
     defer std.sys.Fs.close_quiet(move setting_up)
     let held = lock(store, id)?
     defer std.sys.Fs.close_quiet(move held)
-    remove_locked(store, id, missing, true)?
+    // `.RemoveAnyway` is consent to lose the disk of a VM that is not there, not
+    // to destroy one that has turned up since.
+    remove_locked(store, id, missing, missing != .RemoveAnyway)?
 }
 
 // Reconcile.

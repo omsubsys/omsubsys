@@ -1,5 +1,5 @@
 # Test the packages the Windows client uses: scripts\windows\test.ps1 [PACKAGE ...]
-param([Parameter(ValueFromRemainingArguments)][string[]]$Package = @('omcore', 'panels', 'vmcontract', 'vmseed', 'win', 'winvm', 'wininput', 'winviewer', 'winhyperv', 'winlocalvm'))
+param([Parameter(ValueFromRemainingArguments)][string[]]$Package = @('omcore', 'panels', 'vmcontract', 'vmseed', 'win', 'winvm', 'wininput', 'winviewer', 'winclient', 'winclient_dev', 'winhyperv', 'winlocalvm'))
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot\env.ps1"
 Push-Location "$PSScriptRoot\..\..\src"

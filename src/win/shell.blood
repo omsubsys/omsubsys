@@ -47,16 +47,59 @@ pub struct Launched { pub process: u64, pub id: u32 }
 
 /// Starts `argv` with no shell, console or inherited handles, and lets it run on.
 pub fn launch(argv: [str]) -> Option<Launched> needs { Shell, Kernel, std.Unsafe } {
+    // CREATE_NO_WINDOW
+    start(argv, 0x08000000u32)
+}
+
+/// `line` with every character `cmd` reads as its own marked with `^`, so that
+/// it reaches the program as written.
+pub fn escaped_for_cmd(line: str) -> str {
+    let out = ""
+    for c in line.chars() {
+        // ( ) % ! ^ " < > & |
+        if c == 40u32 || c == 41u32 || c == 37u32 || c == 33u32 || c == 94u32 || c == 34u32 || c == 60u32 || c == 62u32 || c == 38u32 || c == 124u32 {
+            out.push("^")
+        }
+        out.push_char(c)
+    }
+    out
+}
+
+/// The `cmd` command line that runs `argv` and, if it fails, says so and waits
+/// for a key before the window closes.
+pub fn held_line(cmd: str, argv: [str]) -> Option<str> {
     let args = Vec.new<str>()
     for i in 1u64..argv.len() { args.push(argv[i].clone()) }
     let line = command_line(argv[0u64], args.view_of()) catch {
         WinError.Os { .. } | WinError.Denied { .. } | WinError.Invalid { .. } | WinError.TimedOut => return .None
     }
-    let application = wide_alloc(argv[0u64])
+    let escaped = escaped_for_cmd(line)
+    .Some("\"$cmd\" /d /v:off /s /c \"$escaped || (echo. & echo The connection ended with an error. & pause)\"")
+}
+
+/// Starts the console program `argv` in a console window of its own (`flags`
+/// says so), which stays open when `argv` fails.
+pub fn launch_console_held(cmd: str, argv: [str], flags: u32) -> bool needs { Shell, Kernel, std.Unsafe } {
+    let .Some(line) = held_line(cmd, argv) else { return false }
+    let .Some(started) = start_line(cmd, line, flags) else { return false }
+    let _ = Kernel.close_handle(started.process)
+    true
+}
+
+priv fn start(argv: [str], flags: u32) -> Option<Launched> needs { Shell, Kernel, std.Unsafe } {
+    let args = Vec.new<str>()
+    for i in 1u64..argv.len() { args.push(argv[i].clone()) }
+    let line = command_line(argv[0u64], args.view_of()) catch {
+        WinError.Os { .. } | WinError.Denied { .. } | WinError.Invalid { .. } | WinError.TimedOut => return .None
+    }
+    start_line(argv[0u64], line, flags)
+}
+
+priv fn start_line(program: str, line: str, flags: u32) -> Option<Launched> needs { Shell, Kernel, std.Unsafe } {
+    let application = wide_alloc(program)
     let command = wide_alloc(line)
     let info = LaunchInfo { process: 0u64, thread: 0u64, ids: 0u64 }
-    // CREATE_NO_WINDOW
-    let ok = Shell.create_process(application, command, 0u64, 0u64, 0, 0x08000000u32, 0u64, 0u64, LaunchStartup {}, mut info) != 0
+    let ok = Shell.create_process(application, command, 0u64, 0u64, 0, flags, 0u64, 0u64, LaunchStartup {}, mut info) != 0
     free(application)
     free(command)
     if !ok { return .None }

@@ -4,7 +4,7 @@
 ///     provide { HyperV.Fake } { ... FakeHost.put(machine) ... }
 namespace winlocalvm
 
-pub service FakeHost {
+pub shareable service FakeHost {
     /// `allowed` is what `may_manage` says; `hidden` makes the VM and disk lists
     /// come back empty without an error.
     fn restrict(allowed: bool, hidden: bool);
@@ -50,6 +50,8 @@ priv struct FakeState {
     later: Vec<HvMachine>
     children: Vec<str>
     parents: Vec<str>
+    resized: Vec<str>
+    sizes: Vec<u64>
 }
 
 priv fn copy_machine(m: HvMachine) -> HvMachine {
@@ -65,7 +67,7 @@ priv fn FakeState.set_state(mut s: FakeState, id: str, state: u16) {
 pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
         machines: Vec.new<HvMachine>(), disks: Vec.new<HvDisk>(), addresses: Vec.new<str>(), calls: Vec.new<str>(), command: Vec.new<str>(),
-        children: Vec.new<str>(), parents: Vec.new<str>(), later: Vec.new<HvMachine>()
+        children: Vec.new<str>(), parents: Vec.new<str>(), resized: Vec.new<str>(), sizes: Vec.new<u64>(), later: Vec.new<HvMachine>()
     })
 
     fn host() -> HvHost fails { HyperVError } {
@@ -128,6 +130,24 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
         try { std.sys.write_text(child, "child of $parent")? } catch {
             std.sys.IoError { kind, .. } => fail HyperVError { message: "$kind" }
         }
+    }
+    // 64 GiB, as its parent, until it is grown.
+    fn disk_size(path: str) -> u64 fails { HyperVError } {
+        note(state, "disk_size")?
+        std.sync.Shared.with_mutex<FakeState, u64>(state, { (mut s: FakeState) -> u64 =>
+            let size: u64 = 68719476736u64
+            for i in 0u64..s.resized.len() {
+                if same_path(s.resized[i], path) { size = s.sizes[i] }
+            }
+            size
+        })
+    }
+    fn resize_disk(path: str, bytes: u64) fails { HyperVError } {
+        note(state, "resize_disk")?
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.resized.push(path.clone())
+            s.sizes.push(bytes)
+        })
     }
     fn define_machine(spec: HvSpec) -> str fails { HyperVError } {
         note(state, "define_machine")?

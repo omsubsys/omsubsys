@@ -47,6 +47,14 @@ pub fn parent_in(settings: str) -> str fails { HyperVError } {
     parent
 }
 
+/// The `MaxInternalSize` of a virtual disk's settings.
+pub fn size_in(settings: str) -> u64 fails { HyperVError } {
+    let text: str = disk_setting(settings, "MaxInternalSize")? ?? ""
+    let size: u64 = std.num.parse_u64(text) ?? 0u64
+    if size == 0u64 { fail HyperVError { message: "The disk's size is unknown." } }
+    size
+}
+
 /// Saved, suspended and fast-saved.
 pub fn is_saved(state: u16) -> bool { state == 6u16 || state == 32769u16 || state == 32779u16 }
 
@@ -65,7 +73,7 @@ pub fn classify(state: u16, uptime_ms: u64, guest: HvGuest) -> VmState {
     // Starting, and resuming.
     if state == 10u16 || state == 32770u16 || state == 32777u16 { return .Starting }
     // Paused, and pausing.
-    if state == 9u16 || state == 32768u16 || state == 32776u16 { return .HyperVError { message: "The VM is paused." } }
+    if state == 9u16 || state == 32768u16 || state == 32776u16 { return .Paused }
     // Running, shutting down, stopping, snapshotting and saving.
     if !(state == STATE_RUNNING || state == 4u16 || state == 32771u16 || state == 32773u16 || state == 32774u16) {
         return .HyperVError { message: "The VM is in Hyper-V state $state." }

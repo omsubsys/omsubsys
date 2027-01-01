@@ -511,3 +511,51 @@ test "reads and atomic replaces work while the file is open elsewhere" {
         delete_tree(root)?
     } }
 }
+
+@target(os: "windows")
+test "the formats that keep a secret out of clipboard history are registered" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Clip, Kernel } {
+        // Registering a name does not touch the clipboard.
+        let formats = secret_formats()
+        assert formats.len() == 4u64
+        for format in formats { assert format != 0u32 }
+    } } }
+}
+
+@target(os: "windows")
+test "a folder another account may write to is found out" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Secure } {
+        let root = temp_root()?
+        assert !writable_by_others(root)?
+        let grant = ProcessSpec.new(system32("icacls.exe"))
+        // Everyone, modify.
+        for arg in [root.clone(), "/grant", "*S-1-1-0:(OI)(CI)M"] { grant.args.push(arg.clone()) }
+        grant.piped = true
+        let (code, _) = run(grant)?
+        assert code == 0u32
+        assert writable_by_others(root)?
+        let _ = try std.sys.Fs.remove_tree(root)
+    } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "arguments pass through cmd as written" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { Secure, Shell } {
+        let root = temp_root()?
+        let script = "$root\\echo.ps1"
+        let seen = "$root\\seen.txt"
+        std.sys.write_text(script, "[IO.File]::WriteAllText($$args[0], ($$args[1..($$args.Count-1)] -join '|'))")?
+        let cmd = system32("cmd.exe")
+        let argv: Vec<str> = [system32("WindowsPowerShell\\v1.0\\powershell.exe"), "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script.clone(), seen.clone(),
+            "a & echo b", "100% %PATH% ^ (x) | y > z", "C:\\Users\\A & B\\known_hosts"]
+        // CREATE_NO_WINDOW: nothing is shown.
+        assert launch_console_held(cmd, argv.view_of(), 0x08000000u32)
+        let waited = 0u32
+        while waited < 300u32 && !(std.sys.Fs.read_text(seen) ?? "").ends_with("known_hosts") {
+            Kernel.sleep(100u32)
+            waited += 1u32
+        }
+        assert (std.sys.Fs.read_text(seen) ?? "") == "a & echo b|100% %PATH% ^ (x) | y > z|C:\\Users\\A & B\\known_hosts"
+    } } }
+}

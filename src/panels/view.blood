@@ -3,7 +3,14 @@ namespace panels
 
 /// The id of the field `State.focus` names, as the views declare it.
 pub fn field_id(name: str) -> ui.Id {
-    if name == "search" { ui.key("root").child("search") } else { ui.key("machines").child("body").child(name) }
+    if name == "search" {
+        ui.key("root").child("search")
+    } else if name == "cancel" {
+        // A VM question's Cancel.
+        ui.key("machines").child("body").child("answer").child("cancel")
+    } else {
+        ui.key("machines").child("body").child(name)
+    }
 }
 
 priv fn header(s: State, mut v: ui.View<Event>) {

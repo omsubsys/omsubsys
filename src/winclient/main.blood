@@ -11,7 +11,20 @@ priv fn on(mut s: panels.State, move event: panels.Event) needs { std.sys.Fs } {
 /// What carrying out a command needs from this machine.
 priv struct Host { tools: str, home: str, program_data: str, here: str, script: str, installer: str, version: str }
 
-priv fn start(mut host: Host) -> panels.State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure } {
+/// The worker threads of local VMs and what they tell the window meanwhile.
+priv struct Locals {
+    source: ImageSource
+    jobs: Vec<std.sys.Thread<LocalAnswer>>
+    progress: std.sync.Channel<Progressed>
+    stages: std.sync.Channel<winlocalvm.ProvisionStage>
+    /// The VM being set up, and its flag.
+    building: str = ""
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>
+    /// Set when the launcher quits.
+    quit: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+priv fn start(mut host: Host, local_vms: bool) -> panels.State needs { std.sys.Env, std.sys.Fs, win.Shell, win.Secure } {
     let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
     host.tools = "$system\\System32\\OpenSSH"
     host.here = win.exe_dir()
@@ -24,7 +37,7 @@ priv fn start(mut host: Host) -> panels.State needs { std.sys.Env, std.sys.Fs, w
     // `OMSUBSYS_CONFIG` names another target file, for a trial.
     let paths = omcore.paths()
     let missing = paths.ssh.is_empty()
-    let s = panels.State { paths: paths, caps: panels.Caps { lock: true, trust: true, agent_install: install, ssh_missing: missing } }
+    let s = panels.State { paths: paths, caps: panels.Caps { lock: true, trust: true, agent_install: install, ssh_missing: missing, local_vms: local_vms } }
     match try win.create_private_directory(s.paths.directory) {
         .Ok(_) => {}
         .Err(_) => s.locked = "Could not make the settings folder private."
@@ -48,30 +61,212 @@ priv fn scan_ssh(s: panels.State, tools: str) -> Vec<str> {
     argv
 }
 
+/// The saved local VM that `target` names, if this build runs local VMs.
+priv fn vm_target(s: panels.State, target: str) -> Option<VmTarget> {
+    for i in 0u64..s.machines.len() {
+        if panels.local_id(s, i) is .Some(id) {
+            if target == "omsubsys-$id" { return .Some(VmTarget { paths: s.paths.clone(), id: id.clone(), user: panels.vm_user(s, i) }) }
+        }
+    }
+    .None
+}
+
+/// A command for a local VM: the worker thread makes the SSH run.
+priv fn vm_request(s: panels.State, host: Host, move vm: VmTarget, move command: panels.Command) -> Option<Request> {
+    let (gen, work): (u64, Work) = match move command {
+        .List { gen, .. } => (gen, .List { argv: remote(omcore.agent_command(false, "", ["list"])) })
+        .Icons { gen, ids, .. } => {
+            if host.script.is_empty() { return .None }
+            (gen, .Icons { argv: remote(icons_command(host)), input: lines_of(ids.view_of()) })
+        }
+        .Install { gen, .. } => (gen, .Install { argv: remote(install_command(host)), archive: "${host.here}\\linux-agents.tar" })
+        .Lock { gen, .. } => (gen, .Lock { argv: remote(omcore.lock_session_command()) })
+        .Probe { gen, .. } => (gen, .Probe { argv: remote("") })
+        _ => return .None
+    }
+    .Some(Request { gen: gen, work: work, vm: .Some(vm) })
+}
+
+priv fn remote(command: str) -> Vec<str> { [command.clone()] }
+
+priv fn icons_command(host: Host) -> str {
+    let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
+    omcore.push_shell_arg(mut remote, host.script)
+    remote
+}
+
+priv fn lines_of(ids: [str]) -> Vec<u8> {
+    let input = Vec.new<u8>()
+    let all = Vec.new<str>()
+    for id in ids { all.push(id.clone()) }
+    for b in std.bytes.of_str(std.text.join(all, "\n")).view_of() { input.push(b) }
+    input
+}
+
+priv fn install_command(host: Host) -> str { omcore.install_command(host.installer.replace("\r", ""), "") }
+
 /// The work a command needs off the main thread, if any.
 priv fn request(s: panels.State, host: Host, move command: panels.Command) -> Option<Request> {
+    let target: str = match command {
+        .List { target, .. } | .Icons { target, .. } | .Install { target, .. } | .Lock { target, .. } | .Probe { target, .. } => target.clone()
+        _ => ""
+    }
+    if !target.is_empty() && vm_target(s, target) is .Some(vm) { return vm_request(s, host, move vm, move command) }
     match move command {
         .List { gen, target } => .Some(Request { gen: gen, work: .List { argv: ssh_command(s, target, omcore.agent_command(false, "", ["list"])) } })
         .Icons { gen, target, ids } => {
             if host.script.is_empty() { return .None }
-            let remote: str = "command -v python3 >/dev/null || exit 0; exec python3 -c"
-            omcore.push_shell_arg(mut remote, host.script)
-            let input = Vec.new<u8>()
-            for b in std.bytes.of_str(std.text.join(ids.clone(), "\n")).view_of() { input.push(b) }
-            .Some(Request { gen: gen, work: .Icons { argv: ssh_command(s, target, remote), input: input } })
+            .Some(Request { gen: gen, work: .Icons { argv: ssh_command(s, target, icons_command(host)), input: lines_of(ids.view_of()) } })
         }
         .Scan { gen, target } => .Some(Request { gen: gen, work: .Scan { ssh: scan_ssh(s, host.tools), tools: host.tools.clone(), home: host.home.clone(),
             program_data: host.program_data.clone(), scratch: "${s.paths.directory}\\scan-$gen", target: target.clone() } })
         .Trust { gen, target, file, lines } => .Some(Request { gen: gen, work: .Trust { ssh: scan_ssh(s, host.tools), tools: host.tools.clone(), home: host.home.clone(),
             program_data: host.program_data.clone(), target: target.clone(), file: file.clone(), lines: lines.clone() } })
-        .Install { gen, target } => {
-            let remote = omcore.install_command(host.installer.replace("\r", ""), "")
-            .Some(Request { gen: gen, work: .Install { argv: ssh_command(s, target, remote), archive: "${host.here}\\linux-agents.tar" } })
-        }
+        .Install { gen, target } => .Some(Request { gen: gen, work: .Install { argv: ssh_command(s, target, install_command(host)), archive: "${host.here}\\linux-agents.tar" } })
         .Lock { gen, target } => .Some(Request { gen: gen, work: .Lock { argv: ssh_command(s, target, omcore.lock_session_command()) } })
         .Probe { gen, target } => .Some(Request { gen: gen, work: .Probe { argv: omcore.ssh_argv(s.paths, .Ssh(target.clone()), .Probe, "") } })
-        .Launch { .. } => .None
+        // Both are carried out in `serve`.
+        .Launch { .. } | .Local(_) => .None
     }
+}
+
+// ---- Local VMs --------------------------------------------------------------
+
+priv fn new_flag() -> std.sync.Shared<std.sync.Atomic<bool>> { std.sync.Shared.new_atomic<bool>(false) }
+
+priv fn raise(flag: std.sync.Shared<std.sync.Atomic<bool>>) { flag.with({ f => std.sync.Atomic.store(f, true, .SeqCst) }) }
+
+/// Starts the worker thread of one local VM command.
+priv fn run_local(mut s: panels.State, host: Host, mut locals: Locals, move command: panels.LocalCommand)
+    needs { std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, win.Secure, LocalApis, winhyperv.UacApi, winlocalvm.HyperV, winlocalvm.GuestLink, std.Unsafe }
+{
+    // `panels` only sends these with the switch on.
+    if !s.caps.local_vms { return }
+    if command is .Cancel { id } {
+        if locals.building == id { raise(locals.cancel) }
+        return
+    }
+    // The prompt is raised here; only the waiting is done elsewhere.
+    if command is .SetupHyperV {
+        match try launch_setup(host.here) {
+            .Ok(process) => {
+                let waiting = Waiting { process: process, cancel: locals.quit.share() }
+                match std.sys.Thread.spawn(move waiting, std.sys.Thread.Options {}, wait_for_setup) {
+                    .Ok(thread) => locals.jobs.push_linear(thread)
+                    .Err(error) => {
+                        let std.sys.Thread.SpawnError { arg, .. } = error
+                        let Waiting { process: unwatched, cancel } = arg
+                        unwatched.close()
+                        std.sync.Shared.release_atomic(move cancel)
+                        s.local_setup("Hyper-V setup is running, but cannot be followed. Check again when it ends.")
+                    }
+                }
+            }
+            .Err(e) => s.local_setup(setup_not_started(e))
+        }
+        return
+    }
+    let flag: std.sync.Shared<std.sync.Atomic<bool>> = if command is .Build { id, .. } {
+        // Nothing of an earlier setup is taken for this one's.
+        while locals.stages.try_recv() is .Ok(_) {}
+        while locals.progress.try_recv() is .Ok(_) {}
+        let fresh = new_flag()
+        let old = std.mem.replace(mut locals.cancel, fresh.share())
+        std.sync.Shared.release_atomic(move old)
+        locals.building = id.clone()
+        fresh
+    } else {
+        locals.quit.share()
+    }
+    let fresh_id: str = match try omcore.token() {
+        .Ok(id) => id.clone()
+        .Err(_) => ""
+    }
+    let job = LocalJob {
+        command: command, paths: s.paths.clone(), here: host.here.clone(), source: locals.source.duplicate(),
+        arch: winvm.native_host_architecture(), windows_user: std.sys.Env.var("USERNAME") ?? "", processors: std.sys.Env.var("NUMBER_OF_PROCESSORS") ?? "", fresh_id: fresh_id,
+        progress: locals.progress.sink(), stages: locals.stages.sink(), cancel: flag
+    }
+    match std.sys.Thread.spawn(move job, std.sys.Thread.Options {}, local_perform) {
+        .Ok(thread) => locals.jobs.push_linear(thread)
+        .Err(error) => {
+            let std.sys.Thread.SpawnError { arg, .. } = error
+            let LocalJob { command: refused, progress, stages, cancel, .. } = arg
+            std.sync.Sink.release(move progress)
+            std.sync.Sink.release(move stages)
+            std.sync.Shared.release_atomic(move cancel)
+            never_ran(mut s, refused)
+        }
+    }
+}
+
+/// Answers a command no thread could be started for, so that nothing waits on it.
+priv fn never_ran(mut s: panels.State, command: panels.LocalCommand) needs { std.sys.Fs } {
+    let why: str = "Could not start a worker thread."
+    match command {
+        .Build { id, .. } => s.local_built(id, why, "", false)
+        .Start { id } | .Stop { id, .. } | .Restart { id, .. } | .ForceOff { id } => s.local_acted(id, why)
+        .Remove { id, .. } => s.local_removed(id, .Failed(why.clone()))
+        .Status { .. } => s.local_status(Vec.new<panels.VmInfo>())
+        _ => s.notice = why.clone()
+    }
+}
+
+/// Passes on what the threads have said; true when the window changed.
+priv fn hear(mut s: panels.State, mut locals: Locals, window: u64) -> bool
+    needs { std.sys.Fs, std.sys.Env, std.sys.Threads, win.Shell, win.Clip, win.Kernel, std.Unsafe }
+{
+    let changed = false
+    loop {
+        match locals.progress.try_recv() {
+            .Ok(heard) => {
+                let Progressed { id, stage, done, total } = heard
+                if s.local_progress(id, stage, done, total) { changed = true }
+            }
+            .Err(_) => break
+        }
+    }
+    loop {
+        match locals.stages.try_recv() {
+            .Ok(reached) => if stage_of(reached) is .Some(stage) {
+                if s.local_progress(locals.building, stage, 0u64, 0u64) { changed = true }
+            }
+            .Err(_) => break
+        }
+    }
+    let running = Vec.new_linear<std.sys.Thread<LocalAnswer>>()
+    while locals.jobs.len() > 0 {
+        let job = locals.jobs.pop_linear() catch { std.NotFound { .. } => break }
+        if !job.is_finished() {
+            running.push_linear(job)
+            continue
+        }
+        changed = true
+        match std.sys.Thread.join(move job) {
+            .Host(report) => s.local_host(report)
+            .Setup(error) => s.local_setup(error)
+            .Built { id, error, warning, needs_power_off } => s.local_built(id, error, warning, needs_power_off)
+            .Status(found) => s.local_status(found)
+            .Acted { id, error } => s.local_acted(id, error)
+            .Removed { id, removal } => s.local_removed(id, removal)
+            .Password { id, copy, password, error } => if copy && error.is_empty() {
+                // Only ever after a press of Copy.
+                // Kept out of clipboard history, and given to this VM's viewers only.
+                let copied = win.clipboard_write_secret(window, password, id)
+                s.local_copied(if copied { "" } else { "Could not copy the password." })
+            } else {
+                s.local_password(id, password, error)
+            }
+            .Terminal { argv, error } => {
+                // CREATE_NEW_CONSOLE
+                let cmd = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\cmd.exe"
+                let started = error.is_empty() && win.launch_console_held(cmd, argv.view_of(), 0x00000010u32)
+                s.local_terminal(if !error.is_empty() { error.clone() } else if started { "" } else { "Could not open a terminal." })
+            }
+        }
+    }
+    running.drain_with({ move job => locals.jobs.push_linear(job) })
+    changed
 }
 
 priv fn tooltips(window: u64, tips: [panels.Tip]) needs { win.Panel, win.Kernel, std.Unsafe } {
@@ -115,11 +310,17 @@ priv fn instance_suffix(config: str) -> str {
     "-$hash"
 }
 
-priv fn serve(class: str) -> u8
-    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, win.Shell, win.Kernel, win.Tray, win.TraySymbols, win.Secure, win.User, win.Panel, std.Unsafe }
+priv fn serve(class: str, local_vms: bool) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Random, win.Shell, win.Tray,
+        win.TraySymbols, win.User, win.Panel, win.Clip, LocalApis, winhyperv.UacApi, winlocalvm.HyperV, winlocalvm.GuestLink, std.Unsafe }
 {
     let host = Host { tools: "", home: "", program_data: "", here: "", script: "", installer: "", version: "" }
-    let s = start(mut host)
+    let s = start(mut host, local_vms)
+    let locals = Locals {
+        source: image_source(), jobs: Vec.new_linear<std.sys.Thread<LocalAnswer>>(),
+        progress: std.sync.Channel.new<Progressed>(64u64), stages: std.sync.Channel.new<winlocalvm.ProvisionStage>(16u64),
+        cancel: new_flag(), quit: new_flag()
+    }
     let launched = Vec.new<Pending>()
     let jobs = Vec.new_linear<std.sys.Thread<Done>>()
     let tray = win.tray_open("Omarchy", class)
@@ -129,12 +330,15 @@ priv fn serve(class: str) -> u8
     r.set_idle_wait_ms(100u64)
     let opened = false
     let quit = false
+    // Quitting, with the windows gone, until the local VM work has ended: a
+    // stop or a forced off is not waited for on a window that is on screen.
+    let leaving = false
     let was_active = false
     let manager = 0u64
     let manager_height = 0
     let shown = false
     let manager_shown = false
-    while !quit && !r.should_exit() {
+    while !r.should_exit() && !(leaving && locals.jobs.len() == 0u64 && s.wanted.is_empty()) {
         r.sh.clear()
         // A window is made a panel while still hidden, so it never flashes.
         let managing = manager != 0u64
@@ -224,16 +428,50 @@ priv fn serve(class: str) -> u8
             match status_menu(mut s, host, tray) {
                 .Show => s.show_launcher()
                 .Manage => s.open_machines()
-                .Quit => quit = true
+                // While a VM is being set up, it asks first.
+                .Quit => if s.request_quit() { quit = true }
                 _ => {}
             }
+            changed = true
+        }
+        if asked == win.TRAY_SHOW && leaving {
+            // Wanted after all.
+            leaving = false
+            let old = std.mem.replace(mut locals.quit, new_flag())
+            std.sync.Shared.release_atomic(move old)
+        }
+        if s.local.quit_now {
+            s.local.quit_now = false
+            quit = true
+        }
+        if quit {
+            quit = false
+            leaving = true
+            raise(locals.cancel)
+            raise(locals.quit)
+            s.visible = false
+            s.show_pending = false
+            s.manage.open = false
             changed = true
         }
         // Only the window with the progress bar, and only when the bar moves.
         if s.tick(std.sys.Clock.now()) { r.invalidate(.Machines) }
         while !s.wanted.is_empty() {
             let .Ok(command) = try s.wanted.pop() else { break }
-            if command is .Launch { target, id, name } {
+            if command is .Local(_) {
+                if move command is .Local(wanted) { run_local(mut s, host, mut locals, move wanted) }
+                changed = true
+                continue
+            }
+            if command is .Launch { target, id, name } && vm_target(s, target) is .Some(vm) {
+                // A VM's address is read first; the viewer starts when it answers.
+                let wanted = Request { gen: s.gen, work: .VmLaunch { app: id.clone(), name: name.clone() }, vm: .Some(vm) }
+                match std.sys.Thread.spawn(move wanted, std.sys.Thread.Options {}, perform) {
+                    .Ok(thread) => jobs.push_linear(thread)
+                    .Err(_) => s.not_started("Could not start a worker thread.")
+                }
+                changed = true
+            } else if command is .Launch { target, id, name } {
                 let program = "${host.here}\\omsubsys-viewer.exe"
                 match win.launch([program, "--host", target.clone(), "--app", id.clone()]) {
                     .Some(process) => {
@@ -281,6 +519,21 @@ priv fn serve(class: str) -> u8
                 continue
             }
             let Done { gen, answer } = std.sys.Thread.join(move job)
+            // An app that was asked for opens even if the list has moved on.
+            if answer is .VmReady { argv, name, error, .. } {
+                let line: Vec<str> = ["${host.here}\\omsubsys-viewer.exe"]
+                for word in argv { line.push(word.clone()) }
+                let process: Option<win.Launched> = if error.is_empty() { win.launch(line.view_of()) } else { .None }
+                match process {
+                    .Some(found) => {
+                        s.started(name)
+                        launched.push(Pending { process: found, name: name.clone() })
+                    }
+                    .None => s.not_started(if error.is_empty() { "Could not start omsubsys-viewer.exe." } else { error.clone() })
+                }
+                changed = true
+                continue
+            }
             if gen != s.gen { continue }
             let other = changed
             changed = true
@@ -292,25 +545,49 @@ priv fn serve(class: str) -> u8
                 .Probed(online) => changed = s.probed(online) || other
                 .Scanned { prints, lines, file, error, on_record } => s.scanned(prints, lines, file, error, on_record)
                 .Trusted(outcome) => s.saved(outcome)
+                .VmReady { .. } => {}
             }
         }
         running.drain_with({ move job => jobs.push_linear(job) })
+        if s.caps.local_vms {
+            if hear(mut s, mut locals, manager) { changed = true }
+        }
         if changed { r.invalidate_all() }
     }
+    // A setup is told to stop before it is waited for.
+    raise(locals.cancel)
+    raise(locals.quit)
     jobs.drain_with({ move job => let _ = std.sys.Thread.join(move job) })
+    let Locals { jobs: workers, progress, stages, cancel, quit, .. } = locals
+    workers.drain_with({ move job => let _ = std.sys.Thread.join(move job) })
+    std.sync.Channel.release(move progress)
+    std.sync.Channel.release(move stages)
+    std.sync.Shared.release_atomic(move cancel)
+    std.sync.Shared.release_atomic(move quit)
     r.close()
     win.tray_close(tray)
     if opened { 0u8 } else { 2u8 }
 }
 
-pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock } {
-    provide { ui.WindowHost, win.Shell, win.Tray, win.TraySymbols, win.Secure, win.User, win.Panel, std.Unsafe } {
-        let suffix = instance_suffix(std.sys.Env.var("OMSUBSYS_CONFIG") ?? "")
-        let class = "omsubsys.tray$suffix"
-        if !win.first_instance("Local\\omsubsys-launcher$suffix") {
-            win.show_running(class)
-            return 0u8
+/// The release's entry: local VMs stay off, whatever the environment says.
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { ui.WindowHost, win.Shell, win.Tray, win.TraySymbols, win.Secure, win.User, win.Panel, win.Clip, std.Unsafe } {
+        provide { std.tasks.PoolTasks, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, winlocalvm.FileAttributeApi, win.HttpApi, winvm.DiskApi, winhyperv.UacApi } {
+            provide { winlocalvm.HyperV.Wmi, winlocalvm.GuestLink.Ssh } { launcher(false) }
         }
-        serve(class)
     }
+}
+
+/// `local_vms` is only ever true in `winclient_dev`.
+pub fn launcher(local_vms: bool) -> u8
+    needs { ui.WindowHost, std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Random, win.Shell, win.Tray,
+        win.TraySymbols, win.User, win.Panel, win.Clip, LocalApis, winhyperv.UacApi, winlocalvm.HyperV, winlocalvm.GuestLink, std.Unsafe }
+{
+    let suffix = instance_suffix(std.sys.Env.var("OMSUBSYS_CONFIG") ?? "")
+    let class = "omsubsys.tray$suffix"
+    if !win.first_instance("Local\\omsubsys-launcher$suffix") {
+        win.show_running(class)
+        return 0u8
+    }
+    serve(class, local_vms)
 }
