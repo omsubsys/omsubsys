@@ -321,6 +321,17 @@ def create_account(seed):
         raise Failure("sudo-credential", "root-not-locked", "root is not locked")
 
 
+def allow_power_off(user):
+    """The host stops the VM over SSH with `sudo -n /usr/bin/systemctl poweroff`.
+    Exactly power-off and reboot need no password; all other sudo still does."""
+    rule = f"{user} ALL=(root) NOPASSWD: /usr/bin/systemctl poweroff, /usr/bin/systemctl reboot\n".encode()
+    staged = "/run/omsubsys-sudoers"
+    write_atomic(staged, rule, 0o440)
+    run("sudo-credential", "power-rule-failed", "visudo", "-cf", staged)
+    write_atomic("/etc/sudoers.d/10-omsubsys-power", rule, 0o440)
+    os.unlink(staged)
+
+
 def configure_sshd():
     stage, code = "configure-sshd", "sshd-config-failed"
     write_atomic("/etc/ssh/sshd_config.d/00-omsubsys.conf",
@@ -361,6 +372,12 @@ def main():
             print("first-boot: no seed media (filesystem label OMSSEED); nothing was provisioned")
             return 1
         return 0
+    kind = subprocess.run(["blkid", "-o", "value", "-s", "TYPE", device], capture_output=True, text=True).stdout.strip()
+    if kind != "vfat":
+        # Seed files are deleted once read, so read-only media such as an ISO
+        # cannot satisfy the contract.
+        print(f"first-boot: the OMSSEED media must be a FAT filesystem, not {kind or 'unknown'}")
+        return 1
     os.makedirs(MOUNT, mode=0o700, exist_ok=True)
     subprocess.run(["mount", "-t", "vfat", "-o", "rw,nosuid,nodev,noexec,umask=077", device, MOUNT], check=True)
     ident = None
@@ -381,6 +398,7 @@ def main():
             ident = seed["provisioning_id"]
             import_host_key(seed)
             create_account(seed)
+            allow_power_off(seed["username"])
             configure_sshd()
             enable_sshd()
             if not destroy_seed():

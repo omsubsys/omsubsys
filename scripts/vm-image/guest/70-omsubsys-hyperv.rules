@@ -1,0 +1,2 @@
+SUBSYSTEM=="misc", KERNEL=="vmbus/hv_kvp|vmbus!hv_kvp", TAG+="systemd", ENV{SYSTEMD_WANTS}+="hv_kvp_daemon.service"
+SUBSYSTEM=="misc", KERNEL=="vmbus/hv_vss|vmbus!hv_vss", TAG+="systemd", ENV{SYSTEMD_WANTS}+="hv_vss_daemon.service"

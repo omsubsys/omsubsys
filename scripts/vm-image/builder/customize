@@ -20,6 +20,8 @@ printf '[options]\nArchitecture = auto\nLocalFileSigLevel = Required\n' >/mnt/ro
 in_target bash -c 'pacman --config /root/oms-packages/pacman.conf --noconfirm -U --needed /root/oms-packages/*.pkg.tar.zst'
 rm -rf /mnt/root/oms-packages
 in_target systemctl enable hv_kvp_daemon.service hv_vss_daemon.service
+# The units only test for the device once; start them too when it appears later.
+install -m644 "$drive/guest/70-omsubsys-hyperv.rules" /mnt/etc/udev/rules.d/
 
 # First boot. Omarchy's interactive setup is disarmed: identity comes only from
 # the seed media. Its pending marker stays for the functions first boot reuses.
