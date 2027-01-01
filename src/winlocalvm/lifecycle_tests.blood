@@ -708,3 +708,33 @@ test "a file that cannot be proven gone stops the removal" {
         assert reconcile(l.store)? == [Finding.Removed { id: ID }]
     } }
 }
+
+test "a disk asked to be larger than the image's is grown, and never shrunk" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        for (id, disk_gib, grown) in [(ID, 0u32, false), ("1123456789abcdef0123456789abcdef", 32u32, false),
+            ("2123456789abcdef0123456789abcdef", 128u32, true)]
+        {
+            let asked = request(id)
+            asked.disk_gib = disk_gib
+            let before = count(FakeHost.calls(), "resize_disk")
+            let made = try create(l.store, l.cache, l.base, needed(), asked, cancel)
+            assert made is .Ok(_)
+            assert (count(FakeHost.calls(), "resize_disk") > before) == grown
+            let size: u64 = if grown { disk_gib.to_u64() * 1073741824u64 } else { 68719476736u64 }
+            assert (try HyperV.disk_size("${l.store.root}\\$id\\$DISK_FILE")) is .Ok(found) && found == size
+        }
+        std.sync.Shared.release_atomic(move cancel)
+    } }
+}
+
+priv fn count(calls: Vec<str>, name: str) -> u64 {
+    let n = 0u64
+    for call in calls {
+        if call.starts_with(name) { n += 1u64 }
+    }
+    n
+}

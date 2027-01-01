@@ -47,6 +47,14 @@ pub fn parent_in(settings: str) -> str fails { HyperVError } {
     parent
 }
 
+/// The `MaxInternalSize` of a virtual disk's settings.
+pub fn size_in(settings: str) -> u64 fails { HyperVError } {
+    let text: str = disk_setting(settings, "MaxInternalSize")? ?? ""
+    let size: u64 = std.num.parse_u64(text) ?? 0u64
+    if size == 0u64 { fail HyperVError { message: "The disk's size is unknown." } }
+    size
+}
+
 /// Saved, suspended and fast-saved.
 pub fn is_saved(state: u16) -> bool { state == 6u16 || state == 32769u16 || state == 32779u16 }
 

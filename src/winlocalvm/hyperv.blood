@@ -18,6 +18,10 @@ pub service HyperV {
     fn disk_parent(path: str) -> str fails { HyperVError };
     fn guest(machine: str) -> HvGuest fails { HyperVError };
     fn create_differencing_disk(child: str, parent: str) fails { HyperVError };
+    /// The size the guest sees, in bytes.
+    fn disk_size(path: str) -> u64 fails { HyperVError };
+    /// Grows a disk that no VM has started from yet.
+    fn resize_disk(path: str, bytes: u64) fails { HyperVError };
     /// A generation-2 UEFI VM with no devices yet. Returns its id.
     fn define_machine(spec: HvSpec) -> str fails { HyperVError };
     /// The disk on a SCSI controller, first in the boot order.

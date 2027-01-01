@@ -415,8 +415,14 @@ priv fn differencing_disk(child: str, parent: str) needs { win.Wmi } fails { Hyp
     invoke(service, "Msvm_ImageManagementService", "CreateVirtualHardDisk", params.view_of())?
 }
 
-/// The `ParentPath` of a virtual disk, or "".
-priv fn parent_of(path: str) -> str needs { win.Wmi } fails { HyperVError } {
+priv fn resize(path: str, bytes: u64) needs { win.Wmi } fails { HyperVError } {
+    let service = path_of("SELECT * FROM Msvm_ImageManagementService", "The Hyper-V image service is not available.")?
+    let params: Vec<win.WmiParam> = [reference("Path", path), win.wmi_param("MaxInternalSize", .Long { number: bytes })]
+    invoke(service, "Msvm_ImageManagementService", "ResizeVirtualHardDisk", params.view_of())?
+}
+
+/// The settings of a virtual disk, as Hyper-V describes them.
+priv fn disk_settings(path: str) -> str needs { win.Wmi } fails { HyperVError } {
     let service = path_of("SELECT * FROM Msvm_ImageManagementService", "The Hyper-V image service is not available.")?
     let params: Vec<win.WmiParam> = [reference("Path", path)]
     let outputs: Vec<str> = ["ReturnValue", "Job", "SettingData"]
@@ -431,7 +437,7 @@ priv fn parent_of(path: str) -> str needs { win.Wmi } fails { HyperVError } {
     }
     let text = text_of(out[2u64])
     if text.is_empty() { fail failed("Hyper-V gave no settings for the disk.") }
-    parent_in(text)?
+    text.clone()
 }
 
 priv fn detach(machine: str, path: str) needs { win.Wmi } fails { HyperVError } {
@@ -505,11 +511,14 @@ pub layer HyperV.Wmi: HyperV needs { Virtualization } {
         }
     }
     fn disk_present(path: str) -> bool fails { HyperVError } { present(path)? }
-    fn disk_parent(path: str) -> str fails { HyperVError } { parent_of(path)? }
+    /// The `ParentPath` of a virtual disk, or "".
+    fn disk_parent(path: str) -> str fails { HyperVError } { parent_in(disk_settings(path)?)? }
     fn machines() -> Vec<HvMachine> fails { HyperVError } { list_machines()? }
     fn attached_disks() -> Vec<HvDisk> fails { HyperVError } { list_disks()? }
     fn guest(machine: str) -> HvGuest fails { HyperVError } { guest_of(machine)? }
     fn create_differencing_disk(child: str, parent: str) fails { HyperVError } { differencing_disk(child, parent)? }
+    fn disk_size(path: str) -> u64 fails { HyperVError } { size_in(disk_settings(path)?)? }
+    fn resize_disk(path: str, bytes: u64) fails { HyperVError } { resize(path, bytes)? }
     fn define_machine(spec: HvSpec) -> str fails { HyperVError } { define(spec)? }
     fn attach_boot_disk(machine: str, path: str) fails { HyperVError } {
         attach(machine, "0", DISK_DRIVE, HARD_DISK, path)?

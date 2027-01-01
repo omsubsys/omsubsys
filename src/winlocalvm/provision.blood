@@ -183,6 +183,26 @@ priv fn load_secrets(store: VmStore, id: str) -> Option<Secrets> needs { HyperV,
     .Some(secrets)
 }
 
+/// The user names a new VM cannot have.
+pub fn taken_user_names() -> Vec<str> {
+    let out = Vec.new<str>()
+    for name in TAKEN_NAMES { out.push(name.clone()) }
+    out
+}
+
+/// The generated password of the guest account, for sign-in and sudo. Only for
+/// a person who asked to see it: never log it.
+pub fn guest_password(store: VmStore, id: str) -> str needs { HyperV, std.sys.Fs, win.Secure } fails { VmError } {
+    let .Some(secrets) = load_secrets(store, id)? else { fail VmError.NotReady { state: "it has not been set up" } }
+    secrets.password.clone()
+}
+
+/// Whether first-boot setup finished.
+pub fn setup_finished(store: VmStore, id: str) -> bool needs { HyperV, std.sys.Fs, win.Secure } fails { VmError } {
+    let .Some(secrets) = load_secrets(store, id)? else { return false }
+    secrets.phase == SEED_DONE
+}
+
 priv fn new_secrets(request: ProvisionRequest) -> Secrets needs { win.Secure } fails { VmError } {
     for name in TAKEN_NAMES {
         if request.username == name { fail VmError.Invalid { message: "The user name $name is taken in the VM. Choose another." } }

@@ -299,6 +299,9 @@ test "a stopped VM is seeded, set up and left without a seed disk" {
         let temp = std.r#test.TempDir.with_prefix("seed")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let s = setup(temp.path())?
+        // Nothing to show before there is a VM to set up.
+        assert !setup_finished(s.lab.store, ID)?
+        assert (try guest_password(s.lab.store, ID)) is .Err(.NotReady { .. })
         let ran = run(s)
         assert ran.outcome.error == "" && ran.outcome.seed_media == ""
         assert ran.outcome.stage == ProvisionStage.Ready && ran.outcome.apps == 2u64
@@ -309,6 +312,7 @@ test "a stopped VM is seeded, set up and left without a seed disk" {
         assert clean(s)?
         let secrets = saved(s)?
         assert secrets.phase == SEED_DONE && secrets.host_seed == ""
+        assert setup_finished(s.lab.store, ID)? && guest_password(s.lab.store, ID)? == secrets.password
         assert FakeGuest.seeds() == [secrets.provisioning_id.clone()]
         // Sealed: nothing of it is readable in the file.
         let sealed = std.sys.Fs.read(in_vm(s.lab, SECRETS_FILE))?
@@ -545,6 +549,7 @@ test "nothing is made for a VM that is on, a taken name or lost credentials" {
         }
         FakeGuest.behave("silent")
         assert run(s).outcome.stage == ProvisionStage.WaitingForSsh
+        assert !setup_finished(s.lab.store, ID)? && !guest_password(s.lab.store, ID)?.is_empty()
         assert run_as(s, "other").outcome.error.contains("being set up for dev")
         // A record that cannot be looked for is not taken for missing.
         let kept = file_hash(in_vm(s.lab, SECRETS_FILE))?
