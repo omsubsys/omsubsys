@@ -95,6 +95,8 @@ pub struct HyperVError {
     pub message: str
     /// What was asked may still happen: a job outlived the wait for it.
     pub unfinished: bool = false
+    /// Windows refused to say anything about a file.
+    pub denied: bool = false
 }
 
 /// The structured state of one VM.

@@ -11,6 +11,8 @@ pub shareable service FakeHost {
     /// Later failures say the work may still happen.
     fn leave_unfinished(on: bool);
     fn put_parent(child: str, parent: str);
+    /// `disk_present` of `path` is refused, as for another account's file.
+    fn deny(path: str);
     /// What the next `run_guest_command` calls leave in ssh's log.
     fn ssh_logs(text: str);
     /// Adds a VM, or replaces the one with its id.
@@ -48,6 +50,7 @@ priv struct FakeState {
     log: str = ""
     due: u64 = 0
     later: Vec<HvMachine>
+    denied: str = ""
     children: Vec<str>
     parents: Vec<str>
     resized: Vec<str>
@@ -107,6 +110,8 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     }
     fn disk_present(path: str) -> bool fails { HyperVError } {
         note(state, "disk_present")?
+        let refused = std.sync.Shared.with_mutex<FakeState, bool>(state, { (mut s: FakeState) -> bool => s.denied == path })
+        if refused { fail HyperVError { message: "Windows error 5", denied: true } }
         (try std.sys.Fs.lstat(path)).is_ok()
     }
     fn disk_parent(path: str) -> str fails { HyperVError } {
@@ -232,6 +237,9 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     }
     fn ssh_logs(text: str) {
         std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.log = text.clone() })
+    }
+    fn deny(path: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.denied = path.clone() })
     }
     fn put_parent(child: str, parent: str) {
         std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>

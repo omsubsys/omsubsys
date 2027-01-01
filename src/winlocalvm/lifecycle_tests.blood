@@ -624,6 +624,24 @@ test "another VM's disk that cannot be read refuses removal, a missing one does 
 }
 
 @target(os: "windows")
+test "another account's omsubsys VM with a disk this one may not see does not block removal" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        let theirs = "${temp.path()}\\theirs.vhdx"
+        other_vm_on(l, theirs)?
+        FakeHost.deny(theirs)
+        // Not one of ours: nothing proves it was not made from this VM's disk.
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE))
+        FakeHost.put(off(OTHER, marker("ffffffffffffffffffffffffffffffff")))
+        remove(l.store, ID, .Refuse)?
+    } }
+}
+
+@target(os: "windows")
 @timeout(ms: 60000)
 test "a chain of more than 64 parents refuses removal" {
     provide { std.sys.Host } { provide { HyperV.Fake } {

@@ -550,8 +550,17 @@ priv fn is_virtual_disk(path: str) -> bool {
     name.ends_with(".vhd") || name.ends_with(".vhdx") || name.ends_with(".avhdx") || name.ends_with(".vhds")
 }
 
+/// Whether `machine` is another omsubsys VM than `record`'s.
+priv fn another_of_ours(record: VmRecord, machine: str, all: [HvMachine]) -> bool {
+    for i in 0u64..all.len() {
+        if same_id(all[i].id, machine) { return !all[i].marker.is_empty() && all[i].marker != marker(record.id) }
+    }
+    false
+}
+
 /// What other VMs have attached, and every disk those are children of.
-priv fn disks_in_use(own: str) -> Vec<HvDisk> needs { HyperV, std.sys.Fs } fails { VmError } {
+priv fn disks_in_use(record: VmRecord, all: [HvMachine]) -> Vec<HvDisk> needs { HyperV, std.sys.Fs } fails { VmError } {
+    let own = record.hyperv_id.clone()
     let attached = try { HyperV.attached_disks()? } catch {
         e => fail hv(e)
     }
@@ -566,7 +575,14 @@ priv fn disks_in_use(own: str) -> Vec<HvDisk> needs { HyperV, std.sys.Fs } fails
             // Only a disk that is certainly not there has nothing to tell.
             // `std.sys.Fs` calls much else "not found" on Windows.
             let present = try { HyperV.disk_present(path)? } catch {
-                HyperVError { message } => fail VmError.Refused { why: "Could not read $path, so nothing was removed. $message" }
+                // Another Windows account's omsubsys VM, which this one may not
+                // look at. Its disks were made from its own image, never from
+                // this VM's disks, which only this account can read.
+                HyperVError { message, denied } => if denied && another_of_ours(record, disk.machine, all) {
+                    false
+                } else {
+                    fail VmError.Refused { why: "Could not read $path, so nothing was removed. $message" }
+                }
             }
             if !present { break }
             let parent = try { HyperV.disk_parent(path)? } catch {
@@ -603,7 +619,7 @@ priv fn remove_locked(store: VmStore, id: str, missing: MissingVm, may_destroy: 
     ]
     for path in checkpoint_disks(directory)? { files.push(path.clone()) }
     let all = machines()?
-    let disks = disks_in_use(record.hyperv_id)?
+    let disks = disks_in_use(record, all.view_of())?
     let plan = plan_remove(record, all.view_of(), disks.view_of(), files.view_of())?
     if !plan.destroy.is_empty() {
         if !may_destroy { fail VmError.Refused { why: "Hyper-V lists ${record.name} again, so nothing was removed." } }

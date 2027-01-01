@@ -493,7 +493,8 @@ priv fn present(path: str) -> bool needs { FileAttributeApi, win.Kernel } fails 
     if (code == 2u32 || code == 3u32) && (path.len() < 3u64 || path[1u64..3u64] != ":\\" || answers(path[0u64..3u64])) {
         return false
     }
-    fail failed("Windows error $code")
+    // ERROR_ACCESS_DENIED
+    fail HyperVError { message: "Windows error $code", denied: code == 5u32 }
 }
 
 priv fn guest_command(argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
