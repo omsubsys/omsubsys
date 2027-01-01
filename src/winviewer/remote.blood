@@ -222,6 +222,8 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
             fresh = true
         }
         if update.clipboard is .Some(text) { r.clipboard.receive(text.clone(), win.clipboard_sequence()) }
+        // Every window's agent hears of a copy; the one in use speaks.
+        if update.notice is .Some(text) && r.focused && !r.stale { errors.push(omcore.alert_text(text)) }
         if !update.failed.is_empty() {
             match lost(r.window != 0, update.failed, r.retries) {
                 .Retry(seconds) => r.lose_for(seconds)

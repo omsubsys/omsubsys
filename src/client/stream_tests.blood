@@ -534,6 +534,58 @@ test "a frame followed by some other message is shown" {
     }
 }
 
+test "word of a copy not passed on leaves the stream going, if it was agreed" {
+    provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
+        assert told(protocol.CAP_CAPTURE | protocol.CAP_INPUT | protocol.CAP_NOTICE)? == ("over the limit", true)
+        // From an agent that did not offer to, it is a broken stream.
+        let (notice, goes_on) = told(protocol.CAP_CAPTURE | protocol.CAP_INPUT)?
+        assert notice == "" && !goes_on
+    }
+}
+
+/// What a guest offering `capabilities` gets across of a notice, and whether
+/// the title sent after it still arrives.
+priv fn told(capabilities: u32) -> (str, bool)
+    needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Rt, appkit.App, appkit.Graphics }
+    fails { std.sys.IoError, protocol.Error }
+{
+    let all = recorded([
+        (0, .Hello { capabilities: capabilities })
+        (1, .Window { width: 2, height: 2, title: "before" })
+        (1, .Error("over the limit"))
+        (1, .Window { width: 2, height: 2, title: "after" })
+    ])?
+    let dir = std.r#test.TempDir.with_prefix("viewer-notice")?
+    let path = "${dir.path()}/all"
+    let written: Option<()> = try { std.sys.Fs.write(path, all)? }
+    assert written.is_some()
+    let updates = std.sync.Channel.new<Update>(1)
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+    let sink = controls.sink()
+    let args = StreamArgs { argv: sh_argv("cat '$path'; exec sleep 20"), updates: updates.sink(), controls: controls }
+    let notice: str = ""
+    let goes_on = false
+    let started = spawn_stream(move args)
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    let over = false
+    while !over && std.sys.Clock.now() < deadline {
+        match updates.try_recv() {
+            .Ok(update) => {
+                if update.notice is .Some(text) { notice = text.clone() }
+                if update.title == .Some("after") { goes_on = true }
+                over = goes_on || !update.failed.is_empty()
+            }
+            .Err(_) => std.sys.Clock.sleep(std.time.millis(2))
+        }
+    }
+    std.sync.Sink.close(sink)
+    std.sync.Sink.release(move sink)
+    if move started is .Some(thread) { let _ = std.sys.Thread.join(move thread) }
+    std.sync.Channel.release(move updates)
+    dir.close()?
+    (notice, goes_on)
+}
+
 test "input behind a guest that has stopped reading fills the queue" {
     provide { std.sys.SystemEnv, std.sys.SystemFs, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Rt, appkit.App, appkit.Graphics } {
         // A greeting by hand, so that the worker has something to write to and

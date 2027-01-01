@@ -21,8 +21,8 @@ Lock {
       name: "protocol"
       url: "https://github.com/omsubsys/x11-bridge.git"
       version: "0.1.0"
-      commit: "de8a440074e9ace3e77044388251225f4fb3a202"
-      hash: "blake3:fb24ea610ead9b04d53984ba27c2739c03474c39fbb9b32e5f98ba2bf3fdec1e"
+      commit: "4b979da82966956dea429faeee632c580736290b"
+      hash: "blake3:f0fb507515a18c2745c884978da60de7c390fd087447d69a5fea884bbf5bcc6b"
       path: "src/protocol"
     }
     LockedDep {
@@ -92,8 +92,8 @@ Lock {
       name: "x11"
       url: "https://github.com/omsubsys/x11-bridge.git"
       version: "0.1.0"
-      commit: "de8a440074e9ace3e77044388251225f4fb3a202"
-      hash: "blake3:e8374a245c2e578de72a5d68bd8e1b9c40a2bc9b3254ea18cab89406b9ec6015"
+      commit: "4b979da82966956dea429faeee632c580736290b"
+      hash: "blake3:570736d59cf65eea9659f5bff0ed43ef7af948db49765098737f6b3e0d29e865"
       path: "src/x11"
       allow_ffi: true
     }

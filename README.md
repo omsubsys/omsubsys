@@ -111,7 +111,7 @@ If you set `XDG_DATA_HOME`, these are under it instead. Removing a machine in om
 - Closing a window only detaches from it. The app keeps running.
 - Reopening an app that has several windows brings back only one.
 - Pressing on a window, dragging onto a menu item and releasing does not select it.
-- Only plain text is copied, up to 1 MiB. Very large copies from a remote app can be lost.
+- Only plain text is copied, up to 1 MiB. Larger text copied in a remote app is not sent, and a message says so if the app runs under X11.
 - Text copied from a remote app is lost when that app's viewer exits, such as when you close its last window.
 - Locking a machine closes its windows on this computer. The apps keep running.
 

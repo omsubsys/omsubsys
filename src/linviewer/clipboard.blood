@@ -68,6 +68,12 @@ fn Clipboard.receive(mut clipboard: Clipboard, move text: str) needs { linwindow
     if clipboard.focused { clipboard.write() }
 }
 
+/// Whether word of a copy that was not passed on is this window's to show.
+/// Every window's agent hears of a copy; the one in use speaks.
+fn Clipboard.tells(clipboard: Clipboard) -> bool {
+    clipboard.focused && !clipboard.reconnected
+}
+
 /// The window is about to close.
 fn Clipboard.close(mut clipboard: Clipboard, window: linwindow.WindowId) needs { linwindow.Desktop } {
     if clipboard.focused { clipboard.write() }
