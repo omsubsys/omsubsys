@@ -4,8 +4,6 @@ namespace client
 
 /// How long the loop sleeps when nothing wakes it; bounds resize settling.
 priv const IDLE_SECONDS: f64 = 0.05
-priv const NOTICE_NS: u64 = 5_000_000_000
-priv const OSASCRIPT: str = "/usr/bin/osascript"
 
 pub linear struct Application {
     pub paths: omcore.Paths
@@ -334,7 +332,7 @@ priv fn Application.run_command(mut a: Application, move command: Command, mut n
                 if !failure.is_empty() { a.report(failure) }
             }
         }
-        .Report { message } => a.report(message)
+        .Report { message } | .Notice { message } => a.report(message)
         .Quit => a.quit = true
     }
 }
@@ -352,32 +350,19 @@ pub fn Application.window_lost(mut a: Application, app_name: str, message: str)
 {
     a.notice = "$app_name: $message"
     if a.launcher.is_visible() || (a.in_process && a.notifier == OSASCRIPT) { return }
-    let argv = lost_window_argv(a.notifier, app_name, message)
-    if start_fetch(move argv, Vec.new<u8>(), 1024, NOTICE_NS) is .Some(notice) {
-        a.notices.push_linear(notice)
-    }
+    post_notification(mut a.notices, a.notifier, app_name, message)
+}
+
+/// Something about an app's window that carries on, which a hidden launcher
+/// cannot show either. One at a time: an app can copy over and over.
+priv fn Application.window_told(mut a: Application, app_name: str, message: str)
+    needs { std.sys.Process, std.sys.Threads, std.sys.Clock, appkit.Ui }
+{
+    if a.notices.len() == 0 { a.window_lost(app_name, message) }
 }
 
 /// Notifications not yet delivered and collected.
 pub fn Application.pending_notices(a: Application) -> u64 { a.notices.len() }
-
-priv fn Application.collect_notices(mut a: Application) {
-    let running = Vec.new_linear<Fetch>()
-    while a.notices.len() > 0 {
-        let notice = a.notices.pop_linear() catch { std.NotFound { .. } => break }
-        if notice.done() {
-            let _ = notice.take()
-        } else {
-            running.push_linear(notice)
-        }
-    }
-    while running.len() > 0 {
-        a.notices.push_linear(running.pop_linear() catch { std.NotFound { .. } => break })
-    }
-    running.drain_with({ move n =>
-        let _ = n.take()
-    })
-}
 
 priv fn Application.wake_dock_apps(mut a: Application) needs { Client } {
     let count = a.waiting.len()
@@ -399,7 +384,11 @@ priv fn Application.tick_sessions(mut a: Application, events: [appkit.Event], mu
     while held.len() > 0 {
         let session = held.pop_linear() catch { std.NotFound { .. } => break }
         let before = out.len()
-        if session.tick(a.paths, a.delegate, events, mut out) {
+        let keep = session.tick(a.paths, a.delegate, events, mut out)
+        for i in before..out.len() {
+            if out[i] is .Notice { message } { a.window_told(session.app.name, message) }
+        }
+        if keep {
             a.sessions.push_linear(session)
         } else {
             for i in before..out.len() {
@@ -431,7 +420,7 @@ pub fn Application.turn(mut a: Application) needs { Client } {
         if (try std.sys.Fs.exists(path)).ok() ?? false { a.quit = true }
     }
     appkit.pooled() {
-        a.collect_notices()
+        collect_notifications(mut a.notices)
         a.wake_dock_apps()
         let events = appkit.drain()
         let commands = Vec.new<Command>()

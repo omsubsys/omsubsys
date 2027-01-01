@@ -49,6 +49,16 @@ pub fn notice(errors: [str], mut said: Vec<str>) -> str {
     std.text.join(shown, "\n")
 }
 
+/// What a box says of copies that were not passed on, or "". Each box takes the
+/// focus and an app can copy over and over, so not while one is `open`.
+pub fn copy_notice(said: [str], open: bool) -> str {
+    if open { return "" }
+    for text in said {
+        if !text.is_empty() { return text.clone() }
+    }
+    ""
+}
+
 /// Whether input may go to the stream: not while it is down, nor before a new
 /// one has drawn.
 pub fn input_open(retry_at: u64, stale: bool) -> bool { retry_at == 0 && !stale }

@@ -88,26 +88,85 @@ test "only OK with an agent picked chooses one" {
     assert appkit.chosen(-1001, 5) is .Cancelled
 }
 
+priv fn app_with(move only: Session, requests: str) -> ViewerApp {
+    let session = Vec.new_linear<Session>()
+    session.push_linear(only)
+    ViewerApp {
+        session: session, host: .Ssh("studio"), app: omcore.App { id: "a.desktop", name: "Agent" }, guest_server: false
+        requests: requests.clone(), extra: 1, lost: false
+        notices: Vec.new_linear<Fetch>(), notifier: "/usr/bin/false"
+        paths: omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None, host_dir: .None }
+        delegate: appkit.nil(), close_item: appkit.nil(), quit_item: appkit.nil()
+    }
+}
+
+priv fn end_app(move app: ViewerApp) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
+    let ViewerApp { session, notices, .. } = app
+    session.drain_with({ move s => end_session(s) })
+    notices.drain_with({ move n =>
+        let _ = n.take()
+    })
+}
+
 test "choosing no agent forgets the launches that wait" {
     provide { Services, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
         let root = "${(try std.sys.Fs.resolve(".")).ok() ?? "."}/dist/decline-test"
         let _ = try std.sys.Fs.remove_tree(root)
         let directory = request_directory("$root/viewer.app")
         let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
-        let session = Vec.new_linear<Session>()
-        session.push_linear(session_with(["claude"], controls))
-        let app = ViewerApp {
-            session: session, host: .Ssh("studio"), app: omcore.App { id: "a.desktop", name: "Agent" }, guest_server: false
-            requests: directory.clone(), extra: 1, lost: false
-            paths: omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None, host_dir: .None }
-            delegate: appkit.nil(), close_item: appkit.nil(), quit_item: appkit.nil()
-        }
+        let app = app_with(session_with(["claude"], controls), directory)
         assert leave_request(directory).is_some()
         choose_agent_for(mut app, Alerts { modal: false, shown: Vec.new<str>() })
         assert app.extra == 0 && take_requests(directory) == 0
-        let ViewerApp { session: ended, .. } = app
-        ended.drain_with({ move s => end_session(s) })
+        end_app(app)
         std.sync.Channel.release(move controls)
         let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+/// What a Dock app's turn makes of `text` from a window, in use or not: what it posts
+/// as notifications, what it would put in an alert, and whether it goes on.
+priv fn turned(text: str, focused: bool) -> (str, u64, bool) needs { Client } fails { std.sys.IoError } {
+    let root = std.r#test.TempDir.with_prefix("omsubsys-notice")?.keep()
+    let script = "$root/notify"
+    let heard = "$root/heard"
+    let body = "#!/bin/sh\nfor last; do :; done\nprintf '%s|' \"$$last\" >> '$heard'\n"
+    assert (try std.sys.Fs.write_atomic(script, std.bytes.of_str(body).view_of())).is_ok()
+    assert (try std.sys.run_bytes(std.sys.argv_command(["/bin/chmod", "700", script.clone()]), 64)).is_ok()
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+    let session = session_with(Vec.new<str>(), controls)
+    session.viewers[0].focused = focused
+    // Nothing drawn, so that the window there is not is not asked its size.
+    session.viewers[0].frame_width = 0
+    let sink = session.viewers[0].updates.sink()
+    let app = app_with(session, "")
+    app.extra = 0
+    app.notifier = script.clone()
+    let errors = Vec.new<str>()
+    // The app copies twice before the first notification is out.
+    let goes_on = true
+    for _ in 0..2u64 {
+        assert sink.try_send(Update { notice: .Some(text.clone()) }).is_ok()
+        goes_on = app.turn(mut errors) && goes_on
+    }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while app.notices.len() > 0 && std.sys.Clock.now() < deadline {
+        std.sys.Clock.sleep(std.time.millis(5))
+        collect_notifications(mut app.notices)
+    }
+    let told: str = std.sys.Fs.read_text(heard) ?? ""
+    std.sync.Sink.release(move sink)
+    end_app(app)
+    std.sync.Channel.release(move controls)
+    let _ = try std.sys.Fs.remove_tree(root)
+    (told, errors.len(), goes_on)
+}
+
+test "word of a copy not passed on is a notification, not an alert, and the window stays" {
+    provide { Services, std.sys.Host, std.sys.Threads.Live, std.tasks.PoolTasks } {
+        // The last argument is the title. Posted once for both copies.
+        assert turned("over the limit", true)? == ("omsubsys: Agent|", 0, true)
+        // Every window's agent hears of a copy; only the one in use speaks.
+        assert turned("over the limit", false)? == ("", 0, true)
     }
 }

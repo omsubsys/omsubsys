@@ -445,6 +445,31 @@ test "a popup with no ordinary window at all is shown as one" {
     } }
 }
 
+priv fn too_large() -> omcore.StreamUpdate {
+    omcore.StreamUpdate { notice: .Some("The copied text is over 1 MiB.") }
+}
+
+test "a copy that was not passed on is told of once, by the window in use" {
+    provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
+        let s = server()
+        let one = add(mut s, "11")
+        let two = add(mut s, "12")
+        s.apply(0, shows(40, 30), 0)
+        s.apply(1, shows(40, 30), 0)
+        s.reveal()
+        s.apply(0, too_large(), 0)
+        assert s.errors.is_empty()
+        s.event(.Focus { window: window_of(s, "12"), focused: true }, 0)
+        s.apply(0, too_large(), 0)
+        s.apply(1, too_large(), 0)
+        assert s.errors == ["The copied text is over 1 MiB."]
+        assert !s.remotes[1].view.ended && !s.ended()
+        s.close()
+        std.sync.Channel.release(move one)
+        std.sync.Channel.release(move two)
+    } }
+}
+
 test "a dropped stream says so, takes no input and is given up on" {
     provide { std.sys.Host, std.sys.Threads.Live } { provide { linwindow.Desktop.Fake } {
         let s = server()

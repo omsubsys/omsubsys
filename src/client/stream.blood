@@ -27,13 +27,16 @@ pub struct Update {
     pub hidden: bool = false
     /// Plain text an X11 client copied.
     pub clipboard: Option<str> = .None
+    /// Why the agent did not pass on something copied, for the user. The stream
+    /// goes on.
+    pub notice: Option<str> = .None
     pub destroyed: bool = false
     /// Why the connection ended, for the user; "" while it has not failed.
     pub failed: str = ""
 }
 
 pub fn Update.is_empty(u: Update) -> bool {
-    u.title.is_none() && u.frame.is_none() && !u.hidden && u.clipboard.is_none() && !u.destroyed && u.failed.is_empty()
+    u.title.is_none() && u.frame.is_none() && !u.hidden && u.clipboard.is_none() && u.notice.is_none() && !u.destroyed && u.failed.is_empty()
 }
 
 /// Replaces the frame and returns the image it makes stale, or nil. The caller
@@ -576,7 +579,7 @@ priv fn greet(mut wire: Wire, mut outbox: Outbox, header: protocol.Header, kind:
     if offered & required != required { fail protocol.Error.Invalid }
     wire.greeted = true
     wire.generation = header.generation
-    wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD))
+    wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD | protocol.CAP_NOTICE))
     outbox.push(.Hello { capabilities: wire.capabilities }, header.generation, 0)?
 }
 
@@ -618,6 +621,10 @@ priv fn dispatch(mut wire: Wire, mut pacer: Pacer, move message: protocol.Messag
         .Clipboard(text) => {
             if wire.capabilities & protocol.CAP_CLIPBOARD == 0 { fail protocol.Error.Invalid }
             pending.clipboard = .Some(text)
+        }
+        .Error(text) => {
+            if wire.capabilities & protocol.CAP_NOTICE == 0 { fail protocol.Error.Invalid }
+            pending.notice = .Some(text)
         }
         _ => fail protocol.Error.Invalid
     }
