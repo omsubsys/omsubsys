@@ -3,6 +3,7 @@
 /// record's own folder.
 ///
 ///   <root>\<id>\vm.json, disk.vhdx, seed.iso|seed.vhdx, known_hosts, ssh.log
+///                and what `provision` keeps there
 ///   <root>\<id>.lock
 namespace winlocalvm
 
@@ -629,6 +630,10 @@ priv fn remove_locked(store: VmStore, id: str, missing: MissingVm, may_destroy: 
     for path in files { remove_file(path)? }
     remove_file(file_in(store, id, KNOWN_HOSTS_FILE)?)?
     remove_file(file_in(store, id, SSH_LOG_FILE)?)?
+    // What first-boot setup saved here.
+    sweep(store, id)?
+    remove_file(file_in(store, id, PROVISION_LOG_FILE)?)?
+    remove_file(file_in(store, id, SECRETS_FILE)?)?
     // The record goes last, so an interrupted removal is finished later.
     remove_file(file_in(store, id, RECORD_FILE)?)?
     // Only an empty folder: anything else in it was not made here.

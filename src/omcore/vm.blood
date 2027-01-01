@@ -4,7 +4,8 @@ namespace omcore
 
 priv const FACTORY_DIRECTORY: str = "shell-factory"
 priv const RANGE_BYTES: u64 = 67108864
-priv const DESKTOP_CHECK: str = "timeout 5s systemd-run --user --pipe --wait --quiet xdpyinfo >/dev/null 2>&1"
+/// Succeeds once the guest's X server answers in the user's session.
+pub const VM_DESKTOP_CHECK: str = "timeout 5s systemd-run --user --pipe --wait --quiet xdpyinfo >/dev/null 2>&1"
 
 /// Removes the runtime's own variables from the environment, adds the
 /// `KEY=VALUE` arguments before `--` and runs the rest.
@@ -1033,7 +1034,7 @@ pub fn wait_for_vm_desktop(paths: Paths, host: Host, timeout_ns: u64, cancel: st
     needs { std.sys.Process, std.sys.Clock }
     fails { Invalid }
 {
-    let argv = ssh_argv(paths, host, .Interactive, DESKTOP_CHECK)
+    let argv = ssh_argv(paths, host, .Interactive, VM_DESKTOP_CHECK)
     let deadline = std.sys.Clock.now() + timeout_ns
     let said: str = ""
     while std.sys.Clock.now() < deadline {
