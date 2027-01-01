@@ -62,14 +62,16 @@ assert (signal["status"], signal["provisioning_id"], signal["ssh_host_key_finger
 ' "$seed/seed.json" "$work/complete.json"
 check 'no error signal' g test ! -e /var/lib/omsubsys/first-boot/error.json
 check 'password login is refused' bash -c '! ssh -F /dev/null -p "$0" -o "UserKnownHostsFile=$1" -o StrictHostKeyChecking=yes -o PubkeyAuthentication=no -o BatchMode=yes dev@127.0.0.1 true' "$port" "$seed/known_hosts"
-check 'only the seeded Ed25519 host key is offered' test -z "$(ssh-keyscan -T 8 -p "$port" -t rsa,ecdsa 127.0.0.1 2>/dev/null)"
+ssh-keyscan -T 8 -p "$port" -t rsa,ecdsa,ed25519 127.0.0.1 2>/dev/null | grep -v '^#' >"$work/keyscan.txt"
+check 'only the seeded Ed25519 host key is offered' test "$(cut -d' ' -f2,3 "$work/keyscan.txt")" = "$(cut -d' ' -f1,2 "$seed/host.pub")"
 
 echo '== sudo'
 # Before anything types the password, so that no cached credential answers.
 check 'no general passwordless sudo' g '! sudo -k -n true && ! sudo -k -n /usr/bin/systemctl restart sshd'
 g 'sudo -k -n -l' </dev/null 2>&1 | grep -i nopasswd | grep -i systemctl
-check 'power-off and reboot need no password' g 'sudo -k -n -l /usr/bin/systemctl poweroff && sudo -k -n -l /usr/bin/systemctl reboot'
-check 'nothing else under systemctl is allowed without one' g '! sudo -k -n -l /usr/bin/systemctl halt && ! sudo -k -n -l /usr/bin/systemctl poweroff --force'
+# `sudo -l` also succeeds for commands that need a password, so these run them.
+# With another argument the rule must not match; --help would change nothing.
+check 'no other arguments are allowed without one' g '! sudo -k -n /usr/bin/systemctl poweroff --help && ! sudo -k -n /usr/bin/systemctl reboot --help'
 check 'sudo takes the seeded password' sudo_g true
 check 'root is locked' test "$(sudo_g passwd -S root | cut -d' ' -f2)" = L
 check 'host private key is root only' test "$(sudo_g stat -c '%U:%a' /etc/ssh/ssh_host_ed25519_key)" = root:600
@@ -94,7 +96,7 @@ g 'grep -h -m3 -iE "llvmpipe|renderer|softpipe|swrast" /run/user/$(id -u)/hypr/*
 check 'Omarchy provisioning finished' g test ! -e /var/lib/omarchy/provisioning/pending
 sudo_g grep -iE "'finalize-user failed|error:'" /var/log/omarchy-provision-owner.log | head -5
 for unit in $(g 'systemctl --failed --plain --no-legend | cut -d" " -f1' </dev/null); do echo "INFO failed unit: $unit"; done
-check 'boot entries renamed to this machine' sudo_g "ls /boot/EFI/Linux/omarchy-${machine_id:0:8}-*.efi"
+check 'boot entries renamed to this machine' sudo_g "sh -c 'ls /boot/EFI/Linux/omarchy-${machine_id:0:8}-*.efi'"
 check 'no placeholder boot image left' sudo_g "sh -c '! ls /boot/EFI/Linux | grep -q omarchy-00000000'"
 check 'pacman keyring made on this machine' sudo_g test -s /etc/pacman.d/gnupg/trustdb.gpg
 
@@ -129,6 +131,9 @@ check 'the seed media holds no seed files' test -z "$(media_files "$work/seed.vh
 echo '== boot again without seed media'
 start_vm "$work/seeded" "$work/seeded/disk.qcow2"
 wait_ssh "$seed" "$user" && pass 'SSH with the seed media removed' || bad 'SSH with the seed media removed'
+# The second half of the backend's command, which the first may have made unneeded.
+g 'sudo -k -n /usr/bin/systemctl poweroff' </dev/null
+check 'sudo -n poweroff needs no password' wait_off "$work/seeded" 90
 
 echo '== refusals (each boots a fresh copy)'
 # The refused VMs use the same port.
