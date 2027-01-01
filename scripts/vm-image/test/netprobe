@@ -1,0 +1,123 @@
+#!/usr/bin/env python3
+"""Run as root in the test guest: which ports answer from outside it?
+
+Listens on ports of interest, then probes them from a network namespace joined by
+a veth pair, whose packets pass the firewall as any other machine's would. The
+addresses are private ones, as Hyper-V's switches use. Prints one line for each
+port that answered. An argument names the outside interface: br-NAME stands for a
+container on a Docker network."""
+import socket, struct, subprocess, sys, threading, time
+
+NS, IN = "oms-probe", "oms-peer"
+OUT = "oms-host"
+HOST4, PEER4, HOST6, PEER6 = "192.168.199.1", "192.168.199.2", "fd99::1", "fd99::2"
+DOCKER = "172.17.0.1"
+GROUPS = {5353: "224.0.0.251", 1900: "239.255.255.250"}
+TCP = (22, 53, 631, 5353, 12345, 53317)
+UDP = (53, 5353, 1900, 12345, 53317)
+# A query for localhost, which the resolver on Docker's bridge answers itself.
+QUERY = b"\x12\x34\x01\x00\x00\x01\x00\x00\x00\x00\x00\x00\x09localhost\x00\x00\x01\x00\x01"
+
+
+def client():
+    for family, host in ((socket.AF_INET, HOST4), (socket.AF_INET6, HOST6)):
+        for port in TCP:
+            with socket.socket(family, socket.SOCK_STREAM) as s:
+                s.settimeout(1.5)
+                try:
+                    s.connect((host, port))
+                    print("tcp", host, port)
+                except OSError:
+                    pass
+    targets = [(socket.AF_INET, HOST4, p) for p in UDP] + [(socket.AF_INET6, HOST6, p) for p in UDP]
+    targets += [(socket.AF_INET, group, p) for p, group in GROUPS.items()]
+    targets += [(socket.AF_INET, DOCKER, 53)]
+    for family, host, port in targets:
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.settimeout(1.5)
+            if host in GROUPS.values():
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(PEER4))
+            try:
+                s.sendto(QUERY, (host, port))
+                s.recvfrom(512)
+                print("udp", host, port)
+            except OSError:
+                pass
+
+
+def echo(s):
+    while True:
+        data, peer = s.recvfrom(512)
+        try:
+            s.sendto(b"ok", peer)
+        except OSError:
+            pass
+
+
+def listen():
+    """Listeners on every probed port that nothing else already serves."""
+    held = []
+    for family, host in ((socket.AF_INET, "0.0.0.0"), (socket.AF_INET6, "::")):
+        for kind, ports in ((socket.SOCK_STREAM, TCP), (socket.SOCK_DGRAM, UDP)):
+            for port in ports:
+                s = socket.socket(family, kind)
+                if family == socket.AF_INET6:
+                    s.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 1)
+                try:
+                    s.bind((host, port))
+                except OSError:
+                    print("probe: already served:", "tcp" if kind == socket.SOCK_STREAM else "udp", host, port,
+                          file=sys.stderr)
+                    continue
+                held.append(s)
+                if kind == socket.SOCK_STREAM:
+                    s.listen()
+                else:
+                    if family == socket.AF_INET and port in GROUPS:
+                        s.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                                     socket.inet_aton(GROUPS[port]) + socket.inet_aton(HOST4))
+                    threading.Thread(target=echo, args=(s,), daemon=True).start()
+    return held
+
+
+def ip(*args):
+    subprocess.run(["ip", *args], check=True)
+
+
+def main():
+    global OUT
+    if sys.argv[1:] == ["client"]:
+        return client()
+    if sys.argv[1:]:
+        OUT = sys.argv[1]
+    subprocess.run(["ip", "netns", "del", NS], capture_output=True)
+    ip("netns", "add", NS)
+    # Docker makes its bridge when it first starts; without one, nothing holds
+    # the address whose firewall rule is to be probed.
+    bridge = subprocess.run(["ip", "link", "show", "docker0"], capture_output=True).returncode != 0
+    try:
+        if bridge:
+            ip("link", "add", "docker0", "type", "bridge")
+            ip("addr", "add", DOCKER + "/16", "dev", "docker0")
+            ip("link", "set", "docker0", "up")
+        ip("link", "add", OUT, "type", "veth", "peer", "name", IN)
+        ip("link", "set", IN, "netns", NS)
+        ip("addr", "add", HOST4 + "/24", "dev", OUT)
+        ip("addr", "add", HOST6 + "/64", "dev", OUT, "nodad")
+        ip("link", "set", OUT, "up")
+        ip("-n", NS, "addr", "add", PEER4 + "/24", "dev", IN)
+        ip("-n", NS, "addr", "add", PEER6 + "/64", "dev", IN, "nodad")
+        ip("-n", NS, "link", "set", IN, "up")
+        ip("-n", NS, "route", "add", "default", "via", HOST4)
+        held = listen()
+        time.sleep(2)
+        sys.stdout.flush()
+        subprocess.run(["ip", "netns", "exec", NS, sys.executable, __file__, "client"], check=True)
+    finally:
+        subprocess.run(["ip", "link", "del", OUT], capture_output=True)
+        subprocess.run(["ip", "netns", "del", NS], capture_output=True)
+        if bridge:
+            subprocess.run(["ip", "link", "del", "docker0"], capture_output=True)
+
+
+main()

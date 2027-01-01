@@ -1,0 +1,53 @@
+#!/bin/bash
+# provision-account USER HOSTNAME, with the SHA-512 crypt hash on stdin: create
+# the owner the way Omarchy's own first boot does, by running the functions of
+# omarchy-provision-owner without its questions.
+set -euo pipefail
+program=/usr/bin/omarchy-provision-owner
+[[ $(tail -n 1 "$program") == main ]]
+owner=$1
+host=$2
+IFS= read -r owner_hash
+# Sourced without its pending marker, the program exits successfully having done
+# nothing; an interrupted run may already have removed it.
+mkdir -p /var/lib/omarchy/provisioning
+touch /var/lib/omarchy/provisioning/pending
+source <(sed '$d' "$program")
+
+username=$owner
+hostname=$host
+timezone=${OMARCHY_FORM_TIMEZONE_DEFAULT:-UTC}
+language=en
+full_name=$owner
+email_address=''
+keyboard_label='English (US)'
+if encrypted_install; then
+    echo 'omsubsys first boot expects an unencrypted root' >&2
+    exit 1
+fi
+# Omarchy passes a plaintext password to chpasswd, for the owner and for root.
+# Replace both: the owner gets the seeded hash and root stays locked. The random
+# value is what a future caller of another chpasswd would install.
+password=$(openssl rand -hex 32)
+chpasswd() {
+    local account ignored
+    IFS=: read -r account ignored
+    case $account in
+        "$username") printf '%s:%s\n' "$username" "$owner_hash" ;;
+        root) printf 'root:!\n' ;;
+        *) return 1 ;;
+    esac | command chpasswd --encrypted
+}
+# The headless session needs the autologin on every boot, not only this one.
+install_autologin_once_cleanup() { :; }
+
+platform_ready
+touch "$LOG_FILE"
+chmod 600 "$LOG_FILE"
+rm -f "$FINALIZE_WARNING_FLAG"
+echo account >"$STATE_FILE"
+run_provisioning >>"$LOG_FILE" 2>&1
+printf '%s\n' "$host" >/etc/hostname
+if [[ -e $FINALIZE_WARNING_FLAG ]]; then
+    echo "omarchy user finalization reported errors; see $LOG_FILE" >&2
+fi

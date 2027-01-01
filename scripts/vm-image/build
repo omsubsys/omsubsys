@@ -1,0 +1,93 @@
+#!/bin/bash
+# Build the x86-64 Omarchy VM image (a dynamic VHDX for a Hyper-V generation-2
+# guest) from pinned inputs, unattended:
+#   scripts/vm-image/build OUTPUT_DIRECTORY
+# It runs on x86-64 Linux with /dev/kvm, as an ordinary user: everything that
+# needs root happens inside a QEMU guest booted from the Omarchy ISO, which has
+# no network and no display. See docs/vm-image-x64.md.
+set -euo pipefail
+umask 077
+fail() { echo "vm-image: $*" >&2; exit 1; }
+[[ $# == 1 ]] || fail 'usage: scripts/vm-image/build OUTPUT_DIRECTORY'
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/pins"
+ovmf_code=${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}
+ovmf_vars=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
+for tool in qemu-system-x86_64 qemu-img bsdtar curl gpg sha256sum python3 tar; do
+    command -v "$tool" >/dev/null || fail "missing $tool"
+done
+[[ -r /dev/kvm && -w /dev/kvm ]] || fail 'no access to /dev/kvm'
+[[ -r $ovmf_code && -r $ovmf_vars ]] || fail 'set OVMF_CODE and OVMF_VARS'
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+inputs=$out/inputs
+work=$(mktemp -d "$out/.work.XXXXXX")
+mkdir -p "$inputs"
+trap 'rm -rf "$work"' EXIT
+free_kib=$(df -Pk "$out" | awk 'NR == 2 { print $4 }')
+((free_kib > 60 * 1024 * 1024)) || fail 'needs 60 GiB free'
+
+# fetch FILE SHA256 URL: keep a verified copy in the inputs directory.
+fetch() {
+    local file=$inputs/$1
+    if [[ ! -f $file ]]; then
+        curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 -o "$file.part" "$3"
+        mv "$file.part" "$file"
+    fi
+    echo "$2  $file" | sha256sum -c --quiet - || fail "$1 does not match its pinned checksum"
+}
+fetch "$iso_name" "$iso_sha256" "$iso_url"
+[[ -f $inputs/$iso_name.sig ]] || curl --proto '=https' -fsSL --retry 3 -o "$inputs/$iso_name.sig" "$iso_url.sig"
+mkdir "$work/gnupg"
+gpg --homedir "$work/gnupg" --no-autostart --batch --quiet --import "$here/omarchy-signing-key.asc"
+gpg --homedir "$work/gnupg" --no-autostart --batch --status-fd 1 --verify "$inputs/$iso_name.sig" "$inputs/$iso_name" 2>/dev/null |
+    grep "^\[GNUPG:\] VALIDSIG .*$iso_signer" >/dev/null || fail 'the ISO signature is not from the pinned Omarchy key'
+echo "vm-image: ISO verified"
+
+drive=$work/drive
+mkdir -p "$drive/packages"
+for entry in "${packages[@]}"; do
+    read -r name sum url <<<"$entry"
+    fetch "$name" "$sum" "$url"
+    [[ -f $inputs/$name.sig ]] || curl --proto '=https' -fsSL --retry 3 -o "$inputs/$name.sig" "$url.sig"
+    cp "$inputs/$name" "$inputs/$name.sig" "$drive/packages/"
+done
+cp "$here"/builder/* "$drive/"
+cp -r "$here/guest" "$drive/guest"
+printf 'image_version=%q\ndisk_gib=%q\n' "$image_version" "$disk_gib" >"$drive/settings"
+bsdtar -cf "$work/drive.iso" --format=iso9660 --options volume-id=OMSBUILD -C "$drive" .
+bsdtar -xOf "$inputs/$iso_name" arch/boot/x86_64/vmlinuz-linux-omarchy >"$work/vmlinuz"
+bsdtar -xOf "$inputs/$iso_name" arch/boot/x86_64/initramfs-linux-omarchy.img >"$work/initrd"
+
+qemu-img create -q -f qcow2 "$work/disk.qcow2" "${disk_gib}G"
+truncate -s 64M "$work/report.tar"
+cp "$ovmf_vars" "$work/vars.fd"
+echo "vm-image: installing (log: $out/build.log)"
+timeout "${BUILD_TIMEOUT:-2400}" qemu-system-x86_64 \
+    -machine q35,accel=kvm -cpu host -smp 8 -m 12G -display none -monitor none -nic none \
+    -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
+    -drive "if=pflash,format=raw,file=$work/vars.fd" \
+    -drive "file=$work/disk.qcow2,format=qcow2,if=none,id=target,discard=unmap,detect-zeroes=unmap" \
+    -device virtio-blk-pci,drive=target,serial=omsimage \
+    -drive "file=$work/report.tar,format=raw,if=none,id=report" \
+    -device virtio-blk-pci,drive=report,serial=omsreport \
+    -drive "file=$inputs/$iso_name,media=cdrom,readonly=on,format=raw" \
+    -drive "file=$work/drive.iso,media=cdrom,readonly=on,format=raw" \
+    -serial "file:$out/build.log" \
+    -kernel "$work/vmlinuz" -initrd "$work/initrd" \
+    -append "archisobasedir=arch archisosearchuuid=$iso_uuid copytoram=n cow_spacesize=4G console=ttyS0 systemd.run=\"/usr/bin/bash -c 'mkdir -p /run/oms && mount -o ro /dev/disk/by-label/OMSBUILD /run/oms && exec bash /run/oms/run'\" systemd.run_success_action=poweroff systemd.run_failure_action=poweroff" ||
+    fail "the builder VM failed; see $out/build.log"
+
+mkdir "$work/report"
+tar -xf "$work/report.tar" -C "$work/report" 2>/dev/null || true
+[[ $(cat "$work/report/status" 2>/dev/null) == ok ]] || fail "the install did not finish; see $out/build.log"
+
+name=omarchy-$image_version-x86_64.vhdx
+echo 'vm-image: converting to VHDX'
+qemu-img convert -f qcow2 -O vhdx -o subformat=dynamic,block_size=32M "$work/disk.qcow2" "$work/$name"
+mv "$work/$name" "$out/$name"
+cp "$work/report/packages.txt" "$out/$name.packages.txt"
+cp "$work/report/licenses.tsv" "$out/$name.licenses.tsv"
+echo 'vm-image: writing provenance'
+python3 -I "$here/provenance" "$here" "$inputs" "$out/$name" "$work/report"
+echo "vm-image: built $out/$name"

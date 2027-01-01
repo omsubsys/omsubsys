@@ -1,0 +1,12 @@
+[Unit]
+Description=omsubsys per-machine keys and boot entries
+RequiresMountsFor=/var/lib/omarchy/boot /boot
+After=systemd-machine-id-commit.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omsubsys/machine-setup
+
+[Install]
+WantedBy=multi-user.target

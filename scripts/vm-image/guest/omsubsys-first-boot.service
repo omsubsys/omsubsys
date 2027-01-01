@@ -1,0 +1,15 @@
+[Unit]
+Description=omsubsys first boot: provision the owner from the seed media
+After=systemd-user-sessions.service omsubsys-machine-setup.service
+Before=display-manager.service getty@tty1.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omsubsys/first-boot
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=15min
+
+[Install]
+WantedBy=multi-user.target

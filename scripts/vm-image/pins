@@ -1,0 +1,17 @@
+# shellcheck shell=bash disable=SC2034
+# Inputs of the x86-64 VM image. Change them only here.
+iso_name=omarchy-4.6.3-x86.iso
+iso_url=https://iso.omarchy.org/omarchy-4.6.3-x86.iso
+iso_sha256=c96912857727a267c074d984a5a6c86a3aa0665dd790a410ac64c2bc88472272
+# Omarchy <pkgs@omarchy.org>; the public key is omarchy-signing-key.asc.
+iso_signer=40DFB630FF42BCFFB047046CF0134EE680CAC571
+# The GPT filesystem UUID of the ISO, which its initramfs searches for.
+iso_uuid=2026-12-24-09-39-54-00
+# Packages the ISO's system image lacks: "file sha256 URL". The builder also
+# checks each one's signature against the ISO's Arch keyring.
+packages=(
+    "hyperv-7.3.7-1-x86_64.pkg.tar.zst 73e2c70ec2b04489067f1e2486ed340db1fc0cd61d828d26e2b908f29e58a601 https://archive.archlinux.org/packages/h/hyperv/hyperv-7.3.7-1-x86_64.pkg.tar.zst"
+    "xorg-xdpyinfo-1.4.0-1-x86_64.pkg.tar.zst b916eef928cf877941d6b0fc20df3bafcb6b964287fc45c273507a1ebd4cf62a https://archive.archlinux.org/packages/x/xorg-xdpyinfo/xorg-xdpyinfo-1.4.0-1-x86_64.pkg.tar.zst"
+)
+image_version=2027.1.0-dev
+disk_gib=64
