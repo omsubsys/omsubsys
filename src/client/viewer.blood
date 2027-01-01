@@ -210,7 +210,7 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
         }
         if update.clipboard is .Some(text) { v.clipboard.receive(text.clone()) }
         // Every window's agent hears of a copy; the one in use speaks.
-        if update.notice is .Some(text) && v.focused { out.push(.Report { message: text.clone() }) }
+        if update.notice is .Some(text) && v.focused { out.push(.Notice { message: text.clone() }) }
         if !update.failed.is_empty() {
             out.push(.Report { message: update.failed.clone() })
             alive = false
