@@ -14,6 +14,7 @@ build needs about 30 GB of disk.
 scripts/vm-image/build OUTPUT_DIRECTORY
 scripts/vm-image/test/boot-test OUTPUT_DIRECTORY --keep   # also needs docker or mtools
 scripts/vm-image/test/bridge-test OUTPUT_DIRECTORY        # needs docker and network access
+scripts/vm-image/test/grow-test OUTPUT_DIRECTORY          # also needs docker or mtools
 python3 scripts/vm-image/test/test_first_boot.py          # anywhere; CI runs it
 ```
 
@@ -38,7 +39,7 @@ bit-identical: filesystem identifiers and timestamps differ.
 | --- | --- |
 | Generation | 2 (UEFI) |
 | Secure Boot | **Off.** The boot loader and kernel image are unsigned. |
-| Disk | The VHDX on the SCSI controller. It is 64 GiB virtual, about 5 GB on disk. |
+| Disk | The VHDX on the SCSI controller. It is 64 GiB virtual, about 5 GB on disk. 64 GiB is the smallest disk it supports; make it larger and the guest fills it. |
 | Seed media | A second VHDX, see below. |
 | Memory | Tested with 6 GiB and 4 virtual CPUs. The minimum was not measured. |
 | Network | Any switch the host can reach the guest on. The guest uses DHCP. |
@@ -46,6 +47,23 @@ bit-identical: filesystem identifiers and timestamps differ.
 
 Graphics are software rendered (llvmpipe) on a single virtual display, so no
 GPU is needed.
+
+## Disk size
+
+The image's virtual disk is 64 GiB, which is also the smallest disk it supports:
+the host must not shrink it. The host may enlarge the VHDX while the VM is off,
+before the first boot or at any later time. At boot, before first boot seeding
+and whether or not there is a seed, the guest moves the backup GPT to the new
+end, grows the root partition and grows btrfs to match. With nothing to grow it
+writes nothing.
+
+- Only the disk that `/` is mounted from is touched.
+- Power lost at any point is recovered on a later boot. If it tears the primary
+  GPT, the firmware restores it from the backup. That was seen with OVMF; it has
+  not been tried with Hyper-V's firmware.
+- A failure is logged as `grow-root: failed …` (`journalctl -u
+  omsubsys-grow-root`) and stops neither boot nor provisioning. It is not
+  signalled to the host.
 
 ## Seed media
 
@@ -92,7 +110,9 @@ The host side can rely on this:
   `sshd-start-failed`, which is **not** final: boot again with the same media
   attached.
 - A `seed.json` that cannot be read or parsed on a partly provisioned disk gets
-  an error signal and is left on the media. This is not final either.
+  an error signal and is left on the media. This is not final either. Nor is a
+  host key file that cannot be read (code `seed-unreadable`), or one that has
+  gone missing since an earlier attempt.
 - A different seed on a partly provisioned disk is refused: `error.json` carries
   the new seed's `provisioning_id`, code `other-seed-in-progress`, and that
   seed's files are deleted. The disk still waits for the original seed, and
@@ -112,7 +132,7 @@ The host side can rely on this:
 
 `error.json` does not say whether it is final. These codes are not:
 `seed-missing`, `other-seed-in-progress`, `firewall-failed` and
-`sshd-start-failed`, and on a partly provisioned disk `invalid-seed`,
+`sshd-start-failed` and `seed-unreadable`, and on a partly provisioned disk `invalid-seed`,
 `internal-error` from an unreadable seed, and `seed-media-unsupported`.
 
 There is at most one signal file at any time. While sshd is off the host cannot
@@ -165,6 +185,9 @@ network, no GPU and no window:
   the guest's own journal.
 - Power cut at five points of first boot, followed by a boot that completes.
 - The private key's bytes are gone from the raw seed disk afterwards.
+- A disk enlarged to 128 GiB, then 160 GiB, is filled; an unchanged one is left
+  alone; power cuts during growth and a torn primary GPT recover; the seed disk
+  and another attached disk keep their partitions.
 - From a network namespace inside the guest, which passes the same firewall as
   another machine, only SSH answers.
 - Hyprland with Xwayland and the Composite, DAMAGE, X-Resource and XTEST

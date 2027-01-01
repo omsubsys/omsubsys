@@ -1,0 +1,249 @@
+#!/bin/bash
+# The guest fills a disk the host has made larger than the image:
+#   scripts/vm-image/test/grow-test OUTPUT_DIRECTORY
+# Every case uses its own overlay of the built image, which stays untouched.
+set -uo pipefail
+umask 077
+[[ $# == 1 ]] || { echo 'usage: grow-test OUTPUT_DIRECTORY' >&2; exit 2; }
+out=$(cd "$1" && pwd) || exit 1
+. "$(dirname "$0")/lib.sh"
+image=$out/omarchy-$image_version-x86_64.vhdx
+[[ -f $image ]] || fail "no image at $image"
+work=$out/grow
+for d in "$work"/*/; do [[ ! -d $d ]] || stop_vm "${d%/}"; done
+rm -rf "$work"
+mkdir -p "$work"
+trap 'for d in "$work"/*/; do stop_vm "${d%/}"; done' EXIT
+failures=0
+pass() { echo "PASS $*"; }
+bad() { echo "FAIL $*"; failures=$((failures + 1)); }
+check() {
+    local name=$1
+    shift
+    if "$@" >/dev/null 2>&1 </dev/null; then pass "$name"; else bad "$name"; fi
+}
+user=dev
+GiB=$((1024 * 1024 * 1024))
+sum_before=$(sha256sum "$image" | cut -d' ' -f1)
+
+# new NAME SIZE: a seeded VM whose disk is SIZE, or the image's own if empty.
+new() {
+    dir=$work/$1
+    seed=$dir/seed
+    mkdir -p "$dir"
+    make_seed "$seed" "$user"
+    make_media "$dir/seed.vhdx" "$seed/media"
+    overlay "$dir/disk.qcow2"
+    [[ -z $2 ]] || qemu-img resize -q "$dir/disk.qcow2" "$2"
+}
+g() { vm_ssh "$seed" "$user" "$@"; }
+sudo_g() { g "sudo -S -p '' $*" <"$seed/password"; }
+boot() {
+    start_vm "$dir" "$dir/disk.qcow2" "$dir/seed.vhdx"
+    wait_ssh "$seed" "$user"
+}
+off() {
+    g 'sudo -n /usr/bin/systemctl poweroff' </dev/null
+    wait_off "$dir" 90 || stop_vm "$dir"
+}
+# What the guest says about the disk it runs from, into $dir/facts.
+facts() {
+    g 'cat >/tmp/facts' <<'EOF'
+root=$(readlink -f "$(findmnt -nvo SOURCE /)")
+disk=/dev/$(lsblk -dno PKNAME "$root")
+sectors=$(blockdev --getsz "$disk")
+echo "root $root"
+echo "disk $(blockdev --getsize64 "$disk")"
+echo "partition $(blockdev --getsize64 "$root")"
+echo "filesystem $(btrfs filesystem show --raw / | awk '$1 == "devid" { print $4 }')"
+echo "primary $(dd if="$disk" bs=512 skip=1 count=1 status=none | head -c 8)"
+echo "backup $(dd if="$disk" bs=512 skip=$((sectors - 1)) count=1 status=none | head -c 8)"
+sfdisk --verify "$disk" 2>&1 | sed 's/^/verify /'
+sfdisk --dump "$disk" | sed -e 's|/dev/[a-z0-9]*|DEV|g' -e 's/^/table /'
+EOF
+    sudo_g sh /tmp/facts >"$dir/facts"
+}
+fact() { awk -v k="$1" '$1 == k { print $2 }' "$dir/facts"; }
+# grown NAME GIB: partition and filesystem fill a disk of that size, and both
+# copies of the table are where they belong.
+grown() {
+    local name=$1 size=$(($2 * GiB))
+    facts
+    echo "INFO $name: root $(fact root), disk $(fact disk), partition $(fact partition), filesystem $(fact filesystem)"
+    check "$name: the disk is $2 GiB" test "$(fact disk)" = "$size"
+    # Less than the ESP and the tables is left out of the root partition.
+    check "$name: the partition fills the disk" test "$(fact partition)" -ge $((size - 3 * GiB))
+    check "$name: the filesystem fills the partition" test $(($(fact partition) - $(fact filesystem))) -lt 1048576
+    check "$name: primary and backup tables at both ends" test "$(fact primary) $(fact backup)" = 'EFI EFI'
+    check "$name: the table verifies" grep -q '^verify No errors detected' "$dir/facts"
+}
+logged() { sudo_g journalctl -u omsubsys-grow-root.service -o cat | tr -d '\r'; }
+
+echo '== the disk at the size of the image'
+new same ''
+boot || fail "no SSH; see $dir/serial.log"
+facts
+grep '^table' "$dir/facts" >"$work/table.image"
+echo "INFO same: disk $(fact disk), partition $(fact partition), filesystem $(fact filesystem)"
+check 'same: nothing was grown' test -z "$(logged | grep '^grow-root:')"
+check 'same: the unit succeeded' g systemctl is-active omsubsys-grow-root
+original=$(fact partition)
+off
+
+echo '== 128 GiB before the first boot, with other disks attached'
+new large 128G
+# A disk that would tempt a fixed device name: first in the machine, with a
+# partition table of its own and room to grow.
+truncate -s 1G "$dir/other.raw"
+printf 'label: gpt\nstart=2048, size=204800\n' | sfdisk -q "$dir/other.raw"
+head -c 1M /dev/urandom | dd of="$dir/other.raw" bs=1M seek=1 conv=notrunc status=none
+other_sum=$(sha256sum "$dir/other.raw" | cut -d' ' -f1)
+# The seed disk too has room after its partition.
+qemu-img resize -q -f vhdx "$dir/seed.vhdx" 64M
+seed_table() {
+    qemu-img convert -f vhdx -O raw "$dir/seed.vhdx" "$dir/seed.raw"
+    sfdisk --dump "$dir/seed.raw" | sed 's|^\(device: \).*|\1DEV|'
+    # Nothing may be written beyond the FAT partition.
+    tail -c +$((16 * 1024 * 1024 + 1)) "$dir/seed.raw" | tr -d '\0' | wc -c
+    rm "$dir/seed.raw"
+}
+seed_table >"$dir/seed.before"
+export VM_OTHER_DISKS=$dir/other.raw
+boot || fail "no SSH; see $dir/serial.log"
+unset VM_OTHER_DISKS
+grown large 128
+check 'large: the system disk is not the first disk' bash -c '[[ $0 != /dev/vda* ]]' "$(fact root)"
+check 'large: the log says it grew' bash -c '[[ $0 == *"growing /dev/vd"* ]]' "$(logged)"
+check 'large: provisioning completed' g test -e /var/lib/omsubsys/first-boot/complete.json
+off
+check 'large: the other disk is byte for byte unchanged' test "$(sha256sum "$dir/other.raw" | cut -d' ' -f1)" = "$other_sum"
+seed_table >"$dir/seed.after"
+check 'large: the seed disk was not repartitioned or grown into' cmp "$dir/seed.before" "$dir/seed.after"
+
+echo '== a second, later resize of the same disk'
+qemu-img resize -q "$dir/disk.qcow2" 160G
+boot || bad 'second: no SSH'
+grown second 160
+echo '== a boot with nothing left to grow'
+grep '^table' "$dir/facts" >"$work/table.grown"
+g 'sudo -n /usr/bin/systemctl reboot' </dev/null
+sleep 15
+wait_ssh "$seed" "$user" || bad 'again: no SSH'
+facts
+check 'again: the table is unchanged' cmp <(grep '^table' "$dir/facts") "$work/table.grown"
+check 'again: nothing was grown' test -z "$(sudo_g journalctl -b -u omsubsys-grow-root.service -o cat | grep '^grow-root:')"
+off
+
+echo '== a primary table torn by a power cut, on the grown disk'
+for at in 512 1024; do
+    # The header, then the first of its entries.
+    qemu-io -f qcow2 -c "write -P 0 $at 512" "$dir/disk.qcow2" >/dev/null || bad "torn: cannot write at $at"
+    if boot; then
+        pass "torn at byte $at: the VM still boots"
+        grown "torn at byte $at" 160
+        off
+    else
+        bad "torn at byte $at: the VM still boots"
+        stop_vm "$dir"
+    fi
+done
+rm -f "$dir/disk.qcow2" "$dir/other.raw"
+
+# A test-only edit of a fresh copy's grow-root.
+cat >"$work/inject" <<'EOS'
+#!/bin/bash
+exec >/run/report/inject.txt 2>&1
+set -eu
+d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
+mkdir -p /mnt/i
+mount -o subvol=@ "${d}2" /mnt/i
+python3 - <<'PY'
+point = open("/run/oms/point").read().strip()
+path = "/mnt/i/usr/lib/omsubsys/grow-root"
+text = open(path).read()
+def line(start):
+    found = [l for l in text.splitlines(True) if l.lstrip().startswith(start)]
+    assert len(found) == 1, start
+    return found[0]
+# Power off without syncing, the first time only.
+crash = "[[ -e /var/lib/omsubsys/crashed ]] || { mkdir -p /var/lib/omsubsys; touch /var/lib/omsubsys/crashed; sync /var/lib/omsubsys/crashed /var/lib/omsubsys; echo o >/proc/sysrq-trigger; sleep 60; }\n"
+if point == "fails":
+    old = line("sfdisk --quiet --force --no-reread --no-tell-kernel --relocate")
+    new = "false\n"
+else:
+    old = line({"table-moved": "sfdisk --quiet --force --no-reread --no-tell-kernel --relocate",
+                "partition-grown": "echo ',+' |",
+                "kernel-told": "partx --update",
+                "filesystem-grown": "btrfs filesystem resize"}[point])
+    new = old + crash
+open(path, "w").write(text.replace(old, new))
+PY
+echo injected
+EOS
+inject() {
+    mkdir -p "$dir/inject/drive"
+    echo "$1" >"$dir/inject/drive/point"
+    inspect "$dir/inject" "$dir/disk.qcow2" qcow2 "$work/inject" writable
+    grep -qx injected "$dir/inject/report/inject.txt"
+}
+
+echo '== power cut during growth'
+for point in table-moved partition-grown kernel-told filesystem-grown; do
+    new "$point" 128G
+    inject "$point" || { bad "$point: could not inject"; continue; }
+    start_vm "$dir" "$dir/disk.qcow2" "$dir/seed.vhdx"
+    check "$point: power was lost while growing" wait_off "$dir" 180
+    if boot; then
+        pass "$point: the next boot reaches SSH"
+        grown "$point" 128
+        check "$point: the interruption happened" g test -e /var/lib/omsubsys/crashed
+        off
+    else
+        bad "$point: the next boot reaches SSH"
+        stop_vm "$dir"
+    fi
+    rm -f "$dir/disk.qcow2"
+done
+
+echo '== growth that fails'
+new fails 128G
+if inject fails && boot; then
+    pass 'fails: boot and provisioning carry on'
+    check 'fails: provisioning completed' g test -e /var/lib/omsubsys/first-boot/complete.json
+    check 'fails: the log says so' bash -c '[[ $0 == *"grow-root: failed"* ]]' "$(logged)"
+    facts
+    check 'fails: the partition is as it was' test "$(fact partition)" = "$original"
+    off
+else
+    bad 'fails: boot and provisioning carry on'
+    stop_vm "$dir"
+fi
+rm -f "$dir/disk.qcow2"
+
+echo '== growth without any seed'
+dir=$work/unseeded
+mkdir "$dir"
+overlay "$dir/disk.qcow2"
+qemu-img resize -q "$dir/disk.qcow2" 128G
+start_vm "$dir" "$dir/disk.qcow2"
+sleep 90
+cut_power "$dir"
+cat >"$work/read-size" <<'EOS'
+#!/bin/bash
+d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
+mkdir -p /mnt/i
+mount -o ro,subvol=@ "${d}2" /mnt/i || exit 1
+echo "partition $(blockdev --getsize64 "${d}2")" >/run/report/facts
+echo "filesystem $(btrfs filesystem show --raw /mnt/i | awk '$1 == "devid" { print $4 }')" >>/run/report/facts
+EOS
+inspect "$dir/read" "$dir/disk.qcow2" qcow2 "$work/read-size"
+cp "$dir/read/report/facts" "$dir/facts"
+echo "INFO unseeded: partition $(fact partition), filesystem $(fact filesystem)"
+check 'unseeded: the partition grew' test "$(fact partition)" -ge $((125 * GiB))
+check 'unseeded: the filesystem grew' test $(($(fact partition) - $(fact filesystem))) -lt 1048576
+rm -f "$dir/disk.qcow2"
+
+check 'the built image was not written to' test "$(sha256sum "$image" | cut -d' ' -f1)" = "$sum_before"
+rm -rf "$work"/*/seed "$work"/*/seed.vhdx
+echo "== $failures failure(s)"
+((failures == 0))

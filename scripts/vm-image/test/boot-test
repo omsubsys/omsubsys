@@ -207,7 +207,7 @@ def edit(path, old, new):
     open(path, "w").write(text.replace(old, new))
 python = "        run('crash', 'crash', 'bash', '-c', %r)\n" % crash
 if point == "after-host-key":
-    edit("first-boot", "        import_host_key(seed)\n", "        import_host_key(seed)\n" + python)
+    edit("first-boot", "        import_host_key(seed, resumed)\n", "        import_host_key(seed, resumed)\n" + python)
 elif point == "inside-provisioning":
     # The account exists and Omarchy's finalization has not run.
     edit("provision-account", "echo account >\"$STATE_FILE\"\n",

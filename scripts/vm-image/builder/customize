@@ -29,8 +29,9 @@ rm /mnt/etc/systemd/system/multi-user.target.wants/omarchy-provision-owner.servi
 install -Dm755 "$drive/guest/first-boot" /mnt/usr/lib/omsubsys/first-boot
 install -Dm755 "$drive/guest/provision-account" /mnt/usr/lib/omsubsys/provision-account
 install -Dm755 "$drive/guest/machine-setup" /mnt/usr/lib/omsubsys/machine-setup
+install -Dm755 "$drive/guest/grow-root" /mnt/usr/lib/omsubsys/grow-root
 install -m644 "$drive"/guest/*.service /mnt/etc/systemd/system/
-in_target systemctl enable omsubsys-first-boot.service omsubsys-machine-setup.service
+in_target systemctl enable omsubsys-first-boot.service omsubsys-machine-setup.service omsubsys-grow-root.service
 # sshd runs only once seeded, with only the seeded key.
 in_target systemctl disable sshd.service
 install -Dm644 "$drive/guest/sshd-provisioned.conf" /mnt/etc/systemd/system/sshd.service.d/10-omsubsys-provisioned.conf

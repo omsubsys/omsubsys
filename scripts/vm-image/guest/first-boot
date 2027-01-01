@@ -300,11 +300,18 @@ def find_seed(wait):
         time.sleep(1)
 
 
-def import_host_key(seed):
+def import_host_key(seed, resumed):
     stage, code = "import-host-key", "host-key-import-failed"
     staged = HOST_KEY + ".seed"
     try:
-        data = read_regular(os.path.join(MOUNT, SEED_KEY), 16 * 1024)
+        try:
+            data = read_regular(os.path.join(MOUNT, SEED_KEY), 16 * 1024)
+        except OSError as e:
+            # A seed without the file is a bad seed. Any other read error, and
+            # any on a later attempt, may not happen again.
+            if isinstance(e, FileNotFoundError) and not resumed:
+                raise
+            raise Transient(stage, "seed-unreadable", "the seed's private key could not be read") from None
         drop(staged)  # left by an interrupted attempt
         with open(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
             f.write(data)
@@ -507,6 +514,7 @@ def finish(marker):
 def provision(marker):
     """Apply the mounted seed; marker is that of an interrupted attempt or None."""
     ident = digest = seed = None
+    resumed = marker is not None
     try:
         if marker and marker["stage"] == "finish":
             # The seed may be partly deleted by now; only another intact one matters.
@@ -529,7 +537,7 @@ def provision(marker):
                       "host_key": seed["host_key"], "account": None, "account_done": False}
             save_marker(marker)
         drop(ERROR)  # from a refusal or a missing seed on an earlier boot
-        import_host_key(seed)
+        import_host_key(seed, resumed)
         create_account(seed, marker)
         allow_power_off(seed["username"])
         configure_sshd()

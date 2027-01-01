@@ -60,6 +60,7 @@ check 'sshd is gated on first boot' grep -qx 'ConditionPathExists=/var/lib/omsub
     etc/systemd/system/sshd.service.d/10-omsubsys-provisioned.conf
 check 'no login before first boot has finished' grep -qx 'ConditionPathExists=/var/lib/omsubsys/first-boot/complete.json' \
     etc/systemd/system/greetd.service.d/20-omsubsys-provisioned.conf
+check 'the root filesystem grows to fill the disk' test -L etc/systemd/system/multi-user.target.wants/omsubsys-grow-root.service -a -x usr/lib/omsubsys/grow-root
 check 'interactive setup disarmed' test ! -e etc/systemd/system/multi-user.target.wants/omarchy-provision-owner.service
 check 'hv_kvp_daemon installed' test -x usr/bin/hv_kvp_daemon
 check 'hv_kvp_daemon enabled' test -L etc/systemd/system/multi-user.target.wants/hv_kvp_daemon.service

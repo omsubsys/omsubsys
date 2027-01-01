@@ -93,11 +93,19 @@ start_vm() {
     local format=vhdx
     [[ $seed != *.iso ]] || format=raw
     [[ -z $seed ]] || extra=(-drive "file=$seed,format=$format,if=none,id=seed" -device virtio-blk-pci,drive=seed)
+    # Other disks, attached ahead of the system disk so that it is not the first.
+    local -a before=()
+    local other i=0
+    for other in ${VM_OTHER_DISKS:-}; do
+        before+=(-drive "file=$other,format=raw,if=none,id=other$i" -device "virtio-blk-pci,drive=other$i")
+        i=$((i + 1))
+    done
     [[ -f $dir/vars.fd ]] || cp "$ovmf_vars" "$dir/vars.fd"
     [[ -z $(ss -ltnH "sport = :$port") ]] || fail "port $port is in use"
     qemu-system-x86_64 -name omsubsys-vm-test -machine q35,accel=kvm -cpu host -smp 4 -m 6G \
         -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
         -drive "if=pflash,format=raw,file=$dir/vars.fd" \
+        "${before[@]}" \
         -drive "file=$disk,format=qcow2,if=none,id=os" -device virtio-blk-pci,drive=os,bootindex=1 \
         "${extra[@]}" \
         -vga none -device bochs-display \

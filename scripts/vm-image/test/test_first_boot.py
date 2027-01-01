@@ -321,6 +321,25 @@ class Interrupted(unittest.TestCase):
                 self.assertEqual(guest.boot(), 0)
                 self.assert_complete(guest)
 
+    def test_a_host_key_that_does_not_read_on_resume_is_kept(self):
+        for name in ("unreadable", "missing"):
+            with self.subTest(name):
+                guest = self.part_way()
+                key = guest.media / "ssh_host_ed25519_key"
+                good = key.read_text()
+                if name == "missing":
+                    key.unlink()
+                else:
+                    key.chmod(0)
+                self.assertEqual(guest.boot(), 1)
+                self.assertEqual(guest.signals()["error.json"]["code"], "seed-unreadable")
+                self.assertTrue((guest.media / "seed.json").exists())
+                if name == "unreadable":
+                    key.chmod(0o600)
+                key.write_text(good)
+                self.assertEqual(guest.boot(), 0)
+                self.assert_complete(guest)
+
     def test_a_command_that_fails_once_or_twice_is_retried(self):
         for command in ("ufw", "systemctl"):
             with self.subTest(command):
