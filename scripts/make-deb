@@ -6,7 +6,8 @@
 # BUILD_DIR holds omsubsys, omsubsys-viewer, icons.py, install-linux.sh and
 # VERSION. The Linux agents are packed if OMSUBSYS_LINUX_AGENTS names a folder
 # of them (NAME-ARCH and NAME-ARCH.sha256, as the release builds them), or if
-# BUILD_DIR holds linux-agents.tar.
+# BUILD_DIR holds linux-agents.tar. A package to publish needs their
+# linux-agents-NOTICES.txt in the same folder (scripts/agent-notices).
 #
 # The version is VERSION when OMSUBSYS_CHANNEL is "stable". Otherwise it is a
 # rolling build, VERSION~gitTIME.COMMIT, which sorts below that release, so
@@ -56,9 +57,12 @@ if [ -n "$agents" ]; then
     mkdir "$work/input/agents"
     cp "$agents"/x11-bridge-agent-* "$agents"/wayland-bridge-agent-* "$agents"/omsubsys-server-* \
         "$work/input/agents/"
+    notices=$agents/linux-agents-NOTICES.txt
 elif [ -f "$build/linux-agents.tar" ]; then
     cp "$build/linux-agents.tar" "$work/input/"
+    notices=$build/linux-agents-NOTICES.txt
 fi
+if [ -f "${notices:-}" ]; then cp "$notices" "$work/input/"; fi
 
 # Ubuntu with every tool builds here; anything else uses the tool image.
 direct=false

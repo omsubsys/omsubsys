@@ -37,6 +37,15 @@ appstreamcli validate --no-net --explain /tmp/root/usr/share/metainfo/*.metainfo
 
 apt-get install -y -qq --no-install-recommends "$debs/new.deb" >/tmp/apt.log 2>&1 || { cat /tmp/apt.log >&2; fail 'install'; }
 
+echo '== notices'
+# Every notice file that copyright names is there.
+doc=/tmp/root/usr/share/doc/omsubsys
+named=$(grep -oE '[A-Za-z-]+[.](txt|md|html)[.]gz' "$doc/copyright" | sort -u)
+[ -n "$named" ] || fail 'copyright names no notice files'
+for notice in $named; do
+    gzip -dc "$doc/$notice" | grep -q . || fail "$notice is missing or empty"
+done
+
 echo '== private libwgpu_native.so'
 # Loaded from beside the program, through the run path alone, as the real
 # programs load it.

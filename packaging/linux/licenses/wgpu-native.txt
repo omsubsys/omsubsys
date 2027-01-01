@@ -5,10 +5,11 @@ for x86_64-unknown-linux-gnu from wgpu-native's Cargo.lock at tag v29.0.0.0,
 without build dependencies and procedural macros. The declared licences and the
 texts are those of the crates' own packages.
 
-It also contains the Rust standard library (Rust 1.91, MIT OR Apache-2.0),
-whose notices are not collected here.
+It also contains the Rust standard library (Rust 1.91, MIT OR Apache-2.0): see
+rust-library.html, the COPYRIGHT-library.html of the Rust 1.91.1 release.
 
-Gaps: these crates ship no licence or notice file in their package:
+Gaps: these crates ship no licence or notice file in their package. See
+wgpu-native-more.txt:
     gpu-descriptor 0.3.2 (MIT OR Apache-2.0)
     gpu-descriptor-types 0.2.0 (MIT OR Apache-2.0)
     hexf-parse 0.2.1 (CC0-1.0)

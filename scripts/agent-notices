@@ -1,0 +1,74 @@
+#!/bin/sh
+# Write the notices for the Linux agents, and the source of the GNU C Library
+# linked into them, from the images that built them:
+#   scripts/agent-notices DIRECTORY ARCH IMAGE...
+# writes DIRECTORY/linux-agents-NOTICES-ARCH.txt and DIRECTORY/glibc-source.tar.
+# Each IMAGE is Debian with the released Blood toolchain in /opt/blood. They must
+# all have the same C library and GCC packages, which the notices name.
+set -eu
+[ $# -ge 3 ] || { echo 'Usage: scripts/agent-notices DIRECTORY ARCH IMAGE...' >&2; exit 2; }
+mkdir -p "$1"
+out=$(cd "$1" && pwd)
+arch=$2
+shift 2
+cd "$(dirname "$0")/.."
+
+packages=
+for image do
+    found=$(docker run --rm "$image" dpkg-query -W -f '${source:Package} ${source:Version}\n' libc6-dev libgcc-12-dev)
+    [ -z "$packages" ] || [ "$found" = "$packages" ] || {
+        printf 'The agents were built with different libraries:\n%s\n%s\n' "$packages" "$found" >&2
+        exit 1
+    }
+    packages=$found
+done
+
+docker run --rm -i -v "$PWD/LICENSE:/license:ro" -v "$out:/out" -e "ARCH=$arch" "$1" sh -eu <<'IMAGE'
+glibc=$(dpkg-query -W -f '${source:Version}' libc6-dev)
+gcc=$(dpkg-query -W -f '${source:Version}' libgcc-12-dev)
+notices=/out/linux-agents-NOTICES-$ARCH.txt
+section() {
+    printf '\n\n======== %s ========\n\n' "$1"
+    cat "$2"
+}
+{
+    cat <<TEXT
+omsubsys installs three programs on the Linux machines it connects to:
+x11-bridge-agent, wayland-bridge-agent and omsubsys-server. Each is a static
+binary. They contain:
+
+- x11-bridge, wayland-bridge and server from https://github.com/omsubsys,
+  Copyright (c) 2026 Scott Murray, under the MIT License
+- the Blood runtime and standard library, under the MIT License, with
+  third-party parts listed below, including Unicode data under the
+  Unicode License V3
+- the GNU C Library, Debian package glibc $glibc, under the GNU Lesser
+  General Public License 2.1 or later and the other licenses listed below
+- startup and support code from GCC, Debian package gcc-12 $gcc, under the
+  GNU General Public License 3 with the GCC Runtime Library Exception
+
+glibc-source.tar, beside this release's downloads at
+https://github.com/omsubsys/omsubsys/releases, holds the source of that glibc
+package. To use a changed glibc, build the programs with
+scripts/build-guest-binaries from the omsubsys source at the release's tag, with
+that glibc installed in scripts/Dockerfile.guest-build.
+TEXT
+    section 'omsubsys programs: MIT License' /license
+    section 'Blood: MIT License' /opt/blood/LICENSE
+    section 'Blood: third-party notices' /opt/blood/THIRD-PARTY-NOTICES.md
+    section 'Unicode License V3' /opt/blood/UNICODE-LICENSE.txt
+    section 'GNU C Library: copyright and licenses' /usr/share/doc/libc6-dev/copyright
+    section 'GNU Lesser General Public License 2.1' /usr/share/common-licenses/LGPL-2.1
+    section 'GCC: copyright and Runtime Library Exception' "$(readlink -f /usr/share/doc/libgcc-12-dev)/copyright"
+    section 'GNU General Public License 3' /usr/share/common-licenses/GPL-3
+} > "$notices"
+
+sed -i 's/^Types: deb$/Types: deb-src/' /etc/apt/sources.list.d/debian.sources
+apt-get update -qq
+mkdir /tmp/source
+cd /tmp/source
+apt-get source -qq --download-only "glibc=$glibc"
+ls glibc_*.dsc glibc_*.orig.tar.* glibc_*.debian.tar.* > /dev/null
+tar --sort=name --owner=0 --group=0 --numeric-owner -cf /out/glibc-source.tar glibc_*
+chmod 0644 "$notices" /out/glibc-source.tar
+IMAGE

@@ -60,10 +60,10 @@ for x86_64-unknown-linux-gnu from wgpu-native's Cargo.lock at tag v29.0.0.0,
 without build dependencies and procedural macros. The declared licences and the
 texts are those of the crates' own packages.
 
-It also contains the Rust standard library (Rust 1.91, MIT OR Apache-2.0),
-whose notices are not collected here.
+It also contains the Rust standard library (Rust 1.91, MIT OR Apache-2.0): see
+rust-library.html, the COPYRIGHT-library.html of the Rust 1.91.1 release.
 """)
-print("Gaps: these crates ship no licence or notice file in their package:")
+print("Gaps: these crates ship no licence or notice file in their package. See\nwgpu-native-more.txt:")
 print("".join(f"    {m}\n" for m in missing) or "    none\n")
 print("Crates\n======\n")
 print("\n".join(listing))

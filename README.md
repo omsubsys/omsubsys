@@ -216,3 +216,7 @@ the existing window, it can open a new one.
 
 Remove the marker and reopen omsubsys and its remote viewers to return to the
 direct bridge path. Installed versioned server binaries can stay on the guest.
+
+## License
+
+[MIT](LICENSE). You may use, change and share it, including commercially. Every copy must keep the copyright notice and the license text.

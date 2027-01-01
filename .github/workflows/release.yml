@@ -133,41 +133,46 @@ jobs:
           path: guest-server
           persist-credentials: false
 
+      # In the same Debian as the two bridges, so that all three programs hold the
+      # same GNU C Library. The image checks that the program is static.
       - name: Build and checksum static guest server
         working-directory: guest-server
         env:
           ARCH: ${{ matrix.arch }}
           SERVER_REVISION: ${{ steps.server.outputs.rev }}
-          BLOOD_TOOLCHAIN: local
-          BLOOD_CPU: generic
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$SERVER_REVISION"
           case "$ARCH" in
-            x86_64) asset=x86_64; checksum=22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a ;;
-            aarch64) asset=arm64; checksum=d91624e00ac7560d213b17b6e0e44bd147710971a15a4fbd6985bf6efb506d7e ;;
+            x86_64) docker_arch=amd64 ;;
+            aarch64) docker_arch=arm64 ;;
             *) exit 1 ;;
           esac
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/blood.tar.gz" \
-            "https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-$asset.tar.gz"
-          printf '%s  %s\n' "$checksum" "$RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
-          mkdir "$RUNNER_TEMP/blood"
-          tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends clang-16
+          docker build --target build --build-arg TARGETARCH="$docker_arch" --build-arg PACKAGE_DIR=. \
+            --build-arg ENTRY= --build-arg CC_WRAPPER=tests/clang-static \
+            -f ../omsubsys/scripts/Dockerfile.guest-build -t omsubsys-server-build .
+          container=$(docker create omsubsys-server-build)
           binary="omsubsys-server-$ARCH"
-          BLOOD_CC="$PWD/tests/clang-static" "$RUNNER_TEMP/blood/blood" build -o "$binary"
-          # A static executable has no interpreter and needs no libraries.
-          readelf -lW "$binary" > "$RUNNER_TEMP/program-headers"
-          readelf -dW "$binary" > "$RUNNER_TEMP/dynamic-section"
-          if grep -q INTERP "$RUNNER_TEMP/program-headers" || grep -q NEEDED "$RUNNER_TEMP/dynamic-section"; then
-            echo "$binary is not statically linked." >&2
-            exit 1
-          fi
-          cp "$binary" "../x11-bridge/$binary"
+          docker cp "$container:/program" "../x11-bridge/$binary"
+          docker rm "$container"
           cd ../x11-bridge
           "./$binary" --version
           sha256sum "$binary" > "$binary.sha256"
+
+      - name: Write the agents' notices and collect the C library's source
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          omsubsys/scripts/agent-notices notices "$ARCH" x11-bridge-blood wayland-bridge-blood omsubsys-server-build
+          cp "notices/linux-agents-NOTICES-$ARCH.txt" x11-bridge/
+
+      - name: Upload the C library's source
+        if: matrix.arch == 'x86_64'
+        uses: actions/upload-artifact@v4
+        with:
+          name: glibc-source
+          path: notices/glibc-source.tar
+          if-no-files-found: error
 
       - name: Upload Linux agent
         uses: actions/upload-artifact@v4
@@ -179,6 +184,7 @@ jobs:
             x11-bridge/wayland-bridge-agent-${{ matrix.arch }}.sha256
             x11-bridge/omsubsys-server-${{ matrix.arch }}
             x11-bridge/omsubsys-server-${{ matrix.arch }}.sha256
+            x11-bridge/linux-agents-NOTICES-${{ matrix.arch }}.txt
           if-no-files-found: error
 
   build-linux-deb:
@@ -229,7 +235,11 @@ jobs:
           for arch in aarch64 x86_64; do
             test -s "dist/linux-agents/omsubsys-server-$arch"
             test -s "dist/linux-agents/wayland-bridge-agent-$arch"
+            test -s "dist/linux-agents/linux-agents-NOTICES-$arch.txt"
           done
+          # One text covers both, if they were built from the same packages.
+          cmp dist/linux-agents/linux-agents-NOTICES-*.txt
+          cp dist/linux-agents/linux-agents-NOTICES-x86_64.txt dist/linux-agents/linux-agents-NOTICES.txt
           OMSUBSYS_LINUX_AGENTS=dist/linux-agents scripts/make-deb dist/linux dist/omsubsys.deb
 
       - name: Upload Linux package
@@ -299,6 +309,12 @@ jobs:
           path: omsubsys/dist/linux-agents
           merge-multiple: true
 
+      - name: Download the C library's source
+        uses: actions/download-artifact@v4
+        with:
+          name: glibc-source
+          path: omsubsys/dist
+
       - name: Download Linux package
         if: needs.build-linux-deb.result == 'success'
         uses: actions/download-artifact@v4
@@ -316,10 +332,14 @@ jobs:
           for arch in aarch64 x86_64; do
             test -s "dist/linux-agents/omsubsys-server-$arch"
             test -s "dist/linux-agents/wayland-bridge-agent-$arch"
+            test -s "dist/linux-agents/linux-agents-NOTICES-$arch.txt"
           done
+          # One text covers both, if they were built from the same packages.
+          cmp dist/linux-agents/linux-agents-NOTICES-*.txt
+          cp dist/linux-agents/linux-agents-NOTICES-x86_64.txt dist/linux-agents/linux-agents-NOTICES.txt
           make dmg
           mv dist/omsubsys.dmg "dist/omsubsys-${VERSION}-macos.dmg"
-          packages=("omsubsys-${VERSION}-macos.dmg")
+          packages=("omsubsys-${VERSION}-macos.dmg" glibc-source.tar)
           if [[ "$DEB_RESULT" == success ]]; then
             mv dist/omsubsys.deb "dist/omsubsys-${VERSION}-linux-amd64.deb"
             packages+=("omsubsys-${VERSION}-linux-amd64.deb")
@@ -333,6 +353,7 @@ jobs:
           path: |
             omsubsys/dist/*.dmg
             omsubsys/dist/*.deb
+            omsubsys/dist/glibc-source.tar
             omsubsys/dist/SHA256SUMS
           if-no-files-found: error
           retention-days: 30
@@ -350,9 +371,9 @@ jobs:
           args=(--verify-tag --generate-notes --notes "$(cat .github/release-install.md)" --title "$TAG")
           [[ "$VERSION" == *-* ]] && args+=(--prerelease)
           if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/*.dmg dist/*.deb dist/SHA256SUMS --clobber
+            gh release upload "$TAG" dist/*.dmg dist/*.deb dist/glibc-source.tar dist/SHA256SUMS --clobber
           else
-            gh release create "$TAG" "${args[@]}" dist/*.dmg dist/*.deb dist/SHA256SUMS
+            gh release create "$TAG" "${args[@]}" dist/*.dmg dist/*.deb dist/glibc-source.tar dist/SHA256SUMS
           fi
 
       - name: Publish rolling release
@@ -377,9 +398,9 @@ jobs:
             notes+=$'\n\n''**This build has no Linux package**: building it failed. Ignore the Linux steps below.'
           fi
           notes+=$'\n\n'"$(cat .github/release-install.md)"
-          # Without a .deb this is the .dmg and SHA256SUMS.
+          # Without a .deb this is the .dmg, glibc-source.tar and SHA256SUMS.
           shopt -s nullglob
-          assets=(dist/*.dmg dist/*.deb dist/SHA256SUMS)
+          assets=(dist/*.dmg dist/*.deb dist/glibc-source.tar dist/SHA256SUMS)
           if gh release view "$CHANNEL" >/dev/null 2>&1; then
             gh release edit "$CHANNEL" --target "$SHA" --title "$title" --notes "$notes" --prerelease
             # An earlier build's .deb would be stale, and SHA256SUMS would not list it.

@@ -41,7 +41,10 @@ The window toolkit draws with wgpu-native v29, which Ubuntu does not package.
 accepts headers under `/usr/include` or `/usr/local/include`, so a build machine
 has to copy them there.
 
-After changing the wgpu-native version, run `wgpu-notices` and check the gaps it
-lists. The other files in `licenses/` are copies from the Blood 0.0.23 toolchain
+After changing the wgpu-native version, run `wgpu-notices`, and put notices for the
+gaps it lists in `licenses/wgpu-native-more.txt`. `licenses/rust-library.html` is
+`COPYRIGHT-library.html` from the Rust release wgpu-native is built with. The
+notices for the Linux agents come from `scripts/agent-notices`, which the release
+runs on the images that built them. The other files in `licenses/` are copies from the Blood 0.0.23 toolchain
 and from the generated Wayland code in Blood's `ui` package; replace them when
 the toolchain changes.
