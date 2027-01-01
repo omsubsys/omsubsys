@@ -1,0 +1,412 @@
+#!/usr/bin/env python3
+"""Guest side of docs/contracts/first-boot-seed.md.
+
+Reads the one-use seed media, provisions the owner, pins the seeded SSH host
+key, enables key-only sshd and writes one completion or error signal. The seed
+media is a filesystem labelled OMSSEED holding the two contract files; the
+contract does not name a media format, see docs/vm-image-x64.md.
+
+The validation mirrors src/vmcontract (seed.blood, ssh.blood, text.blood).
+"""
+import base64, binascii, hashlib, json, os, pwd, re, stat, struct, subprocess, sys, time
+
+SEED_LABEL = "OMSSEED"
+SEED_MANIFEST = "seed.json"
+SEED_KEY = "ssh_host_ed25519_key"
+HOST_KEY = "/etc/ssh/ssh_host_ed25519_key"
+SIGNAL_DIR = "/var/lib/omsubsys/first-boot"
+COMPLETE = SIGNAL_DIR + "/complete.json"
+ERROR = SIGNAL_DIR + "/error.json"
+MOUNT = "/run/omsubsys-seed"
+PROVISIONING = "/var/lib/omarchy/provisioning"
+ACCOUNT = "/usr/lib/omsubsys/provision-account"
+
+
+class Failure(Exception):
+    def __init__(self, stage, code, message):
+        super().__init__(message)
+        self.stage, self.code, self.message = stage, code, message
+
+
+def invalid(message):
+    return Failure("validate-seed", "invalid-seed", message)
+
+
+# --- validation --------------------------------------------------------------
+
+def unique(pairs):
+    out = {}
+    for key, value in pairs:
+        if key in out:
+            raise invalid("repeated field in seed.json")
+        out[key] = value
+    return out
+
+
+def no_constant(_):
+    raise invalid("seed.json is not JSON")
+
+
+def load_json(data):
+    if len(data) > 64 * 1024:
+        raise invalid("seed.json is too large")
+    try:
+        text = data.decode("utf-8")
+        doc = json.loads(text, object_pairs_hook=unique, parse_constant=no_constant)
+        # A lone surrogate escape names no character.
+        json.dumps(doc, ensure_ascii=False).encode("utf-8")
+    except Failure:
+        raise
+    except (ValueError, UnicodeError, RecursionError):
+        raise invalid("seed.json is not JSON") from None
+    return doc
+
+
+def obj(value, names, where):
+    if not isinstance(value, dict) or set(value) != set(names):
+        raise invalid(where + " does not have exactly the contract's fields")
+    return value
+
+
+def string(value, where):
+    if not isinstance(value, str):
+        raise invalid(where + " is not a string")
+    return value
+
+
+def provisioning_id(value):
+    if not isinstance(value, str) or not re.fullmatch(
+            r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}", value):
+        raise invalid("provisioning_id is not a lowercase UUID v4")
+    return value
+
+
+def control(value):
+    return any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in value)
+
+
+P = 2 ** 255 - 19
+D = -121665 * pow(121666, -1, P) % P
+
+
+def weak_or_noncanonical(key):
+    """True for a non-canonical or small-order Ed25519 point."""
+    y = int.from_bytes(key, "little")
+    sign, y = y >> 255, y & ((1 << 255) - 1)
+    if y >= P:
+        return True
+    xx = (y * y - 1) * pow(D * y * y + 1, -1, P) % P
+    x = pow(xx, (P + 3) // 8, P)
+    if (x * x - xx) % P:
+        x = x * pow(2, (P - 1) // 4, P) % P
+    if (x * x - xx) % P:
+        return True  # not on the curve
+    if x == 0 and sign:
+        return True
+    if (x & 1) != sign:
+        x = P - x
+    point = (x, y)
+    for _ in range(3):  # multiply by the cofactor
+        (ax, ay) = point
+        t = D * ax * ax * ay * ay % P
+        point = (2 * ax * ay * pow(1 + t, -1, P) % P, (ay * ay + ax * ax) * pow(1 - t, -1, P) % P)
+    return point == (0, 1)
+
+
+def public_key(line, where):
+    """One `ssh-ed25519 <base64> [comment]` line; returns the canonical base64."""
+    line = string(line, where)
+    if (not line or len(line.encode()) > 1024 or line != line.strip() or control(line)
+            or not line.startswith("ssh-ed25519 ")):
+        raise invalid(where + " is not an ssh-ed25519 public key line")
+    fields = line[len("ssh-ed25519"):].lstrip(" \t")
+    payload = re.split(r"[ \t]", fields, maxsplit=1)
+    encoded = payload[0]
+    if len(payload) == 2:
+        comment = payload[1].strip()
+        if not comment or len(comment.encode()) > 256:
+            raise invalid(where + " has a bad comment")
+    try:
+        wire = base64.b64decode(encoded.encode("ascii"), validate=True)
+    except (binascii.Error, UnicodeError):
+        raise invalid(where + " is not base64") from None
+    prefix = struct.pack(">I", 11) + b"ssh-ed25519" + struct.pack(">I", 32)
+    if len(wire) != 51 or wire[:19] != prefix or base64.b64encode(wire).decode() != encoded:
+        raise invalid(where + " is not a canonical ssh-ed25519 key")
+    if weak_or_noncanonical(wire[19:]):
+        raise invalid(where + " is a weak key")
+    return encoded
+
+
+def password_hash(value):
+    value = string(value, "sudo.password_hash")
+    m = re.fullmatch(r"\$6\$(?:rounds=([0-9]{1,9})\$)?[./0-9A-Za-z]{1,16}\$[./0-9A-Za-z]{86}", value)
+    if not m or len(value) > 256 or (m.group(1) and int(m.group(1)) < 1000):
+        raise invalid("sudo.password_hash is not a SHA-512 crypt hash")
+    return value
+
+
+def parse_seed(data):
+    root = obj(load_json(data), ["schema_version", "provisioning_id", "guest", "sudo", "sshd", "guest_host_key"],
+               "seed.json")
+    guest = obj(root["guest"], ["username", "hostname", "authorized_ssh_public_key"], "guest")
+    sudo = obj(root["sudo"], ["scheme", "password_hash"], "sudo")
+    sshd = obj(root["sshd"], ["enabled", "password_authentication", "permit_root_login"], "sshd")
+    host = obj(root["guest_host_key"], ["algorithm", "public_key", "private_key_file"], "guest_host_key")
+    if type(root["schema_version"]) is not int or root["schema_version"] != 1:
+        raise invalid("unsupported schema_version")
+    username = string(guest["username"], "guest.username")
+    if not re.fullmatch(r"[a-z_][a-z0-9_-]{0,30}", username) or username == "root":
+        raise invalid("guest.username is not allowed")
+    hostname = string(guest["hostname"], "guest.hostname")
+    if not re.fullmatch(r"[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?", hostname):
+        raise invalid("guest.hostname is not allowed")
+    if sudo["scheme"] != "sha512-crypt":
+        raise invalid("sudo.scheme is not sha512-crypt")
+    if (sshd["enabled"] is not True or sshd["password_authentication"] is not False
+            or sshd["permit_root_login"] is not False):
+        raise invalid("sshd must be enabled, key only and without root login")
+    if host["algorithm"] != "ssh-ed25519":
+        raise invalid("guest_host_key.algorithm is not ssh-ed25519")
+    if host["private_key_file"] != SEED_KEY:
+        raise invalid("guest_host_key.private_key_file is not " + SEED_KEY)
+    seed = {
+        "provisioning_id": provisioning_id(root["provisioning_id"]),
+        "username": username,
+        "hostname": hostname,
+        "client_key": public_key(guest["authorized_ssh_public_key"], "guest.authorized_ssh_public_key"),
+        "password_hash": password_hash(sudo["password_hash"]),
+        "host_key": public_key(host["public_key"], "guest_host_key.public_key"),
+    }
+    if seed["client_key"] == seed["host_key"]:
+        raise invalid("the host key must differ from the client key")
+    return seed
+
+
+# --- files ---------------------------------------------------------------------
+
+def run(stage, code, *argv, **kw):
+    r = subprocess.run(argv, capture_output=True, text=True, **kw)
+    if r.returncode:
+        print(f"first-boot: {argv[0]} exited {r.returncode}: {r.stderr.strip()[-500:]}", file=sys.stderr)
+        raise Failure(stage, code, f"{os.path.basename(argv[0])} exited with status {r.returncode}")
+    return r.stdout
+
+
+def sync_dir(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def write_atomic(path, data, mode):
+    tmp = path + ".tmp"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, mode), "wb") as f:
+        os.fchmod(f.fileno(), mode)
+        f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
+    os.rename(tmp, path)
+    sync_dir(os.path.dirname(path))
+
+
+def read_regular(path, limit):
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with open(fd, "rb") as f:
+        if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+            raise invalid("a seed file is not a regular file")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise invalid("a seed file is too large")
+    return data
+
+
+def destroy_seed():
+    """Overwrite and delete the seed files. Best effort: the host still destroys
+    the media."""
+    ok = True
+    for name in (SEED_KEY, SEED_MANIFEST):
+        path = os.path.join(MOUNT, name)
+        try:
+            if not os.path.lexists(path):
+                continue
+            if not os.path.islink(path):
+                with open(path, "r+b") as f:
+                    size = os.fstat(f.fileno()).st_size
+                    f.write(b"\0" * min(size, 1 << 20))
+                    f.flush()
+                    os.fsync(f.fileno())
+            os.unlink(path)
+        except OSError as e:
+            print(f"first-boot: could not delete {name} from the seed: {e.strerror}", file=sys.stderr)
+            ok = False
+    os.sync()
+    return ok
+
+
+def signal(path, record):
+    os.makedirs(SIGNAL_DIR, mode=0o755, exist_ok=True)
+    os.chmod(os.path.dirname(SIGNAL_DIR), 0o755)
+    os.chmod(SIGNAL_DIR, 0o755)
+    write_atomic(path, (json.dumps(record) + "\n").encode(), 0o644)
+
+
+def now():
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+
+# --- stages ----------------------------------------------------------------------
+
+def find_seed(wait):
+    device = "/dev/disk/by-label/" + SEED_LABEL
+    deadline = time.monotonic() + wait
+    while True:
+        subprocess.run(["udevadm", "settle", "--timeout=10"], check=False)
+        if os.path.exists(device):
+            return os.path.realpath(device)
+        if time.monotonic() >= deadline:
+            return None
+        time.sleep(1)
+
+
+def import_host_key(seed):
+    stage, code = "import-host-key", "host-key-import-failed"
+    staged = HOST_KEY + ".seed"
+    try:
+        data = read_regular(os.path.join(MOUNT, SEED_KEY), 16 * 1024)
+        with open(os.open(staged, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        derived = run(stage, code, "ssh-keygen", "-y", "-P", "", "-f", staged).split()
+        if derived[:2] != ["ssh-ed25519", seed["host_key"]]:
+            raise Failure(stage, "host-key-mismatch", "the seed's private key does not match its public key")
+        os.rename(staged, HOST_KEY)
+        write_atomic(HOST_KEY + ".pub", f"ssh-ed25519 {seed['host_key']}\n".encode(), 0o644)
+        os.unlink(os.path.join(MOUNT, SEED_KEY))
+        os.sync()
+    finally:
+        if os.path.exists(staged):
+            os.unlink(staged)
+
+
+def create_account(seed):
+    user = seed["username"]
+    # The contract allows names of system accounts, which must not be taken over.
+    for lookup, name in (("passwd", user), ("group", user)):
+        if subprocess.run(["getent", lookup, name], capture_output=True).returncode == 0:
+            raise Failure("create-account", "username-taken", "the username already exists in the image")
+    os.makedirs(PROVISIONING, exist_ok=True)
+    write_atomic(PROVISIONING + "/authorized_keys", f"ssh-ed25519 {seed['client_key']}\n".encode(), 0o600)
+    # The hash goes on stdin, never on a command line.
+    run("create-account", "account-setup-failed", ACCOUNT, user, seed["hostname"],
+        input=seed["password_hash"] + "\n")
+    try:
+        entry = pwd.getpwnam(user)
+    except KeyError:
+        raise Failure("create-account", "account-missing", "the account was not created") from None
+    try:
+        keys = read_regular(entry.pw_dir + "/.ssh/authorized_keys", 4096).decode()
+    except (OSError, UnicodeError):
+        keys = ""
+    if keys != f"ssh-ed25519 {seed['client_key']}\n":
+        raise Failure("authorized-key", "authorized-key-failed", "the authorized key was not installed")
+    with open("/etc/shadow") as f:
+        shadow = {line.split(":")[0]: line.split(":")[1] for line in f}
+    if shadow.get(user) != seed["password_hash"]:
+        raise Failure("sudo-credential", "credential-failed", "the sudo credential was not applied")
+    if not shadow.get("root", "").startswith(("!", "*")):
+        raise Failure("sudo-credential", "root-not-locked", "root is not locked")
+
+
+def configure_sshd():
+    stage, code = "configure-sshd", "sshd-config-failed"
+    write_atomic("/etc/ssh/sshd_config.d/00-omsubsys.conf",
+                 b"HostKey /etc/ssh/ssh_host_ed25519_key\n"
+                 b"PubkeyAuthentication yes\n"
+                 b"PasswordAuthentication no\n"
+                 b"KbdInteractiveAuthentication no\n"
+                 b"PermitRootLogin no\n", 0o644)
+    effective = run(stage, code, "sshd", "-T").splitlines()
+    for setting in ("pubkeyauthentication yes", "passwordauthentication no",
+                    "kbdinteractiveauthentication no", "permitrootlogin no",
+                    "hostkey /etc/ssh/ssh_host_ed25519_key"):
+        if setting not in effective:
+            raise Failure(stage, code, "sshd does not have the required setting: " + setting.split()[0])
+    if sum(line.startswith("hostkey ") for line in effective) != 1:
+        raise Failure(stage, code, "sshd has more than the seeded host key")
+    run(stage, "firewall-failed", "ufw", "allow", "22/tcp")
+
+
+def enable_sshd():
+    run("enable-sshd", "sshd-start-failed", "systemctl", "enable", "sshd.service")
+    run("enable-sshd", "sshd-start-failed", "systemctl", "restart", "sshd.service")
+    run("enable-sshd", "sshd-start-failed", "systemctl", "is-active", "sshd.service")
+
+
+def provisioned():
+    return (os.path.lexists(COMPLETE) or os.path.lexists(ERROR)
+            or any(1000 <= e.pw_uid < 60000 for e in pwd.getpwall()))
+
+
+def main():
+    os.umask(0o077)
+    done = provisioned()
+    device = find_seed(0 if done else int(os.environ.get("OMSUBSYS_SEED_WAIT", "60")))
+    if device is None:
+        if not done:
+            # Without a seed there is no provisioning_id to signal with.
+            print("first-boot: no seed media (filesystem label OMSSEED); nothing was provisioned")
+            return 1
+        return 0
+    os.makedirs(MOUNT, mode=0o700, exist_ok=True)
+    subprocess.run(["mount", "-t", "vfat", "-o", "rw,nosuid,nodev,noexec,umask=077", device, MOUNT], check=True)
+    ident = None
+    try:
+        if done:
+            # Refused: the disk is provisioned. The secrets still go.
+            print("first-boot: this disk is already provisioned; refusing the seed")
+            destroy_seed()
+            return 1
+        try:
+            data = read_regular(os.path.join(MOUNT, SEED_MANIFEST), 64 * 1024)
+            try:
+                doc = json.loads(data)
+                ident = provisioning_id(doc["provisioning_id"])
+            except Exception:
+                pass
+            seed = parse_seed(data)
+            ident = seed["provisioning_id"]
+            import_host_key(seed)
+            create_account(seed)
+            configure_sshd()
+            enable_sshd()
+            if not destroy_seed():
+                raise Failure("enable-sshd", "seed-cleanup-failed", "the seed files could not be deleted")
+            key = base64.b64decode(seed["host_key"])
+            fingerprint = "SHA256:" + base64.b64encode(hashlib.sha256(key).digest()).decode().rstrip("=")
+            signal(COMPLETE, {"schema_version": 1, "provisioning_id": ident, "status": "complete",
+                              "ssh_host_key_fingerprint_sha256": fingerprint, "completed_at": now()})
+            print("first-boot: complete")
+            return 0
+        except Exception as e:
+            if not isinstance(e, Failure):
+                print(f"first-boot: {type(e).__name__}", file=sys.stderr)
+                e = Failure("validate-seed" if ident is None else "first-boot", "internal-error",
+                            f"unexpected {type(e).__name__} during first boot")
+            subprocess.run(["systemctl", "disable", "--now", "sshd.service"], check=False)
+            destroy_seed()
+            print(f"first-boot: failed at {e.stage}: {e.message}", file=sys.stderr)
+            if ident is not None:
+                signal(ERROR, {"schema_version": 1, "provisioning_id": ident, "status": "error",
+                               "stage": e.stage, "code": e.code, "message": e.message[:1000],
+                               "failed_at": now()})
+            return 1
+    finally:
+        subprocess.run(["umount", MOUNT], check=False)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

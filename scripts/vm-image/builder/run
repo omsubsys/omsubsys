@@ -1,0 +1,128 @@
+#!/bin/bash
+# Runs as root in the Omarchy ISO's live system inside the builder VM: install
+# with Omarchy's own installer in deferred-provisioning mode, without LUKS, then
+# add what a Hyper-V guest needs and remove everything that identifies this
+# install.
+set -euo pipefail
+exec >/dev/ttyS0 2>&1
+drive=/run/oms
+report=/run/oms-report
+disk=/dev/disk/by-id/virtio-omsimage
+mkdir -p "$report"
+finish() {
+    status=$?
+    ((status == 0)) && echo ok >"$report/status" || echo failed >"$report/status"
+    cp /var/log/omarchy-install.log "$report/" 2>/dev/null || true
+    tar -C "$report" -cf /dev/disk/by-id/virtio-omsreport . || true
+    echo "vm-image builder: exit $status"
+}
+trap finish EXIT
+. "$drive/settings"
+# The live system's own wizard must not run beside this.
+systemctl stop getty@tty1.service
+# systemd.run= boots only as far as kernel-command-line.target, which leaves out
+# D-Bus; the installer asks localed and others over it.
+systemctl start dbus.socket
+localectl list-keymaps >/dev/null
+
+# Omarchy's installer insists on LUKS. A disk that must boot unattended would
+# need its key on it, and every copy of the image would share the volume key,
+# so this image is not encrypted. The installed system supports that (its
+# first-boot program checks for an encrypted root).
+cp -a /usr/share/omarchy-iso/orchestrator /run/orchestrator
+python3 -I - /run/orchestrator/phases_impl.py <<'PY'
+import pathlib, sys
+path = pathlib.Path(sys.argv[1])
+source = path.read_text()
+def replace(old, new):
+    global source
+    assert source.count(old) == 1, "installer changed: " + old.strip()
+    source = source.replace(old, new)
+
+
+def skip(signature):
+    """Make the function with this signature return at once."""
+    assert source.count(signature) == 1, "installer changed: " + signature
+    start = source.index("\n", source.index(":\n", source.index(signature))) + 1
+    global_source(source[:start] + "    return  # omsubsys: unencrypted VM image\n" + source[start:])
+
+
+def global_source(text):
+    global source
+    source = text
+
+
+# What insists on LUKS: the check of the configuration, the staging of the
+# install key that first boot would re-key, and two of the final checks.
+skip("def verify_disk_encryption(")
+skip("def _stage_provisioning_luks_unlock(")
+replace('    if not all("cryptdevice=" in cmdline for cmdline in cmdlines):\n',
+        '    if False:  # omsubsys: unencrypted VM image\n')
+replace('    for required in (provisioning_dir / "luks-key", ctx.target / PROVISION_KEYFILE):\n'
+        '        if not required.exists():\n',
+        '    return  # omsubsys: unencrypted VM image\n'
+        '    for required in (provisioning_dir / "luks-key", ctx.target / PROVISION_KEYFILE):\n'
+        '        if not required.exists():\n')
+path.write_text(source)
+PY
+mount --bind /run/orchestrator /usr/share/omarchy-iso/orchestrator
+
+mkdir -p /run/oms-config
+python3 -I - "$(readlink -f "$disk")" "$disk_gib" <<'PY'
+import json, sys
+device, gib = sys.argv[1], int(sys.argv[2])
+M, G = 1024 ** 2, 1024 ** 3
+esp_start, esp_size = M, 2 * G
+root_start = esp_start + esp_size
+size = lambda v: {"sector_size": {"unit": "B", "value": 512}, "unit": "B", "value": v}
+part = lambda **kw: dict(dev_path=None, status="create", type="primary", **kw)
+config = {
+    "app_config": None, "archinstall-language": "English", "auth_config": {},
+    "audio_config": {"audio": "pipewire"},
+    "bootloader_config": {"bootloader": "Limine", "uki": False, "removable": False},
+    "custom_commands": [],
+    "omarchy_install": {"mode": "full_disk", "defer_provisioning": True, "target_mount": "/mnt",
+                        "boot": {"esp_mount": "/boot", "esp_path": "/EFI/limine",
+                                 "efi_binary": "limine_x64.efi", "enable_fallback": True},
+                        "storage": {"kernel": "linux-omarchy"}},
+    "disk_config": {"config_type": "default_layout", "device_modifications": [{
+        "device": device, "wipe": True, "partitions": [
+            part(btrfs=[], flags=["boot", "esp"], fs_type="fat32", mount_options=[], mountpoint="/boot",
+                 obj_id="ea21d3f2-82bb-49cc-ab5d-6f81ae94e18d", size=size(esp_size), start=size(esp_start)),
+            part(btrfs=[{"mountpoint": m, "name": n} for m, n in
+                        (("/", "@"), ("/home", "@home"), ("/var/log", "@log"), ("/var/cache/pacman/pkg", "@pkg"))],
+                 flags=[], fs_type="btrfs", mount_options=["noatime", "compress=zstd:1"], mountpoint=None,
+                 obj_id="8c2c2b92-1070-455d-b76a-56263bab24aa",
+                 size=size(gib * G - root_start - M), start=size(root_start))]}]},
+    "hostname": "omarchy", "kernels": ["linux-omarchy"], "network_config": {"type": "iso"},
+    "ntp": True, "parallel_downloads": 8, "script": None, "services": [], "swap": True, "timezone": "UTC",
+    "locale_config": {"kb_layout": "us", "sys_enc": "UTF-8", "sys_lang": "en_US.UTF-8"},
+    "mirror_config": {"custom_repositories": [], "mirror_regions": {}, "optional_repositories": [],
+                      "custom_servers": [{"url": "https://mirror.omarchy.org/$repo/os/$arch"}]},
+    "packages": ["base-devel", "git", "omarchy-keyring", "omarchy-settings", "omarchy"],
+    "profile_config": {"gfx_driver": None, "greeter": None, "profile": {}},
+    "version": "3.0.9",
+}
+open("/run/oms-config/user_configuration.json", "w").write(json.dumps(config, indent=1))
+PY
+touch /run/oms-config/defer-provisioning
+# Required, and empty: a deferred install creates no account.
+echo '{"users": []}' >/run/oms-config/user_credentials.json
+
+# The environment the ISO's /root/.automated_script.sh gives the installer.
+export HOME=/root TERM=linux
+export OMARCHY_MIRROR="$(cat /root/omarchy_mirror)"
+export OMARCHY_ISO_REF="$(cat /root/omarchy_iso_ref 2>/dev/null || true)"
+[[ ! -f /usr/share/omarchy-iso/package-targets ]] || {
+    . /usr/share/omarchy-iso/package-targets
+    export OMARCHY_RUNTIME_PACKAGE OMARCHY_SETTINGS_PACKAGE OMARCHY_NVIM_PACKAGE
+}
+export OMARCHY_PATH=/usr/share/omarchy
+export OMARCHY_INSTALL=$OMARCHY_PATH/install
+export OMARCHY_INSTALL_LOG_FILE=/var/log/omarchy-install.log
+cd /root
+omarchy-iso-install --config /run/oms-config/user_configuration.json --creds /run/oms-config/user_credentials.json \
+    --defer-provisioning-file /run/oms-config/defer-provisioning </dev/null 2>&1 |
+    tee -a /var/log/omarchy-install.log
+
+bash "$drive/customize" "$(readlink -f "$disk")" "$drive" "$report"

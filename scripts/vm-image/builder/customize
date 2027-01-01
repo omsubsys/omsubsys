@@ -1,0 +1,108 @@
+#!/bin/bash
+# customize DISK DRIVE REPORT: make Omarchy's deferred-provisioning install,
+# mounted at /mnt, into the Hyper-V image. Runs in the builder VM.
+set -euo pipefail
+disk=$1
+drive=$2
+report=$3
+in_target() { arch-chroot /mnt "$@"; }
+mountpoint -q /mnt || mount -o subvol=@ "${disk}2" /mnt
+mountpoint -q /mnt/home || mount -o subvol=@home "${disk}2" /mnt/home
+mountpoint -q /mnt/var/log || mount -o subvol=@log "${disk}2" /mnt/var/log
+mountpoint -q /mnt/var/cache/pacman/pkg || mount -o subvol=@pkg "${disk}2" /mnt/var/cache/pacman/pkg
+mountpoint -q /mnt/boot || mount "${disk}1" /mnt/boot
+mountpoint -q /mnt/var/lib/omarchy/boot || mount -o subvol=@omarchy-boot "${disk}2" /mnt/var/lib/omarchy/boot
+
+# Packages, each with a signature the ISO's Arch keyring trusts.
+mkdir -p /mnt/root/oms-packages
+cp "$drive"/packages/* /mnt/root/oms-packages/
+printf '[options]\nArchitecture = auto\nLocalFileSigLevel = Required\n' >/mnt/root/oms-packages/pacman.conf
+in_target bash -c 'pacman --config /root/oms-packages/pacman.conf --noconfirm -U --needed /root/oms-packages/*.pkg.tar.zst'
+rm -rf /mnt/root/oms-packages
+in_target systemctl enable hv_kvp_daemon.service hv_vss_daemon.service
+
+# First boot. Omarchy's interactive setup is disarmed: identity comes only from
+# the seed media. Its pending marker stays for the functions first boot reuses.
+rm /mnt/etc/systemd/system/multi-user.target.wants/omarchy-provision-owner.service
+install -Dm755 "$drive/guest/first-boot" /mnt/usr/lib/omsubsys/first-boot
+install -Dm755 "$drive/guest/provision-account" /mnt/usr/lib/omsubsys/provision-account
+install -Dm755 "$drive/guest/machine-setup" /mnt/usr/lib/omsubsys/machine-setup
+install -m644 "$drive"/guest/*.service /mnt/etc/systemd/system/
+in_target systemctl enable omsubsys-first-boot.service omsubsys-machine-setup.service
+# sshd runs only once seeded, with only the seeded key.
+in_target systemctl disable sshd.service
+in_target systemctl mask sshdgenkeys.service sleep.target suspend.target hibernate.target hybrid-sleep.target
+
+# A headless session that nobody sits at must not idle-lock, and Xwayland pixels
+# follow Hyprland's logical size (as on the Mac's VM).
+skel=/mnt/etc/skel/.local/state/omarchy
+install -d "$skel/indicators" "$skel/toggles/hypr"
+touch "$skel/indicators/stay-awake"
+printf '%s\n' 'hl.config({ xwayland = { force_zero_scaling = false } })' >"$skel/toggles/hypr/zzz-omsubsys.lua"
+
+# The initramfs and boot images, named for a placeholder machine.
+install -m644 "$drive/guest/mkinitcpio-hyperv.conf" /mnt/etc/mkinitcpio.conf.d/zz-omsubsys-hyperv.conf
+# arch-chroot puts its own tmpfs on /tmp.
+printf '00000000000000000000000000000000\n' >/mnt/root/placeholder-machine-id
+rm -f /mnt/boot/EFI/Linux/omarchy-*.efi /mnt/var/lib/omarchy/boot/published/omarchy-*
+in_target env OMARCHY_BOOT_MACHINE_ID=/root/placeholder-machine-id OMARCHY_PATH=/usr/share/omarchy omarchy-boot-rebuild
+ls -l /mnt/boot/EFI/Linux
+cat /mnt/boot/loader/loader.conf
+compgen -G '/mnt/boot/EFI/Linux/omarchy-00000000-*.efi' >/dev/null
+[[ $(compgen -G '/mnt/boot/EFI/Linux/*.efi' | wc -l) == 1 ]]
+[[ -s /mnt/boot/EFI/BOOT/BOOTX64.EFI ]]
+
+# What the initramfs in the boot image really holds.
+uki=$(compgen -G '/mnt/boot/EFI/Linux/*.efi')
+objcopy -O binary --only-section=.initrd "$uki" /mnt/root/initrd.img
+objcopy -O binary --only-section=.cmdline "$uki" "$report/cmdline.txt"
+in_target lsinitcpio /root/initrd.img >"$report/initramfs.txt"
+for module in hv_vmbus hv_storvsc sd_mod hv_netvsc hyperv-keyboard hyperv_drm hv_utils; do
+    # A driver built into the kernel needs no file.
+    grep -qE "/${module//[-_]/[-_]}\.ko(\.[a-z]+)?$" "$report/initramfs.txt" ||
+        grep -qE "/${module//[-_]/[-_]}\.ko$" <(cat /mnt/usr/lib/modules/*/modules.builtin) ||
+        { echo "missing from the initramfs: $module"; exit 1; }
+done
+
+rm /mnt/root/initrd.img /mnt/root/placeholder-machine-id
+
+# Identity and leftovers of this install. Nothing below may survive.
+for sub in /mnt/.snapshots/*/snapshot; do [[ -e $sub ]] && btrfs subvolume delete "$sub"; done
+rm -rf /mnt/.snapshots/*
+top=$(mktemp -d)
+mount -o subvolid=5 "${disk}2" "$top"
+# The factory snapshot predates this cleanup.
+[[ ! -e $top/@factory ]] || btrfs subvolume delete "$top/@factory"
+btrfs subvolume list "$top" >"$report/subvolumes.txt"
+umount "$top"
+: >/mnt/etc/machine-id
+rm -rf /mnt/var/lib/dbus/machine-id /mnt/etc/ssh/ssh_host_* /mnt/etc/pacman.d/gnupg \
+    /mnt/var/lib/systemd/random-seed /mnt/var/lib/systemd/credential.secret /mnt/boot/loader/random-seed \
+    /mnt/var/lib/NetworkManager/* /mnt/etc/NetworkManager/system-connections/* /mnt/root/.ssh/* \
+    /mnt/root/.bash_history /mnt/root/.gnupg
+find /mnt/tmp /mnt/var/tmp /mnt/var/cache/pacman/pkg -mindepth 1 -delete
+find /mnt/var/log -type f -delete
+rm -rf /mnt/var/log/journal/* /mnt/var/log/archinstall
+in_target usermod --password '!' root
+rm -f /mnt/etc/shadow- /mnt/etc/passwd- /mnt/etc/group- /mnt/etc/gshadow-
+
+awk -F: '$3 >= 1000 && $3 < 60000 { exit 1 }' /mnt/etc/passwd
+# Only locked or passwordless-and-unusable accounts.
+awk -F: '$2 !~ /^[!*]/ { print "usable password: " $1; bad = 1 } END { exit bad }' /mnt/etc/shadow
+! compgen -G '/mnt/etc/ssh/ssh_host_*' >/dev/null
+[[ -z $(find /mnt/home /mnt/root /mnt/etc -name 'authorized_keys*' 2>/dev/null) ]]
+[[ ! -e /mnt/var/lib/omarchy/provisioning/luks-key ]]
+
+# The package list and licences, for the provenance record.
+in_target pacman -Q >"$report/packages.txt"
+in_target bash -c 'LC_ALL=C pacman -Qi' | awk -F' *: ' '
+    /^Name/ { n = $2 } /^Licenses/ { l = $2 } /^Validated By/ { print n "\t" l }' >"$report/licenses.tsv"
+
+# Rewrite every block group and discard what that frees, so that nothing deleted
+# above survives in free space of the shipped disk.
+sync
+btrfs balance start --full-balance /mnt >/dev/null
+sync
+fstrim -v /mnt
+fstrim -v /mnt/boot
+umount -R /mnt
