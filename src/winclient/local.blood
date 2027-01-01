@@ -403,6 +403,8 @@ priv fn build_vm(job: LocalJob, id: str, name: str, user: str, specs: omcore.VmS
     if winlocalvm.read_record(store, id)? is .None {
         let problem = source_problem(job.source)
         if !problem.is_empty() { fail image_failed(problem) }
+        // Before gigabytes are copied or downloaded for nothing.
+        winlocalvm.check_host(requirements())?
         let cache = image_result(try winvm.BaseImageCache.open("${job.paths.directory}\\images"))?
         let .Some(arch) = job.arch else { fail image_failed("This processor is not supported.") }
         let base = if job.source.file.is_empty() {

@@ -87,7 +87,7 @@ pub fn classify(state: u16, uptime_ms: u64, guest: HvGuest) -> VmState {
     }
 }
 
-priv fn lower_path(path: str) -> str { std.text.lower(path.replace("/", "\\")) }
+pub fn lower_path(path: str) -> str { std.text.lower(path.replace("/", "\\")) }
 
 pub fn same_path(a: str, b: str) -> bool { lower_path(a) == lower_path(b) }
 

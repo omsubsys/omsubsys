@@ -20,6 +20,7 @@ pub const SECRETS_FILE: str = "provision.dpapi"
 pub const PROVISION_LOG_FILE: str = "provision-ssh.log"
 pub const KEY_DIRECTORY: str = "keys"
 
+priv const TURNED_OFF: str = "The VM turned off before setup finished. Retry setup."
 priv const SECRETS_SCHEMA: u64 = 1
 /// The identity is saved; the VM was never started with its seed.
 priv const SEED_PREPARED: str = "prepared"
@@ -495,7 +496,7 @@ priv fn wait_for_signal(store: VmStore, id: str, paths: omcore.Paths, secrets: S
         let why = look_for_signal(store, id, paths, secrets, within(timeout_ms, waited, 30u64), cancel)?
         if why.is_empty() { return }
         if machine_of(require_record(store, id)?)?.state == STATE_OFF {
-            fail VmError.NotReady { state: "it stopped before first boot finished. Retry to resume" }
+            fail VmError.Guest { message: TURNED_OFF.clone() }
         }
         if spent(timeout_ms, waited, from) {
             fail VmError.TimedOut {
@@ -644,8 +645,9 @@ priv fn run_provision(store: VmStore, request: ProvisionRequest, paths: omcore.P
 
     enter(mut reached, progress, .WaitingForBoot)
     let state = wait_for_boot(store, id, timeouts.boot_ms, cancel)?
+    if state is .Stopped { fail VmError.Guest { message: TURNED_OFF.clone() } }
     if !(state is .Running { .. }) {
-        fail VmError.TimedOut { what: "the VM to boot (state: $state)" }
+        fail VmError.TimedOut { what: "the VM to boot (${state.describe()})" }
     }
     GuestLink.reached("booted")?
 

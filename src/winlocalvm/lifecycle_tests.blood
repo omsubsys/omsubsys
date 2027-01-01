@@ -273,6 +273,21 @@ test "a changed address is found again under the same identity" {
 }
 
 @target(os: "windows")
+test "a paused VM is said to be paused, not by an internal name" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        FakeHost.put(HvMachine { id: GUID, name: "Work", marker: marker(ID), state: 9u16, uptime_ms: 600000 })
+        let said = "The VM is not ready: it is paused."
+        assert (try resolve_endpoint(l.store, ID, "dev")) is .Err(asked) && asked.message() == said
+        assert (try stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")) is .Err(stopped) && stopped.message() == said
+        assert (try restart(l.store, ID, test_paths(temp.path()), "dev")) is .Err(again) && again.message() == said
+    } }
+}
+
+@target(os: "windows")
 test "stop asks the guest, force stop needs confirming, restart does both" {
     provide { std.sys.Host } { provide { HyperV.Fake } {
         let temp = std.r#test.TempDir.with_prefix("vms")?
@@ -630,13 +645,19 @@ test "another account's omsubsys VM with a disk this one may not see does not bl
         defer std.r#test.TempDir.close_quiet(move temp)
         let l = lab(temp.path())?
         ready(l)?
-        let theirs = "${temp.path()}\\theirs.vhdx"
+        let their_id = "ffffffffffffffffffffffffffffffff"
+        let theirs = "${temp.path()}\\other\\vms\\$their_id\\disk.vhdx"
+        std.sys.Fs.make_dir_all("${temp.path()}\\other\\vms\\$their_id")?
         other_vm_on(l, theirs)?
         FakeHost.deny(theirs)
         // Not one of ours: nothing proves it was not made from this VM's disk.
         assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         assert there(in_vm(l, DISK_FILE))
-        FakeHost.put(off(OTHER, marker("ffffffffffffffffffffffffffffffff")))
+        // Marked as ours, but the disk is not where that VM's disk would be.
+        FakeHost.put(off(OTHER, marker("eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee")))
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE))
+        FakeHost.put(off(OTHER, marker(their_id)))
         remove(l.store, ID, .Refuse)?
     } }
 }
