@@ -83,6 +83,9 @@ pub fn show_box(text: str) -> u64 needs { Instance, Kernel, std.Unsafe } {
     thread
 }
 
+/// Whether the user has still to dismiss it.
+pub fn box_open(thread: u64) -> bool needs { Instance } { thread != 0u64 && Instance.wait(thread, 0u32) != 0u32 }
+
 /// Until the user has dismissed it.
 pub fn wait_box(thread: u64) needs { Instance, Kernel } {
     let _ = Instance.wait(thread, 0xFFFF_FFFFu32)

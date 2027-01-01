@@ -18,6 +18,9 @@ pub struct StreamUpdate {
     pub hidden: bool = false
     /// Plain text an X11 client copied.
     pub clipboard: Option<str> = .None
+    /// Why the agent did not pass on something copied, for the user. The stream
+    /// goes on.
+    pub notice: Option<str> = .None
     pub destroyed: bool = false
     /// The latest placement, from an agent that sends one.
     pub place: Option<Place> = .None
@@ -37,7 +40,7 @@ pub struct Place {
 }
 
 pub fn StreamUpdate.is_empty(u: StreamUpdate) -> bool {
-    u.title.is_none() && u.frame.is_none() && !u.hidden && u.clipboard.is_none() && !u.destroyed && u.failed.is_empty() && u.place.is_none()
+    u.title.is_none() && u.frame.is_none() && !u.hidden && u.clipboard.is_none() && u.notice.is_none() && !u.destroyed && u.failed.is_empty() && u.place.is_none()
 }
 
 /// Straight-alpha RGBA to the premultiplied BGRA that Direct2D takes.
@@ -576,7 +579,7 @@ priv fn greet(mut wire: Wire, mut outbox: Outbox, header: protocol.Header, kind:
     if offered & required != required { fail protocol.Error.Invalid }
     wire.greeted = true
     wire.generation = header.generation
-    wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD | protocol.CAP_PLACE))
+    wire.capabilities = required | (offered & (protocol.CAP_RESIZE | protocol.CAP_CLIPBOARD | protocol.CAP_PLACE | protocol.CAP_NOTICE))
     outbox.push(.Hello { capabilities: wire.capabilities }, header.generation, 0)?
 }
 
@@ -616,6 +619,10 @@ priv fn dispatch(mut wire: Wire, mut pacer: Pacer, move message: protocol.Messag
         .Clipboard(text) => {
             if wire.capabilities & protocol.CAP_CLIPBOARD == 0 { fail protocol.Error.Invalid }
             pending.clipboard = .Some(text)
+        }
+        .Error(text) => {
+            if wire.capabilities & protocol.CAP_NOTICE == 0 { fail protocol.Error.Invalid }
+            pending.notice = .Some(text)
         }
         .Place { kind, x, y, parent } => {
             if wire.capabilities & protocol.CAP_PLACE == 0 { fail protocol.Error.Invalid }

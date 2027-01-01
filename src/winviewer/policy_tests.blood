@@ -27,6 +27,12 @@ test "popup, character and window limit notices are shown once" {
     assert notice(["other"], mut said) == "other"
 }
 
+test "a copy not passed on opens one box, and no more until it is dismissed" {
+    assert copy_notice(["", "over the limit", "over the limit"], false) == "over the limit"
+    assert copy_notice(["over the limit"], true) == ""
+    assert copy_notice(["", ""], false) == ""
+}
+
 test "a new connection is sent the held Control again" {
     let engine = wininput.Engine.new(64)
     engine.focus_gained()
