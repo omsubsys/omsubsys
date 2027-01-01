@@ -33,6 +33,11 @@ pub const DISM_STATE_INSTALL_PENDING: i32 = 5
 /// HRESULT_FROM_WIN32(ERROR_SUCCESS_REBOOT_REQUIRED), 0x80070BC2.
 const HRESULT_REBOOT_REQUIRED: i32 = -2147021886
 
+/// Whether `DismEnableFeature` enabled the feature and wants a restart. DISM
+/// answers with the bare Win32 code, 3010 (seen on Windows 11 build 26200), not
+/// the HRESULT.
+pub fn dism_wants_restart(result: i32) -> bool { result == 3010 || result == HRESULT_REBOOT_REQUIRED }
+
 priv fn hresult(value: i32) -> str {
     let v = value.to_u32()
     let bytes: Vec<u8> = [(v >> 24u32).to_u8(), (v >> 16u32).to_u8(), (v >> 8u32).to_u8(), v.to_u8()]
@@ -155,10 +160,10 @@ priv fn enable_in(dism: Dism, session: u32) -> EnableOutcome needs { DismApi, Ho
     let feature = win.wide(PARENT_FEATURE)
     // DismPackageNone, LimitAccess, EnableAll.
     let result = DismApi.dism_enable_feature(dism.enable_feature, session, feature.view_of(), 0u64, 0, 1, 0u64, 0u32, 1, 0u64, 0u64, 0u64)
-    if result != 0 && result != HRESULT_REBOOT_REQUIRED {
+    if result != 0 && !dism_wants_restart(result) {
         fail enable_failed("DismEnableFeature($PARENT_FEATURE) failed: ${hresult(result)}")
     }
-    let reboot = result == HRESULT_REBOOT_REQUIRED || !all_installed(dism, session)?
+    let reboot = dism_wants_restart(result) || !all_installed(dism, session)?
     if !reboot {
         reboot = try {
             feature_state(dism, session, PARENT_FEATURE)? != DISM_STATE_INSTALLED

@@ -146,3 +146,9 @@ test "the launch is runas with one fixed flag on a local exe" {
         assert (try build_uac_launch(path, .Setup)).is_err()
     }
 }
+
+test "helper: DISM's bare restart code is a restart, not a failure" {
+    assert dism_wants_restart(3010)
+    assert dism_wants_restart(-2147021886)
+    assert !dism_wants_restart(0) && !dism_wants_restart(5)
+}
