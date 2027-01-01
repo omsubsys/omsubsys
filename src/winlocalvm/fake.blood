@@ -4,7 +4,7 @@
 ///     provide { HyperV.Fake } { ... FakeHost.put(machine) ... }
 namespace winlocalvm
 
-pub service FakeHost {
+pub shareable service FakeHost {
     /// `allowed` is what `may_manage` says; `hidden` makes the VM and disk lists
     /// come back empty without an error.
     fn restrict(allowed: bool, hidden: bool);

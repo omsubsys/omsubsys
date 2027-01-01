@@ -1,0 +1,15 @@
+/// The development build of the Windows launcher, which can run local VMs. It
+/// is never released: it is built only with
+/// `build.ps1 -Program winclient_dev.main=omsubsys.exe`, and local VMs stay off
+/// unless `OMSUBSYS_LOCAL_VMS=1` is set too. See docs/windows-testing.md.
+namespace winclient_dev
+
+pub fn dev_switch(value: str) -> bool { value == "1" }
+
+pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    provide { ui.WindowHost, win.Shell, win.Tray, win.TraySymbols, win.Secure, win.User, win.Panel, win.Clip, std.Unsafe } {
+        provide { std.tasks.PoolTasks, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, winlocalvm.FileAttributeApi, win.HttpApi, winvm.DiskApi, winhyperv.UacApi } {
+            provide { winlocalvm.HyperV.Wmi, winlocalvm.GuestLink.Ssh } { winclient.launcher(dev_switch(std.sys.Env.var("OMSUBSYS_LOCAL_VMS") ?? "")) }
+        }
+    }
+}

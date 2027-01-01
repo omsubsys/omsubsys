@@ -2,7 +2,8 @@
 /// Windows and `HyperV.Fake` from memory.
 namespace winlocalvm
 
-pub service HyperV {
+/// Shareable, so that a launcher's worker threads can use it.
+pub shareable service HyperV {
     fn host() -> HvHost fails { HyperVError };
     /// Whether this account may manage VMs. Without that, an empty or short
     /// answer from `machines` and `attached_disks` proves nothing.

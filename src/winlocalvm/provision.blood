@@ -106,7 +106,7 @@ pub struct GuestReply {
 }
 
 /// The way into the guest. `GuestLink.Ssh` runs ssh.exe.
-pub service GuestLink {
+pub shareable service GuestLink {
     /// Runs `argv` with `input` on its stdin, for at most `seconds`, or until
     /// `cancel` is set.
     fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> GuestReply;

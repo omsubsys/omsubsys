@@ -47,6 +47,20 @@ pub struct Launched { pub process: u64, pub id: u32 }
 
 /// Starts `argv` with no shell, console or inherited handles, and lets it run on.
 pub fn launch(argv: [str]) -> Option<Launched> needs { Shell, Kernel, std.Unsafe } {
+    // CREATE_NO_WINDOW
+    start(argv, 0x08000000u32)
+}
+
+/// Starts the console program `argv` in a console window of its own, with no
+/// shell between. False when it did not start.
+pub fn launch_console(argv: [str]) -> bool needs { Shell, Kernel, std.Unsafe } {
+    // CREATE_NEW_CONSOLE
+    let .Some(started) = start(argv, 0x00000010u32) else { return false }
+    let _ = Kernel.close_handle(started.process)
+    true
+}
+
+priv fn start(argv: [str], flags: u32) -> Option<Launched> needs { Shell, Kernel, std.Unsafe } {
     let args = Vec.new<str>()
     for i in 1u64..argv.len() { args.push(argv[i].clone()) }
     let line = command_line(argv[0u64], args.view_of()) catch {
@@ -55,8 +69,7 @@ pub fn launch(argv: [str]) -> Option<Launched> needs { Shell, Kernel, std.Unsafe
     let application = wide_alloc(argv[0u64])
     let command = wide_alloc(line)
     let info = LaunchInfo { process: 0u64, thread: 0u64, ids: 0u64 }
-    // CREATE_NO_WINDOW
-    let ok = Shell.create_process(application, command, 0u64, 0u64, 0, 0x08000000u32, 0u64, 0u64, LaunchStartup {}, mut info) != 0
+    let ok = Shell.create_process(application, command, 0u64, 0u64, 0, flags, 0u64, 0u64, LaunchStartup {}, mut info) != 0
     free(application)
     free(command)
     if !ok { return .None }

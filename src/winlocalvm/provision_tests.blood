@@ -6,7 +6,7 @@
 /// provisioned disk and any seed on a finished or failed one.
 namespace winlocalvm
 
-priv service FakeGuest {
+priv shareable service FakeGuest {
     /// `reached(step)` fails from now on; "" ends that.
     fn crash_at(step: str);
     /// How the next first boot and connections go: "" well; "interrupted" stops

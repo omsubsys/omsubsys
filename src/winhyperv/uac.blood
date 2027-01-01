@@ -85,6 +85,18 @@ pub fn UacLaunch.launch(l: UacLaunch) -> ElevatedProcess needs { UacApi, win.Ker
     ElevatedProcess { handle: info.process }
 }
 
+/// The exit code, if the helper ends within `ms`; for a caller that may have
+/// to stop waiting.
+pub fn ElevatedProcess.exit_code_within(p: ElevatedProcess, ms: u32) -> Option<i32> needs { UacApi, win.Kernel } fails { UacError } {
+    let waited = UacApi.wait_for(p.handle, ms)
+    // WAIT_TIMEOUT, WAIT_FAILED
+    if waited == 258u32 { return .None }
+    if waited == 0xFFFF_FFFFu32 { fail .Wait { why: "Windows error ${win.Kernel.get_last_error()}" } }
+    let code = Vec.filled<u32>(1u64, 0u32)
+    if UacApi.process_exit_code(p.handle, mut code) == 0 { fail .Wait { why: "Windows error ${win.Kernel.get_last_error()}" } }
+    .Some(code[0u64].to_i32())
+}
+
 /// Waits up to 15 minutes; run it off the UI thread. After a timeout the helper
 /// may still be running, so call again rather than prompting a second time.
 pub fn ElevatedProcess.wait_exit_code(p: ElevatedProcess) -> i32 needs { UacApi, win.Kernel } fails { UacError } {
