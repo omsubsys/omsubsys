@@ -15,6 +15,8 @@ pub service FakeHost {
     fn ssh_logs(text: str);
     /// Adds a VM, or replaces the one with its id.
     fn put(machine: HvMachine);
+    /// Adds a VM that `machines` lists from its `reads`th call on, from now.
+    fn put_after(reads: u64, machine: HvMachine);
     /// The VM and its attachments vanish, as when deleted in Hyper-V Manager.
     fn forget(id: str);
     fn put_disk(disk: HvDisk);
@@ -44,6 +46,8 @@ priv struct FakeState {
     hidden: bool = false
     unfinished: bool = false
     log: str = ""
+    due: u64 = 0
+    later: Vec<HvMachine>
     children: Vec<str>
     parents: Vec<str>
 }
@@ -61,7 +65,7 @@ priv fn FakeState.set_state(mut s: FakeState, id: str, state: u16) {
 pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
         machines: Vec.new<HvMachine>(), disks: Vec.new<HvDisk>(), addresses: Vec.new<str>(), calls: Vec.new<str>(), command: Vec.new<str>(),
-        children: Vec.new<str>(), parents: Vec.new<str>()
+        children: Vec.new<str>(), parents: Vec.new<str>(), later: Vec.new<HvMachine>()
     })
 
     fn host() -> HvHost fails { HyperVError } {
@@ -72,6 +76,12 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     fn machines() -> Vec<HvMachine> fails { HyperVError } {
         note(state, "machines")?
         std.sync.Shared.with_mutex<FakeState, Vec<HvMachine>>(state, { (mut s: FakeState) -> Vec<HvMachine> =>
+            if s.due > 0u64 {
+                s.due -= 1u64
+                if s.due == 0u64 {
+                    for i in 0u64..s.later.len() { s.machines.push(copy_machine(s.later[i])) }
+                }
+            }
             let out = Vec.new<HvMachine>()
             if !s.hidden {
                 for i in 0u64..s.machines.len() { out.push(copy_machine(s.machines[i])) }
@@ -213,6 +223,12 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
         std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
             s.machines.retain({ m => m.id != machine.id })
             s.machines.push(copy_machine(machine))
+        })
+    }
+    fn put_after(reads: u64, machine: HvMachine) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.due = reads
+            s.later.push(copy_machine(machine))
         })
     }
     fn forget(id: str) {

@@ -104,7 +104,6 @@ test "only proof that the command never ran shortens the wait" {
         "dev@172.20.1.5: Permission denied (publickey)."
         "ssh: connect to host 172.20.1.5 port 22: Connection refused"
         "sudo: a password is required"
-        "Failed to power off system via logind: Interactive authentication required."
     ]
     for said in proof { assert never_ran(said) }
     let unclear: Vec<str> = [
@@ -114,6 +113,9 @@ test "only proof that the command never ran shortens the wait" {
         "Received disconnect from 172.20.1.5 port 22:11: disconnected by user"
         "Timeout, server 172.20.1.5 not responding."
         "Connection to 172.20.1.5 closed by remote host."
+        // polkit refusing the first attempt says nothing about the sudo after it.
+        "Failed to power off system via logind: Interactive authentication required."
+        "Failed to power off system via logind: Access denied"
     ]
     for said in unclear { assert !never_ran(said) }
 }

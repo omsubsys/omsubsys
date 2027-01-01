@@ -81,3 +81,22 @@ test "only a disk that is certainly not there counts as missing" {
         }
     } } }
 }
+
+@target(os: "windows")
+test "a file with a path over 260 characters is still found" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
+        provide { HyperV.Wmi } {
+            let temp = std.r#test.TempDir.with_prefix("long")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let folder = temp.path().clone()
+            for _ in 0u64..6u64 { folder = "$folder\\abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz" }
+            std.sys.Fs.make_dir_all(folder)?
+            let file = "$folder\\disk.vhdx"
+            std.sys.write_text(file, "x")?
+            assert file.len() > 260
+            assert HyperV.disk_present(file)?
+            std.sys.Fs.remove(file)?
+            assert !HyperV.disk_present(file)?
+        }
+    } } }
+}

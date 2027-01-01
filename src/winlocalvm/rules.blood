@@ -56,7 +56,6 @@ pub fn never_ran(said: str) -> bool {
     said.contains("Permission denied (") || said.contains("Connection refused")
         || said.contains("sudo: a password is required") || said.contains("sudo: a terminal is required")
         || said.contains("is not in the sudoers file") || said.contains("is not allowed to execute")
-        || said.contains("Interactive authentication required") || said.contains("Access denied")
 }
 
 /// `guest` is what the integration services said, if they were asked.
@@ -150,14 +149,15 @@ pub enum Recovery {
     Blocked { why: str }
 }
 
+pub fn known_phase(phase: str) -> bool {
+    phase == PHASE_CREATING || phase == PHASE_DEFINING || phase == PHASE_READY || phase == PHASE_REMOVING
+        || phase == PHASE_DESTROYED || phase == PHASE_DISCARDING
+}
+
 /// What a record found at start-up calls for. No operation holds the VM.
 pub fn recovery(record: VmRecord, disk_exists: bool, machines: [HvMachine]) -> Recovery {
     if record.phase == PHASE_CREATING { return .Abandon }
-    let known = record.phase == PHASE_READY || record.phase == PHASE_DEFINING || record.phase == PHASE_REMOVING
-        || record.phase == PHASE_DESTROYED || record.phase == PHASE_DISCARDING
-    if !known {
-        return .Blocked { why: "Unknown phase ${record.phase}." }
-    }
+    if !known_phase(record.phase) { return .Blocked { why: "Unknown phase ${record.phase}." } }
     let found = try owned_machine(record, machines)
     match found {
         .Err(e) => .Blocked { why: e.message() }

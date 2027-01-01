@@ -12,8 +12,9 @@ pub const REFUSED_GRACE_MS: u64 = 10_000
 pub const MAX_PARENTS: u64 = 64
 priv const POLL_MS: u32 = 500
 /// Works with a polkit rule or with passwordless sudo for this one command; the
-/// guest image has to grant one of them.
-pub const POWEROFF_COMMAND: str = "systemctl --no-ask-password poweroff || sudo -n /usr/bin/systemctl poweroff"
+/// guest image has to grant one of them. The first attempt is silent, so that
+/// what is left on stderr says why the command as a whole failed.
+pub const POWEROFF_COMMAND: str = "systemctl --no-ask-password poweroff 2>/dev/null || sudo -n /usr/bin/systemctl poweroff"
 
 /// The folder that holds the VMs, such as `%LOCALAPPDATA%\omsubsys\vms`.
 pub struct VmStore { pub root: str }
@@ -40,10 +41,18 @@ priv fn storage(what: str, kind: std.sys.IoKind) -> VmError { .Storage { message
 
 priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
 
-priv fn remove_file(path: str) needs { std.sys.Fs } fails { VmError } {
+/// Succeeds when `path` is gone. `std.sys.Fs` calls much else "not found" on
+/// Windows, so that answer is checked.
+priv fn remove_file(path: str) needs { HyperV, std.sys.Fs } fails { VmError } {
     match try std.sys.Fs.remove(path) {
         .Ok(_) => {}
-        .Err(e) => if !(e.kind is .NotFound) { fail storage("Could not remove $path", e.kind) }
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail storage("Could not remove $path", e.kind) }
+            let present = try { HyperV.disk_present(path)? } catch {
+                HyperVError { message } => fail VmError.Storage { message: "Could not remove $path: $message" }
+            }
+            if present { fail storage("Could not remove $path", e.kind) }
+        }
     }
 }
 
@@ -299,7 +308,7 @@ priv fn create_locked(store: VmStore, cache: winvm.BaseImageCache, base: vmcontr
         // Undo what was made. What cannot be undone now, `reconcile` retries.
         // A VM Hyper-V may still be making keeps its record, to be found by.
         if require_record(store, request.id)?.phase != PHASE_DEFINING {
-            let _ = try remove_locked(store, request.id, .Refuse)
+            let _ = try remove_locked(store, request.id, .Refuse, true)
         }
         fail e
     }
@@ -549,8 +558,10 @@ priv fn disks_in_use(own: str) -> Vec<HvDisk> needs { HyperV, std.sys.Fs } fails
     out
 }
 
-priv fn remove_locked(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.sys.Fs } fails { VmError } {
+/// `may_destroy` is false where only files are expected to be left.
+priv fn remove_locked(store: VmStore, id: str, missing: MissingVm, may_destroy: bool) needs { HyperV, std.sys.Fs } fails { VmError } {
     let record = require_record(store, id)?
+    if !known_phase(record.phase) { fail VmError.Refused { why: "Unknown phase ${record.phase}, so nothing was removed." } }
     let directory = store.directory(id)?
     // A link or junction would lead the deletes somewhere else.
     match try std.sys.Fs.lstat(directory) {
@@ -568,6 +579,14 @@ priv fn remove_locked(store: VmStore, id: str, missing: MissingVm) needs { Hyper
     let all = machines()?
     let disks = disks_in_use(record.hyperv_id)?
     let plan = plan_remove(record, all.view_of(), disks.view_of(), files.view_of())?
+    if !plan.destroy.is_empty() {
+        if !may_destroy { fail VmError.Refused { why: "Hyper-V lists ${record.name} again, so nothing was removed." } }
+        // Listed after all: a finished VM, whatever the record said.
+        if record.phase == PHASE_DESTROYED {
+            record.phase = PHASE_READY.clone()
+            write_record(store, record)?
+        }
+    }
     // The phase says what an interruption leaves to do. A half-made VM that is
     // still `creating` keeps it: it is still one to abandon.
     let finished = record.phase == PHASE_READY || record.phase == PHASE_REMOVING
@@ -623,7 +642,7 @@ priv fn remove_locked(store: VmStore, id: str, missing: MissingVm) needs { Hyper
 pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.sys.Fs } fails { VmError } {
     let held = lock(store, id)?
     defer std.sys.Fs.close_quiet(move held)
-    remove_locked(store, id, missing)?
+    remove_locked(store, id, missing, true)?
 }
 
 // Reconcile.
@@ -643,7 +662,7 @@ priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Find
             .Some(.Adopted { id: id.clone() })
         }
         .Abandon => {
-            remove_locked(store, id, .Refuse)?
+            remove_locked(store, id, .Refuse, true)?
             .Some(.Abandoned { id: id.clone() })
         }
         .Unfinished => .Some(.Unfinished { id: id.clone() })
@@ -654,7 +673,8 @@ priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Find
         }
         .UnconfirmedRemove => .Some(.RemovalUnconfirmed { id: id.clone() })
         .FinishRemove => {
-            remove_locked(store, id, .Refuse)?
+            // A VM that has appeared since is left for the next reconcile.
+            remove_locked(store, id, .Refuse, false)?
             .Some(.Removed { id: id.clone() })
         }
         .MachineMissing => .Some(.MachineMissing { id: id.clone() })

@@ -288,6 +288,7 @@ test "stop asks the guest, force stop needs confirming, restart does both" {
         assert wait_for_tools(l.store, ID, 5000, cancel) == VmState.Running { address: "172.20.1.5" }
         restart(l.store, ID, paths, "dev")?
         assert FakeHost.last_command().contains(POWEROFF_COMMAND)
+        assert POWEROFF_COMMAND.contains("poweroff 2>/dev/null || sudo -n ")
         assert status(l.store, ID) is .Running { .. }
         assert (try force_stop(l.store, ID, .NotConfirmed)) is .Err(.Refused { .. })
         assert status(l.store, ID) is .Running { .. }
@@ -635,5 +636,75 @@ test "a chain of more than 64 parents refuses removal" {
         other_vm_on(l, "${temp.path()}\\0.vhdx")?
         assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         assert there(in_vm(l, DISK_FILE))
+    } }
+}
+
+@target(os: "windows")
+test "a destroyed VM that is listed again is a finished VM" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        set_phase(l, PHASE_READY, PHASE_DESTROYED)?
+        // A failed removal leaves it finished, so that its disk stays.
+        FakeHost.fail_at("destroy_machine")
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.HyperV { .. })
+        FakeHost.fail_at("")
+        assert phase_of(l)? == PHASE_READY
+        FakeHost.forget(GUID)
+        assert reconcile(l.store)? == [Finding.MachineMissing { id: ID }]
+        assert there(in_vm(l, DISK_FILE))
+    } }
+}
+
+@target(os: "windows")
+test "finishing a removal never destroys a VM that appeared meanwhile" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        set_phase(l, PHASE_READY, PHASE_DESTROYED)?
+        FakeHost.forget(GUID)
+        // `reconcile` reads, its recovery reads again, and then the removal does.
+        FakeHost.put_after(3u64, off(GUID, marker(ID)))
+        let found = reconcile(l.store)?
+        assert found.len() == 1
+        assert found[0u64] is .Blocked { .. }
+        assert !contains(FakeHost.calls(), "destroy_machine") && there(in_vm(l, DISK_FILE))
+        assert reconcile(l.store)? == [Finding.RemoveCancelled { id: ID }]
+        assert phase_of(l)? == PHASE_READY
+    } }
+}
+
+@target(os: "windows")
+test "remove refuses a phase it does not know" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        set_phase(l, PHASE_READY, "upgrading")?
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
+        assert (try remove(l.store, ID, .RemoveAnyway)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE)) && phase_of(l)? == "upgrading"
+        assert !contains(FakeHost.calls(), "destroy_machine")
+    } }
+}
+
+@target(os: "windows")
+test "a file that cannot be proven gone stops the removal" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        // The seed was never written: deleting it answers "not found".
+        FakeHost.fail_at("disk_present")
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Storage { .. })
+        assert there(in_vm(l, RECORD_FILE)) && phase_of(l)? == PHASE_DESTROYED
+        FakeHost.fail_at("")
+        assert reconcile(l.store)? == [Finding.Removed { id: ID }]
     } }
 }

@@ -466,8 +466,21 @@ priv fn answers(path: str) -> bool needs { FileAttributeApi } {
     FileAttributeApi.get_attributes(win.wide(path).view_of()) != 0xFFFF_FFFFu32
 }
 
+/// `path` as `GetFileAttributesW` can take it. Past 260 characters it says "path
+/// not found" for a file that is there, unless the path is in the extended
+/// form, which is read literally.
+priv fn extended(path: str) -> Option<str> {
+    let plain = path.replace("/", "\\")
+    if plain.len() < 248u64 || plain.starts_with("\\\\?\\") { return .Some(plain) }
+    if plain.contains("\\.\\") || plain.contains("\\..\\") { return .None }
+    if plain[1u64..3u64] == ":\\" { return .Some("\\\\?\\$plain") }
+    if plain.starts_with("\\\\") { return .Some("\\\\?\\UNC\\${plain[2u64..plain.len()]}") }
+    .None
+}
+
 priv fn present(path: str) -> bool needs { FileAttributeApi, win.Kernel } fails { HyperVError } {
-    if answers(path) { return true }
+    let .Some(full) = extended(path) else { fail failed("The path is too long to look up.") }
+    if answers(full) { return true }
     let code = win.Kernel.get_last_error()
     // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND. A drive that is not there
     // gives the second too, so its root has to answer.

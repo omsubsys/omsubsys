@@ -114,7 +114,18 @@ image whose guest already trusts `%LOCALAPPDATA%\omsubsys\ssh\vm\client.pub`,
 and set `OMSUBSYS_HYPERV_TEST_USER` to its user and
 `OMSUBSYS_HYPERV_TEST_HOST_KEY` to its `ssh-ed25519 <base64>` host key.
 
-If it is cut off, the VM stays: delete `omsubsys-hardware-test` in Hyper-V
+### To prove on real Hyper-V before OMS-25 uses `winlocalvm`
+
+None of these has been run.
+
+- Create, start, stop and remove on a real VM.
+- `Type` and `ParentPath` for fixed, dynamic, differencing and checkpoint disks.
+- A profile path with characters outside ASCII.
+- What `ssh` and the guest print when the guest powers off.
+- An unelevated account outside Hyper-V Administrators gets `PermissionDenied`.
+- What Hyper-V lists just after the host reboots.
+
+If the hardware test is cut off, the VM stays: delete `omsubsys-hardware-test` in Hyper-V
 Manager, then the scratch folder.
 
 ## The development VM

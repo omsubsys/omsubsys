@@ -11,7 +11,8 @@ pub service HyperV {
     fn machines() -> Vec<HvMachine> fails { HyperVError };
     /// What every VM and checkpoint has attached.
     fn attached_disks() -> Vec<HvDisk> fails { HyperVError };
-    /// False only when `path` is certainly not there; any doubt is a failure.
+    /// Whether the file or folder `path` exists. False only when it certainly does
+    /// not; any doubt is a failure.
     fn disk_present(path: str) -> bool fails { HyperVError };
     /// The disk a differencing disk was made from, or "".
     fn disk_parent(path: str) -> str fails { HyperVError };
