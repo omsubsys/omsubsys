@@ -211,7 +211,7 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
     set_field(c.title, heading)
     show(c.title, true)
     show(c.back, showing)
-    allow(c.back, idle)
+    allow(c.back, true)
     key(c.back, if showing { "\x1b" } else { "" })
     show(c.add_remote, !showing)
     show(c.create_vm, !showing)
@@ -233,7 +233,7 @@ pub fn Machines.update_controls(mut m: Machines) needs { Client } {
     }
     let start_primary = vm_state == .Some(.Stopped) || vm_state == .Some(.Starting) || shutting_down
     show(c.details_button, !(showing || selected.is_none()))
-    allow(c.details_button, idle)
+    allow(c.details_button, true)
     let can_add = idle && m.load_error.is_empty()
     allow(c.add_remote, can_add)
     allow(c.create_vm, can_add && m.supported)

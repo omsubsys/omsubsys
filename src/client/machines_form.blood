@@ -42,7 +42,6 @@ pub fn Machines.toggle_vm_options(mut m: Machines) needs { Client } {
 
 pub fn Machines.cancel_add(mut m: Machines) needs { Client } {
     m.details = false
-    m.message("")
     m.selection_changed()
 }
 

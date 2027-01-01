@@ -364,6 +364,8 @@ priv fn Machines.failed(mut m: Machines, move pending: Pending, error: str) need
             error = error.replace(MISSING_AGENT, "The VM is missing its bridge agent.")
         }
     }
+    // The list has one line for this; the machine's own page has room.
+    m.details = true
     m.update_controls()
     let setup_needed = match m.selected() {
         .Some(machine) => m.setup_needed(machine)

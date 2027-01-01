@@ -412,6 +412,7 @@ pub fn Machines.poll_vms(mut m: Machines, mut out: Vec<Command>) needs { Client 
     if setup_failed {
         let pending = m.pending.pop_linear() catch { std.NotFound { .. } => return }
         pending.close()
+        m.details = true
         m.update_controls()
     }
     if !message.is_empty() {

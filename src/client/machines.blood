@@ -483,7 +483,8 @@ pub fn Machines.reload_rows(mut m: Machines) needs { Client } {
 
 pub fn Machines.selection_changed(mut m: Machines) needs { Client } {
     m.confirming = false
-    m.message(m.load_error)
+    // An operation under way belongs to the selected machine; keep its progress.
+    if !m.busy() { m.message(m.load_error) }
     m.selection = MachineWidgets.selected(m.controls.table)
     m.editing = .Nothing
     set_field(m.controls.guest_password, "")
@@ -491,7 +492,8 @@ pub fn Machines.selection_changed(mut m: Machines) needs { Client } {
         if machine.connection is .Vm { user, port, .. } {
             let suggestion: str = if user.is_empty() { mac_guest_username() } else { user.clone() }
             m.set_input("Guest username", suggestion)
-            if m.vm_message(port) is .Some(message) {
+            if m.busy() {
+            } else if m.vm_message(port) is .Some(message) {
                 m.message(message)
             } else if m.queued(port) {
                 m.message("Preparing the Omarchy runtime…")
@@ -753,7 +755,7 @@ pub fn Machines.show_details(mut m: Machines) needs { Client } {
 }
 
 pub fn Machines.show_selected_details(mut m: Machines) needs { Client } {
-    if m.selected().is_none() || m.pending.len() > 0 || m.editing != .Nothing { return }
+    if m.selected().is_none() || m.editing != .Nothing { return }
     m.selection_changed()
     m.details = true
     m.update_controls()
@@ -762,8 +764,8 @@ pub fn Machines.show_selected_details(mut m: Machines) needs { Client } {
     if enabled(primary) { m.focus(primary) } else { m.focus(c.back) }
 }
 
+/// Back to the list. An operation under way goes on.
 pub fn Machines.show_list(mut m: Machines) needs { Client } {
-    if m.pending.len() > 0 { return }
     if m.confirming {
         m.cancel_remove()
         return
@@ -773,7 +775,7 @@ pub fn Machines.show_list(mut m: Machines) needs { Client } {
     if MachineWidgets.row_count(c.table) == 0 {
         m.focus(if enabled(c.create_vm) { c.create_vm } else { c.add_remote })
     } else {
-        m.focus(c.table)
+        m.focus(if m.busy() { c.details_button } else { c.table })
     }
 }
 

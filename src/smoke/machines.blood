@@ -450,14 +450,28 @@ priv fn new_vm_form(mut b: Bench) needs { client.Client, Probe } {
     machines_expect(mut b, saved_addresses(b).is_empty(), "nothing saved")
 
     // Docker is checked first; its stub fails, so no image or disk is touched.
-    put("${b.root}/prepare-vm-disk", "echo 'start Docker' >&2\nexit 1\n")
+    put("${b.root}/prepare-vm-disk", "while [ ! -e '${b.root}/refuse' ]; do sleep 0.05; done\necho 'start Docker' >&2\nexit 1\n")
     type_into(mut b, c.guest_password, "secret")
     click(mut b, c.save)
     machines_expect(mut b, saved_addresses(b).starts_with("tester@127.0.0.1:"), "the VM is saved")
     machines_expect(mut b, client.field_text(c.guest_password).is_empty(), "the password field is cleared")
+
+    // The list can be looked at meanwhile; setup goes on, and a failure comes
+    // back to the VM's own page.
+    machines_expect(mut b, b.m.busy() && client.enabled(c.back) && !client.hidden(c.progress), "setup can be left")
+    click(mut b, c.back)
+    machines_expect(mut b, b.m.busy() && !client.hidden(c.scroll) && client.hidden(c.progress), "the list shows during setup")
+    machines_expect(mut b, !client.field_text(c.feedback).is_empty(), "the list says what is under way")
+    machines_expect(mut b, !client.enabled(c.add_remote) && !client.enabled(c.create_vm), "one operation at a time")
+    overlap_free(mut b, "list during setup")
+    click(mut b, c.details_button)
+    machines_expect(mut b, client.hidden(c.scroll) && !client.hidden(c.progress) && !client.field_text(c.feedback).is_empty(), "back to the setup under way")
+    click(mut b, c.back)
+    put("${b.root}/refuse", "")
     machines_expect(mut b, wait_text(mut b, c.feedback, "Click Start VM to retry."), "a failed setup offers a retry")
     machines_expect(mut b, shows(c.feedback, "Docker is unavailable for automatic VM setup."), "and says why")
     machines_expect(mut b, !client.hidden(c.open_vm) && client.enabled(c.open_vm), "Start VM retries")
+    machines_expect(mut b, client.hidden(c.scroll), "a failure opens the VM's page")
     overlap_free(mut b, "failed setup")
 }
 
