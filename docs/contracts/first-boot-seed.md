@@ -297,3 +297,93 @@ fingerprint does not match the seed's host key.
    still remove usable seed secret material.
 6. On completion or error, the host destroys the seed media, deletes staging
    private key material, and records the provisioning id as consumed.
+
+---
+
+## PROPOSAL for Scott to approve: seed disk, retry and error reporting (OMS-24)
+
+**Not approved.** Nothing above is changed by this section. It records what the
+Windows client (`src/vmseed`, `src/winlocalvm/provision.blood`) does where the
+contract is silent, one addition the guest would need, and the places where this
+disagrees with the text above.
+
+### The OMSSEED disk
+
+| Property | Proposed value |
+| --- | --- |
+| Container | `seed.vhdx` in the VM's folder: VHDX version 1, dynamic, no parent, 8 MiB virtual, 1 MiB blocks (all present), 512-byte logical and 4096-byte physical sectors, empty log. About 12 MiB on disk. |
+| Partitioning | MBR, one partition, type `0x0E`, from sector 2048, 14336 sectors. |
+| Filesystem | FAT16, one sector per cluster, two FATs, 512 root entries. Label `OMSSEED` in the boot sector and the root directory. |
+| Files | `seed.json` and `ssh_host_ed25519_key` in the root, with long names, dated 1980-01-01, not read-only (the guest overwrites and deletes them). Nothing else. |
+| Attachment | A second virtual hard disk on the SCSI controller, attached while the VM is off. Detached and deleted by the host once the completion signal is verified, which can be while the VM runs. |
+| Host protection | Created with an owner-only DACL (current user and SYSTEM). Hyper-V is expected to add the VM's own SID when it attaches the disk; that is unverified. |
+
+**File modes.** FAT stores none, so "mode 0600" cannot be a property of the file
+on the media. The guest gets the same effect by mounting with `umask=077`, which
+makes both files readable by root only. The installed host key is still 0600.
+
+The host writes the bytes itself. That needs no elevation, no mounting and no
+outside tool, the file is owner-only from the moment it exists, and the same
+identity always gives the same bytes. The alternatives (`New-VHD` or
+`diskpart` and then mounting) need administrator rights and write the secrets
+through a mounted volume.
+
+### Identity, retry and cleanup
+
+* A VM has one identity (provisioning id, client key, host key, sudo
+  credential) for its whole life, sealed with DPAPI in `provision.dpapi`.
+* The host keeps the guest's private host key in that record **until the
+  completion signal is verified**, so that every start before then can attach
+  the very same seed and an interrupted first boot can resume. It is then erased
+  from the record.
+* The client SSH key is written to an owner-only file only while `ssh` needs it.
+* The guest is expected to keep both files until every step is done, to resume
+  an interrupted first boot from the same seed, and to refuse a different seed
+  on a part-provisioned or finished disk.
+* A guest that finished while the host was not watching needs no seed: the host
+  connects with the pinned key, reads `complete.json` and carries on.
+
+### Learning about a failed first boot
+
+sshd stays off after a failure and `error.json` is inside the guest, so today
+the host only sees a timeout.
+
+| | Hyper-V KVP exchange | Status file on the seed disk |
+| --- | --- | --- |
+| Read by the host | While the VM runs, through WMI, with the rights it already has | Only after detaching, by parsing a VHDX the guest wrote (log replay) or mounting it as administrator |
+| Guest work | One record appended to a file | Keep the disk mounted and unread by the host until the end |
+| Fits "destroy the seed" | Independent of it | The channel is the thing to be destroyed |
+| Testable under QEMU | No | Yes |
+
+**Proposed: KVP.** The guest would, after writing `error.json` (and it may do
+the same for `complete.json`):
+
+1. Put one record in `/var/lib/hyperv/.kvp_pool_1`, the guest-to-host pool: a
+   512-byte NUL-padded key `omsubsys.first-boot`, then a 2048-byte NUL-padded
+   value holding the signal as one line of JSON, with `message` cut so that the
+   value stays under 2048 bytes.
+2. Replace an existing record with that key, holding an `fcntl` write lock, as
+   `hv_kvp_daemon` does. Create the folder (0755) and file (0644) if needed. The
+   daemon need not be running yet.
+3. Put nothing secret there.
+
+The host would read `GuestExchangeItems` of the VM's
+`Msvm_KvpExchangeComponent` while it waits, and accept it only through
+`parse_seed_signal_for` with the expected provisioning id. It would act only on
+an error: success is still proven over the pinned SSH connection. Neither side
+is implemented.
+
+### Conflicts with the text above
+
+1. "mode 0600" for the key on the seed media cannot be stored on FAT (see above).
+2. "The host keeps the public key/fingerprint for verification; it does not need
+   the private key after writing the seed." The host keeps it, sealed, until
+   completion, so that a retry can attach the same seed.
+3. Guest sequence steps 2 and 3: removing the seed's key copy at import prevents
+   resuming. It would stay until every step is done.
+4. The host is to destroy the media after an error signal, but has no way to
+   receive one until something like the above exists. Until then it keeps the
+   seed attached after a timeout, says so, and removes it with the VM.
+5. The pin example uses `[127.0.0.1]:port` from `pin_from_seed`. Hyper-V VMs
+   are pinned as `omsubsys-<vm id>` with `HostKeyAlias`, as the lifecycle
+   backend already does, because their address changes.

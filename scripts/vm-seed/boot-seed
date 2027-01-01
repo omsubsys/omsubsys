@@ -1,0 +1,32 @@
+#!/bin/bash
+# Boot a throwaway overlay of the x86-64 image under QEMU/KVM with a seed disk
+# made by the Windows client, as Hyper-V would attach it. SSH on loopback only,
+# no display, no root.
+#
+#   scripts/vm-seed/boot-seed IMAGE.vhdx SEED.vhdx WORK_DIRECTORY PORT
+#
+# The image is only read. WORK_DIRECTORY gets the overlay, the firmware
+# variables and the serial log; stop the VM with
+# `kill "$(cat WORK_DIRECTORY/vm.pid)"`.
+set -euo pipefail
+umask 077
+[[ $# == 4 ]] || { echo 'usage: boot-seed IMAGE SEED WORK_DIRECTORY PORT' >&2; exit 2; }
+image=$(realpath "$1")
+seed=$(realpath "$2")
+work=$3
+port=$4
+ovmf_code=${OVMF_CODE:-/usr/share/edk2/x64/OVMF_CODE.4m.fd}
+ovmf_vars=${OVMF_VARS:-/usr/share/edk2/x64/OVMF_VARS.4m.fd}
+mkdir -p "$work"
+[[ -z $(ss -ltnH "sport = :$port") ]] || { echo "port $port is in use" >&2; exit 1; }
+[[ -f $work/disk.qcow2 ]] || qemu-img create -q -f qcow2 -F vhdx -b "$image" "$work/disk.qcow2"
+[[ -f $work/vars.fd ]] || cp "$ovmf_vars" "$work/vars.fd"
+qemu-system-x86_64 -name omsubsys-seed-test -machine q35,accel=kvm -cpu host -smp 4 -m 6G \
+    -drive "if=pflash,format=raw,readonly=on,file=$ovmf_code" \
+    -drive "if=pflash,format=raw,file=$work/vars.fd" \
+    -drive "file=$work/disk.qcow2,format=qcow2,if=none,id=os" -device virtio-blk-pci,drive=os,bootindex=1 \
+    -drive "file=$seed,format=vhdx,if=none,id=seed" -device virtio-blk-pci,drive=seed \
+    -vga none -device bochs-display \
+    -netdev "user,id=net0,hostfwd=tcp:127.0.0.1:$port-:22" -device virtio-net-pci,netdev=net0 \
+    -device virtio-rng-pci -display none -parallel none -monitor none \
+    -serial "file:$work/serial.log" -daemonize -pidfile "$work/vm.pid"

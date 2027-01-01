@@ -1,0 +1,114 @@
+/// `provision` against the real guest image, booted under QEMU by
+/// scripts/vm-seed/boot-seed. Only Hyper-V is faked: ssh.exe, the host key
+/// pin, DPAPI, the seed disk, the guest and its agents are real. Skips unless
+/// `OMSUBSYS_SEED_E2E` is set; see docs/windows-testing.md.
+namespace winlocalvm
+
+/// Where the guest's SSH port is reached from here.
+priv service Forward {
+    fn to(port: str, crash: str);
+}
+
+priv struct ForwardState { port: str = "22", crash: str = "" }
+
+priv layer GuestLink.Forwarded: GuestLink, Forward needs { std.sys.Process, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<ForwardState>> = std.sync.Shared.new_mutex<ForwardState>(ForwardState {})
+
+    fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64) -> GuestReply {
+        let port = std.sync.Shared.with_mutex<ForwardState, str>(state, { (mut s: ForwardState) -> str => s.port.clone() })
+        let words = argv.clone()
+        for i in 1u64..words.len() {
+            if words[i - 1u64] == "-p" { words[i] = port.clone() }
+        }
+        let ran = try run_exchange(words.view_of(), input.view_of(), seconds)
+        match move ran {
+            .Ok(reply) => reply
+            .Err(e) => GuestReply { code: -1, out: "", err: "Cannot run ssh: ${e.kind}" }
+        }
+    }
+    fn reached(step: str) fails { VmError } {
+        std.sys.Stdio.eprintln("reached $step")
+        let crash = std.sync.Shared.with_mutex<ForwardState, bool>(state, { (mut s: ForwardState) -> bool => s.crash == step })
+        if crash { fail VmError.HyperV { message: "crash after $step" } }
+    }
+    fn to(port: str, crash: str) {
+        std.sync.Shared.with_mutex<ForwardState, ()>(state, { (mut s: ForwardState) -> () =>
+            s.port = port.clone()
+            s.crash = crash.clone()
+        })
+    }
+}
+
+priv fn in_guest(s: Setup, paths: omcore.Paths, remote: str, input: Vec<u8>) -> GuestReply
+    needs { HyperV, GuestLink, std.sys.Fs }
+    fails { VmError }
+{
+    guest_ssh(s.lab.store, ID, paths, "dev", remote, input, 60u64)?
+}
+
+@target(os: "windows")
+@timeout(ms: 2400000)
+test "qemu: the guest takes the seed and the host finishes after a crash" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake, GuestLink.Forwarded } {
+        let root = std.sys.Env.var("OMSUBSYS_SEED_E2E") ?? ""
+        if root.is_empty() {
+            std.test.skip("set OMSUBSYS_SEED_E2E")
+            return
+        }
+        let shipped = std.sys.Env.var("OMSUBSYS_SEED_E2E_AGENTS") ?? ""
+        let port = std.sys.Env.var("OMSUBSYS_SEED_E2E_PORT") ?? ""
+        // The address QEMU's user network gives the machine it runs on.
+        let address = std.sys.Env.var("OMSUBSYS_SEED_E2E_ADDRESS") ?? "10.0.2.2"
+        assert !shipped.is_empty() && !port.is_empty()
+        std.sys.Fs.make_dir_all(root)?
+        let l = lab(root)?
+        ready(l)?
+        FakeHost.answer(up(address))
+        let paths = omcore.paths()
+        let agents = AgentBundle { installer: "$shipped\\install-linux.sh", archive: "$shipped\\linux-agents.tar" }
+        let s = Setup { lab: l, paths: paths.clone(), agents: agents }
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        let channel = std.sync.Channel<ProvisionStage>.unbounded()
+        defer std.sync.Channel.release(move channel)
+        let progress = channel.sink()
+        defer std.sync.Sink.release(move progress)
+        let limits = ProvisionTimeouts { boot_ms: 10000, ssh_ms: 900000, desktop_ms: 300000, bridge_ms: 600000 }
+
+        // The guest finishes, and the host dies before it records that.
+        Forward.to(port, "signal")
+        let first = provision(s.lab.store, asked("dev"), s.paths, s.agents, limits, progress, cancel)
+        std.sys.Stdio.eprintln("first: ${first.stage} ${first.error} / ${first.seed_media}")
+        assert first.outcome_is_crash()
+        assert saved(s)?.phase == SEED_HANDED_OVER
+        let id = saved(s)?.provisioning_id
+
+        Forward.to(port, "")
+        let done = provision(s.lab.store, asked("dev"), s.paths, s.agents, limits, progress, cancel)
+        std.sys.Stdio.eprintln("second: ${done.stage} apps=${done.apps} ${done.error} / ${done.seed_media}")
+        assert done.error == "" && done.seed_media == "" && done.stage == ProvisionStage.Ready && done.apps > 10u64
+        assert clean(s)? && saved(s)?.provisioning_id == id
+
+        // The saved sudo credential works, root stays locked, and the guest
+        // holds no seed state that reports failure.
+        let own = client_paths(paths, write_client_key(s.lab.store, ID)?)
+        let secrets = saved(s)?
+        let password = Vec.new<u8>()
+        for b in std.bytes.of_str("${secrets.password}\n").view_of() { password.push(b) }
+        let sudo = in_guest(s, own, "sudo -k -S -p '' sh -c 'passwd -S root | cut -d\" \" -f2; test ! -e ${vmcontract.ERROR_SIGNAL_PATH} && echo no-error'", password)?
+        std.sys.Stdio.eprintln("sudo: ${sudo.code} ${sudo.out.replace("\n", " ")}")
+        assert sudo.code == 0 && sudo.out.contains("L") && sudo.out.contains("no-error")
+        let installed = in_guest(s, own, "ls .local/bin; cat /etc/hostname", Vec.new<u8>())?
+        std.sys.Stdio.eprintln("guest: ${installed.out.replace("\n", " ")}")
+        assert installed.out.contains("x11-bridge-agent") && installed.out.contains("wayland-bridge-agent")
+        let _ = in_guest(s, own, POWEROFF_COMMAND, Vec.new<u8>())?
+        remove_client_key(s.lab.store, ID)?
+        FakeHost.put(off(GUID, marker(ID)))
+        remove(s.lab.store, ID, .Refuse)?
+        assert !there("${s.lab.store.root}\\$ID")
+    } } } }
+}
+
+priv fn ProvisionOutcome.outcome_is_crash(o: ProvisionOutcome) -> bool {
+    o.stage == ProvisionStage.WaitingForSsh && o.error.contains("crash after signal")
+}
