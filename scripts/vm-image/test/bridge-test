@@ -1,0 +1,132 @@
+#!/bin/bash
+# The bridge agents in the seeded test VM: install them as the Linux client
+# does, list the apps, and stream a window with the real omsubsys-viewer on a
+# virtual display, typing into it.
+#   scripts/vm-image/test/bridge-test OUTPUT_DIRECTORY
+# Run `boot-test OUTPUT_DIRECTORY --keep` first. Needs docker and network access.
+set -euo pipefail
+umask 077
+[[ $# == 1 ]] || { echo 'usage: bridge-test OUTPUT_DIRECTORY' >&2; exit 2; }
+out=$(cd "$1" && pwd)
+. "$(dirname "$0")/lib.sh"
+repo=$(cd "$here/../../.." && pwd)
+seed=$out/test/seed
+work=$out/bridge
+[[ -f $seed/client ]] || fail 'run boot-test --keep first'
+rm -rf "$work"
+mkdir -p "$work/bundle" "$work/viewer/.ssh"
+g() { vm_ssh "$seed" dev "$@"; }
+
+"$repo/scripts/build-guest-binaries" "$work/agents" amd64
+for program in x11-bridge-agent wayland-bridge-agent; do
+    cp "$work/agents/$program" "$work/bundle/$program-x86_64"
+    (cd "$work/bundle" && sha256sum "$program-x86_64" >"$program-x86_64.sha256")
+done
+# Named without a ./ prefix, as in a release.
+tar -C "$work/bundle" -cf "$work/bundle.tar" $(ls "$work/bundle")
+g 'cat >/tmp/install-linux.sh' <"$repo/src/remote/install-linux.sh"
+g 'sh /tmp/install-linux.sh ""' <"$work/bundle.tar"
+echo 'PASS the bridge agents are installed'
+
+# An X11 application that records what is typed into it: the agent starts
+# graphical apps with the X11 backend, so this GTK window is on Xwayland.
+g 'cat >oms-probe.py' <<'PY'
+import os, gi
+gi.require_version("Gtk", "3.0")
+from gi.repository import Gtk
+window = Gtk.Window(title="oms probe")
+window.set_default_size(500, 200)
+entry = Gtk.Entry()
+def changed(widget):
+    display = type(window.get_display()).__name__
+    with open(os.path.expanduser("~/oms-probe.txt"), "w") as f:
+        f.write(display + "\n" + widget.get_text() + "\n")
+entry.connect("changed", changed)
+window.add(entry)
+window.connect("destroy", Gtk.main_quit)
+window.show_all()
+entry.grab_focus()
+Gtk.main()
+PY
+g 'mkdir -p .local/share/applications && printf "[Desktop Entry]\nType=Application\nName=OMS Probe\nExec=python3 %s/oms-probe.py\n" "$HOME" >.local/share/applications/oms-probe.desktop'
+g '.local/bin/x11-bridge-agent --desktop list' >"$work/apps.txt"
+count=$(wc -l <"$work/apps.txt")
+((count > 10)) && grep -q '^foot.desktop' "$work/apps.txt" && grep -q '^oms-probe.desktop' "$work/apps.txt" ||
+    fail 'the agent did not list the apps'
+echo "PASS the agent lists $count apps"
+
+docker build -q --build-arg "UID=$(id -u)" -t omsubsys-vm-test-viewer -f "$here/Dockerfile.viewer" "$repo/src" >/dev/null
+cp "$seed/client" "$seed/known_hosts" "$work/viewer/.ssh/"
+cat >"$work/viewer/.ssh/config" <<EOF
+Host vmtest
+    HostName 127.0.0.1
+    Port $port
+    User dev
+    IdentityFile /home/tester/.ssh/client
+    IdentitiesOnly yes
+    UserKnownHostsFile /home/tester/.ssh/known_hosts
+    GlobalKnownHostsFile /dev/null
+    HostKeyAlgorithms ssh-ed25519
+    UpdateHostKeys no
+EOF
+# run-viewer APP TITLE TEXT: on a virtual display inside the container, wait for
+# the streamed window, type TEXT and Return, and keep a picture of it.
+cat >"$work/viewer/run-viewer" <<'EOS'
+#!/bin/bash
+set -u
+app=$1
+text=$2
+Xvfb :99 -screen 0 1400x900x24 -nolisten tcp >/dev/null 2>&1 &
+export DISPLAY=:99
+sleep 1
+omsubsys-viewer --host vmtest --app "$app" >/home/tester/viewer-$app.log 2>&1 &
+viewer=$!
+window=
+for _ in $(seq 60); do
+    window=$(xdotool search --onlyvisible --name . 2>/dev/null | tail -1)
+    [[ -n $window ]] && break
+    kill -0 $viewer || break
+    sleep 1
+done
+[[ -n $window ]] || { echo "no viewer window for $app"; cat /home/tester/viewer-$app.log; exit 1; }
+sleep 8
+xdotool windowfocus --sync "$window"
+eval "$(xdotool getwindowgeometry --shell "$window")"
+xdotool mousemove $((X + WIDTH / 2)) $((Y + HEIGHT / 2)) click 1
+sleep 2
+xdotool type --delay 80 "$text"
+xdotool key Return
+sleep 4
+import -window root /home/tester/$app.png
+echo "window: $(xdotool getwindowname "$window") ${WIDTH}x$HEIGHT"
+kill $viewer
+cat /home/tester/viewer-$app.log
+EOS
+chmod 755 "$work/viewer/run-viewer"
+viewer() {
+    timeout 180 docker run --rm --network host --user "$(id -u):$(id -g)" -e HOME=/home/tester -e OMSUBSYS_CONFIG=/home/tester/target \
+        -v "$work/viewer:/home/tester" omsubsys-vm-test-viewer /home/tester/run-viewer "$@"
+}
+failures=0
+g 'rm -f oms-probe.txt oms-foot.txt'
+viewer oms-probe.desktop 'typed through the x11 bridge' || failures=$((failures + 1))
+got=$(g 'cat oms-probe.txt' 2>/dev/null || true)
+echo "$got"
+if [[ $got == $'X11Display\ntyped through the x11 bridge' ]]; then
+    echo 'PASS input reaches an X11 app through the viewer'
+else
+    echo 'FAIL input to the X11 app'
+    failures=$((failures + 1))
+fi
+viewer foot.desktop 'echo typed through the wayland bridge >oms-foot.txt' || failures=$((failures + 1))
+got=$(g 'cat oms-foot.txt' 2>/dev/null || true)
+echo "$got"
+if [[ $got == 'typed through the wayland bridge' ]]; then
+    echo 'PASS input reaches a native Wayland app through the viewer'
+else
+    echo 'FAIL input to the Wayland app'
+    failures=$((failures + 1))
+fi
+rm -rf "$work/viewer/.ssh"
+echo "== $failures failure(s); pictures in $work/viewer"
+((failures == 0))
