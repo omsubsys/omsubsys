@@ -99,7 +99,12 @@ printf 'label: gpt\nstart=2048, size=204800\n' | sfdisk -q "$dir/other.raw"
 head -c 1M /dev/urandom | dd of="$dir/other.raw" bs=1M seek=1 conv=notrunc status=none
 other_sum=$(sha256sum "$dir/other.raw" | cut -d' ' -f1)
 # The seed disk too has room after its partition.
-qemu-img resize -q -f vhdx "$dir/seed.vhdx" 64M
+# (qemu-img cannot resize VHDX in place.)
+qemu-img convert -f vhdx -O raw "$dir/seed.vhdx" "$dir/seed.raw"
+truncate -s 64M "$dir/seed.raw"
+qemu-img convert -f raw -O vhdx "$dir/seed.raw" "$dir/seed.vhdx"
+check 'large: the seed disk has room after its partition' test \
+    "$(qemu-img info --output=json "$dir/seed.vhdx" | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["virtual-size"])')" = $((64 * 1024 * 1024))
 seed_table() {
     qemu-img convert -f vhdx -O raw "$dir/seed.vhdx" "$dir/seed.raw"
     sfdisk --dump "$dir/seed.raw" | sed 's|^\(device: \).*|\1DEV|'
