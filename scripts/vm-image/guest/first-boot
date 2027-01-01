@@ -340,7 +340,9 @@ def configure_sshd():
                  b"PasswordAuthentication no\n"
                  b"KbdInteractiveAuthentication no\n"
                  b"PermitRootLogin no\n", 0o644)
-    effective = run(stage, code, "sshd", "-T").splitlines()
+    # OpenSSH 10.6 prints keywords in their documented case, older ones in lower case.
+    effective = [line.split(" ", 1)[0].lower() + " " + line.split(" ", 1)[-1]
+                 for line in run(stage, code, "sshd", "-T").splitlines()]
     for setting in ("pubkeyauthentication yes", "passwordauthentication no",
                     "kbdinteractiveauthentication no", "permitrootlogin no",
                     "hostkey /etc/ssh/ssh_host_ed25519_key"):
