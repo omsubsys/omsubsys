@@ -96,7 +96,8 @@ as it is on the hosted x64 runner.
 `src/winlocalvm/hardware_tests.blood`. Without `OMSUBSYS_HYPERV_TESTS=1` it
 skips, and `blood test` counts it under `skipped`. It makes a VM named
 `omsubsys-hardware-test` under `%LOCALAPPDATA%\omsubsys-hyperv-test` and removes
-it again. It has not yet been run on a host with Hyper-V.
+it again. It passed on real Hyper-V on 2027-01-02 at `9bb995c`, without the SSH
+stop and restart.
 
 It needs Hyper-V enabled, an account in Hyper-V Administrators (or an elevated
 shell) and a bootable generation-2 VHDX, which is copied and not changed:
@@ -114,16 +115,55 @@ image whose guest already trusts `%LOCALAPPDATA%\omsubsys\ssh\vm\client.pub`,
 and set `OMSUBSYS_HYPERV_TEST_USER` to its user and
 `OMSUBSYS_HYPERV_TEST_HOST_KEY` to its `ssh-ed25519 <base64>` host key.
 
-### To prove on real Hyper-V before OMS-25 uses `winlocalvm`
+### Proven on real Hyper-V
 
-None of these has been run.
+Run on 2027-01-02 at `9bb995c`, in nested Hyper-V: a Windows 11 Pro (build 26200)
+virtual machine on an AMD host, with the x86-64 Omarchy image
+`omarchy-2027.1.0-dev-x86_64.vhdx`. A small test program ran the launcher's own
+jobs (`winclient.local_perform`), unelevated, as temporary accounts in Hyper-V
+Administrators with a desktop-type logon but no visible desktop. No window of the
+launcher was driven, and nothing has run on Hyper-V on physical hardware.
 
-- Create, start, stop and remove on a real VM.
+- Create, set up to Ready, list apps, start, stop, restart, force off and remove,
+  also from saved, and resume from paused.
+- The seed disk is attached, read by the guest and removed. The guest reports its
+  address and its host key is pinned. `ssh` still connects after the address
+  changed.
+- A disk chosen larger at creation is what `df -h /` shows. A finished VM's disk
+  enlarged by hand with `Resize-VHD` while off is grown by the guest too; the
+  launcher offers no such action.
+- Retry after Cancel during the copy and during first boot, after a power cut,
+  and after the program was killed during setup.
 - `Type` and `ParentPath` for fixed, dynamic, differencing and checkpoint disks.
 - A profile path with characters outside ASCII.
-- What `ssh` and the guest print when the guest powers off.
-- An unelevated account outside Hyper-V Administrators gets `PermissionDenied`.
-- What Hyper-V lists just after the host reboots.
+- When the guest powers off, `ssh` exits 0 and prints nothing.
+- An unelevated account outside Hyper-V Administrators gets `PermissionDenied`
+  from reconciling, and changes nothing. Creating a VM is refused with the
+  reason.
+- Just after the host reboots, the first look, about 10 s after boot, already
+  listed every VM.
+- The file permissions after Hyper-V adds the VM's own identity let no other
+  account in.
+- The real viewer opened a window for a program in the guest. What it drew could
+  not be seen.
+- The helper's `--status` and `--enable-hyperv`, then a restart. That found the
+  DISM restart code reported as a failure, fixed and run again at `5400aec`.
+
+Found there and fixed since, with unit tests but not run on real Hyper-V again:
+a VM could not be removed while another account had one; the agents were lost by
+a power cut just after Ready; a power cut in first boot and a paused VM were
+described with internal names; and the image was copied before Hyper-V access
+was checked.
+
+### Still to prove
+
+- Everything under "To check by hand" below.
+- The helper's `--setup` from the UAC prompt: granting Hyper-V Administrators and
+  signing out and in.
+- Forced power off without confirmation being refused (unit tested only).
+- Pixels and input in a viewer window onto a local VM.
+- A signed image manifest, and the QEMU seed test on this image.
+- Hyper-V on physical hardware, and ARM64.
 
 If the hardware test is cut off, the VM stays: delete `omsubsys-hardware-test` in Hyper-V
 Manager, then the scratch folder.
@@ -169,7 +209,8 @@ A window stays attached only while `open`'s standard input stays open.
 
 ## Local VMs in the launcher (development only)
 
-Local VMs are off. None of this has run on real Hyper-V, and no signed hosted
+Local VMs are off. The jobs behind these screens have run on real Hyper-V (see
+[above](#proven-on-real-hyper-v)); the screens have not, and no signed hosted
 image exists. Both of these are needed to turn them on:
 
 1. The development program, which is never released or uploaded. Build the
@@ -216,12 +257,13 @@ VM records and disks are under `%LOCALAPPDATA%\omsubsys\vms`, images under
 
 The disk is offered from 64 GiB (shown as GB), the smallest the image supports,
 and a disk is only ever enlarged, never shrunk. An image from OMS-4 at dfd2ecd
-or later grows its partition and filesystem at boot to fill a larger disk. That
-has been tested in QEMU only, not on Hyper-V; check 4 below.
+or later grows its partition and filesystem at boot to fill a larger disk, shown
+in QEMU and on Hyper-V.
 
 ### To check by hand on real Hyper-V
 
-None of these has been done. Use a test PC with Windows 11 Pro, Enterprise or
+None of these has been done by hand. Parts of 4, 5, 6, 10, 12 and 13 work
+underneath, as listed above, but not through the launcher's windows. Use a test PC with Windows 11 Pro, Enterprise or
 Education, signed in to its desktop, a throwaway VM, a shell that is **not**
 elevated, and the folder above.
 
