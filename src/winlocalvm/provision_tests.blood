@@ -1,16 +1,25 @@
-/// `provision` against `HyperV.Fake` and a guest that reads the seed disk it is
-/// given. Files, ACLs and DPAPI are real.
+/// `provision` against `HyperV.Fake` and a guest that reads the seed disk
+/// attached to it while it is on. Files, ACLs and DPAPI are real.
+///
+/// The guest behaves as scripts/vm-image/guest/first-boot does: once per start,
+/// with a marker while it is part way, refusing another seed on a part
+/// provisioned disk and any seed on a finished or failed one.
 namespace winlocalvm
 
 priv service FakeGuest {
     /// `reached(step)` fails from now on; "" ends that.
     fn crash_at(step: str);
-    /// "" answers; else "silent", "wrong-key", "stale" or "no-bridge".
+    /// How the next first boot and connections go: "" well; "interrupted" stops
+    /// part way; "fails" gives up for good; "powers-off" turns the VM off part
+    /// way; "silent", "wrong-key", "stale" and "no-bridge" are about ssh.
     fn behave(mode: str);
     /// Every word of every argv so far.
     fn words() -> Vec<str>;
     /// The distinct provisioning ids of the seeds seen.
     fn seeds() -> Vec<str>;
+    /// The distinct contents of the seed disks seen.
+    fn disks() -> Vec<str>;
+    fn refusals() -> u64;
     fn exchanges() -> u64;
     fn steps() -> Vec<str>;
 }
@@ -20,10 +29,20 @@ priv struct GuestState {
     mode: str = ""
     words: Vec<str>
     seeds: Vec<str>
-    host_key: str = ""
-    exchanges: u64 = 0
+    disks: Vec<str>
     steps: Vec<str>
+    exchanges: u64 = 0
+    refusals: u64 = 0
+    /// Starts of the VM the guest has run first boot for.
+    boots: u64 = 0
+    /// The seed a part-way first boot belongs to.
+    marker: str = ""
+    completed: str = ""
+    host_key: str = ""
+    failed: bool = false
 }
+
+priv struct SeedSeen { id: str, key: str, disk: str }
 
 /// The text after the first `marker` in `bytes`, up to a quote.
 priv fn quoted_after(bytes: [u8], marker_: str) -> str {
@@ -50,25 +69,73 @@ priv fn quoted_after(bytes: [u8], marker_: str) -> str {
     ""
 }
 
-/// Reads the seed the way a booting guest would: from the VM's folder, which
-/// the connection's known_hosts names.
-priv fn take_seed(state: std.sync.Shared<std.sync.Mutex<GuestState>>, argv: [str]) needs { std.sys.Fs } {
-    for word in argv {
-        if !word.starts_with("UserKnownHostsFile=") { continue }
-        let path = word.replace("UserKnownHostsFile=", "").replace("\"", "").replace("/", "\\").replace(KNOWN_HOSTS_FILE, "seed.vhdx")
-        let found = try std.sys.Fs.read(path)
-        let .Ok(bytes) = move found else { return }
-        let id = quoted_after(bytes.view_of(), "\"provisioning_id\":\"")
-        let key = quoted_after(bytes.view_of(), "\"public_key\":\"")
-        std.sync.Shared.with_mutex<GuestState, ()>(state, { (mut s: GuestState) -> () =>
-            let known = false
-            for seen in s.seeds {
-                if seen == id { known = true }
-            }
-            if !known { s.seeds.push(id.clone()) }
-            s.host_key = key.clone()
+priv fn add_new(mut list: Vec<str>, value: str) {
+    for seen in list {
+        if seen == value { return }
+    }
+    list.push(value.clone())
+}
+
+/// The seed disk attached to the VM, if there is one.
+priv fn attached_seed() -> Option<SeedSeen> needs { HyperV, std.sys.Fs } {
+    let listed = try HyperV.attached_disks()
+    let .Ok(disks) = move listed else { return .None }
+    for disk in disks {
+        if !disk.path.ends_with("seed.vhdx") { continue }
+        let found = try std.sys.Fs.read(disk.path)
+        let .Ok(bytes) = move found else { return .None }
+        return .Some(SeedSeen {
+            id: quoted_after(bytes.view_of(), "\"provisioning_id\":\""),
+            key: quoted_after(bytes.view_of(), "\"public_key\":\""),
+            disk: vmcontract.encode_lower_hex(std.crypto.sha256(bytes.view_of()))
         })
     }
+    .None
+}
+
+/// Runs the guest's first boot if the VM has been started since the last one.
+priv fn boot(state: std.sync.Shared<std.sync.Mutex<GuestState>>) needs { HyperV, FakeHost, std.sys.Fs } {
+    let starts: u64 = 0
+    for call in FakeHost.calls() {
+        if call.starts_with("set_power") && call.ends_with("Running") { starts += 1u64 }
+    }
+    let seed = attached_seed()
+    let off = std.sync.Shared.with_mutex<GuestState, bool>(state, { (mut s: GuestState) -> bool =>
+        if starts <= s.boots { return false }
+        s.boots = starts
+        if seed is .Some(found) {
+            add_new(mut s.seeds, found.id)
+            add_new(mut s.disks, found.disk)
+            let mine = "${found.id} ${found.key}"
+            if !s.completed.is_empty() || s.failed || (!s.marker.is_empty() && s.marker != mine) {
+                s.refusals += 1u64
+                return false
+            }
+            s.marker = mine.clone()
+            if s.mode == "interrupted" { return false }
+            if s.mode == "powers-off" { return true }
+            s.marker = ""
+            if s.mode == "fails" {
+                s.failed = true
+            } else {
+                s.completed = found.id.clone()
+                s.host_key = found.key.clone()
+            }
+        }
+        false
+    })
+    if off { FakeHost.put(off_machine()) }
+}
+
+priv fn off_machine() -> HvMachine { off(GUID, marker(ID)) }
+
+priv fn vm_on() -> bool needs { HyperV } {
+    let listed = try HyperV.machines()
+    let .Ok(machines_) = move listed else { return false }
+    for m in machines_ {
+        if m.state == STATE_RUNNING { return true }
+    }
+    false
 }
 
 priv fn complete(id: str, host_key: str) -> str {
@@ -79,33 +146,34 @@ priv fn complete(id: str, host_key: str) -> str {
     "{\"schema_version\":1,\"provisioning_id\":\"$id\",\"status\":\"complete\",\"ssh_host_key_fingerprint_sha256\":\"$fingerprint\",\"completed_at\":\"2027-01-01T00:00:00Z\"}\n"
 }
 
-priv layer GuestLink.Scripted: GuestLink, FakeGuest needs { std.sys.Fs } {
+priv fn refused_connection() -> GuestReply { GuestReply { code: 255, out: "", err: "ssh: connect to host: Connection refused" } }
+
+priv layer GuestLink.Scripted: GuestLink, FakeGuest needs { HyperV, FakeHost, std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<GuestState>> = std.sync.Shared.new_mutex<GuestState>(GuestState {
-        words: Vec.new<str>(), seeds: Vec.new<str>(), steps: Vec.new<str>()
+        words: Vec.new<str>(), seeds: Vec.new<str>(), disks: Vec.new<str>(), steps: Vec.new<str>()
     })
 
-    fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64) -> GuestReply {
+    fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> GuestReply {
         let remote = argv[argv.len() - 1u64].clone()
         let mode = std.sync.Shared.with_mutex<GuestState, str>(state, { (mut s: GuestState) -> str =>
             s.exchanges += 1u64
             for word in argv { s.words.push(word.clone()) }
             s.mode.clone()
         })
-        if mode == "silent" { return GuestReply { code: 255, out: "", err: "ssh: connect to host: Connection refused" } }
+        if mode == "silent" || !vm_on() { return refused_connection() }
         if mode == "wrong-key" { return GuestReply { code: 255, out: "", err: "Host key verification failed." } }
-        if remote.starts_with("cat ") {
-            take_seed(state, argv.view_of())
-            let out = std.sync.Shared.with_mutex<GuestState, str>(state, { (mut s: GuestState) -> str =>
-                if s.seeds.is_empty() {
-                    ""
-                } else {
-                    let id: str = if mode == "stale" { "3f0c8a52-9b7e-4c21-8d64-1a2b3c4d5e6f" } else { s.seeds[0u64].clone() }
-                    complete(id, s.host_key)
-                }
-            })
-            let code: i32 = if out.is_empty() { 1 } else { 0 }
-            return GuestReply { code: code, out: out, err: "" }
-        }
+        boot(state)
+        let signal = std.sync.Shared.with_mutex<GuestState, str>(state, { (mut s: GuestState) -> str =>
+            if s.completed.is_empty() {
+                ""
+            } else {
+                let id: str = if mode == "stale" { "3f0c8a52-9b7e-4c21-8d64-1a2b3c4d5e6f" } else { s.completed.clone() }
+                complete(id, s.host_key)
+            }
+        })
+        // sshd stays off until first boot has finished.
+        if signal.is_empty() { return refused_connection() }
+        if remote.starts_with("cat ") { return GuestReply { code: 0, out: signal.clone(), err: "" } }
         if remote.starts_with("set --") {
             if mode == "no-bridge" || input.is_empty() { return GuestReply { code: 1, out: "", err: "could not install" } }
         }
@@ -133,6 +201,12 @@ priv layer GuestLink.Scripted: GuestLink, FakeGuest needs { std.sys.Fs } {
     fn seeds() -> Vec<str> {
         std.sync.Shared.with_mutex<GuestState, Vec<str>>(state, { (mut s: GuestState) -> Vec<str> => s.seeds.clone() })
     }
+    fn disks() -> Vec<str> {
+        std.sync.Shared.with_mutex<GuestState, Vec<str>>(state, { (mut s: GuestState) -> Vec<str> => s.disks.clone() })
+    }
+    fn refusals() -> u64 {
+        std.sync.Shared.with_mutex<GuestState, u64>(state, { (mut s: GuestState) -> u64 => s.refusals })
+    }
     fn exchanges() -> u64 {
         std.sync.Shared.with_mutex<GuestState, u64>(state, { (mut s: GuestState) -> u64 => s.exchanges })
     }
@@ -159,11 +233,19 @@ priv fn setup(root: str) -> Setup needs { HyperV, FakeHost, std.sys.Fs } fails {
 priv struct Ran { outcome: ProvisionOutcome, stages: Vec<ProvisionStage> }
 
 priv fn run_as(s: Setup, username: str) -> Ran needs { HyperV, GuestLink, std.sys.Fs, std.sys.Clock, win.Secure } {
+    run_request(s, asked(username))
+}
+
+priv fn run_confirmed(s: Setup) -> Ran needs { HyperV, GuestLink, std.sys.Fs, std.sys.Clock, win.Secure } {
+    run_request(s, ProvisionRequest { id: ID, username: "dev", hostname: "omarchy", force_off: .DiscardUnsavedGuestData })
+}
+
+priv fn run_request(s: Setup, request: ProvisionRequest) -> Ran needs { HyperV, GuestLink, std.sys.Fs, std.sys.Clock, win.Secure } {
     let channel = std.sync.Channel<ProvisionStage>.unbounded()
     let progress = channel.sink()
     let cancel = std.sync.Shared.new_atomic<bool>(false)
     let timeouts = ProvisionTimeouts { boot_ms: 2000, ssh_ms: 4000, desktop_ms: 4000, bridge_ms: 4000 }
-    let outcome = provision(s.lab.store, asked(username), s.paths, s.agents, timeouts, progress, cancel)
+    let outcome = provision(s.lab.store, request, s.paths, s.agents, timeouts, progress, cancel)
     std.sync.Sink.release(move progress)
     let stages = Vec.new<ProvisionStage>()
     loop {
@@ -179,7 +261,7 @@ priv fn run_as(s: Setup, username: str) -> Ran needs { HyperV, GuestLink, std.sy
 
 priv fn run(s: Setup) -> Ran needs { HyperV, GuestLink, std.sys.Fs, std.sys.Clock, win.Secure } { run_as(s, "dev") }
 
-priv fn saved(s: Setup) -> Secrets needs { std.sys.Fs, win.Secure } fails { VmError } {
+priv fn saved(s: Setup) -> Secrets needs { HyperV, std.sys.Fs, win.Secure } fails { VmError } {
     let .Some(found) = load_secrets(s.lab.store, ID)? else { fail VmError.NotFound { id: ID } }
     found
 }
@@ -197,6 +279,14 @@ priv fn clean(s: Setup) -> bool needs { HyperV, std.sys.Fs } fails { HyperVError
 }
 
 priv fn turn_off() needs { FakeHost } { FakeHost.put(off(GUID, marker(ID))) }
+
+priv fn cuts() -> u64 needs { FakeHost } {
+    let out: u64 = 0
+    for call in FakeHost.calls() {
+        if call.starts_with("set_power") && call.ends_with("Off") { out += 1u64 }
+    }
+    out
+}
 
 priv fn file_hash(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
     vmcontract.encode_lower_hex(std.crypto.sha256(std.sys.Fs.read(path)?.view_of()))
@@ -249,7 +339,7 @@ test "a crash after any step is recovered, with the VM left on or turned off" {
             "seed-destroyed", "desktop", "installed", "ready-saved"]
         for step in steps {
             for host_restarted in [false, true] {
-                provide { HyperV.Fake, GuestLink.Scripted } {
+                provide { HyperV.Fake } { provide { GuestLink.Scripted } {
                     let temp = std.r#test.TempDir.with_prefix("crash")?
                     defer std.r#test.TempDir.close_quiet(move temp)
                     let s = setup(temp.path())?
@@ -267,9 +357,14 @@ test "a crash after any step is recovered, with the VM left on or turned off" {
                     if second.outcome.error != "" { let _ = dbg("$step $host_restarted: ${second.outcome.error}") }
                     assert second.outcome.error == "" && second.outcome.stage == ProvisionStage.Ready
                     assert saved(s)?.provisioning_id == id
-                    assert FakeGuest.seeds().len() <= 1u64
+                    // One identity, one disk's worth of bytes, never refused, no power cut.
+                    assert FakeGuest.seeds().len() <= 1u64 && FakeGuest.disks().len() <= 1u64
+                    // A guest that finished refuses the seed it is given again, and
+                    // still answers.
+                    let again: u64 = if step == "signal" && host_restarted { 1 } else { 0 }
+                    assert FakeGuest.refusals() == again && cuts() == 0u64
                     assert clean(s)? && !there(in_vm(s.lab, ".omsubsys-dead.tmp"))
-                }
+                } }
             }
         }
     } } }
@@ -277,59 +372,107 @@ test "a crash after any step is recovered, with the VM left on or turned off" {
 
 @target(os: "windows")
 @timeout(ms: 300000)
-test "a timeout keeps the same seed for the retry and says it is still there" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake, GuestLink.Scripted } {
-        let temp = std.r#test.TempDir.with_prefix("slow")?
+test "an interrupted first boot resumes after a confirmed power off" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let s = setup(temp.path())?
-        // No address yet: the boot step.
-        FakeHost.answer(HvGuest { heartbeat: false, addresses: Vec.new<str>() })
-        let booting = run(s)
-        assert booting.outcome.stage == ProvisionStage.WaitingForBoot && booting.outcome.error.contains("boot")
-        assert booting.outcome.seed_media.contains("still attached")
-        FakeHost.answer(up("172.20.10.5"))
-        FakeGuest.behave("silent")
-        let slow = run(s)
-        assert slow.outcome.stage == ProvisionStage.WaitingForSsh && slow.outcome.error.contains("over SSH")
-        assert slow.outcome.seed_media.contains("still attached")
+        FakeGuest.behave("interrupted")
+        let first = run(s)
+        assert first.outcome.stage == ProvisionStage.WaitingForSsh && first.outcome.error.contains("VM turned off")
+        assert first.outcome.seed_media.contains("still attached") && seed_attached(s)?
         assert !there(in_vm(s.lab, KEY_DIRECTORY))
         let id = saved(s)?.provisioning_id
         let disk = file_hash(in_vm(s.lab, "seed.vhdx"))?
-        // Stopped and retried: the very same disk is attached again.
-        turn_off()
+        FakeGuest.behave("")
+        // The VM is on: nothing is waited for and the power stays.
+        let before = FakeGuest.exchanges()
+        let asked_ = run(s)
+        assert asked_.outcome.stage == ProvisionStage.NeedsPowerOff && asked_.outcome.error.contains("confirm")
+        assert FakeGuest.exchanges() == before + 1u64 && cuts() == 0u64
+        assert asked_.outcome.seed_media.contains("still attached")
+        let done = run_confirmed(s)
+        assert done.outcome.error == "" && done.outcome.stage == ProvisionStage.Ready && cuts() == 1u64
+        assert saved(s)?.provisioning_id == id && FakeGuest.disks() == [disk.clone()] && FakeGuest.refusals() == 0u64
+        assert clean(s)?
+    } } } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 300000)
+test "a seed disk does not outlive a VM that is off" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup(temp.path())?
+        // The guest turns off part way: the run ends and takes the seed with it.
+        FakeGuest.behave("powers-off")
+        let stopped = run(s)
+        assert stopped.outcome.error.contains("stopped before first boot finished")
+        assert stopped.outcome.seed_media == "" && clean(s)?
+        let id = saved(s)?.provisioning_id
+        // Each later way of turning it off removes the seed a timeout left.
+        FakeGuest.behave("silent")
+        assert run(s).outcome.seed_media.contains("still attached")
+        let disk = file_hash(in_vm(s.lab, "seed.vhdx"))?
+        force_stop(s.lab.store, ID, .DiscardUnsavedGuestData)?
+        assert clean(s)?
         assert run(s).outcome.stage == ProvisionStage.WaitingForSsh
         assert file_hash(in_vm(s.lab, "seed.vhdx"))? == disk
         turn_off()
+        stop_gracefully(s.lab.store, ID, s.paths, "dev")?
+        assert clean(s)?
+        assert run(s).outcome.stage == ProvisionStage.WaitingForSsh
+        // Turned off behind our back: reconcile finds it.
+        assert reconcile(s.lab.store)? == Vec.new<Finding>() && seed_attached(s)?
+        turn_off()
+        assert reconcile(s.lab.store)? == [Finding.SeedRemoved { id: ID }]
+        assert clean(s)? && saved(s)?.provisioning_id == id
         FakeGuest.behave("")
-        let done = run(s)
-        assert done.outcome.error == "" && clean(s)?
-        assert saved(s)?.provisioning_id == id && FakeGuest.seeds() == [id.clone()]
-    } } } }
+        assert run(s).outcome.error == "" && FakeGuest.refusals() == 0u64
+    } } } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 300000)
+test "a first boot that gave up is not resumed" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup(temp.path())?
+        FakeGuest.behave("fails")
+        assert run(s).outcome.stage == ProvisionStage.WaitingForSsh
+        let again = run_confirmed(s)
+        assert again.outcome.stage == ProvisionStage.WaitingForSsh && FakeGuest.refusals() == 1u64
+        force_stop(s.lab.store, ID, .DiscardUnsavedGuestData)?
+        assert clean(s)?
+    } } } } }
 }
 
 @target(os: "windows")
 @timeout(ms: 300000)
 test "another host key or a stale signal is refused at once" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake, GuestLink.Scripted } {
-        let temp = std.r#test.TempDir.with_prefix("key")?
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let s = setup(temp.path())?
         FakeGuest.behave("wrong-key")
         let wrong = run(s)
         assert wrong.outcome.stage == ProvisionStage.WaitingForSsh && wrong.outcome.error.contains("not the pinned one")
         assert FakeGuest.exchanges() == 1u64 && !wrong.outcome.seed_media.is_empty()
+        turn_off()
         FakeGuest.behave("stale")
         let stale = run(s)
         assert stale.outcome.stage == ProvisionStage.WaitingForSsh && stale.outcome.error.contains("does not match")
         assert saved(s)?.phase == SEED_HANDED_OVER
-    } } } }
+    } } } } }
 }
 
 @target(os: "windows")
 @timeout(ms: 300000)
-test "a seed disk that cannot be removed is reported until it is gone" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake, GuestLink.Scripted } {
-        let temp = std.r#test.TempDir.with_prefix("stuck")?
+test "a seed disk that cannot be detached is reported until it is gone" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let s = setup(temp.path())?
         FakeGuest.behave("silent")
@@ -343,14 +486,36 @@ test "a seed disk that cannot be removed is reported until it is gone" {
         FakeHost.fail_at("")
         let done = run(s)
         assert done.outcome.error == "" && done.outcome.stage == ProvisionStage.Ready && clean(s)?
-    } } } }
+    } } } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 300000)
+test "a seed disk that cannot be deleted is reported until it is gone" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup(temp.path())?
+        FakeGuest.behave("silent")
+        assert run(s).outcome.stage == ProvisionStage.WaitingForSsh
+        FakeGuest.behave("")
+        // A file that another program holds open cannot be deleted.
+        let holder = hold_open(in_vm(s.lab, "seed.vhdx"))?
+        let stuck = run(s)
+        let held_there = there(in_vm(s.lab, "seed.vhdx"))
+        holder.abort()
+        assert stuck.outcome.error.contains("Could not remove") && stuck.outcome.seed_media.contains("still on this PC")
+        assert held_there && saved(s)?.phase == SEED_TAKEN
+        let done = run(s)
+        assert done.outcome.error == "" && done.outcome.stage == ProvisionStage.Ready && clean(s)?
+    } } } } }
 }
 
 @target(os: "windows")
 @timeout(ms: 300000)
 test "agents that do not install time out and install on the retry" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake, GuestLink.Scripted } {
-        let temp = std.r#test.TempDir.with_prefix("bridge")?
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let s = setup(temp.path())?
         FakeGuest.behave("no-bridge")
@@ -360,14 +525,14 @@ test "agents that do not install time out and install on the retry" {
         assert failed.outcome.seed_media == "" && clean(s)?
         FakeGuest.behave("")
         assert run(s).outcome.error == ""
-    } } } }
+    } } } } }
 }
 
 @target(os: "windows")
 @timeout(ms: 300000)
 test "nothing is made for a VM that is on, a taken name or lost credentials" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake, GuestLink.Scripted } {
-        let temp = std.r#test.TempDir.with_prefix("no")?
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
         defer std.r#test.TempDir.close_quiet(move temp)
         let s = setup(temp.path())?
         FakeHost.put(running(GUID, marker(ID)))
@@ -381,32 +546,76 @@ test "nothing is made for a VM that is on, a taken name or lost credentials" {
         FakeGuest.behave("silent")
         assert run(s).outcome.stage == ProvisionStage.WaitingForSsh
         assert run_as(s, "other").outcome.error.contains("being set up for dev")
+        // A record that cannot be looked for is not taken for missing.
+        let kept = file_hash(in_vm(s.lab, SECRETS_FILE))?
+        FakeHost.fail_at("disk_present")
+        assert run(s).outcome.error.contains("Could not look for")
+        FakeHost.fail_at("")
+        assert file_hash(in_vm(s.lab, SECRETS_FILE))? == kept
         // Unreadable credentials are never replaced.
         std.sys.write_text(in_vm(s.lab, SECRETS_FILE), "damaged")?
         turn_off()
         assert run(s).outcome.error.contains("cannot be read")
         assert std.sys.Fs.read_text(in_vm(s.lab, SECRETS_FILE))? == "damaged"
+        // A running setup holds off removal and reconcile.
+        {
+            let .Some(held) = try_provision_lock(s.lab.store, ID)? else { fail VmError.NotFound { id: ID } }
+            defer std.sys.Fs.close_quiet(move held)
+            assert (try remove(s.lab.store, ID, .Refuse)) is .Err(_)
+            assert reconcile(s.lab.store)? == [Finding.Busy { id: ID }]
+            assert run(s).outcome.error.contains("already being set up")
+        }
         // Removing the VM takes all of it.
         std.sys.Fs.make_dir_all(in_vm(s.lab, KEY_DIRECTORY))?
         std.sys.write_text(in_vm(s.lab, "$KEY_DIRECTORY\\client"), "stale")?
         remove(s.lab.store, ID, .Refuse)?
         assert !there("${s.lab.store.root}\\$ID")
-    } } } }
+        // A seed disk in a folder with no record goes too.
+        std.sys.Fs.make_dir_all("${s.lab.store.root}\\$ID")?
+        std.sys.write_text(in_vm(s.lab, "seed.vhdx"), "left over")?
+        assert reconcile(s.lab.store)? == [Finding.SeedRemoved { id: ID }] && !there("${s.lab.store.root}\\$ID")
+    } } } } }
 }
 
 @target(os: "windows")
 @timeout(ms: 90000)
-test "the real link passes input, output and the exit code" {
-    provide { std.sys.Host } { provide { GuestLink.Ssh } {
-        let cmd = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\cmd.exe"
-        let find = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\findstr.exe"
+test "the real link passes input, output and the exit code, and stops in time" {
+    provide { std.sys.Host } { provide { std.tasks.PoolTasks } { provide { GuestLink.Ssh } {
+        let system = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32"
+        let go_on = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move go_on)
         let input = Vec.new<u8>()
         for b in std.bytes.of_str("over stdin\r\n").view_of() { input.push(b) }
-        let echoed = GuestLink.exchange([find.clone(), "stdin"], input, 30u64)
+        let echoed = GuestLink.exchange(["$system\\findstr.exe", "stdin"], input, 30u64, go_on)
         assert echoed.code == 0 && echoed.out.contains("over stdin")
-        let refused = GuestLink.exchange([cmd.clone(), "/d", "/c", "echo nope 1>&2 & exit 3"], Vec.new<u8>(), 30u64)
+        let refused = GuestLink.exchange(["$system\\cmd.exe", "/d", "/c", "echo nope 1>&2 & exit 3"], Vec.new<u8>(), 30u64, go_on)
         assert refused.code == 3 && refused.err.contains("nope")
-        let slow = GuestLink.exchange(["${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\ping.exe", "-n", "30", "127.0.0.1"], Vec.new<u8>(), 2u64)
-        assert slow.code == -1
-    } }
+        let ping: Vec<str> = ["$system\\ping.exe", "-n", "30", "127.0.0.1"]
+        // One that never reads its input, as a stalled install is.
+        let from = std.sys.Clock.now()
+        let stalled = GuestLink.exchange(ping.clone(), Vec.filled<u8>(5000000u64, 120u8), 2u64, go_on)
+        assert stalled.code == -1 && std.sys.Clock.now() - from < 10_000_000_000u64
+        let cancelled = std.sync.Shared.new_atomic<bool>(true)
+        defer std.sync.Shared.release_atomic(move cancelled)
+        let started = std.sys.Clock.now()
+        let stopped = GuestLink.exchange(ping.clone(), Vec.filled<u8>(5000000u64, 120u8), 60u64, cancelled)
+        assert stopped.code == -1 && std.sys.Clock.now() - started < 10_000_000_000u64
+    } } }
+}
+
+/// A process that has `path` open without sharing its deletion, until aborted.
+priv fn hold_open(path: str) -> std.sys.IoChild needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { std.sys.IoError } {
+    let command = std.sys.command("${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe")
+    command.args.push("-NoProfile")
+    command.args.push("-NonInteractive")
+    command.args.push("-Command")
+    command.args.push("$$f = [IO.File]::Open('$path', 'Open', 'Read', 'Read'); 'held'; Start-Sleep 120")
+    let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
+    let said = std.bytes.Bytes.new()
+    let from = std.sys.Clock.now()
+    while said.len() < 4u64 && std.sys.Clock.now() - from < 60_000_000_000u64 {
+        let _ = try child.read_stdout_within(mut said, 100_000_000u64)
+    }
+    assert said.len() >= 4u64
+    child
 }

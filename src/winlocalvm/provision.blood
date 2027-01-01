@@ -8,7 +8,12 @@
 ///
 /// A VM has one identity for its whole life. Until the guest says it finished,
 /// every start attaches the same seed disk, so that an interrupted first boot
-/// can resume; after that the seed disk is destroyed.
+/// can resume. The guest tries once per start, so a VM that is on and has not
+/// finished has to be turned off, which needs the caller's confirmation.
+///
+/// The seed disk exists only while a run needs it: it is destroyed when the
+/// guest finishes, and when a run ends or is found to have ended with the VM
+/// off. A retry writes the same bytes again.
 namespace winlocalvm
 
 pub const SECRETS_FILE: str = "provision.dpapi"
@@ -40,6 +45,9 @@ pub enum ProvisionStage {
     WaitingForSsh
     WaitingForDesktop
     WaitingForBridge
+    /// The VM is on with an unfinished first boot. Retry with
+    /// `force_off: .DiscardUnsavedGuestData` to turn it off and continue.
+    NeedsPowerOff
     Ready
 }
 
@@ -47,6 +55,9 @@ pub struct ProvisionRequest {
     pub id: str
     pub username: str
     pub hostname: str
+    /// `.DiscardUnsavedGuestData` lets this run cut the power of a VM whose
+    /// first boot has not finished. Never used otherwise.
+    pub force_off: ForceStop = .NotConfirmed
 }
 
 /// The installer and the Linux agents the client ships beside itself.
@@ -89,8 +100,9 @@ pub struct GuestReply {
 
 /// The way into the guest. `GuestLink.Ssh` runs ssh.exe.
 pub service GuestLink {
-    /// Runs `argv` with `input` on its stdin, for at most `seconds`.
-    fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64) -> GuestReply;
+    /// Runs `argv` with `input` on its stdin, for at most `seconds`, or until
+    /// `cancel` is set.
+    fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> GuestReply;
     /// Called after each step. A test fails one to stand for a crash there.
     fn reached(step: str) fails { VmError };
 }
@@ -137,9 +149,16 @@ priv fn save_secrets(store: VmStore, id: str, secrets: Secrets) needs { win.Secu
     }
 }
 
-priv fn load_secrets(store: VmStore, id: str) -> Option<Secrets> needs { std.sys.Fs, win.Secure } fails { VmError } {
+/// Whether `path` is there. `std.sys.Fs` calls much else "not found" on Windows.
+priv fn on_disk(path: str) -> bool needs { HyperV } fails { VmError } {
+    try { HyperV.disk_present(path)? } catch {
+        HyperVError { message } => fail VmError.Storage { message: "Could not look for $path: $message" }
+    }
+}
+
+priv fn load_secrets(store: VmStore, id: str) -> Option<Secrets> needs { HyperV, std.sys.Fs, win.Secure } fails { VmError } {
     let path = file_in(store, id, SECRETS_FILE)?
-    if !exists(path) { return .None }
+    if !on_disk(path)? { return .None }
     // Never replaced when unreadable: the guest may already hold this identity.
     let unreadable = "The saved credentials of VM $id cannot be read. Remove the VM and create it again."
     let plain = try {
@@ -187,7 +206,7 @@ priv fn new_secrets(request: ProvisionRequest) -> Secrets needs { win.Secure } f
 
 /// Writes the VM's SSH key, owner-only, and returns its folder: what
 /// `client_paths` takes. Pair it with `remove_client_key`.
-pub fn write_client_key(store: VmStore, id: str) -> str needs { std.sys.Fs, win.Secure } fails { VmError } {
+pub fn write_client_key(store: VmStore, id: str) -> str needs { HyperV, std.sys.Fs, win.Secure } fails { VmError } {
     let .Some(secrets) = load_secrets(store, id)? else { fail VmError.NotReady { state: "it has not been set up" } }
     let directory = file_in(store, id, KEY_DIRECTORY)?
     let key = identity_of(secrets).client_key_file()
@@ -251,12 +270,36 @@ priv fn attached(path: str) -> bool needs { HyperV } {
     }
 }
 
-priv fn media_left(store: VmStore, id: str) -> str needs { HyperV, std.sys.Fs } {
+priv fn media_left(store: VmStore, id: str) -> str needs { HyperV } {
     let found = try seed_path(store, id, .Vhdx)
     let .Ok(path) = move found else { return "" }
-    if !exists(path) { return "" }
-    let place: str = if attached(path) { "is still attached to the VM" } else { "is still on this PC" }
+    let there = try on_disk(path)
+    if there is .Ok(false) { return "" }
+    let place: str = if there is .Err(_) {
+        "may still be on this PC"
+    } else if attached(path) {
+        "is still attached to the VM (turning the VM off lets it be removed)"
+    } else {
+        "is still on this PC"
+    }
     "The seed disk with the VM's first-boot secrets $place: $path"
+}
+
+/// Removes a seed disk that no start is using: the VM is off. A retry of an
+/// unfinished setup writes it again. The caller holds the provisioning lock.
+priv fn retire_seed_locked(store: VmStore, id: str) -> bool needs { HyperV, std.sys.Fs } fails { VmError } {
+    if !on_disk(seed_path(store, id, .Vhdx)?)? { return false }
+    let .Some(record) = read_record(store, id)? else { return false }
+    if record.phase != PHASE_READY || machine_of(record)?.state != STATE_OFF { return false }
+    detach_seed(store, id, .Vhdx)?
+    true
+}
+
+/// The same, unless a setup is running, which looks after its own seed disk.
+priv fn retire_seed(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+    let .Some(held) = try_provision_lock(store, id)? else { return }
+    defer std.sys.Fs.close_quiet(move held)
+    let _ = retire_seed_locked(store, id)?
 }
 
 priv fn destroy_media(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fails { VmError } {
@@ -306,12 +349,25 @@ priv fn paced(from: u64) -> u64 needs { HyperV, std.sys.Clock } {
     std.num.max(RETRY_MS.to_u64(), (std.sys.Clock.now() - from) / 1_000_000u64)
 }
 
+/// The seconds the next ssh run may take: no more than is left of its wait.
+priv fn within(timeout_ms: u64, waited: u64, most: u64) -> u64 {
+    let left: u64 = if timeout_ms > waited { timeout_ms - waited } else { 0 }
+    std.num.max(1u64, std.num.min(most, (left + 999u64) / 1000u64))
+}
+
+/// Whether the time spent, with the attempt that began at `from`, is used up.
+priv fn spent(timeout_ms: u64, waited: u64, from: u64) -> bool needs { std.sys.Clock } {
+    waited + (std.sys.Clock.now() - from) / 1_000_000u64 >= timeout_ms
+}
+
 /// One ssh run to the VM's present address with only its pinned key. ssh writes
 /// its own errors to a file; see `run_ssh`.
-priv fn guest_ssh(store: VmStore, id: str, paths: omcore.Paths, user: str, remote: str, input: Vec<u8>, seconds: u64) -> GuestReply
+priv fn guest_ssh(store: VmStore, id: str, paths: omcore.Paths, user: str, remote: str, input: Vec<u8>, seconds: u64,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> GuestReply
     needs { HyperV, GuestLink, std.sys.Fs }
     fails { VmError }
 {
+    check_cancel(cancel)?
     let resolved = try resolve_endpoint(store, id, user)
     let endpoint = match move resolved {
         .Ok(found) => found
@@ -322,10 +378,11 @@ priv fn guest_ssh(store: VmStore, id: str, paths: omcore.Paths, user: str, remot
     let argv = omcore.vm_endpoint_argv(paths, endpoint, .Interactive, remote)
     let words: Vec<str> = [argv[0u64].clone(), "-E", log.clone()]
     for i in 1u64..argv.len() { words.push(argv[i].clone()) }
-    let reply = GuestLink.exchange(words, input, seconds)
+    let reply = GuestLink.exchange(words, input, seconds, cancel)
     let found: Option<str> = try std.sys.Fs.read_text(log)
     let logged = found ?? ""
     remove_file(log)?
+    check_cancel(cancel)?
     let err: str = "${logged.trim()}\n${reply.err.trim()}".trim().clone()
     // A changed or unknown host key is never waited out.
     if err.contains("Host key verification failed") {
@@ -336,44 +393,77 @@ priv fn guest_ssh(store: VmStore, id: str, paths: omcore.Paths, user: str, remot
 
 priv fn nothing() -> Vec<u8> { Vec.new<u8>() }
 
-/// Waits for `complete.json`, which the guest writes once its sshd runs, and
-/// requires it to answer this seed with its host key.
+/// Polls until the VM is running, or is not going to be, or the time is up.
+priv fn wait_for_boot(store: VmStore, id: str, timeout_ms: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> VmState
+    needs { HyperV, std.sys.Fs, std.sys.Clock }
+    fails { VmError }
+{
+    let waited: u64 = 0
+    loop {
+        check_cancel(cancel)?
+        let from = std.sys.Clock.now()
+        let state = status(store, id)
+        match state {
+            .Running { .. } | .Missing | .Stopped | .Saved | .PermissionDenied { .. } => return state
+            _ => {}
+        }
+        if spent(timeout_ms, waited, from) { return state }
+        waited += paced(from)
+    }
+}
+
+/// Asks once for `complete.json`, which the guest writes once its sshd runs, and
+/// requires it to answer this seed with its host key. "" when it did, else why
+/// not yet.
+priv fn look_for_signal(store: VmStore, id: str, paths: omcore.Paths, secrets: Secrets, seconds: u64,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> str
+    needs { HyperV, GuestLink, std.sys.Fs, win.Secure }
+    fails { VmError }
+{
+    let command = "cat ${vmcontract.COMPLETION_SIGNAL_PATH}"
+    let reply = guest_ssh(store, id, paths, secrets.username, command, nothing(), seconds, cancel)?
+    if reply.code != 0 {
+        let why: str = if reply.err.is_empty() { "no completion signal" } else { reply.err.clone() }
+        return why
+    }
+    let seed = try { identity_of(secrets).seed()? } catch {
+        e => fail contract(e)
+    }
+    let signal = try {
+        vmcontract.parse_seed_signal_for(std.bytes.of_str(reply.out).view_of(), secrets.provisioning_id)?
+    } catch {
+        e => fail contract(e)
+    }
+    match signal {
+        .Complete(done) => {
+            try { done.validate_against_seed(seed)? } catch {
+                e => fail contract(e)
+            }
+            ""
+        }
+        .Error(failure) => fail VmError.Guest { message: "First boot failed at ${failure.stage}: ${failure.message}" }
+    }
+}
+
+/// `done` is whether the guest is known to have finished already: then the
+/// seed's private host key may be gone from the record.
 priv fn wait_for_signal(store: VmStore, id: str, paths: omcore.Paths, secrets: Secrets, timeout_ms: u64,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>)
     needs { HyperV, GuestLink, std.sys.Fs, std.sys.Clock, win.Secure }
     fails { VmError }
 {
-    let seed = try { identity_of(secrets).seed()? } catch {
-        e => fail contract(e)
-    }
     let waited: u64 = 0
     loop {
         check_cancel(cancel)?
         let from = std.sys.Clock.now()
-        let command = "cat ${vmcontract.COMPLETION_SIGNAL_PATH}"
-        let reply = guest_ssh(store, id, paths, secrets.username, command, nothing(), 30u64)?
-        if reply.code == 0 {
-            let signal = try {
-                vmcontract.parse_seed_signal_for(std.bytes.of_str(reply.out).view_of(), secrets.provisioning_id)?
-            } catch {
-                e => fail contract(e)
-            }
-            match signal {
-                .Complete(done) => {
-                    try { done.validate_against_seed(seed)? } catch {
-                        e => fail contract(e)
-                    }
-                    return
-                }
-                .Error(failure) => fail VmError.Guest { message: "First boot failed at ${failure.stage}: ${failure.message}" }
-            }
-        }
+        let why = look_for_signal(store, id, paths, secrets, within(timeout_ms, waited, 30u64), cancel)?
+        if why.is_empty() { return }
         if machine_of(require_record(store, id)?)?.state == STATE_OFF {
             fail VmError.NotReady { state: "it stopped before first boot finished. Retry to resume" }
         }
-        if waited >= timeout_ms {
+        if spent(timeout_ms, waited, from) {
             fail VmError.TimedOut {
-                what: "first boot to finish over SSH. A retry resumes it with the same seed; if the guest recorded a failure, which cannot be read from here, remove the VM and create it again. Last: ${reply.err}"
+                what: "first boot to finish over SSH. The guest tries once per start, so a retry needs the VM turned off; it then resumes with the same seed. A failure the guest recorded cannot be read from here: if it keeps timing out, remove the VM and create it again. Last: $why"
             }
         }
         waited += paced(from)
@@ -389,9 +479,10 @@ priv fn wait_for_desktop(store: VmStore, id: str, paths: omcore.Paths, user: str
     loop {
         check_cancel(cancel)?
         let from = std.sys.Clock.now()
-        let reply = guest_ssh(store, id, paths, user, omcore.VM_DESKTOP_CHECK, nothing(), 30u64)?
+        let seconds = within(timeout_ms, waited, 30u64)
+        let reply = guest_ssh(store, id, paths, user, omcore.VM_DESKTOP_CHECK, nothing(), seconds, cancel)?
         if reply.code == 0 { return }
-        if waited >= timeout_ms { fail VmError.TimedOut { what: "the Omarchy desktop. ${reply.err}" } }
+        if spent(timeout_ms, waited, from) { fail VmError.TimedOut { what: "the Omarchy desktop. ${reply.err}" } }
         waited += paced(from)
     }
 }
@@ -417,14 +508,16 @@ priv fn install_bridge(store: VmStore, id: str, paths: omcore.Paths, user: str, 
         check_cancel(cancel)?
         let from = std.sys.Clock.now()
         let reply = if !installed {
-            guest_ssh(store, id, paths, user, install, archive, 600u64)?
+            guest_ssh(store, id, paths, user, install, archive, within(timeout_ms, waited, 600u64), cancel)?
         } else {
             let words: Vec<str> = ["list"]
-            guest_ssh(store, id, paths, user, omcore.agent_command(true, "", words.view_of()), nothing(), 60u64)?
+            let list = omcore.agent_command(true, "", words.view_of())
+            guest_ssh(store, id, paths, user, list, nothing(), within(timeout_ms, waited, 60u64), cancel)?
         }
         if reply.code == 0 {
             if !installed {
                 installed = true
+                waited += (std.sys.Clock.now() - from) / 1_000_000u64
                 continue
             }
             let apps = try { omcore.parse_catalogue(reply.out)? } catch {
@@ -433,7 +526,7 @@ priv fn install_bridge(store: VmStore, id: str, paths: omcore.Paths, user: str, 
             if apps.is_empty() { fail VmError.Guest { message: "The bridge agent listed no applications." } }
             return apps.len()
         }
-        if waited >= timeout_ms {
+        if spent(timeout_ms, waited, from) {
             let what: str = if installed { "the app catalogue" } else { "the bridge agents to install" }
             fail VmError.TimedOut { what: "$what. ${reply.err}" }
         }
@@ -491,21 +584,32 @@ priv fn run_provision(store: VmStore, request: ProvisionRequest, paths: omcore.P
     }
     let seeding = secrets.phase == SEED_PREPARED || secrets.phase == SEED_HANDED_OVER
     pin_guest_key(store, id, secrets.host_public)?
-    if seeding && machine.state == STATE_OFF {
-        hand_over(store, id, machine.id, mut secrets)?
-    } else {
-        if secrets.phase == SEED_PREPARED {
-            fail VmError.Refused { why: "Stop the VM first. It is on without its seed disk, so its first boot cannot set it up." }
-        }
-        if !seeding { destroy_media(store, id)? }
+    if !seeding {
+        destroy_media(store, id)?
         start(store, id)?
+    } else if machine.state == STATE_OFF {
+        hand_over(store, id, machine.id, mut secrets)?
+    } else if is_saved(machine.state) && secrets.phase == SEED_HANDED_OVER {
+        // Resuming continues the very start that has the seed.
+        start(store, id)?
+    } else {
+        let own = client_paths(paths, write_client_key(store, id)?)
+        // Only a guest that already finished can be carried on with as it is.
+        let finished = secrets.phase == SEED_HANDED_OVER && look_for_signal(store, id, own, secrets, 30u64, cancel)?.is_empty()
+        if !finished {
+            if request.force_off != ForceStop.DiscardUnsavedGuestData {
+                enter(mut reached, progress, .NeedsPowerOff)
+                fail VmError.Refused { why: "The VM is on and its first boot has not finished. The guest tries once per start: if it has only just started, wait a few minutes and retry. Otherwise it must be turned off first, which loses anything unsaved in it; confirm that to continue." }
+            }
+            force_stop(store, id, request.force_off)?
+            hand_over(store, id, machine.id, mut secrets)?
+        }
     }
 
     enter(mut reached, progress, .WaitingForBoot)
-    let state = wait_for_tools(store, id, timeouts.boot_ms, cancel)
-    check_cancel(cancel)?
+    let state = wait_for_boot(store, id, timeouts.boot_ms, cancel)?
     if !(state is .Running { .. }) {
-        fail VmError.TimedOut { what: "the VM to boot (state: $state). Retry to resume" }
+        fail VmError.TimedOut { what: "the VM to boot (state: $state)" }
     }
     GuestLink.reached("booted")?
 
@@ -543,16 +647,19 @@ priv fn run_provision(store: VmStore, request: ProvisionRequest, paths: omcore.P
 /// what went wrong, and whether a seed disk is left, are in the outcome. Call
 /// it again with the same request to retry.
 ///
-/// `cancel` ends the waits. The VM is left running.
+/// `cancel` ends the waits and the ssh runs. The VM is left running.
 pub fn provision(store: VmStore, request: ProvisionRequest, paths: omcore.Paths, agents: AgentBundle,
     timeouts: ProvisionTimeouts, progress: std.sync.Sink<ProvisionStage>,
     cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> ProvisionOutcome
     needs { HyperV, GuestLink, std.sys.Fs, std.sys.Clock, win.Secure }
 {
     let reached = Reached { stage: .Preparing, apps: 0 }
-    let held = try provision_lock(store, request.id)
+    let held = try try_provision_lock(store, request.id)
     let lock = match move held {
-        .Ok(fd) => fd
+        .Ok(found) => match move found {
+            .Some(fd) => fd
+            .None => return ProvisionOutcome { stage: .Preparing, error: "This VM is already being set up.", seed_media: "", apps: 0 }
+        }
         .Err(e) => return ProvisionOutcome { stage: .Preparing, error: e.message(), seed_media: "", apps: 0 }
     }
     defer std.sys.Fs.close_quiet(move lock)
@@ -563,45 +670,70 @@ pub fn provision(store: VmStore, request: ProvisionRequest, paths: omcore.Paths,
     }
     let removed = try remove_client_key(store, request.id)
     if removed is .Err(e) { error = "$error The VM's SSH key could not be removed: ${e.message()}".trim().clone() }
+    // A run that ended with the VM off leaves no seed behind.
+    let retired = try retire_seed_locked(store, request.id)
+    if retired is .Err(e) { error = "$error The seed disk could not be removed: ${e.message()}".trim().clone() }
     let left = media_left(store, request.id)
     // A finished setup leaves no seed disk, so one that does is not finished.
     if error.is_empty() && !left.is_empty() { error = left.clone() }
     ProvisionOutcome { stage: reached.stage, error: error, seed_media: left, apps: reached.apps }
 }
 
-priv fn provision_lock(store: VmStore, id: str) -> std.os.Fd needs { std.sys.Fs } fails { VmError } {
+/// `.None` while another holds it.
+priv fn try_provision_lock(store: VmStore, id: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { VmError } {
     let path = "${store.directory(id)?}.provision.lock"
     let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch {
         std.sys.IoError { kind, .. } => fail storage("Could not open $path", kind)
     }
     match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
-        .Ok(_) => fd
+        .Ok(_) => .Some(fd)
         .Err(e) => {
             std.sys.Fs.close_quiet(move fd)
             if !(e.kind is .WouldBlock) { fail storage("Could not lock $path", e.kind) }
-            fail VmError.Refused { why: "This VM is already being set up." }
+            .None
         }
     }
 }
 
 // The real way in.
 
+/// Kills ssh at the deadline or on `cancel`. On Windows a write to a child that
+/// is not reading blocks, and only its end releases it.
+priv fn watch(pid: u64, deadline: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>,
+    done: std.sync.Shared<std.sync.Atomic<bool>>, killed: std.sync.Shared<std.sync.Atomic<bool>>)
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
+{
+    while !done.with({ flag => std.sync.Atomic.load(flag, .SeqCst) }) {
+        if std.sys.Clock.now() >= deadline || cancel.with({ flag => std.sync.Atomic.load(flag, .SeqCst) }) {
+            killed.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+            let _ = try std.sys.Process.kill(pid, 9)
+            return
+        }
+        let slept = try std.tasks.sleep(std.time.millis(50))
+        if slept is .Err(_) { return }
+    }
+}
+
+/// True once ssh has taken the input, closed its output and exited.
 priv fn exchange_child(mut child: std.sys.IoChild, input: [u8], mut out: std.bytes.Bytes, mut err: std.bytes.Bytes, deadline: u64) -> bool
     needs { std.sys.Process, std.sys.Clock }
 {
-    let sent: u64 = 0
-    while sent < input.len() && std.sys.Clock.now() < deadline {
-        match try child.write_some(input[sent..std.num.min(input.len(), sent + 65536u64)]) {
-            .Ok(n) => sent += n
-            .Err(e) => { if !(e.kind is .WouldBlock) { break } }
-        }
-    }
+    // It may exit without reading everything; its answer still counts.
+    let _ = try child.write_all(input)
     child.close_stdin()
     while std.sys.Clock.now() < deadline && out.len() <= omcore.CATALOGUE_LIMIT {
         let _ = try child.read_stderr_within(mut err, 1_000_000u64)
         if err.len() > 8192u64 { err.consume(err.len() - 8192u64) }
         match try child.read_stdout_within(mut out, 20_000_000u64) {
-            .Ok(n) => { if n == 0u64 { return true } }
+            .Ok(n) => { if n == 0u64 {
+                let now = std.sys.Clock.now()
+                let left: u64 = if deadline > now { deadline - now } else { 0 }
+                // Its output can end while it stays alive.
+                return match try child.wait_within(left) {
+                    .Ok(status) => status.is_some()
+                    .Err(_) => false
+                }
+            } }
             .Err(e) => { if !(e.kind is .TimedOut) { return false } }
         }
     }
@@ -614,20 +746,35 @@ priv fn lossy(bytes: [u8]) -> str {
     std.sys.decode_utf8_lossy(copy)
 }
 
-priv fn run_exchange(argv: [str], input: [u8], seconds: u64) -> GuestReply
-    needs { std.sys.Process, std.sys.Clock }
+priv fn run_exchange(argv: [str], input: [u8], seconds: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> GuestReply
+    needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let deadline = std.sys.Clock.now() + seconds * 1_000_000_000u64
     let command = std.sys.command(argv[0u64])
     for i in 1u64..argv.len() { command.args.push(argv[i].clone()) }
+    // A backstop behind `watch`.
+    command.timeout_ns = (seconds + 5u64) * 1_000_000_000u64
     let child = std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?
     let out = std.bytes.Bytes.new()
     let err = std.bytes.Bytes.new()
-    if !exchange_child(mut child, input, mut out, mut err, deadline) {
+    let pid = child.pid().to_u64()
+    let done = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move done)
+    let killed = std.sync.Shared.new_atomic<bool>(false)
+    defer std.sync.Shared.release_atomic(move killed)
+    let finished = false
+    scope {
+        let watcher = fork { watch(pid, deadline, cancel, done, killed) }
+        finished = exchange_child(mut child, input, mut out, mut err, deadline)
+        done.with({ flag => std.sync.Atomic.store(flag, true, .SeqCst) })
+        std.tasks.Task.join_ok(move watcher)
+    }
+    if !finished || killed.with({ flag => std.sync.Atomic.load(flag, .SeqCst) }) {
         child.abort()
         return GuestReply { code: -1, out: "", err: "ssh did not finish in time. ${lossy(err.view_of())}" }
     }
+    // It has exited, so this does not wait.
     let output = child.close()?
     err.push_bytes(std.bytes.of_str(output.stderr).view_of())
     let code = match output.status {
@@ -637,9 +784,9 @@ priv fn run_exchange(argv: [str], input: [u8], seconds: u64) -> GuestReply
     GuestReply { code: code, out: lossy(out.view_of()), err: lossy(err.view_of()) }
 }
 
-pub layer GuestLink.Ssh: GuestLink needs { std.sys.Process, std.sys.Clock } {
-    fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64) -> GuestReply {
-        let ran = try run_exchange(argv.view_of(), input.view_of(), seconds)
+pub layer GuestLink.Ssh: GuestLink needs { std.sys.Process, std.sys.Clock, std.tasks.Tasks } {
+    fn exchange(argv: Vec<str>, input: Vec<u8>, seconds: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> GuestReply {
+        let ran = try run_exchange(argv.view_of(), input.view_of(), seconds, cancel)
         match move ran {
             .Ok(reply) => reply
             .Err(e) => GuestReply { code: -1, out: "", err: "Cannot run ssh: ${e.kind}" }

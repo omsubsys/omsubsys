@@ -435,6 +435,14 @@ pub fn stop_gracefully(store: VmStore, id: str, paths: omcore.Paths, user: str)
     needs { HyperV, std.sys.Fs }
     fails { VmError }
 {
+    shut_down(store, id, paths, user)?
+    retire_seed(store, id)?
+}
+
+priv fn shut_down(store: VmStore, id: str, paths: omcore.Paths, user: str)
+    needs { HyperV, std.sys.Fs }
+    fails { VmError }
+{
     resume_if_saved(store, id)?
     let said: str = ""
     if !ask_to_power_off(store, id, paths, user, mut said)? { return }
@@ -457,6 +465,12 @@ pub fn stop_gracefully(store: VmStore, id: str, paths: omcore.Paths, user: str)
 
 /// Cuts the power. Needs `.DiscardUnsavedGuestData`.
 pub fn force_stop(store: VmStore, id: str, confirmation: ForceStop) needs { HyperV, std.sys.Fs } fails { VmError } {
+    cut_power(store, id, confirmation)?
+    // A setup that never finished leaves its seed disk attached.
+    retire_seed(store, id)?
+}
+
+priv fn cut_power(store: VmStore, id: str, confirmation: ForceStop) needs { HyperV, std.sys.Fs } fails { VmError } {
     if confirmation != .DiscardUnsavedGuestData { fail VmError.Refused { why: "A forced stop needs to be confirmed." } }
     let held = lock(store, id)?
     defer std.sys.Fs.close_quiet(move held)
@@ -645,6 +659,11 @@ priv fn remove_locked(store: VmStore, id: str, missing: MissingVm, may_destroy: 
 /// finished VM that Hyper-V does not list, nothing is deleted without
 /// `.RemoveAnyway`.
 pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.sys.Fs } fails { VmError } {
+    // A running setup would write its secrets back.
+    let .Some(setting_up) = try_provision_lock(store, id)? else {
+        fail VmError.Refused { why: "This VM is being set up. Cancel that first." }
+    }
+    defer std.sys.Fs.close_quiet(move setting_up)
     let held = lock(store, id)?
     defer std.sys.Fs.close_quiet(move held)
     remove_locked(store, id, missing, true)?
@@ -654,9 +673,19 @@ pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.s
 
 priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Finding> needs { HyperV, std.sys.Fs } fails { VmError } {
     let .Some(record) = read_record(store, id)? else {
+        let seed = seed_path(store, id, .Vhdx)?
+        let found: Option<Finding> = if !on_disk(seed)? {
+            .None
+        } else if attached(seed) {
+            .Some(.Blocked { id: id.clone(), why: "A VM has $seed attached, and there is no record of it." })
+        } else {
+            // It holds secrets and nothing can use it.
+            remove_file(seed)?
+            .Some(.SeedRemoved { id: id.clone() })
+        }
         // A crash before the first record leaves an empty folder.
         HyperV.remove_empty_directory(store.directory(id)?)
-        return .None
+        return found
     }
     let disk = exists(file_in(store, id, DISK_FILE)?)
     match recovery(record, disk, all) {
@@ -689,11 +718,19 @@ priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Find
 }
 
 priv fn recover(store: VmStore, id: str) -> Option<Finding> needs { HyperV, std.sys.Fs } fails { VmError } {
-    let .Some(held) = lock_file(store, id)? else { return .Some(.Busy { id: id.clone() }) }
-    defer std.sys.Fs.close_quiet(move held)
-    // Read under the lock: a creation may have finished since `reconcile` began.
-    let all = machines()?
-    recover_locked(store, id, all.view_of())?
+    let .Some(setting_up) = try_provision_lock(store, id)? else { return .Some(.Busy { id: id.clone() }) }
+    defer std.sys.Fs.close_quiet(move setting_up)
+    {
+        let .Some(held) = lock_file(store, id)? else { return .Some(.Busy { id: id.clone() }) }
+        defer std.sys.Fs.close_quiet(move held)
+        // Read under the lock: a creation may have finished since `reconcile` began.
+        let all = machines()?
+        let found = recover_locked(store, id, all.view_of())?
+        if found.is_some() { return found }
+    }
+    // Outside the VM's lock: `detach_seed` takes it.
+    if retire_seed_locked(store, id)? { return .Some(.SeedRemoved { id: id.clone() }) }
+    .None
 }
 
 /// The Hyper-V id the record of `id` holds, or "".
