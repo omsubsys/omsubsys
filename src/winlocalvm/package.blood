@@ -1,0 +1,17 @@
+/// The Hyper-V lifecycle of local VMs: create, start, stop, restart, remove,
+/// reconcile, and the guest's address. The rules are portable and tested against
+/// `HyperV.Fake`; only `HyperV.Wmi` calls Windows.
+Package {
+    name: "winlocalvm"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "omcore" }
+        Dep { name: "vmcontract" }
+        Dep { name: "win", allow_ffi: true }
+        Dep { name: "winvm", allow_ffi: true }
+        Dep { name: "winhyperv", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["SetFileAttributesW", "RemoveDirectoryW"]
+    }
+}

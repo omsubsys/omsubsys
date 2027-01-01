@@ -186,6 +186,63 @@ priv fn without_extension(path: str) -> str {
     path[0..dot].clone()
 }
 
+/// A local VM reached at an address of its own, such as a Hyper-V guest on the
+/// Default Switch. The address is asked for again on every connect; the host key
+/// is checked under `alias`, so a changed address keeps the same identity.
+@derive(Eq)
+pub struct VmEndpoint {
+    pub address: str
+    pub user: str
+    pub alias: str
+    /// The VM's own `known_hosts`.
+    pub known_hosts: str
+}
+
+/// The argument vector for a `VmEndpoint`, with the options of
+/// `docs/contracts/first-boot-seed.md`. Only the pinned key is accepted.
+pub fn vm_endpoint_argv(paths: Paths, endpoint: VmEndpoint, mode: SshMode, remote: str) -> Vec<str> {
+    let windows = on_windows()
+    let null: str = if windows { "NUL" } else { "/dev/null" }
+    let program: str = if !windows {
+        LINUX_SSH.clone()
+    } else if paths.ssh.is_empty() {
+        "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
+    } else {
+        paths.ssh.clone()
+    }
+    let known: str = if windows { endpoint.known_hosts.replace("\\", "/") } else { endpoint.known_hosts.clone() }
+    let argv: Vec<str> = [program, "-F", null.clone(), "-p", "22"]
+    argv.push("-l")
+    argv.push(endpoint.user.clone())
+    argv.push("-i")
+    argv.push("${paths.vm_ssh}/client")
+    argv.push("-o")
+    argv.push("UserKnownHostsFile=${config_path(known)}")
+    argv.push("-oHostKeyAlias=${endpoint.alias}")
+    for a in ["-oCheckHostIP=no", "-oHostKeyAlgorithms=ssh-ed25519", "-oUpdateHostKeys=no", "-oIdentitiesOnly=yes",
+        "-oIdentityAgent=none"] {
+        argv.push(a.clone())
+    }
+    argv.push("-oGlobalKnownHostsFile=$null")
+    if !windows { argv.push("-oControlPath=none") }
+    if mode is .Probe {
+        for a in ["-q", "-oConnectTimeout=3"] { argv.push(a.clone()) }
+    } else {
+        for a in ["-oCompression=yes", "-oConnectTimeout=8", "-oServerAliveInterval=10", "-oServerAliveCountMax=3"] {
+            argv.push(a.clone())
+        }
+    }
+    argv.push(if mode is .Tty { "-tt" } else { "-T" })
+    for a in ["-x", "-oBatchMode=yes", "-oStrictHostKeyChecking=yes", "--"] { argv.push(a.clone()) }
+    argv.push(endpoint.address.clone())
+    if mode is .Probe {
+        argv.push("true")
+    } else if !remote.is_empty() {
+        argv.push(remote.clone())
+    }
+    argv
+}
+
 pub fn command(argv: Vec<str>) -> std.sys.Command {
     std.sys.argv_command(argv)
 }

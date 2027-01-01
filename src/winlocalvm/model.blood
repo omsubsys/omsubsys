@@ -1,0 +1,174 @@
+/// Plain data: the saved record, what Hyper-V reports and what callers get.
+namespace winlocalvm
+
+pub const RECORD_FILE: str = "vm.json"
+pub const DISK_FILE: str = "disk.vhdx"
+pub const KNOWN_HOSTS_FILE: str = "known_hosts"
+/// Where ssh writes its errors. Read and deleted after each command.
+pub const SSH_LOG_FILE: str = "ssh.log"
+pub const RECORD_SCHEMA: u64 = 1
+/// Written to the VM's notes when it is defined. Only a VM carrying the marker
+/// of a saved record is ever changed.
+pub const MARKER_PREFIX: str = "omsubsys-vm:"
+
+pub fn marker(id: str) -> str { "$MARKER_PREFIX$id" }
+
+/// The `known_hosts` name of a VM, whatever its address.
+pub fn host_alias(id: str) -> str { "omsubsys-$id" }
+
+/// `Creating` and `Removing` survive only a crash, and say what to finish.
+pub const PHASE_CREATING: str = "creating"
+pub const PHASE_READY: str = "ready"
+pub const PHASE_REMOVING: str = "removing"
+
+/// `<root>\<id>\vm.json`.
+@derive(std.Json)
+pub struct VmRecord {
+    pub schema: u64
+    /// The workspace id of the saved machine: 32 hex digits.
+    pub id: str
+    pub name: str
+    pub cpus: u32
+    pub memory_mib: u64
+    pub base_version: str
+    pub base_sha256: str
+    pub base_size_bytes: u64
+    /// Hyper-V's GUID for the VM; "" until it is defined.
+    pub hyperv_id: str
+    pub phase: str
+}
+
+/// One VM as Hyper-V reports it.
+pub struct HvMachine {
+    pub id: str
+    pub name: str
+    /// The omsubsys marker from its notes, or "".
+    pub marker: str
+    /// `Msvm_ComputerSystem.EnabledState`.
+    pub state: u16
+    pub uptime_ms: u64
+}
+
+/// A disk or image attached to a VM or to one of its checkpoints.
+pub struct HvDisk {
+    pub machine: str
+    pub path: str
+}
+
+/// What the guest's integration services say.
+pub struct HvGuest {
+    pub heartbeat: bool
+    pub addresses: Vec<str>
+}
+
+/// Whether this account can manage VMs here.
+pub struct HvHost {
+    pub can_manage: bool
+    /// Why not; "" when it can.
+    pub reason: str
+    pub windows_build: u64
+    /// `professional`, `enterprise`, `education` or `other`.
+    pub edition: str
+}
+
+pub struct HvSpec {
+    pub name: str
+    pub marker: str
+    pub cpus: u32
+    pub memory_mib: u64
+}
+
+/// The values of `Msvm_ComputerSystem.RequestStateChange`.
+@derive(Copy, Eq, Show)
+pub enum Power { Running, Off }
+
+pub const STATE_RUNNING: u16 = 2
+pub const STATE_OFF: u16 = 3
+
+pub struct HyperVError { pub message: str }
+
+/// The structured state of one VM.
+@derive(Eq, Show)
+pub enum VmState {
+    Missing
+    Stopped
+    Starting
+    Running { address: str }
+    /// Running, but the integration services do not answer.
+    ToolsUnavailable
+    /// The services answer but report no usable IPv4 address.
+    AddressUnavailable
+    HyperVError { message: str }
+}
+
+@derive(Eq, Show)
+pub enum VmError {
+    Invalid { message: str }
+    NotFound { id: str }
+    /// Something is not provably ours, or is in use. Nothing was changed.
+    Refused { why: str }
+    HostNotReady { why: str }
+    HyperV { message: str }
+    /// The guest or `ssh` refused; the message is `ssh`'s own.
+    Guest { message: str }
+    NotReady { state: str }
+    TimedOut { what: str }
+    Storage { message: str }
+}
+
+pub fn VmError.message(e: VmError) -> str {
+    match e {
+        .Invalid { message } => message.clone()
+        .NotFound { id } => "There is no local VM $id."
+        .Refused { why } => why.clone()
+        .HostNotReady { why } => why.clone()
+        .HyperV { message } => "Hyper-V: $message"
+        .Guest { message } => message.clone()
+        .NotReady { state } => "The VM is not ready: $state."
+        .TimedOut { what } => "Timed out waiting for $what."
+        .Storage { message } => message.clone()
+    }
+}
+
+/// Passed to `force_stop`: cutting the power loses whatever the guest had not
+/// written.
+@derive(Copy, Eq)
+pub enum ForceStop { NotConfirmed, DiscardUnsavedGuestData }
+
+/// What first-boot seed media is. Producing it is OMS-24.
+@derive(Copy, Eq)
+pub enum SeedKind { Iso, Vhdx }
+
+pub fn SeedKind.file_name(k: SeedKind) -> str {
+    match k {
+        .Iso => "seed.iso"
+        .Vhdx => "seed.vhdx"
+    }
+}
+
+pub struct CreateRequest {
+    /// `omcore.token()`, and the saved machine's workspace.
+    pub id: str
+    pub name: str
+    pub cpus: u32
+    pub memory_mib: u64
+}
+
+/// What `reconcile` found or did for one VM.
+@derive(Eq, Show)
+pub enum Finding {
+    /// A record lacking its Hyper-V id was matched by its marker.
+    Adopted { id: str }
+    /// A half-made VM was removed.
+    Abandoned { id: str }
+    /// An interrupted removal was completed.
+    Removed { id: str }
+    MachineMissing { id: str }
+    DiskMissing { id: str }
+    /// Left alone: another operation holds it.
+    Busy { id: str }
+    /// Left alone: `why` needs a person.
+    Blocked { id: str, why: str }
+    /// A marked VM without a record. Never removed.
+    Orphan { hyperv_id: str, name: str }
+}

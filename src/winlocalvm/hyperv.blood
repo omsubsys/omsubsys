@@ -1,0 +1,35 @@
+/// Everything the lifecycle asks of the machine. `HyperV.Wmi` answers from
+/// Windows and `HyperV.Fake` from memory.
+namespace winlocalvm
+
+pub service HyperV {
+    fn host() -> HvHost fails { HyperVError };
+    /// Every VM on the host, ours or not.
+    fn machines() -> Vec<HvMachine> fails { HyperVError };
+    /// What every VM and checkpoint has attached.
+    fn attached_disks() -> Vec<HvDisk> fails { HyperVError };
+    fn guest(machine: str) -> HvGuest fails { HyperVError };
+    fn create_differencing_disk(child: str, parent: str) fails { HyperVError };
+    /// A generation-2 UEFI VM with no devices yet. Returns its id.
+    fn define_machine(spec: HvSpec) -> str fails { HyperVError };
+    /// The disk on a SCSI controller, first in the boot order.
+    fn attach_boot_disk(machine: str, path: str) fails { HyperVError };
+    fn connect_default_switch(machine: str) fails { HyperVError };
+    /// Heartbeat, key-value exchange, shutdown and time synchronisation.
+    fn enable_integration_services(machine: str) fails { HyperVError };
+    fn attach_seed(machine: str, path: str, kind: SeedKind) fails { HyperVError };
+    /// Succeeds when `path` is not attached.
+    fn detach_seed(machine: str, path: str) fails { HyperVError };
+    fn set_power(machine: str, power: Power) fails { HyperVError };
+    /// Deletes the VM's definition, not its disks.
+    fn destroy_machine(machine: str) fails { HyperVError };
+    /// Creates `path`, or tightens it, so that only its owner can use it.
+    fn private_directory(path: str) fails { HyperVError };
+    /// Removes `path` only if nothing is in it.
+    fn remove_empty_directory(path: str);
+    /// Marks the shared base image read-only.
+    fn protect_base(path: str) fails { HyperVError };
+    /// Runs `argv` and returns "", or why it failed.
+    fn run_guest_command(argv: Vec<str>) -> str;
+    fn pause(ms: u32);
+}

@@ -1,0 +1,323 @@
+/// The operations against `HyperV.Fake`, with real files in a scratch folder.
+namespace winlocalvm
+
+priv const ID: str = "0123456789abcdef0123456789abcdef"
+priv const GUID: str = "00000000-0000-0000-0000-000000000001"
+priv const IMAGE: str = "not really a VHDX"
+priv const PUBLIC_KEY: str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIBfLefsrQSDysexl5BmNbgiyjoE/6wHkpACDm4XhgIDO"
+
+priv struct Lab {
+    store: VmStore
+    cache: winvm.BaseImageCache
+    base: vmcontract.BaseImageRef
+    base_path: str
+}
+
+priv fn lab(root: str) -> Lab needs { HyperV, std.sys.Fs } fails { VmError, std.sys.IoError } {
+    let digest = vmcontract.encode_lower_hex(std.crypto.sha256(std.bytes.of_str(IMAGE).view_of()))
+    let cache = winvm.BaseImageCache { root: "$root\\images" }
+    std.sys.Fs.make_dir_all("${cache.root}\\base")?
+    let base_path = "${cache.root}\\base\\$digest.vhdx"
+    std.sys.write_text(base_path, IMAGE)?
+    let base = vmcontract.BaseImageRef {
+        image_version: "1.0.0", architecture: .X86_64, download_url: "https://images.example/base.vhdx",
+        size_bytes: IMAGE.len(), sha256: digest
+    }
+    Lab { store: VmStore.open("$root\\vms")?, cache: cache, base: base, base_path: base_path }
+}
+
+priv fn needed() -> vmcontract.CompatibilityRequirements {
+    vmcontract.CompatibilityRequirements {
+        hyperv_generation: 2, min_windows_build: 22631, windows_editions: [.Professional, .Enterprise],
+        integration_services: true, xwayland: true, software_rendering: true
+    }
+}
+
+priv fn request(id: str) -> CreateRequest { CreateRequest { id: id.clone(), name: "Work", cpus: 4, memory_mib: 4096 } }
+
+priv fn make(l: Lab) -> Result<VmRecord, VmError> needs { HyperV, std.sys.Fs } {
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let made = try create(l.store, l.cache, l.base, needed(), request(ID), cancel)
+    std.sync.Shared.release_atomic(move cancel)
+    made
+}
+
+priv fn ready(l: Lab) needs { HyperV, std.sys.Fs } fails { VmError } {
+    match make(l) {
+        .Ok(_) => {}
+        .Err(e) => fail e
+    }
+}
+
+priv fn there(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+priv fn in_vm(l: Lab, name: str) -> str { "${l.store.root}\\$ID\\$name" }
+
+priv fn up(address: str) -> HvGuest { HvGuest { heartbeat: true, addresses: [address.clone()] } }
+
+priv fn running(id: str, mark: str) -> HvMachine {
+    HvMachine { id: id.clone(), name: "Work", marker: mark.clone(), state: STATE_RUNNING, uptime_ms: 600000 }
+}
+
+priv fn off(id: str, mark: str) -> HvMachine {
+    HvMachine { id: id.clone(), name: "Work", marker: mark.clone(), state: STATE_OFF, uptime_ms: 0 }
+}
+
+priv fn test_paths(root: str) -> omcore.Paths {
+    omcore.Paths {
+        target: "$root\\target", directory: root.clone(), vm_ssh: "$root\\ssh", fixture_ssh_config: .None,
+        host_dir: .None, ssh: "C:\\ssh.exe"
+    }
+}
+
+priv fn contains(calls: Vec<str>, prefix: str) -> bool {
+    for call in calls {
+        if call.starts_with(prefix) { return true }
+    }
+    false
+}
+
+@target(os: "windows")
+test "create makes a marked, stopped VM over the verified base" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        let made = make(l)
+        assert made is .Ok(_)
+        assert status(l.store, ID) == VmState.Stopped
+        let machines = HyperV.machines()?
+        assert machines.len() == 1 && machines[0u64].marker == marker(ID)
+        assert std.sys.Fs.read_text(in_vm(l, DISK_FILE))? == "child of ${l.base_path}"
+        let record = read_record(l.store, ID)?
+        assert record.is_some()
+        if record is .Some(r) { assert r.phase == PHASE_READY && r.hyperv_id == GUID }
+        let calls = FakeHost.calls()
+        assert contains(calls, "connect_default_switch") && contains(calls, "enable_integration_services")
+        // The same id cannot be made twice.
+        assert make(l) is .Err(.Refused { .. })
+    } }
+}
+
+@target(os: "windows")
+test "a changed base or an unready host makes nothing" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        std.sys.write_text(l.base_path, "tampered image!!!")?
+        assert make(l) is .Err(.Storage { .. })
+        std.sys.write_text(l.base_path, IMAGE)?
+        FakeHost.set_host(HvHost { can_manage: false, reason: "Enable Hyper-V.", windows_build: 26100, edition: "professional" })
+        let unready = make(l)
+        assert unready is .Err(.HostNotReady { .. })
+        if unready is .Err(e) { assert e.message() == "Enable Hyper-V." }
+        assert status(l.store, ID) == VmState.Missing && !there("${l.store.root}\\$ID")
+    } }
+}
+
+@target(os: "windows")
+test "a failed creation is undone, and a failed cleanup is retried by reconcile" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        FakeHost.fail_at("connect_default_switch")
+        assert make(l) is .Err(.HyperV { .. })
+        assert HyperV.machines()?.is_empty() && !there("${l.store.root}\\$ID")
+        // Hyper-V stops answering mid-creation: the record stays for later.
+        FakeHost.fail_at("attach")
+        assert make(l) is .Err(.HyperV { .. })
+        assert there(in_vm(l, RECORD_FILE))
+        FakeHost.fail_at("")
+        let found = reconcile(l.store)?
+        assert found == [Finding.Abandoned { id: ID }]
+        assert HyperV.machines()?.is_empty() && !there("${l.store.root}\\$ID") && there(l.base_path)
+    } }
+}
+
+@target(os: "windows")
+test "remove deletes only this VM's disk and seed state" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        std.sys.write_text(seed_path(l.store, ID, .Iso)?, "secret")?
+        attach_seed(l.store, ID, .Iso)?
+        pin_guest_key(l.store, ID, PUBLIC_KEY)?
+        let stranger = off("99999999-9999-9999-9999-999999999999", "")
+        FakeHost.put(stranger)
+        remove(l.store, ID)?
+        assert !there("${l.store.root}\\$ID") && there(l.base_path)
+        let left = HyperV.machines()?
+        assert left.len() == 1 && left[0u64].id == "99999999-9999-9999-9999-999999999999"
+        assert (try remove(l.store, ID)) is .Err(.NotFound { .. })
+    } }
+}
+
+@target(os: "windows")
+test "remove refuses a running VM, a VM without the marker and a shared disk" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        FakeHost.put(running(GUID, marker(ID)))
+        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        FakeHost.put(off(GUID, ""))
+        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        FakeHost.put(off(GUID, marker(ID)))
+        FakeHost.put_disk(HvDisk { machine: "99999999-9999-9999-9999-999999999999", path: in_vm(l, DISK_FILE) })
+        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE)) && there(in_vm(l, RECORD_FILE))
+        assert !contains(FakeHost.calls(), "destroy_machine")
+        let record = read_record(l.store, ID)?
+        if record is .Some(r) { assert r.phase == PHASE_READY }
+        // Without Hyper-V's answer nothing is deleted.
+        FakeHost.fail_at("attached_disks")
+        assert (try remove(l.store, ID)) is .Err(.HyperV { .. })
+        assert there(in_vm(l, DISK_FILE))
+    } }
+}
+
+@target(os: "windows")
+test "remove keeps a file it did not make, and ids cannot leave the store" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        std.sys.write_text(in_vm(l, "notes.txt"), "mine")?
+        remove(l.store, ID)?
+        assert there(in_vm(l, "notes.txt")) && !there(in_vm(l, DISK_FILE))
+        assert (try remove(l.store, "..\\images")) is .Err(.Invalid { .. })
+        assert there(l.base_path)
+    } }
+}
+
+@target(os: "windows")
+test "reconcile adopts, finishes removals, reports the rest and leaves strangers alone" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        assert reconcile(l.store)?.is_empty()
+        // A crash before the Hyper-V id was saved.
+        let path = in_vm(l, RECORD_FILE)
+        let text = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, text.replace(GUID, ""))?
+        assert reconcile(l.store)? == [Finding.Adopted { id: ID }]
+        assert std.sys.Fs.read_text(path)?.contains(GUID)
+        // Deleted in Hyper-V Manager: reported, disk kept.
+        FakeHost.forget(GUID)
+        assert reconcile(l.store)? == [Finding.MachineMissing { id: ID }]
+        assert status(l.store, ID) == VmState.Missing && there(in_vm(l, DISK_FILE))
+        // A marked VM without a record is reported, never removed.
+        let lost = "ffffffffffffffffffffffffffffffff"
+        FakeHost.put(off("77777777-7777-7777-7777-777777777777", marker(lost)))
+        let found = reconcile(l.store)?
+        assert found.contains(Finding.Orphan { hyperv_id: "77777777-7777-7777-7777-777777777777", name: "Work" })
+        assert !contains(FakeHost.calls(), "destroy_machine")
+        // A crash during removal.
+        FakeHost.forget("77777777-7777-7777-7777-777777777777")
+        let now = std.sys.Fs.read_text(path)?
+        std.sys.write_text(path, now.replace("\"ready\"", "\"removing\""))?
+        assert reconcile(l.store)? == [Finding.Removed { id: ID }]
+        assert !there("${l.store.root}\\$ID") && there(l.base_path)
+    } }
+}
+
+@target(os: "windows")
+test "an unreadable record is blocked and untouched" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        std.sys.write_text(in_vm(l, RECORD_FILE), "{")?
+        let found = reconcile(l.store)?
+        assert found.len() == 1 && found[0u64] is .Blocked { .. }
+        assert there(in_vm(l, DISK_FILE)) && status(l.store, ID) is .HyperVError { .. }
+        FakeHost.fail_at("machines")
+        assert (try reconcile(l.store)) is .Err(.HyperV { .. })
+    } }
+}
+
+@target(os: "windows")
+test "a changed address is found again under the same identity" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        start(l.store, ID)?
+        FakeHost.put(running(GUID, marker(ID)))
+        FakeHost.answer(up("172.20.1.5"))
+        let first = resolve_endpoint(l.store, ID, "dev")?
+        FakeHost.answer(up("172.31.9.40"))
+        let second = resolve_endpoint(l.store, ID, "dev")?
+        assert first.address == "172.20.1.5" && second.address == "172.31.9.40"
+        assert first.alias == "omsubsys-$ID" && second.alias == first.alias && second.known_hosts == first.known_hosts
+        let argv = omcore.vm_endpoint_argv(test_paths(temp.path()), second, .Interactive, "true")
+        assert argv.contains("-oHostKeyAlias=omsubsys-$ID") && argv.contains("-oStrictHostKeyChecking=yes")
+        assert argv.contains("172.31.9.40") && !argv.contains("172.20.1.5")
+        // The pin names the alias, so it holds at any address.
+        pin_guest_key(l.store, ID, PUBLIC_KEY)?
+        assert std.sys.Fs.read_text(second.known_hosts)? == "omsubsys-$ID $PUBLIC_KEY\n"
+        FakeHost.answer(HvGuest { heartbeat: true, addresses: Vec.new<str>() })
+        assert (try resolve_endpoint(l.store, ID, "dev")) is .Err(.NotReady { .. })
+        assert status(l.store, ID) == VmState.AddressUnavailable
+    } }
+}
+
+@target(os: "windows")
+test "stop asks the guest, force stop needs confirming, restart does both" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        let paths = test_paths(temp.path())
+        FakeHost.answer(up("172.20.1.5"))
+        start(l.store, ID)?
+        FakeHost.put(running(GUID, marker(ID)))
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        defer std.sync.Shared.release_atomic(move cancel)
+        assert wait_for_tools(l.store, ID, 5000, cancel) == VmState.Running { address: "172.20.1.5" }
+        restart(l.store, ID, paths, "dev")?
+        assert FakeHost.last_command().contains(POWEROFF_COMMAND)
+        assert status(l.store, ID) is .Running { .. }
+        assert (try force_stop(l.store, ID, .NotConfirmed)) is .Err(.Refused { .. })
+        assert status(l.store, ID) is .Running { .. }
+        // A guest that will not go down is not cut off.
+        FakeHost.guest_answers("sudo: a password is required", false)
+        assert (try stop_gracefully(l.store, ID, paths, "dev")) is .Err(.TimedOut { .. })
+        assert !contains(FakeHost.calls(), "set_power Off")
+        FakeHost.guest_answers("Host key verification failed.", false)
+        assert (try stop_gracefully(l.store, ID, paths, "dev")) is .Err(.Guest { .. })
+        force_stop(l.store, ID, .DiscardUnsavedGuestData)?
+        assert status(l.store, ID) == VmState.Stopped
+    } }
+}
+
+@target(os: "windows")
+test "seed media is attached while stopped and deleted when detached" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        assert (try attach_seed(l.store, ID, .Vhdx)) is .Err(.Storage { .. })
+        let seed = seed_path(l.store, ID, .Vhdx)?
+        std.sys.write_text(seed, "secret")?
+        attach_seed(l.store, ID, .Vhdx)?
+        start(l.store, ID)?
+        assert (try attach_seed(l.store, ID, .Vhdx)) is .Err(.Refused { .. })
+        detach_seed(l.store, ID, .Vhdx)?
+        assert !there(seed)
+        let attached = HyperV.attached_disks()?
+        assert attached.len() == 1
+    } }
+}

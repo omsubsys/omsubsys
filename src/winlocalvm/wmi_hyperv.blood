@@ -1,0 +1,484 @@
+/// `HyperV` from `root\virtualization\v2`. Every answer is a typed WMI property;
+/// no command is run and no localized text is read. A failed job's description
+/// is shown to the user, never interpreted.
+///
+/// Class, property and method names follow Windows' WindowsVirtualization.V2.mof.
+namespace winlocalvm
+
+priv const NAMESPACE: str = "ROOT\\virtualization\\v2"
+/// The id of the built-in "Default Switch", the same on every Windows host.
+priv const DEFAULT_SWITCH: str = "C08CB7B8-9B3C-408E-8E30-5E16A3AEB444"
+priv const REALIZED: str = "Microsoft:Hyper-V:System:Realized"
+priv const SCSI_CONTROLLER: str = "Microsoft:Hyper-V:Synthetic SCSI Controller"
+priv const DISK_DRIVE: str = "Microsoft:Hyper-V:Synthetic Disk Drive"
+priv const DVD_DRIVE: str = "Microsoft:Hyper-V:Synthetic DVD Drive"
+priv const HARD_DISK: str = "Microsoft:Hyper-V:Virtual Hard Disk"
+priv const DVD_IMAGE: str = "Microsoft:Hyper-V:Virtual CD/DVD Disk"
+priv const ETHERNET: str = "Microsoft:Hyper-V:Ethernet Connection"
+priv const JOB_POLL_MS: u32 = 200
+priv const JOB_POLLS: u64 = 3000
+
+pub shareable extern service FileAttributeApi {
+    fn set_attributes(@ptr path: [u16], attributes: u32) -> i32 = "SetFileAttributesW";
+    fn remove_directory(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
+}
+
+/// What `HyperV.Wmi` calls.
+pub bundle Virtualization = { winhyperv.Probing, FileAttributeApi, std.sys.Fs, std.sys.Process, std.sys.Clock }
+
+priv fn failed(message: str) -> HyperVError { HyperVError { message: message.clone() } }
+
+priv fn query(wql: str, properties: [str]) -> Vec<Vec<win.WmiValue>> needs { win.Wmi } fails { HyperVError } {
+    try { win.wmi_query(NAMESPACE, wql, properties)? } catch {
+        e => fail failed("$e")
+    }
+}
+
+priv fn text_of(value: win.WmiValue) -> str {
+    match value {
+        .Text { text } => text.clone()
+        _ => ""
+    }
+}
+
+priv fn texts_of(value: win.WmiValue) -> Vec<str> {
+    match value {
+        .Texts { items } => items.clone()
+        _ => Vec.new<str>()
+    }
+}
+
+priv fn number_of(value: win.WmiValue) -> i64 {
+    match value {
+        .Int { number } => number
+        _ => -1
+    }
+}
+
+/// Ids go into WQL, so nothing but a GUID's characters may pass.
+priv fn check_id(id: str) fails { HyperVError } {
+    if id.is_empty() || id.len() > 64u64 { fail failed("Invalid Hyper-V id.") }
+    for c in id.chars() {
+        let hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+        if !(hex || c == '-') { fail failed("Invalid Hyper-V id.") }
+    }
+}
+
+/// The object path of the one row `wql` selects.
+priv fn path_of(wql: str, missing: str) -> str needs { win.Wmi } fails { HyperVError } {
+    let columns: Vec<str> = ["__PATH"]
+    let rows = query(wql, columns.view_of())?
+    if rows.is_empty() { fail failed(missing) }
+    text_of(rows[0u64][0u64])
+}
+
+priv fn render(source: win.WmiSource, params: [win.WmiParam]) -> str needs { win.Wmi } fails { HyperVError } {
+    try { win.wmi_render(NAMESPACE, source, params)? } catch {
+        e => fail failed("$e")
+    }
+}
+
+// Methods and their jobs.
+
+/// `job` is the object path a method returned: a `Msvm_ConcreteJob` or, for
+/// disks, a `Msvm_StorageJob`.
+priv fn wait_for_job(job: str, what: str) needs { win.Wmi } fails { HyperVError } {
+    let columns: Vec<str> = ["JobState", "ErrorDescription"]
+    for _ in 0u64..JOB_POLLS {
+        let values = try { win.wmi_get(NAMESPACE, job, columns.view_of())? } catch {
+            e => fail failed("$what: $e")
+        }
+        let state = number_of(values[0u64])
+        // Completed, and completed with warnings.
+        if state == 7 || state == 32768 { return }
+        // Terminated, killed and exception.
+        if state >= 8 { fail failed("$what: ${text_of(values[1u64])}") }
+        win.Kernel.sleep(JOB_POLL_MS)
+    }
+    fail failed("$what: the Hyper-V job did not finish.")
+}
+
+/// Runs a method of the object at `object`, waiting for its job.
+priv fn invoke(object: str, class: str, method: str, params: [win.WmiParam]) needs { win.Wmi } fails { HyperVError } {
+    let outputs: Vec<str> = ["ReturnValue", "Job"]
+    let out = try { win.wmi_invoke(NAMESPACE, object, class, method, params, outputs.view_of())? } catch {
+        e => fail failed("$e")
+    }
+    let code = number_of(out[0u64])
+    if code == 0 { return }
+    // 4096: a job was started.
+    if code != 4096 { fail failed("$method returned $code.") }
+    wait_for_job(text_of(out[1u64]), method)?
+}
+
+priv fn management(method: str, params: [win.WmiParam]) needs { win.Wmi } fails { HyperVError } {
+    let service = path_of("SELECT * FROM Msvm_VirtualSystemManagementService", "The Hyper-V management service is not available.")?
+    invoke(service, "Msvm_VirtualSystemManagementService", method, params)?
+}
+
+priv fn reference(name: str, path: str) -> win.WmiParam { win.wmi_param(name, .Text { text: path.clone() }) }
+
+priv fn list(name: str, move items: Vec<str>) -> win.WmiParam { win.wmi_param(name, .Texts { items: items }) }
+
+priv fn one(item: str) -> Vec<str> {
+    let items = Vec.new<str>()
+    items.push(item.clone())
+    items
+}
+
+// Settings.
+
+/// The settings object of the VM as it is now, not of a checkpoint.
+priv fn settings_path(machine: str) -> str needs { win.Wmi } fails { HyperVError } {
+    check_id(machine)?
+    path_of("SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier = '$machine' AND VirtualSystemType = '$REALIZED'",
+        "Hyper-V no longer has this VM.")?
+}
+
+/// Hyper-V's default instance of a device's settings.
+priv fn default_of(class: str, subtype: str) -> str needs { win.Wmi } fails { HyperVError } {
+    let filter: str = if subtype.is_empty() { "" } else { " AND ResourceSubType = '$subtype'" }
+    // The defaults are the instances whose id ends in `\Default`.
+    path_of("SELECT * FROM $class WHERE InstanceID LIKE '%\\\\Default'$filter", "Hyper-V has no default $class.")?
+}
+
+priv fn device(class: str, subtype: str, params: [win.WmiParam]) -> str needs { win.Wmi } fails { HyperVError } {
+    render(.Object { path: default_of(class, subtype)? }, params)?
+}
+
+priv fn add_resource(machine: str, text: str) needs { win.Wmi } fails { HyperVError } {
+    let params: Vec<win.WmiParam> = [reference("AffectedConfiguration", settings_path(machine)?), list("ResourceSettings", one(text))]
+    management("AddResourceSettings", params.view_of())?
+}
+
+priv struct Resource {
+    path: str
+    address: str
+}
+
+/// The VM's devices of one kind.
+priv fn resources(machine: str, class: str, subtype: str) -> Vec<Resource> needs { win.Wmi } fails { HyperVError } {
+    check_id(machine)?
+    let columns: Vec<str> = ["__PATH", "AddressOnParent"]
+    let rows = query("SELECT * FROM $class WHERE InstanceID LIKE 'Microsoft:$machine%' AND ResourceSubType = '$subtype'", columns.view_of())?
+    let out = Vec.new<Resource>()
+    for row in rows { out.push(Resource { path: text_of(row[0u64]), address: text_of(row[1u64]) }) }
+    out
+}
+
+priv fn scsi_controller(machine: str) -> str needs { win.Wmi } fails { HyperVError } {
+    let found = resources(machine, "Msvm_ResourceAllocationSettingData", SCSI_CONTROLLER)?
+    if !found.is_empty() { return found[0u64].path.clone() }
+    let none = Vec.new<win.WmiParam>()
+    add_resource(machine, device("Msvm_ResourceAllocationSettingData", SCSI_CONTROLLER, none.view_of())?)?
+    let added = resources(machine, "Msvm_ResourceAllocationSettingData", SCSI_CONTROLLER)?
+    if added.is_empty() { fail failed("The SCSI controller was not added.") }
+    added[0u64].path.clone()
+}
+
+/// A drive at `address` with `image` in it.
+priv fn attach(machine: str, address: str, drive: str, media: str, image: str) needs { win.Wmi } fails { HyperVError } {
+    let controller = scsi_controller(machine)?
+    let found = resources(machine, "Msvm_ResourceAllocationSettingData", drive)?
+    let slot: str = ""
+    for resource in found {
+        if resource.address == address { slot = resource.path.clone() }
+    }
+    if slot.is_empty() {
+        let params: Vec<win.WmiParam> = [reference("Parent", controller), reference("AddressOnParent", address)]
+        add_resource(machine, device("Msvm_ResourceAllocationSettingData", drive, params.view_of())?)?
+        for resource in resources(machine, "Msvm_ResourceAllocationSettingData", drive)? {
+            if resource.address == address { slot = resource.path.clone() }
+        }
+    }
+    if slot.is_empty() { fail failed("The drive was not added.") }
+    let params: Vec<win.WmiParam> = [reference("Parent", slot), list("HostResource", one(image))]
+    add_resource(machine, device("Msvm_StorageAllocationSettingData", media, params.view_of())?)?
+}
+
+/// Moves the drive at SCSI address 0:0 to the front of the firmware's boot order.
+priv fn boot_from_disk(machine: str) needs { win.Wmi } fails { HyperVError } {
+    let settings = settings_path(machine)?
+    let columns: Vec<str> = ["BootSourceOrder"]
+    let rows = query("SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemIdentifier = '$machine' AND VirtualSystemType = '$REALIZED'",
+        columns.view_of())?
+    if rows.is_empty() { fail failed("Hyper-V no longer has this VM.") }
+    let order = texts_of(rows[0u64][0u64])
+    let first = Vec.new<str>()
+    let rest = Vec.new<str>()
+    let detail: Vec<str> = ["FirmwareDevicePath"]
+    for source in order {
+        let found = try { win.wmi_get(NAMESPACE, source, detail.view_of())? } catch {
+            e => fail failed("$e")
+        }
+        if text_of(found[0u64]).ends_with("Scsi(0,0)") { first.push(source.clone()) } else { rest.push(source.clone()) }
+    }
+    // The disk is the only drive yet, so an unfamiliar path leaves the order alone.
+    if first.is_empty() { return }
+    for source in rest { first.push(source.clone()) }
+    let params: Vec<win.WmiParam> = [list("BootSourceOrder", first)]
+    let text = render(.Object { path: settings }, params.view_of())?
+    let modify: Vec<win.WmiParam> = [reference("SystemSettings", text)]
+    management("ModifySystemSettings", modify.view_of())?
+}
+
+priv fn new_guid() -> str needs { win.Secure } fails { HyperVError } {
+    let bytes = try { win.random_bytes(16u64)? } catch {
+        e => fail failed("$e")
+    }
+    let hex = win.encode_hex(bytes.view_of())
+    "{${hex[0u64..8u64]}-${hex[8u64..12u64]}-${hex[12u64..16u64]}-${hex[16u64..20u64]}-${hex[20u64..32u64]}}"
+}
+
+priv fn connect_switch(machine: str) needs { win.Wmi, win.Secure } fails { HyperVError } {
+    let switch = path_of("SELECT * FROM Msvm_VirtualEthernetSwitch WHERE Name = '$DEFAULT_SWITCH'", "The Hyper-V Default Switch is missing.")?
+    let port: Vec<win.WmiParam> = [reference("ElementName", "Network Adapter"), list("VirtualSystemIdentifiers", one(new_guid()?))]
+    add_resource(machine, device("Msvm_SyntheticEthernetPortSettingData", "", port.view_of())?)?
+    let columns: Vec<str> = ["__PATH"]
+    let ports = query("SELECT * FROM Msvm_SyntheticEthernetPortSettingData WHERE InstanceID LIKE 'Microsoft:$machine%'", columns.view_of())?
+    if ports.is_empty() { fail failed("The network adapter was not added.") }
+    let link: Vec<win.WmiParam> = [reference("Parent", text_of(ports[0u64][0u64])), list("HostResource", one(switch))]
+    add_resource(machine, device("Msvm_EthernetPortAllocationSettingData", ETHERNET, link.view_of())?)?
+}
+
+priv fn enable_component(machine: str, class: str) needs { win.Wmi } fails { HyperVError } {
+    let columns: Vec<str> = ["__PATH", "EnabledState"]
+    let rows = query("SELECT * FROM $class WHERE InstanceID LIKE 'Microsoft:$machine%'", columns.view_of())?
+    if rows.is_empty() { fail failed("The VM has no $class.") }
+    // 2 is enabled.
+    if number_of(rows[0u64][1u64]) == 2 { return }
+    let enabled: Vec<win.WmiParam> = [win.wmi_param("EnabledState", .Int { number: 2 })]
+    let text = render(.Object { path: text_of(rows[0u64][0u64]) }, enabled.view_of())?
+    let params: Vec<win.WmiParam> = [list("ResourceSettings", one(text))]
+    management("ModifyResourceSettings", params.view_of())?
+}
+
+priv fn remove_resource(path: str) needs { win.Wmi } fails { HyperVError } {
+    let params: Vec<win.WmiParam> = [list("ResourceSettings", one(path))]
+    management("RemoveResourceSettings", params.view_of())?
+}
+
+/// The omsubsys line of a VM's notes, or "".
+priv fn marker_in(notes: Vec<str>) -> str {
+    for note in notes {
+        for line in note.split("\n") {
+            let trimmed = line.trim().clone()
+            if trimmed.starts_with(MARKER_PREFIX) { return trimmed }
+        }
+    }
+    ""
+}
+
+priv fn list_machines() -> Vec<HvMachine> needs { win.Wmi } fails { HyperVError } {
+    let setting_columns: Vec<str> = ["VirtualSystemIdentifier", "ElementName", "Notes"]
+    let settings = query("SELECT * FROM Msvm_VirtualSystemSettingData WHERE VirtualSystemType = '$REALIZED'", setting_columns.view_of())?
+    let system_columns: Vec<str> = ["Name", "EnabledState", "OnTimeInMilliseconds"]
+    // The host is a `Msvm_ComputerSystem` too, but has no settings to join.
+    let systems = query("SELECT * FROM Msvm_ComputerSystem", system_columns.view_of())?
+    let out = Vec.new<HvMachine>()
+    for row in settings {
+        let id = text_of(row[0u64])
+        for system in systems {
+            if !same_id(text_of(system[0u64]), id) { continue }
+            let state = number_of(system[1u64])
+            out.push(HvMachine {
+                id: id.clone()
+                name: text_of(row[1u64])
+                marker: marker_in(texts_of(row[2u64]))
+                state: if state >= 0 && state <= 65535 { state.to_u64().to_u16() } else { 0u16 }
+                uptime_ms: std.num.parse_u64(text_of(system[2u64])) ?? 0u64
+            })
+        }
+    }
+    out
+}
+
+/// `Microsoft:<id>\...` to `<id>`.
+priv fn instance_owner(instance: str) -> str {
+    let head = instance.split("\\")[0u64].clone()
+    head.replace("Microsoft:", "")
+}
+
+priv fn list_disks() -> Vec<HvDisk> needs { win.Wmi } fails { HyperVError } {
+    // A checkpoint's settings have an id of their own, so map each to its VM.
+    let setting_columns: Vec<str> = ["InstanceID", "VirtualSystemIdentifier"]
+    let settings = query("SELECT * FROM Msvm_VirtualSystemSettingData", setting_columns.view_of())?
+    let owners = Map.new<str, str>()
+    for row in settings { owners.insert(std.text.lower(instance_owner(text_of(row[0u64]))), text_of(row[1u64])) }
+    let disk_columns: Vec<str> = ["InstanceID", "HostResource"]
+    let rows = query("SELECT * FROM Msvm_StorageAllocationSettingData", disk_columns.view_of())?
+    let out = Vec.new<HvDisk>()
+    for row in rows {
+        let key = instance_owner(text_of(row[0u64]))
+        // An unknown owner stays, so that its disk counts as someone else's.
+        let machine: str = owners.lookup(std.text.lower(key)) ?? key.clone()
+        for path in texts_of(row[1u64]) { out.push(HvDisk { machine: machine.clone(), path: path.clone() }) }
+    }
+    out
+}
+
+priv fn guest_of(machine: str) -> HvGuest needs { win.Wmi } fails { HyperVError } {
+    check_id(machine)?
+    let status: Vec<str> = ["OperationalStatus"]
+    let beats = query("SELECT * FROM Msvm_HeartbeatComponent WHERE SystemName = '$machine'", status.view_of())?
+    let heartbeat = false
+    for row in beats {
+        // 2 is OK.
+        if row[0u64] is .Numbers(values) && values.len() > 0u64 && values[0u64] == 2 { heartbeat = true }
+    }
+    let columns: Vec<str> = ["IPAddresses"]
+    let adapters = query("SELECT * FROM Msvm_GuestNetworkAdapterConfiguration WHERE InstanceID LIKE 'Microsoft:GuestNetwork\\\\$machine\\\\%'", columns.view_of())?
+    let addresses = Vec.new<str>()
+    for row in adapters {
+        for address in texts_of(row[0u64]) { addresses.push(address.clone()) }
+    }
+    HvGuest { heartbeat: heartbeat, addresses: addresses }
+}
+
+priv fn define(spec: HvSpec) -> str needs { win.Wmi } fails { HyperVError } {
+    let system: Vec<win.WmiParam> = [
+        reference("ElementName", spec.name)
+        // Generation 2: UEFI.
+        reference("VirtualSystemSubType", "Microsoft:Hyper-V:SubType:2")
+        list("Notes", one(spec.marker))
+        // The Arch-based guest's boot loader is not signed.
+        win.wmi_param("SecureBootEnabled", .Flag { on: false })
+        // A checkpoint would move the guest onto a disk this package does not know.
+        win.wmi_param("AutomaticSnapshotsEnabled", .Flag { on: false })
+        win.wmi_param("UserSnapshotType", .Int { number: 2 })
+    ]
+    let settings = render(.Class { name: "Msvm_VirtualSystemSettingData" }, system.view_of())?
+    let memory: Vec<win.WmiParam> = [
+        win.wmi_param("VirtualQuantity", .Long { number: spec.memory_mib })
+        win.wmi_param("Reservation", .Long { number: spec.memory_mib })
+        win.wmi_param("Limit", .Long { number: spec.memory_mib })
+        win.wmi_param("DynamicMemoryEnabled", .Flag { on: false })
+    ]
+    let processors: Vec<win.WmiParam> = [win.wmi_param("VirtualQuantity", .Long { number: spec.cpus.to_u64() })]
+    let devices = Vec.new<str>()
+    devices.push(device("Msvm_MemorySettingData", "", memory.view_of())?)
+    devices.push(device("Msvm_ProcessorSettingData", "", processors.view_of())?)
+    let params: Vec<win.WmiParam> = [reference("SystemSettings", settings), list("ResourceSettings", devices)]
+    management("DefineSystem", params.view_of())?
+    for machine in list_machines()? {
+        if machine.marker == spec.marker { return machine.id.clone() }
+    }
+    fail failed("Hyper-V did not create the VM.")
+}
+
+priv fn computer_path(machine: str) -> str needs { win.Wmi } fails { HyperVError } {
+    check_id(machine)?
+    path_of("SELECT * FROM Msvm_ComputerSystem WHERE Name = '$machine'", "Hyper-V no longer has this VM.")?
+}
+
+priv fn host_facts() -> HvHost needs { winhyperv.Probing } fails { HyperVError } {
+    let snapshot = try { winhyperv.probe_host()? } catch {
+        winhyperv.ProbeError { message } => fail failed(message)
+    }
+    let report = winhyperv.evaluate_host(snapshot)
+    let can = report.local_vms_available && report.can_manage_vms
+    let reason: str = ""
+    if !can {
+        reason = if report.issues.is_empty() { "This account cannot manage Hyper-V VMs." } else { report.issues[0u64].explanation.clone() }
+    }
+    let edition: str = match snapshot.edition {
+        .Pro => "professional"
+        .Enterprise => "enterprise"
+        .Education => "education"
+        _ => "other"
+    }
+    HvHost { can_manage: can, reason: reason, windows_build: snapshot.build.to_u64(), edition: edition }
+}
+
+priv fn differencing_disk(child: str, parent: str) needs { win.Wmi } fails { HyperVError } {
+    let settings: Vec<win.WmiParam> = [
+        // Differencing, VHDX.
+        win.wmi_param("Type", .Int { number: 4 })
+        win.wmi_param("Format", .Int { number: 3 })
+        reference("Path", child)
+        reference("ParentPath", parent)
+    ]
+    let text = render(.Class { name: "Msvm_VirtualHardDiskSettingData" }, settings.view_of())?
+    let service = path_of("SELECT * FROM Msvm_ImageManagementService", "The Hyper-V image service is not available.")?
+    let params: Vec<win.WmiParam> = [reference("VirtualDiskSettingData", text)]
+    invoke(service, "Msvm_ImageManagementService", "CreateVirtualHardDisk", params.view_of())?
+}
+
+priv fn detach(machine: str, path: str) needs { win.Wmi } fails { HyperVError } {
+    check_id(machine)?
+    let columns: Vec<str> = ["__PATH", "Parent", "HostResource"]
+    let rows = query("SELECT * FROM Msvm_StorageAllocationSettingData WHERE InstanceID LIKE 'Microsoft:$machine%'", columns.view_of())?
+    for row in rows {
+        let holds = false
+        for attached in texts_of(row[2u64]) {
+            if same_path(attached, path) { holds = true }
+        }
+        if !holds { continue }
+        remove_resource(text_of(row[0u64]))?
+        // The empty drive goes too.
+        remove_resource(text_of(row[1u64]))?
+    }
+}
+
+priv fn owner_only_directory(path: str) needs { win.Secure } fails { HyperVError } {
+    try { win.create_private_directory(path)? } catch {
+        e => fail failed("$e")
+    }
+}
+
+priv fn read_only(path: str) needs { FileAttributeApi } fails { HyperVError } {
+    // FILE_ATTRIBUTE_READONLY
+    if FileAttributeApi.set_attributes(win.wide(path).view_of(), 1u32) == 0 { fail failed("Could not protect the base image.") }
+}
+
+priv fn guest_command(argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let said = omcore.run_until(argv, 30_000_000_000u64, cancel, "ssh did not answer.")
+    std.sync.Shared.release_atomic(move cancel)
+    said
+}
+
+pub layer HyperV.Wmi: HyperV needs { Virtualization } {
+    fn host() -> HvHost fails { HyperVError } { host_facts()? }
+    fn machines() -> Vec<HvMachine> fails { HyperVError } { list_machines()? }
+    fn attached_disks() -> Vec<HvDisk> fails { HyperVError } { list_disks()? }
+    fn guest(machine: str) -> HvGuest fails { HyperVError } { guest_of(machine)? }
+    fn create_differencing_disk(child: str, parent: str) fails { HyperVError } { differencing_disk(child, parent)? }
+    fn define_machine(spec: HvSpec) -> str fails { HyperVError } { define(spec)? }
+    fn attach_boot_disk(machine: str, path: str) fails { HyperVError } {
+        attach(machine, "0", DISK_DRIVE, HARD_DISK, path)?
+        boot_from_disk(machine)?
+    }
+    fn connect_default_switch(machine: str) fails { HyperVError } { connect_switch(machine)? }
+    fn enable_integration_services(machine: str) fails { HyperVError } {
+        check_id(machine)?
+        for class in ["Msvm_HeartbeatComponentSettingData", "Msvm_KvpExchangeComponentSettingData",
+            "Msvm_ShutdownComponentSettingData", "Msvm_TimeSyncComponentSettingData"] {
+            enable_component(machine, class)?
+        }
+    }
+    fn attach_seed(machine: str, path: str, kind: SeedKind) fails { HyperVError } {
+        match kind {
+            .Iso => attach(machine, "1", DVD_DRIVE, DVD_IMAGE, path)?
+            .Vhdx => attach(machine, "1", DISK_DRIVE, HARD_DISK, path)?
+        }
+    }
+    fn detach_seed(machine: str, path: str) fails { HyperVError } { detach(machine, path)? }
+    fn set_power(machine: str, power: Power) fails { HyperVError } {
+        let requested: i32 = match power {
+            .Running => 2
+            .Off => 3
+        }
+        let params: Vec<win.WmiParam> = [win.wmi_param("RequestedState", .Int { number: requested })]
+        invoke(computer_path(machine)?, "Msvm_ComputerSystem", "RequestStateChange", params.view_of())?
+    }
+    fn destroy_machine(machine: str) fails { HyperVError } {
+        let params: Vec<win.WmiParam> = [reference("AffectedSystem", computer_path(machine)?)]
+        management("DestroySystem", params.view_of())?
+    }
+    fn private_directory(path: str) fails { HyperVError } { owner_only_directory(path)? }
+    fn remove_empty_directory(path: str) { let _ = FileAttributeApi.remove_directory(win.wide(path).view_of()) }
+    fn protect_base(path: str) fails { HyperVError } { read_only(path)? }
+    fn run_guest_command(argv: Vec<str>) -> str { guest_command(argv) }
+    fn pause(ms: u32) { win.Kernel.sleep(ms) }
+}

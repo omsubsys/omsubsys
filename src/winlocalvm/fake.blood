@@ -1,0 +1,202 @@
+/// A Hyper-V without Windows, for tests. It keeps VMs and attachments in memory
+/// and writes each disk as a small file, so that removal can be checked.
+///
+///     provide { HyperV.Fake } { ... FakeHost.put(machine) ... }
+namespace winlocalvm
+
+pub service FakeHost {
+    /// Adds a VM, or replaces the one with its id.
+    fn put(machine: HvMachine);
+    /// The VM and its attachments vanish, as when deleted in Hyper-V Manager.
+    fn forget(id: str);
+    fn put_disk(disk: HvDisk);
+    fn answer(guest: HvGuest);
+    fn set_host(host: HvHost);
+    /// Every operation named `operation` fails from now on; "" ends that.
+    fn fail_at(operation: str);
+    /// What `run_guest_command` returns, and whether it turns the running VMs off.
+    fn guest_answers(said: str, powers_off: bool);
+    fn calls() -> Vec<str>;
+    fn last_command() -> Vec<str>;
+}
+
+priv struct FakeState {
+    machines: Vec<HvMachine>
+    disks: Vec<HvDisk>
+    heartbeat: bool = true
+    addresses: Vec<str>
+    host_reason: str = ""
+    failing: str = ""
+    said: str = ""
+    powers_off: bool = true
+    calls: Vec<str>
+    command: Vec<str>
+    defined: u64 = 0
+}
+
+priv fn copy_machine(m: HvMachine) -> HvMachine {
+    HvMachine { id: m.id.clone(), name: m.name.clone(), marker: m.marker.clone(), state: m.state, uptime_ms: m.uptime_ms }
+}
+
+priv fn FakeState.set_state(mut s: FakeState, id: str, state: u16) {
+    for i in 0u64..s.machines.len() {
+        if s.machines[i].id == id { s.machines[i].state = state }
+    }
+}
+
+pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
+    let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
+        machines: Vec.new<HvMachine>(), disks: Vec.new<HvDisk>(), addresses: Vec.new<str>(), calls: Vec.new<str>(), command: Vec.new<str>()
+    })
+
+    fn host() -> HvHost fails { HyperVError } {
+        note(state, "host")?
+        let reason = std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str => s.host_reason.clone() })
+        HvHost { can_manage: reason.is_empty(), reason: reason.clone(), windows_build: 26100, edition: "professional" }
+    }
+    fn machines() -> Vec<HvMachine> fails { HyperVError } {
+        note(state, "machines")?
+        std.sync.Shared.with_mutex<FakeState, Vec<HvMachine>>(state, { (mut s: FakeState) -> Vec<HvMachine> =>
+            let out = Vec.new<HvMachine>()
+            for i in 0u64..s.machines.len() { out.push(copy_machine(s.machines[i])) }
+            out
+        })
+    }
+    fn attached_disks() -> Vec<HvDisk> fails { HyperVError } {
+        note(state, "attached_disks")?
+        std.sync.Shared.with_mutex<FakeState, Vec<HvDisk>>(state, { (mut s: FakeState) -> Vec<HvDisk> =>
+            let out = Vec.new<HvDisk>()
+            for i in 0u64..s.disks.len() { out.push(HvDisk { machine: s.disks[i].machine.clone(), path: s.disks[i].path.clone() }) }
+            out
+        })
+    }
+    fn guest(machine: str) -> HvGuest fails { HyperVError } {
+        note(state, "guest")?
+        std.sync.Shared.with_mutex<FakeState, HvGuest>(state, { (mut s: FakeState) -> HvGuest =>
+            HvGuest { heartbeat: s.heartbeat, addresses: s.addresses.clone() }
+        })
+    }
+    fn create_differencing_disk(child: str, parent: str) fails { HyperVError } {
+        note(state, "create_differencing_disk")?
+        try { std.sys.write_text(child, "child of $parent")? } catch {
+            std.sys.IoError { kind, .. } => fail HyperVError { message: "$kind" }
+        }
+    }
+    fn define_machine(spec: HvSpec) -> str fails { HyperVError } {
+        note(state, "define_machine")?
+        std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str =>
+            s.defined += 1u64
+            let id = "00000000-0000-0000-0000-00000000000${s.defined}"
+            s.machines.push(HvMachine { id: id.clone(), name: spec.name.clone(), marker: spec.marker.clone(), state: STATE_OFF, uptime_ms: 0 })
+            id
+        })
+    }
+    fn attach_boot_disk(machine: str, path: str) fails { HyperVError } {
+        note(state, "attach_boot_disk")?
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.disks.push(HvDisk { machine: machine.clone(), path: path.clone() })
+        })
+    }
+    fn connect_default_switch(machine: str) fails { HyperVError } { note(state, "connect_default_switch")? }
+    fn enable_integration_services(machine: str) fails { HyperVError } { note(state, "enable_integration_services")? }
+    fn attach_seed(machine: str, path: str, kind: SeedKind) fails { HyperVError } {
+        note(state, "attach_seed")?
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.disks.push(HvDisk { machine: machine.clone(), path: path.clone() })
+        })
+    }
+    fn detach_seed(machine: str, path: str) fails { HyperVError } {
+        note(state, "detach_seed")?
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.disks.retain({ d => !(d.machine == machine && same_path(d.path, path)) })
+        })
+    }
+    fn set_power(machine: str, power: Power) fails { HyperVError } {
+        note(state, "set_power $power")?
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.set_state(machine, if power == Power.Running { STATE_RUNNING } else { STATE_OFF })
+        })
+    }
+    fn destroy_machine(machine: str) fails { HyperVError } {
+        note(state, "destroy_machine $machine")?
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.machines.retain({ m => m.id != machine })
+            s.disks.retain({ d => d.machine != machine })
+        })
+    }
+    fn private_directory(path: str) fails { HyperVError } {
+        note(state, "private_directory")?
+        try { std.sys.Fs.make_dir_all(path)? } catch {
+            std.sys.IoError { kind, .. } => fail HyperVError { message: "$kind" }
+        }
+    }
+    fn remove_empty_directory(path: str) {
+        if (try std.sys.Fs.list(path)) is .Ok(entries) {
+            if entries.is_empty() { let _ = try std.sys.Fs.remove_tree(path) }
+        }
+    }
+    fn protect_base(path: str) fails { HyperVError } { note(state, "protect_base")? }
+    fn run_guest_command(argv: Vec<str>) -> str {
+        std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str =>
+            s.calls.push("run_guest_command")
+            s.command = argv.clone()
+            if s.powers_off {
+                for i in 0u64..s.machines.len() {
+                    if s.machines[i].state == STATE_RUNNING { s.machines[i].state = STATE_OFF }
+                }
+            }
+            s.said.clone()
+        })
+    }
+    fn pause(ms: u32) {}
+    fn put(machine: HvMachine) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.machines.retain({ m => m.id != machine.id })
+            s.machines.push(copy_machine(machine))
+        })
+    }
+    fn forget(id: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.machines.retain({ m => m.id != id })
+            s.disks.retain({ d => d.machine != id })
+        })
+    }
+    fn put_disk(disk: HvDisk) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.disks.push(HvDisk { machine: disk.machine.clone(), path: disk.path.clone() })
+        })
+    }
+    fn answer(guest: HvGuest) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.heartbeat = guest.heartbeat
+            s.addresses = guest.addresses.clone()
+        })
+    }
+    fn set_host(host: HvHost) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.host_reason = host.reason.clone() })
+    }
+    fn fail_at(operation: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.failing = operation.clone() })
+    }
+    fn guest_answers(said: str, powers_off: bool) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.said = said.clone()
+            s.powers_off = powers_off
+        })
+    }
+    fn calls() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeState, Vec<str>>(state, { (mut s: FakeState) -> Vec<str> => s.calls.clone() })
+    }
+    fn last_command() -> Vec<str> {
+        std.sync.Shared.with_mutex<FakeState, Vec<str>>(state, { (mut s: FakeState) -> Vec<str> => s.command.clone() })
+    }
+}
+
+/// Records `operation`, and fails if the test asked for that.
+priv fn note(state: std.sync.Shared<std.sync.Mutex<FakeState>>, operation: str) fails { HyperVError } {
+    let broken = std.sync.Shared.with_mutex<FakeState, bool>(state, { (mut s: FakeState) -> bool =>
+        s.calls.push(operation.clone())
+        !s.failing.is_empty() && operation.starts_with(s.failing)
+    })
+    if broken { fail HyperVError { message: "$operation failed" } }
+}

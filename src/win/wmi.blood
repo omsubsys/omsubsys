@@ -1,4 +1,5 @@
-/// Read-only WMI queries.
+/// WMI: queries, and the method calls Hyper-V needs. Values go in and out typed;
+/// no COM object leaves this file.
 namespace win
 
 /// VARIANT on 64-bit Windows: the tag, then a 16-byte union.
@@ -9,6 +10,12 @@ pub shareable extern service VariantApi {
     fn bstr_alloc(@ptr text: [u16]) -> u64 = "SysAllocString";
     fn bstr_free(bstr: u64) = "SysFreeString";
     fn variant_clear(mut value: Variant) -> i32 = "VariantClear";
+    fn array_create(kind: u16, lower: i32, count: u32) -> u64 = "SafeArrayCreateVector";
+    fn array_destroy(array: u64) -> i32 = "SafeArrayDestroy";
+    fn array_put(array: u64, @ptr index: [i32], element: u64) -> i32 = "SafeArrayPutElement";
+    fn array_get(array: u64, @ptr index: [i32], @ptr mut out: [u64]) -> i32 = "SafeArrayGetElement";
+    fn array_lower(array: u64, dimension: u32, @ptr mut out: [i32]) -> i32 = "SafeArrayGetLBound";
+    fn array_upper(array: u64, dimension: u32, @ptr mut out: [i32]) -> i32 = "SafeArrayGetUBound";
 }
 
 pub shareable extern service WbemApi {
@@ -16,12 +23,46 @@ pub shareable extern service WbemApi {
     @indirect fn wbem_query(fp: u64, services: u64, language: u64, query: u64, flags: i32, context: u64, @ptr mut out: [u64]) -> i32;
     @indirect fn wbem_next(fp: u64, enumerator: u64, timeout: i32, count: u32, @ptr mut objects: [u64], @ptr mut returned: [u32]) -> i32;
     @indirect fn wbem_get(fp: u64, object: u64, @ptr name: [u16], flags: i32, mut value: Variant, cim: u64, flavor: u64) -> i32;
+    @indirect fn wbem_put(fp: u64, object: u64, @ptr name: [u16], flags: i32, mut value: Variant, cim: i32) -> i32;
+    @indirect fn wbem_object(fp: u64, services: u64, path: u64, flags: i32, context: u64, @ptr mut out: [u64], result: u64) -> i32;
+    @indirect fn wbem_spawn(fp: u64, object: u64, flags: i32, @ptr mut out: [u64]) -> i32;
+    @indirect fn wbem_method(fp: u64, object: u64, @ptr name: [u16], flags: i32, @ptr mut input: [u64], @ptr mut output: [u64]) -> i32;
+    @indirect fn wbem_exec(fp: u64, services: u64, path: u64, method: u64, flags: i32, context: u64, input: u64, @ptr mut out: [u64], result: u64) -> i32;
+    @indirect fn wbem_text(fp: u64, source: u64, flags: i32, object: u64, format: u32, context: u64, @ptr mut out: [u64]) -> i32;
 }
 
 pub bundle Wmi = { Kernel, AclApi, ComApi, VariantApi, WbemApi }
 
+/// A `uint64`, reference or datetime property reads as `Text`, as WMI gives it.
 @derive(Eq, Show)
-pub enum WmiValue { Text { text: str }, Int { number: i64 }, Missing }
+pub enum WmiValue {
+    Text { text: str }
+    Int { number: i64 }
+    Flag { on: bool }
+    Texts { items: Vec<str> }
+    Numbers { items: Vec<i64> }
+    Missing
+}
+
+/// A value to set. `Long` is a `uint64`, which WMI takes as text.
+pub enum WmiArg {
+    Text { text: str }
+    Int { number: i32 }
+    Long { number: u64 }
+    Flag { on: bool }
+    Texts { items: Vec<str> }
+}
+
+pub struct WmiParam { pub name: str, pub value: WmiArg }
+
+pub fn wmi_param(name: str, move value: WmiArg) -> WmiParam { WmiParam { name: name.clone(), value: value } }
+
+/// What `wmi_render` starts from: a new instance of a class, or a copy of the
+/// object at a path.
+pub enum WmiSource {
+    Class { name: str }
+    Object { path: str }
+}
 
 priv fn com_check(op: str, result: i32) fails { WinError } {
     if result < 0 { fail .Os { op: op.clone(), code: result.to_u32() } }
@@ -32,21 +73,62 @@ priv fn bstr(text: str) -> u64 needs { VariantApi } {
     VariantApi.bstr_alloc(units.view_of())
 }
 
-priv fn property(object: u64, name: str) -> WmiValue needs { Wmi } fails { WinError } {
-    let wanted = wide(name)
-    let value = Variant { kind: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, value: 0u64, extra: 0u64 }
-    com_check("IWbemClassObject::Get", WbemApi.wbem_get(com_slot(object, 4u64), object, wanted.view_of(), 0, mut value, 0u64, 0u64))?
-    // VT_BSTR, VT_I4
-    let out: WmiValue = if value.kind == 8u16 {
+priv fn empty_variant() -> Variant { Variant { kind: 0u16, r1: 0u16, r2: 0u16, r3: 0u16, value: 0u64, extra: 0u64 } }
+
+priv fn signed32(value: u64) -> i64 { (value & 0xFFFF_FFFFu64).to_u32().to_i32().to_i64() }
+
+priv fn array_value(array: u64, element: u16) -> WmiValue needs { Wmi } fails { WinError } {
+    let lower = Vec.filled<i32>(1u64, 0)
+    let upper = Vec.filled<i32>(1u64, 0)
+    com_check("SafeArrayGetLBound", VariantApi.array_lower(array, 1u32, mut lower))?
+    com_check("SafeArrayGetUBound", VariantApi.array_upper(array, 1u32, mut upper))?
+    let texts = Vec.new<str>()
+    let numbers = Vec.new<i64>()
+    let i = lower[0u64]
+    while i <= upper[0u64] {
+        let index: Vec<i32> = [i]
+        let out = Vec.filled<u64>(1u64, 0u64)
+        com_check("SafeArrayGetElement", VariantApi.array_get(array, index.view_of(), mut out))?
+        if element == 8u16 {
+            texts.push(string_at_bstr(out[0u64]))
+            VariantApi.bstr_free(out[0u64])
+        } else if element == 17u16 {
+            numbers.push((out[0u64] & 0xFFu64).to_u32().to_i64())
+        } else {
+            numbers.push(signed32(out[0u64]))
+        }
+        i += 1
+    }
+    if element == 8u16 { .Texts { items: texts } } else { .Numbers { items: numbers } }
+}
+
+priv fn value_of(value: Variant) -> WmiValue needs { Wmi } fails { WinError } {
+    // VT_ARRAY of VT_BSTR, VT_I4 or VT_UI1
+    if value.kind == 0x2008u16 || value.kind == 0x2003u16 || value.kind == 0x2011u16 {
+        return array_value(value.value, value.kind & 0x0FFFu16)?
+    }
+    // VT_BSTR, VT_I4, VT_BOOL, VT_UI1
+    if value.kind == 8u16 {
         // A BSTR is NUL-terminated UTF-16.
         .Text { text: string_at_bstr(value.value) }
     } else if value.kind == 3u16 {
-        .Int { number: (value.value & 0xFFFF_FFFFu64).to_u32().to_i32().to_i64() }
+        .Int { number: signed32(value.value) }
+    } else if value.kind == 11u16 {
+        .Flag { on: (value.value & 0xFFFFu64) != 0u64 }
+    } else if value.kind == 17u16 {
+        .Int { number: (value.value & 0xFFu64).to_u32().to_i64() }
     } else {
         .Missing
     }
+}
+
+priv fn property(object: u64, name: str) -> WmiValue needs { Wmi } fails { WinError } {
+    let wanted = wide(name)
+    let value = empty_variant()
+    com_check("IWbemClassObject::Get($name)", WbemApi.wbem_get(com_slot(object, 4u64), object, wanted.view_of(), 0, mut value, 0u64, 0u64))?
+    let out = try value_of(value)
     let _ = VariantApi.variant_clear(mut value)
-    out
+    out?
 }
 
 priv fn string_at_bstr(address: u64) -> str needs { AclApi } {
@@ -89,7 +171,8 @@ priv fn query_services(services: u64, wql: str, properties: [str]) -> Vec<Vec<Wm
     read_rows(enumerator[0u64], properties)?
 }
 
-priv fn connect_and_query(path: str, wql: str, properties: [str]) -> Vec<Vec<WmiValue>> needs { Wmi } fails { WinError } {
+/// The `IWbemServices` of a namespace, ready to call. Release it with `com_free`.
+priv fn connect(path: str) -> u64 needs { Wmi } fails { WinError } {
     // CLSID_WbemLocator and IID_IWbemLocator
     let class: Vec<u32> = [0x4590f811u32, 0x11d01d3au32, 0xaa001f89u32, 0x242e4b00u32]
     let iid: Vec<u32> = [0xdc12a687u32, 0x11cf737fu32, 0xaa004d88u32, 0x242e4b00u32]
@@ -100,17 +183,210 @@ priv fn connect_and_query(path: str, wql: str, properties: [str]) -> Vec<Vec<Wmi
     let name = bstr(path)
     defer VariantApi.bstr_free(name)
     let services = Vec.filled<u64>(1u64, 0u64)
-    com_check("IWbemLocator::ConnectServer", WbemApi.wbem_connect(com_slot(locator[0u64], 3u64), locator[0u64], name, 0u64, 0u64, 0u64, 0, 0u64, 0u64, mut services))?
-    defer com_free(services[0u64])
-    query_services(services[0u64], wql, properties)?
+    com_check("IWbemLocator::ConnectServer($path)", WbemApi.wbem_connect(com_slot(locator[0u64], 3u64), locator[0u64], name, 0u64, 0u64, 0u64, 0, 0u64, 0u64, mut services))?
+    errdefer com_free(services[0u64])
+    // WINNT authentication, call level, impersonate.
+    com_check("CoSetProxyBlanket", ComApi.co_set_blanket(services[0u64], 10u32, 0u32, 0u64, 3u32, 3u32, 0u64, 0u32))?
+    services[0u64]
+}
+
+/// 0 or more when this call must be matched by `co_uninitialize`.
+priv fn com_enter() -> i32 needs { Wmi } fails { WinError } {
+    // COINIT_MULTITHREADED; RPC_E_CHANGED_MODE means COM is already usable.
+    let init = ComApi.co_initialize(0u64, 0u32)
+    if init != -2147417850 { com_check("CoInitializeEx", init)? }
+    init
+}
+
+priv fn com_leave(init: i32) needs { ComApi } {
+    if init >= 0 { ComApi.co_uninitialize() }
+}
+
+priv fn connect_and_query(path: str, wql: str, properties: [str]) -> Vec<Vec<WmiValue>> needs { Wmi } fails { WinError } {
+    let services = connect(path)?
+    defer com_free(services)
+    query_services(services, wql, properties)?
 }
 
 /// One row per object, one value per property, in the order asked.
 pub fn wmi_query(path: str, wql: str, properties: [str]) -> Vec<Vec<WmiValue>> needs { Wmi } fails { WinError } {
-    // COINIT_MULTITHREADED; RPC_E_CHANGED_MODE means COM is already usable.
-    let init = ComApi.co_initialize(0u64, 0u32)
-    if init != -2147417850 { com_check("CoInitializeEx", init)? }
+    let init = com_enter()?
     let rows = try connect_and_query(path, wql, properties)
-    if init >= 0 { ComApi.co_uninitialize() }
+    com_leave(init)
     rows?
+}
+
+// Objects.
+
+priv fn object_at(services: u64, path: str) -> u64 needs { Wmi } fails { WinError } {
+    let name = bstr(path)
+    defer VariantApi.bstr_free(name)
+    let out = Vec.filled<u64>(1u64, 0u64)
+    com_check("IWbemServices::GetObject($path)", WbemApi.wbem_object(com_slot(services, 6u64), services, name, 0, 0u64, mut out, 0u64))?
+    out[0u64]
+}
+
+priv fn spawn_instance(class: u64) -> u64 needs { Wmi } fails { WinError } {
+    let out = Vec.filled<u64>(1u64, 0u64)
+    com_check("IWbemClassObject::SpawnInstance", WbemApi.wbem_spawn(com_slot(class, 15u64), class, 0, mut out))?
+    out[0u64]
+}
+
+priv fn text_array(items: [str]) -> u64 needs { Wmi } fails { WinError } {
+    // VT_BSTR
+    let array = VariantApi.array_create(8u16, 0, items.len().to_u32())
+    if array == 0u64 { fail .Invalid { why: "SafeArrayCreateVector failed" } }
+    errdefer { let _ = VariantApi.array_destroy(array) }
+    for i in 0u64..items.len() {
+        let text = bstr(items[i])
+        let index: Vec<i32> = [i.to_u32().to_i32()]
+        // The array keeps its own copy.
+        let result = VariantApi.array_put(array, index.view_of(), text)
+        VariantApi.bstr_free(text)
+        com_check("SafeArrayPutElement", result)?
+    }
+    array
+}
+
+priv fn variant_of(arg: WmiArg) -> Variant needs { Wmi } fails { WinError } {
+    let out = empty_variant()
+    match arg {
+        .Text { text } => { out.kind = 8u16; out.value = bstr(text) }
+        .Long { number } => { out.kind = 8u16; out.value = bstr("$number") }
+        .Int { number } => { out.kind = 3u16; out.value = number.to_u32().to_u64() }
+        .Flag { on } => { out.kind = 11u16; out.value = if on { 0xFFFFu64 } else { 0u64 } }
+        .Texts { items } => { out.kind = 0x2008u16; out.value = text_array(items.view_of())? }
+    }
+    out
+}
+
+priv fn set_properties(object: u64, params: [WmiParam]) needs { Wmi } fails { WinError } {
+    for i in 0u64..params.len() {
+        let name = wide(params[i].name)
+        let value = variant_of(params[i].value)?
+        let result = WbemApi.wbem_put(com_slot(object, 5u64), object, name.view_of(), 0, mut value, 0)
+        let _ = VariantApi.variant_clear(mut value)
+        com_check("IWbemClassObject::Put(${params[i].name})", result)?
+    }
+}
+
+/// The object as the CIM XML that Hyper-V takes for an embedded instance.
+priv fn object_text(object: u64) -> str needs { Wmi } fails { WinError } {
+    // CLSID_WbemObjectTextSrc and IID_IWbemObjectTextSrc
+    let class: Vec<u32> = [0x8d1c559du32, 0x4bb384f0u32, 0xa756d5a7u32, 0xa69b5a43u32]
+    let iid: Vec<u32> = [0xbfbf883au32, 0x11d3cad7u32, 0x10001ba1u32, 0x5a511f5au32]
+    let source = Vec.filled<u64>(1u64, 0u64)
+    com_check("CoCreateInstance(WbemObjectTextSrc)", ComApi.co_create(class.view_of(), 0u64, 1u32, iid.view_of(), mut source))?
+    defer com_free(source[0u64])
+    let out = Vec.filled<u64>(1u64, 0u64)
+    // WMI_OBJ_TEXT_WMI_DTD_2_0
+    com_check("IWbemObjectTextSrc::GetText", WbemApi.wbem_text(com_slot(source[0u64], 3u64), source[0u64], 0, object, 2u32, 0u64, mut out))?
+    let text = string_at_bstr(out[0u64])
+    VariantApi.bstr_free(out[0u64])
+    text
+}
+
+priv fn render_in(services: u64, source: WmiSource, params: [WmiParam]) -> str needs { Wmi } fails { WinError } {
+    let object = match source {
+        .Class { name } => {
+            let class = object_at(services, name)?
+            defer com_free(class)
+            spawn_instance(class)?
+        }
+        .Object { path } => object_at(services, path)?
+    }
+    defer com_free(object)
+    set_properties(object, params)?
+    object_text(object)?
+}
+
+priv fn connect_and_render(namespace_: str, source: WmiSource, params: [WmiParam]) -> str needs { Wmi } fails { WinError } {
+    let services = connect(namespace_)?
+    defer com_free(services)
+    render_in(services, source, params)?
+}
+
+/// An embedded instance's text: `source` with `params` set. Nothing is stored.
+pub fn wmi_render(namespace_: str, source: WmiSource, params: [WmiParam]) -> str needs { Wmi } fails { WinError } {
+    let init = com_enter()?
+    let out = try connect_and_render(namespace_, source, params)
+    com_leave(init)
+    out?
+}
+
+/// The method's input object, or 0 for a method that takes nothing.
+priv fn input_of(services: u64, class: str, method: str, params: [WmiParam]) -> u64 needs { Wmi } fails { WinError } {
+    let definition = object_at(services, class)?
+    defer com_free(definition)
+    let wanted = wide(method)
+    let input = Vec.filled<u64>(1u64, 0u64)
+    let output = Vec.filled<u64>(1u64, 0u64)
+    com_check("IWbemClassObject::GetMethod($method)", WbemApi.wbem_method(com_slot(definition, 19u64), definition, wanted.view_of(), 0, mut input, mut output))?
+    com_free(output[0u64])
+    if input[0u64] == 0u64 { return 0u64 }
+    defer com_free(input[0u64])
+    let instance = spawn_instance(input[0u64])?
+    errdefer com_free(instance)
+    set_properties(instance, params)?
+    instance
+}
+
+priv fn invoke_in(services: u64, object: str, class: str, method: str, params: [WmiParam], outputs: [str]) -> Vec<WmiValue>
+    needs { Wmi }
+    fails { WinError }
+{
+    let input = input_of(services, class, method, params)?
+    defer com_free(input)
+    let path = bstr(object)
+    defer VariantApi.bstr_free(path)
+    let name = bstr(method)
+    defer VariantApi.bstr_free(name)
+    let out = Vec.filled<u64>(1u64, 0u64)
+    com_check("IWbemServices::ExecMethod($method)", WbemApi.wbem_exec(com_slot(services, 24u64), services, path, name, 0, 0u64, input, mut out, 0u64))?
+    defer com_free(out[0u64])
+    let values = Vec.new<WmiValue>()
+    for wanted in outputs {
+        values.push(if out[0u64] == 0u64 { WmiValue.Missing } else { property(out[0u64], wanted)? })
+    }
+    values
+}
+
+priv fn connect_and_invoke(namespace_: str, object: str, class: str, method: str, params: [WmiParam], outputs: [str]) -> Vec<WmiValue>
+    needs { Wmi }
+    fails { WinError }
+{
+    let services = connect(namespace_)?
+    defer com_free(services)
+    invoke_in(services, object, class, method, params, outputs)?
+}
+
+/// Runs `method` of `class` on the object at `object` (the class's own name for
+/// a static method) and returns the `outputs` asked for, `ReturnValue` among
+/// them.
+pub fn wmi_invoke(namespace_: str, object: str, class: str, method: str, params: [WmiParam], outputs: [str]) -> Vec<WmiValue>
+    needs { Wmi }
+    fails { WinError }
+{
+    let init = com_enter()?
+    let out = try connect_and_invoke(namespace_, object, class, method, params, outputs)
+    com_leave(init)
+    out?
+}
+
+priv fn connect_and_get(namespace_: str, path: str, properties: [str]) -> Vec<WmiValue> needs { Wmi } fails { WinError } {
+    let services = connect(namespace_)?
+    defer com_free(services)
+    let object = object_at(services, path)?
+    defer com_free(object)
+    let values = Vec.new<WmiValue>()
+    for name in properties { values.push(property(object, name)?) }
+    values
+}
+
+/// The properties of the object at `path`.
+pub fn wmi_get(namespace_: str, path: str, properties: [str]) -> Vec<WmiValue> needs { Wmi } fails { WinError } {
+    let init = com_enter()?
+    let out = try connect_and_get(namespace_, path, properties)
+    com_leave(init)
+    out?
 }
