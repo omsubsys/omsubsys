@@ -38,3 +38,6 @@ fi
 # Before the X11 agent, which runs it.
 if [ -f "$work/$wayland" ]; then mv -f "$work/$wayland" "$dir/wayland-bridge-agent"; fi
 mv -f "$work/agent" "$dir/x11-bridge-agent"
+# A VM may lose power right after setup says it is ready: without this the
+# filesystem may still hold the agents only in memory.
+sync -f "$dir"
