@@ -36,6 +36,22 @@ in_target systemctl disable sshd.service
 install -Dm644 "$drive/guest/sshd-provisioned.conf" /mnt/etc/systemd/system/sshd.service.d/10-omsubsys-provisioned.conf
 in_target systemctl mask sshdgenkeys.service sleep.target suspend.target hibernate.target hybrid-sleep.target
 
+# Only sshd is reachable from outside the guest. Omarchy also admits mDNS and
+# SSDP (ufw's own before rules), LocalSend, and DNS to Docker's bridge address
+# from any private network, which on Hyper-V includes the host's.
+sed -i -E '/ --dport (5353|1900) -j ACCEPT$/d' /mnt/etc/ufw/before.rules /mnt/etc/ufw/before6.rules
+# Disabled meanwhile, so that ufw writes its rule files and loads nothing.
+sed -i 's/^ENABLED=yes$/ENABLED=no/' /mnt/etc/ufw/ufw.conf
+in_target ufw delete allow 53317/udp
+in_target ufw delete allow 53317/tcp
+for source in 172.16.0.0/12 192.168.0.0/16; do
+    in_target ufw delete allow proto udp from "$source" to 172.17.0.1 port 53
+done
+in_target ufw allow in on docker0 proto udp to 172.17.0.1 port 53 comment allow-docker-dns
+sed -i 's/^ENABLED=no$/ENABLED=yes/' /mnt/etc/ufw/ufw.conf
+in_target systemctl disable avahi-daemon.service avahi-daemon.socket
+in_target systemctl mask avahi-daemon.service avahi-daemon.socket
+
 # A headless session that nobody sits at must not idle-lock, and Xwayland pixels
 # follow Hyprland's logical size (as on the Mac's VM).
 skel=/mnt/etc/skel/.local/state/omarchy

@@ -1,20 +1,35 @@
 #!/bin/bash
 # Runs in the live system (see lib.sh inspect) against the shipped image, mounted
-# read-only: what the image must and must not contain.
+# read-only: what the image must and must not contain. A check whose command
+# cannot run fails.
 exec >/run/report/checks.txt 2>&1
 d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
 mkdir -p /mnt/i
-# norecovery, as the disk itself is read-only.
-mount -o ro,subvol=@ "${d}2" /mnt/i
-mount -o ro,subvol=@home "${d}2" /mnt/i/home
-mount -o ro,subvol=@log "${d}2" /mnt/i/var/log
-mount -o ro "${d}1" /mnt/i/boot
+for m in @:/ @home:/home @log:/var/log @pkg:/var/cache/pacman/pkg @omarchy-boot:/var/lib/omarchy/boot; do
+    if mount -o "ro,subvol=${m%%:*}" "${d}2" "/mnt/i${m#*:}"; then echo "PASS mounted ${m%%:*}"
+    else echo "FAIL could not mount ${m%%:*}"; exit 1; fi
+done
+if mount -o ro "${d}1" /mnt/i/boot; then echo 'PASS mounted the EFI system partition'
+else echo 'FAIL could not mount the EFI system partition'; exit 1; fi
+cd /mnt/i || { echo 'FAIL cd'; exit 1; }
+
 check() {
     local name=$1
     shift
     if "$@" >/dev/null 2>&1; then echo "PASS $name"; else echo "FAIL $name"; fi
 }
-empty() { [[ -z $("$@" 2>/dev/null) ]]; }
+# The command succeeded and printed nothing.
+empty() {
+    local found
+    found=$("$@") || return 1
+    [[ -z $found ]]
+}
+# grep found nothing, having read the file: status 1, not 2.
+lacks() {
+    local status=0
+    grep -q "$@" || status=$?
+    [[ $status == 1 ]]
+}
 unsigned_pe() {
     python3 -c '
 import struct, sys
@@ -25,7 +40,6 @@ assert struct.unpack_from("<H", data, header)[0] == 0x20b
 assert struct.unpack_from("<II", data, header + 112 + 4 * 8) == (0, 0)
 ' "$1"
 }
-cd /mnt/i || exit 1
 check 'GPT partition table' test "$(blkid -o value -s PTTYPE "$d")" = gpt
 check 'EFI system partition' test "$(lsblk -nro PARTTYPE "${d}1")" = c12a7328-f81f-11d2-ba4b-00a0c93ec93b
 check 'fallback UEFI loader' test -s boot/EFI/BOOT/BOOTX64.EFI
@@ -35,21 +49,48 @@ check 'no SSH host key' empty find etc/ssh -name 'ssh_host_*'
 check 'no authorized_keys' empty find . -name 'authorized_keys*'
 check 'no account for a person' awk -F: '$3 >= 1000 && $3 < 60000 { exit 1 }' etc/passwd
 check 'no usable password' awk -F: '$2 !~ /^[!*]/ { exit 1 }' etc/shadow
-check 'no pacman private key' test ! -e etc/pacman.d/gnupg
-check 'no LUKS' empty blkid -t TYPE=crypto_LUKS -o device
+check 'no pacman private key' test ! -e etc/pacman.d/gnupg -a ! -e var/lib/omsubsys/pacman-keyring-done
+fstypes=$(lsblk -nro FSTYPE "$d")
+check 'no LUKS' lacks crypto_LUKS <<<"${fstypes:?}"
 check 'no random seed' test ! -e var/lib/systemd/random-seed -a ! -e boot/loader/random-seed
 check 'no logs' empty find var/log -type f
 check 'no NetworkManager state' empty find var/lib/NetworkManager etc/NetworkManager/system-connections -type f
 check 'sshd not enabled' test ! -e etc/systemd/system/multi-user.target.wants/sshd.service
+check 'sshd is gated on first boot' grep -qx 'ConditionPathExists=/var/lib/omsubsys/first-boot/complete.json' \
+    etc/systemd/system/sshd.service.d/10-omsubsys-provisioned.conf
 check 'interactive setup disarmed' test ! -e etc/systemd/system/multi-user.target.wants/omarchy-provision-owner.service
 check 'hv_kvp_daemon installed' test -x usr/bin/hv_kvp_daemon
 check 'hv_kvp_daemon enabled' test -L etc/systemd/system/multi-user.target.wants/hv_kvp_daemon.service
 check 'hv_vss_daemon enabled' test -L etc/systemd/system/multi-user.target.wants/hv_vss_daemon.service
+
+check 'firewall enabled' grep -qx ENABLED=yes etc/ufw/ufw.conf
+check 'firewall starts at boot' test -L etc/systemd/system/multi-user.target.wants/ufw.service
+check 'firewall admits no mDNS or SSDP' lacks -E -e '--dport (5353|1900) ' etc/ufw/before.rules etc/ufw/before6.rules
+grep -h '^### tuple ###' etc/ufw/user.rules etc/ufw/user6.rules >/run/report/ufw-rules.txt
+cat /run/report/ufw-rules.txt
+# Only DNS to containers, from the containers' own bridge.
+check 'the only opening is DNS on docker0' test "$(awk '{ print $4, $5, $6, $7, $10 }' /run/report/ufw-rules.txt)" = 'allow udp 53 172.17.0.1 in_docker0'
+check 'avahi is masked' test "$(readlink etc/systemd/system/avahi-daemon.service) $(readlink etc/systemd/system/avahi-daemon.socket)" = '/dev/null /dev/null'
+
 # Private key blocks anywhere a person's or a machine's key would sit.
-grep -rlI -E -e '-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----' etc root home var boot >/run/report/private-key-hits.txt 2>/dev/null
-echo "INFO files mentioning a private key block: $(wc -l </run/report/private-key-hits.txt)"
-btrfs subvolume list . >/run/report/subvolumes.txt
-check 'no snapshots' empty grep -E '@factory|/snapshot$' /run/report/subvolumes.txt
+pattern='-----BEGIN ([A-Z]+ )*PRIVATE KEY( BLOCK)?-----'
+status=0
+grep -rlI -D skip -E -e "$pattern" etc root home var boot srv opt usr/local >/run/report/private-key-hits.txt || status=$?
+check 'the private key scan ran' test "$status" -le 1
+# ImageMagick's file type table names the PGP header it recognises.
+magic=etc/ImageMagick-7/mime.xml
+if grep -qx "$magic" /run/report/private-key-hits.txt &&
+    ! grep -E -e "$pattern" "$magic" | grep -qvE '^ *<mime type="application/pgp-keys" .* magic="-----BEGIN PGP PRIVATE KEY BLOCK-----" priority="50" />$'; then
+    sed -i "\\|^$magic\$|d" /run/report/private-key-hits.txt
+fi
+sed 's/^/INFO private key block in /' /run/report/private-key-hits.txt
+check 'no private key' test ! -s /run/report/private-key-hits.txt
+
+if btrfs subvolume list . >/run/report/subvolumes.txt && [[ -s /run/report/subvolumes.txt ]]; then
+    check 'no snapshots' lacks -E '@factory|/snapshot$' /run/report/subvolumes.txt
+else
+    echo 'FAIL could not list subvolumes'
+fi
 uki=$(compgen -G 'boot/EFI/Linux/*.efi')
 name=$(basename "$uki")
 check 'one boot image, placeholder identity' test "${name:0:17}" = omarchy-00000000-
@@ -62,3 +103,4 @@ for m in hv_vmbus hv_storvsc sd_mod hv_netvsc hyperv-keyboard hyperv_drm hv_util
     elif grep -qE "$pattern\$" usr/lib/modules/*/modules.builtin; then echo "PASS $m is built into the kernel"
     else echo "FAIL initramfs lacks $m"; fi
 done
+echo 'PASS inspection finished'
