@@ -658,6 +658,23 @@ test "another account's omsubsys VM with a disk this one may not see does not bl
         assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         assert there(in_vm(l, DISK_FILE))
         FakeHost.put(off(OTHER, marker(their_id)))
+        // The right VM and place, but a failure other than "access denied".
+        FakeHost.deny("")
+        FakeHost.fail_at("disk_present")
+        assert (try remove(l.store, ID, .Refuse)) is .Err(broken) && broken.message().starts_with("Could not read $theirs")
+        assert there(in_vm(l, DISK_FILE))
+        FakeHost.fail_at("")
+        // A VM carrying this VM's own marker is not another VM's.
+        let copied = "${temp.path()}\\other\\vms\\$ID\\disk.vhdx"
+        std.sys.Fs.make_dir_all("${temp.path()}\\other\\vms\\$ID")?
+        other_vm_on(l, copied)?
+        FakeHost.put(off(OTHER, marker(ID)))
+        FakeHost.deny(copied)
+        assert (try remove(l.store, ID, .Refuse)) is .Err(own) && own.message().starts_with("Could not read $copied")
+        assert there(in_vm(l, DISK_FILE))
+        // Marked as the other VM again, its unreadable disk is passed over.
+        FakeHost.put(off(OTHER, marker(their_id)))
+        FakeHost.deny(theirs)
         remove(l.store, ID, .Refuse)?
     } }
 }
