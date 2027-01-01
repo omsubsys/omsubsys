@@ -14,7 +14,7 @@ build needs about 30 GB of disk.
 scripts/vm-image/build OUTPUT_DIRECTORY
 scripts/vm-image/test/boot-test OUTPUT_DIRECTORY --keep   # also needs docker or mtools
 scripts/vm-image/test/bridge-test OUTPUT_DIRECTORY        # needs docker and network access
-python3 scripts/vm-image/test/test_first_boot.py          # anywhere
+python3 scripts/vm-image/test/test_first_boot.py          # anywhere; CI runs it
 ```
 
 `--keep` leaves the seeded VM running on `127.0.0.1:12322` for the bridge test.
@@ -42,7 +42,7 @@ bit-identical: filesystem identifiers and timestamps differ.
 | Seed media | A second VHDX, see below. |
 | Memory | Tested with 6 GiB and 4 virtual CPUs. The minimum was not measured. |
 | Network | Any switch the host can reach the guest on. The guest uses DHCP. |
-| Integration services | Data Exchange (the host reads the IPv4 address through it), Shutdown, Time Synchronization and Backup. |
+| Integration services | Data Exchange, Shutdown, Time Synchronization and Backup. The client is expected to read the IPv4 address through Data Exchange; none of this has been tried on Hyper-V. |
 
 Graphics are software rendered (llvmpipe) on a single virtual display, so no
 GPU is needed.
@@ -72,6 +72,38 @@ and writes `complete.json` or `error.json` under
 `/var/lib/omsubsys/first-boot/`. Without seed media it provisions nothing and
 tries again on the next boot.
 
+sshd starts only once `complete.json` exists, so an SSH connection that succeeds
+means provisioning finished.
+
+### Interruption and retry
+
+The host side can rely on this:
+
+- A first boot that loses power or is stopped writes no signal. Boot the VM
+  again **with the same seed media attached** and it carries on. The seed files
+  stay on the media until every step has finished. Leave the media attached,
+  unmodified, until there is a signal or SSH answers.
+- "Same seed" means every field of `seed.json` is unchanged. Whitespace and key
+  comments do not count.
+- A different seed on a partly provisioned disk is refused: `error.json` carries
+  the new seed's `provisioning_id`, code `other-seed-in-progress`, and that
+  seed's files are deleted. The disk still waits for the original seed, and
+  booting with it replaces the error with `complete.json`.
+- Booting a partly provisioned disk without seed media writes `error.json` with
+  code `seed-missing`. This one is not final either. The exception: if only the
+  signal was still to be written, it completes without the media.
+- A step that **fails** is final: `error.json`, the seed files deleted, sshd
+  off. Later seeds do not retry it. Discard the disk.
+- After completion or a final error, a seed with files on it has them deleted and
+  no new signal is written.
+- Media that is not FAT is refused with code `seed-media-unsupported` if its
+  `seed.json` can be read. This is final. Media that cannot be mounted, or a
+  `seed.json` with no readable `provisioning_id`, gets no signal.
+
+There is at most one signal file at any time. While sshd is off the host cannot
+read it: from outside, an error and a boot still in progress look the same, so
+the host needs a time limit.
+
 Choices a reader might not expect:
 
 - The root filesystem is not encrypted. Omarchy normally uses LUKS, which needs
@@ -86,8 +118,23 @@ Choices a reader might not expect:
 - Omarchy's factory reset does not work: its factory snapshot is removed.
 - Omarchy ignores the power button. Hyper-V's Shutdown service does not use it,
   but that path has not been tested.
-- The firewall stays on. It allows SSH, and keeps Omarchy's LocalSend port
-  (53317) and Docker DNS rules.
+- Only SSH answers from outside the guest. See below.
+
+## Network
+
+The firewall stays on and admits SSH (added at first boot). The image removes
+what Omarchy otherwise admits, with these effects:
+
+| Closed | What stops working |
+| --- | --- |
+| LocalSend, port 53317 | Receiving files, and being discovered by other devices. |
+| mDNS, port 5353, and avahi (masked) | `.local` host names and discovery of network printers. |
+| SSDP, port 1900 | Replies to UPnP device discovery. |
+| DNS on Docker's bridge address from any private network | Nothing intended: containers on `docker0` and `br-*` still reach it. |
+
+A container port published with `docker run -p` is Docker's own opening, which
+this does not change. An Omarchy update may restore rules; only the image as
+built is tested.
 
 ## What has been proven, and only in QEMU
 
@@ -97,9 +144,14 @@ network, no GPU and no window:
 - The shipped image has GPT and an EFI system partition and no account,
   password, SSH host key, authorized key, machine-id, random seed, log or
   pacman private key. The initramfs holds the Hyper-V drivers.
-- Seeded first boot, SSH with the pinned host key, password login refused, the
-  signals, reboot, power-off, and refusal of a missing seed or a mismatched
-  host key.
+- Seeded first boot, SSH with the pinned host key, public key as the only
+  authentication method offered, the signals, reboot and power-off.
+- Refusal of a missing seed, a mismatched host key and ISO media, each shown by
+  the guest's own journal.
+- Power cut at five points of first boot, followed by a boot that completes.
+- The private key's bytes are gone from the raw seed disk afterwards.
+- From a network namespace inside the guest, which passes the same firewall as
+  another machine, only SSH answers.
 - Hyprland with Xwayland and the Composite, DAMAGE, X-Resource and XTEST
   extensions.
 - The x86-64 bridge agents install, list apps, and stream an X11 window and a
