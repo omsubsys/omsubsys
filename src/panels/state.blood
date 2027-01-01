@@ -40,6 +40,27 @@ pub enum Msg {
     MachineEnter
     MachineUp
     MachineDown
+    // Local VMs, only with `Caps.local_vms`.
+    AddLocal
+    Customize
+    Step { spec: Spec, up: bool }
+    CreateVm
+    CheckHost
+    SetupHyperV
+    CancelJob
+    StartVm
+    StopVm
+    RestartVm
+    ForceOffVm
+    DiscardSaved
+    RemoveVm
+    RetrySetup
+    PowerOffRetry
+    ConfirmVm
+    OpenTerminal
+    ShowPassword
+    HidePassword
+    CopyPassword
 }
 
 /// Messages that carry text.
@@ -49,6 +70,8 @@ pub enum Event {
     Typed(str)
     Name(str)
     Target(str)
+    /// The guest user name of a VM being created.
+    User(str)
 }
 
 /// Work for the platform. `gen` comes back with the reply, so a late one for
@@ -65,6 +88,7 @@ pub enum Command {
     /// Does the machine answer? Its reply goes to `State.probed`.
     Probe { gen: u64, target: str }
     Launch { target: str, id: str, name: str }
+    Local(LocalCommand)
 }
 
 /// What a command on the machine came to.
@@ -127,6 +151,7 @@ pub struct State {
     pub cursor: u64 = 0u64
     pub top: u64 = 0u64
     pub manage: Manage = Manage {}
+    pub local: Local = Local {}
     pub connection: omcore.Connection = omcore.Connection.Checking
     /// Show the launcher once the machine answers.
     pub show_pending: bool = false
@@ -185,6 +210,10 @@ pub fn State.start(mut s: State) needs { std.sys.Fs } {
         s.manage.say(s.locked.clone(), true)
     }
     if !s.manage.load_error.is_empty() { s.manage.say(s.manage.load_error.clone(), true) }
+    if s.caps.local_vms {
+        s.check_host()
+        s.reconcile_vms()
+    }
 }
 
 pub fn machines_path(s: State) -> str { omcore.beside_target(s.paths.target, "machines.json") }
@@ -193,8 +222,15 @@ pub fn target_of(s: State) -> str {
     if s.selected >= s.machines.len() { return "" }
     match s.machines[s.selected].connection {
         .Remote { destination } => destination.clone()
-        .Vm { .. } => ""
+        // The name a VM of this computer's is pinned under; the platform finds
+        // its address.
+        .Vm { .. } => if local_id(s, s.selected) is .Some(id) { "omsubsys-$id" } else { "" }
     }
+}
+
+/// What the user calls the machine being talked to.
+pub fn shown_target(s: State) -> str {
+    if is_vm(s, s.selected) { machine_name(s) } else { target_of(s) }
 }
 
 /// The selected machine's name, or "" with none.
@@ -229,7 +265,8 @@ pub fn State.connect(mut s: State) {
         s.query = ""
         s.searched = target.clone()
     }
-    if s.selected >= s.machines.len() || is_vm(s, s.selected) {
+    // Nothing else asks a VM anything while it is being set up or turned off.
+    if s.selected >= s.machines.len() || read_only(s, s.selected) || vm_busy(s, s.selected) {
         s.load = .NoMachine
         return
     }
@@ -277,11 +314,14 @@ pub fn State.listed(mut s: State, reply: Reply) needs { std.sys.Fs } {
     s.connection = if problem == .Unreachable { .Offline } else { .Online }
     // ssh's changed-key banner says nothing the title does not.
     s.detail = if problem == .ChangedHostKey {
-        "ssh rejected the key ${target_of(s)} offered."
+        "ssh rejected the key ${shown_target(s)} offered."
     } else {
-        omcore.ssh_failure_message(target_of(s), reply.code, reply.err)
+        omcore.ssh_failure_message(shown_target(s), reply.code, reply.err)
     }
-    if problem == .UnknownHost && s.caps.trust && !s.locked.is_empty() {
+    // A VM's key is pinned when it is made, and never asked about.
+    if problem == .UnknownHost && is_vm(s, s.selected) {
+        s.detail = "The VM's SSH host key is not pinned yet. Choose Retry setup."
+    } else if problem == .UnknownHost && s.caps.trust && !s.locked.is_empty() {
         // The scan would write there.
         s.notice = UNSAFE_FOLDER
     } else if problem == .UnknownHost && s.caps.trust {
@@ -294,14 +334,18 @@ pub fn State.listed(mut s: State, reply: Reply) needs { std.sys.Fs } {
 priv fn State.connected(mut s: State) needs { std.sys.Fs } {
     s.manage.connecting = .None
     s.keep_target()
-    s.manage.say("Connected to ${target_of(s)}. Found ${s.apps.len()} desktop apps.", false)
+    s.manage.say("Connected to ${shown_target(s)}. Found ${s.apps.len()} desktop apps.", false)
     s.manage.open = false
     s.show_pending = true
 }
 
 priv fn State.keep_target(mut s: State) needs { std.sys.Fs } {
     if usable(target_of(s)) && s.locked.is_empty() {
-        let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
+        if is_vm(s, s.selected) {
+            if (try s.machines[s.selected].host()) is .Ok(host) { let _ = try omcore.save_host(s.paths.target, host) }
+        } else {
+            let _ = try omcore.save_host(s.paths.target, .Ssh(target_of(s)))
+        }
     }
 }
 
@@ -309,7 +353,7 @@ priv fn State.keep_target(mut s: State) needs { std.sys.Fs } {
 /// the machine that was selected; the launcher shows what needs the user.
 priv fn State.failed(mut s: State) needs { std.sys.Fs } {
     let problem: omcore.Problem = if s.load is .Failed { problem } { problem } else { .Other }
-    let asks = problem == .UnknownHost && s.caps.trust
+    let asks = problem == .UnknownHost && s.caps.trust && !is_vm(s, s.selected)
     if s.manage.connecting is .Some(previous) {
         s.manage.connecting = .None
         if asks {
@@ -319,7 +363,7 @@ priv fn State.failed(mut s: State) needs { std.sys.Fs } {
             s.present()
         } else {
             let why: str = s.detail.clone()
-            why.push(" Check SSH key login and host trust in Terminal.")
+            if !is_vm(s, s.selected) { why.push(" Check SSH key login and host trust in Terminal.") }
             s.manage.say(move why, true)
             s.restore(previous)
         }
@@ -383,17 +427,19 @@ pub fn can_show(s: State) -> bool {
 /// times a second while connecting, however often this is called.
 pub fn State.tick(mut s: State, now: u64) -> bool {
     let moved = false
-    if s.manage.open && s.manage.connecting is .Some(_) {
+    let working = s.manage.connecting is .Some(_) || s.local.job.is_some() || s.local.acting.is_some() || s.local.setting_up
+    if s.manage.open && working {
         let bar = now / 100_000_000u64 % 24u64
         moved = bar != s.bar
         s.bar = bar
     }
     s.probe_when_due(now)
+    s.watch_vms(now)
     moved
 }
 
 priv fn State.probe_when_due(mut s: State, now: u64) {
-    if s.probing || now < s.next_probe || s.load == .Loading || s.manage.connecting is .Some(_) || s.caps.ssh_missing || !usable(target_of(s)) { return }
+    if s.probing || now < s.next_probe || s.load == .Loading || s.manage.connecting is .Some(_) || s.caps.ssh_missing || !usable(target_of(s)) || vm_busy(s, s.selected) { return }
     s.next_probe = now + 5_000_000_000u64
     s.probing = true
     s.wanted.push(.Probe { gen: s.gen, target: target_of(s) })
@@ -442,6 +488,8 @@ pub fn State.save(mut s: State, move next: Vec<omcore.Machine>, select: u64) -> 
         if select < next.len() {
             if next[select].connection is .Remote { destination } && usable(destination) {
                 omcore.save_host(s.paths.target, .Ssh(destination.clone()))?
+            } else if s.caps.local_vms && next[select].connection is .Vm { .. } {
+                omcore.save_host(s.paths.target, next[select].host()?)?
             }
         }
     } catch {
@@ -598,6 +646,7 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
         }
         .Name(text) => s.name = text.clone()
         .Target(text) => s.target = text.clone()
+        .User(text) => s.local.user = text.clone()
         .Plain(msg) => match msg {
             .Pick { at } => if at < s.shown.len() { s.cursor = at }
             .OpenApp { at } => s.open_app(at)
@@ -626,6 +675,9 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
             .Submit => s.open_app(s.cursor)
             .Escape | .Close => s.visible = false
             .Tick => {}
+            .AddLocal | .Customize | .Step { .. } | .CreateVm | .CheckHost | .SetupHyperV | .CancelJob | .StartVm | .StopVm
+                | .RestartVm | .ForceOffVm | .DiscardSaved | .RemoveVm | .RetrySetup | .PowerOffRetry | .ConfirmVm | .OpenTerminal
+                | .ShowPassword | .HidePassword | .CopyPassword => s.local_update(msg)
             _ => s.machines_update(msg)
         }
     }

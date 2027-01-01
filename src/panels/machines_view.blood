@@ -1,11 +1,11 @@
 /// The Manage Machines window.
 namespace panels
 
-priv const RED: u32 = 0xff453a
-priv const ERROR: u32 = 0xf1b39f
+const RED: u32 = 0xff453a
+const ERROR: u32 = 0xf1b39f
 priv const EDGE: f32 = 28.0
 
-priv fn line_of(mut v: ui.View<Event>, key: str, height: f32, text: str, width: u64, size: f32, face: u8, color: u32) {
+fn line_of(mut v: ui.View<Event>, key: str, height: f32, text: str, width: u64, size: f32, face: u8, color: u32) {
     let wrapped = omcore.wrap(text, width)
     v.col(key, ui.Box { h: .Fixed(height), gap: 2.0 }) { mut v =>
         for i in 0u64..wrapped.len() {
@@ -14,11 +14,11 @@ priv fn line_of(mut v: ui.View<Event>, key: str, height: f32, text: str, width: 
     }
 }
 
-priv fn plain(mut v: ui.View<Event>, key: str, text: str, w: f32, msg: Msg) {
+fn plain(mut v: ui.View<Event>, key: str, text: str, w: f32, msg: Msg) {
     button(mut v, key, text, 13.0, w, MUTED, 0u32, msg)
 }
 
-priv fn bordered(mut v: ui.View<Event>, key: str, text: str, w: f32, msg: Msg) {
+fn bordered(mut v: ui.View<Event>, key: str, text: str, w: f32, msg: Msg) {
     button(mut v, key, text, 13.0, w, TEXT, BORDER, msg)
 }
 
@@ -26,7 +26,7 @@ priv fn head(s: State, mut v: ui.View<Event>) {
     let shown = screen(s)
     gap(mut v, "top", 18.0)
     v.row("bar", ui.Box { h: .Fixed(30.0), align: .Center }) { mut v =>
-        if shown == .Details || shown == .Add || shown == .Edit {
+        if shown == .Details || shown == .Add || shown == .Edit || shown == .Create {
             // Inside the frame, which the button's highlight would paint over.
             v.spacer("left", .Fixed(2.0), .Fixed(1.0))
             plain(mut v, "back", if s.machines.is_empty() { "‹ Setup" } else { "‹ Machines" }, 90.0, .Back)
@@ -44,6 +44,7 @@ priv fn title(s: State) -> str {
         .List => "Your machines"
         .Add => "Add a remote machine"
         .Edit => "Edit machine"
+        .Create => "Create an Omarchy VM"
         .Details => omcore.short_name(s.machines[s.manage.at].name, 34u64)
     }
 }
@@ -54,15 +55,20 @@ priv fn subtitle(s: State) -> str {
         .List => "Select a machine to open its apps or manage its settings."
         .Add => "Connect over SSH to open apps from an Omarchy machine you already use."
         .Edit => ""
-        .Details => "${s.machines[s.manage.at].kind()}  /  ${omcore.short_name(s.machines[s.manage.at].address(), 48u64)}"
+        .Create => "omsubsys will set up Omarchy and open your apps when it’s ready."
+        .Details => if local_id(s, s.manage.at) is .Some(_) {
+            "VM  /  on this computer"
+        } else {
+            "${s.machines[s.manage.at].kind()}  /  ${omcore.short_name(s.machines[s.manage.at].address(), 48u64)}"
+        }
     }
 }
 
-priv fn feedback(s: State, mut v: ui.View<Event>, height: f32) {
+fn feedback(s: State, mut v: ui.View<Event>, height: f32) {
     line_of(mut v, "feedback", height, s.manage.message, 70u64, 12.0, ui.FACE_REGULAR, if s.manage.bad { ERROR } else { MUTED })
 }
 
-priv fn rule(mut v: ui.View<Event>) {
+fn rule(mut v: ui.View<Event>) {
     let st = v.style(ui.Style { bg: .Some(rgb(BORDER)) })
     v.col("rule", ui.Box { h: .Fixed(1.0), style: st }) { mut v => gap(mut v, "g", 1.0) }
 }
@@ -76,7 +82,12 @@ priv fn saved_row(s: State, mut v: ui.View<Event>, i: u64) {
         v.spacer("left", .Fixed(14.0), .Fixed(1.0))
         v.col("names", ui.Box { gap: 4.0 }) { mut v =>
             label(mut v, "name", omcore.short_name(machine.name, 36u64), 14.0, ui.FACE_REGULAR, TEXT)
-            label(mut v, "address", "${machine.kind()}  /  ${omcore.short_name(machine.address(), 50u64)}", 11.0, ui.FACE_REGULAR, MUTED)
+            let address: str = if local_id(s, i) is .Some(_) {
+                if vm_busy(s, i) { "Working…" } else { vm_info(s, i).kind.title() }
+            } else {
+                omcore.short_name(machine.address(), 50u64)
+            }
+            label(mut v, "address", "${machine.kind()}  /  $address", 11.0, ui.FACE_REGULAR, MUTED)
         }
         if i == s.selected {
             label(mut v, "current", "Current", 12.0, ui.FACE_REGULAR, GREEN)
@@ -93,7 +104,15 @@ priv fn saved_row(s: State, mut v: ui.View<Event>, i: u64) {
 priv fn saved_list(s: State, mut v: ui.View<Event>) {
     // 256 is what the page has besides the list.
     let height = std.num.min(list_height(s), (s.room ?? manage_height(s)) - 256).to_f32()
-    plain(mut v, "add", "+ Add remote", 150.0, .AddRemote)
+    if s.caps.local_vms {
+        v.row("adding", ui.Box { h: .Fixed(30.0) }) { mut v =>
+            plain(mut v, "add", "+ Add remote", 150.0, .AddRemote)
+            v.spacer("fill", .Fill, .Fixed(1.0))
+            bordered(mut v, "create", "+ Create VM", 232.0, .AddLocal)
+        }
+    } else {
+        plain(mut v, "add", "+ Add remote", 150.0, .AddRemote)
+    }
     gap(mut v, "above", 8.0)
     let st = v.style(ui.Style { clip_children: true })
     v.col("saved", ui.Box { h: .Fixed(height), gap: 2.0, style: st }) { mut v =>
@@ -107,24 +126,34 @@ priv fn saved_list(s: State, mut v: ui.View<Event>) {
     }
 }
 
-priv fn nothing_saved(s: State, mut v: ui.View<Event>) {
-    gap(mut v, "above", 7.0)
+/// One way to get a machine: its words at the left, its button at the right.
+priv fn choice(mut v: ui.View<Event>, key: str, heading: str, text: str, action: str, msg: Msg) {
     let st = v.style(ui.Style { bg: .Some(rgb(SELECTION)), radius: 9.0 })
-    v.row("ssh", ui.Box { h: .Fixed(74.0), align: .Center, style: st }) { mut v =>
+    v.row(key, ui.Box { h: .Fixed(74.0), align: .Center, style: st }) { mut v =>
         v.spacer("left", .Fixed(16.0), .Fixed(1.0))
         v.col("words", ui.Box { w: .Fixed(264.0), h: .Hug, gap: 4.0 }) { mut v =>
-            label(mut v, "heading", "Over SSH", 14.0, ui.FACE_SEMIBOLD, HEADING)
-            line_of(mut v, "text", 34.0, "Use an Omarchy machine you already have access to.", 40u64, 12.0, ui.FACE_REGULAR, MUTED)
+            label(mut v, "heading", heading, 14.0, ui.FACE_SEMIBOLD, HEADING)
+            line_of(mut v, "text", 34.0, text, 40u64, 12.0, ui.FACE_REGULAR, MUTED)
         }
         v.spacer("fill", .Fill, .Fixed(1.0))
-        bordered(mut v, "use", "Use SSH…", 150.0, .AddRemote)
+        bordered(mut v, "use", action, 150.0, msg)
         v.spacer("right", .Fixed(16.0), .Fixed(1.0))
     }
+}
+
+priv fn nothing_saved(s: State, mut v: ui.View<Event>) {
+    gap(mut v, "above", 7.0)
+    // The Mac's two choices, in its places.
+    if s.caps.local_vms {
+        choice(mut v, "local", "On this computer", "Create an Omarchy VM with settings sized for your PC.", "Set up Omarchy", .AddLocal)
+        gap(mut v, "between", 10.0)
+    }
+    choice(mut v, "ssh", "Over SSH", "Use an Omarchy machine you already have access to.", "Use SSH…", .AddRemote)
     gap(mut v, "below", 3.0)
     feedback(s, mut v, 42.0)
 }
 
-priv fn input(mut v: ui.View<Event>, key: str, caption: str, hint: str, value: str, send: |move str| -> Event) {
+fn input(mut v: ui.View<Event>, key: str, caption: str, hint: str, value: str, send: |move str| -> Event) {
     line_of(mut v, "${key}-caption", 18.0, caption, 60u64, 12.0, ui.FACE_REGULAR, MUTED)
     gap(mut v, "${key}-gap", 4.0)
     let boxed = boxed_field(mut v)
@@ -155,7 +184,7 @@ priv fn form(s: State, mut v: ui.View<Event>) {
 }
 
 /// An indeterminate bar.
-priv fn progress(s: State, mut v: ui.View<Event>) {
+fn progress(s: State, mut v: ui.View<Event>) {
     let track = v.style(ui.Style { bg: .Some(rgb(SELECTION)), radius: 3.0, clip_children: true })
     let bar = v.style(ui.Style { bg: .Some(rgb(GREEN)), radius: 3.0 })
     v.row("progress", ui.Box { h: .Fixed(6.0), style: track }) { mut v =>
@@ -231,7 +260,12 @@ pub fn draw_machines(s: State, mut v: ui.View<Event>) {
                     saved_list(s, mut v)
                 }
                 .Add | .Edit => form(s, mut v)
-                .Details => details(s, mut v)
+                .Create => create_page(s, mut v)
+                .Details => if s.manage.connecting is .None && local_id(s, s.manage.at).is_some() {
+                    vm_page(s, mut v)
+                } else {
+                    details(s, mut v)
+                }
             }
         }
     }

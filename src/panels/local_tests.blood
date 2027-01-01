@@ -1,0 +1,573 @@
+/// Local VMs: the decisions, and the screens driven with no window.
+namespace panels
+
+priv const ID: str = "0123456789abcdef0123456789abcdef"
+
+priv fn fresh(name: str, local: bool) -> State needs { std.sys.Env, std.sys.Fs } {
+    let temp = std.sys.Env.var("TMPDIR") ?? (std.sys.Env.var("TEMP") ?? "/tmp")
+    let dir = "$temp/omsubsys-local-$name-test"
+    let paths = omcore.Paths { host_dir: .None, target: "$dir/target", directory: dir.clone(), vm_ssh: "", fixture_ssh_config: .None }
+    let _ = try std.sys.Fs.make_dir_all(paths.directory)
+    let s = State { paths: paths }
+    let _ = try std.sys.Fs.remove(s.paths.target)
+    let _ = try std.sys.Fs.remove(machines_path(s))
+    s.caps.local_vms = local
+    s
+}
+
+priv fn report(kind: HostKind) -> HostReport {
+    HostReport {
+        kind: kind
+        explanation: "Why."
+        next: "What."
+        specs: omcore.HostSpecs { cpus: 16u32, memory_gib: 32u32, free_disk_gib: 500u32 }
+        user: "sam"
+        taken: ["alarm"]
+        fresh_id: ID.clone()
+    }
+}
+
+/// The commands queued since the last call, named.
+priv fn taken(mut s: State) -> Vec<str> {
+    let out = Vec.new<str>()
+    for command in s.wanted {
+        let name: str = match command {
+            .Local(local) => match local {
+                .CheckHost => "check"
+                .SetupHyperV => "setup"
+                .Build { force_off, .. } => if force_off { "build-force" } else { "build" }
+                .Cancel { .. } => "cancel"
+                .Status { reconcile, .. } => if reconcile { "reconcile" } else { "status" }
+                .Start { .. } => "start"
+                .Stop { .. } => "stop"
+                .Restart { .. } => "restart"
+                .ForceOff { .. } => "force-off"
+                .Remove { anyway, .. } => if anyway { "remove-anyway" } else { "remove" }
+                .Password { copy, .. } => if copy { "copy" } else { "password" }
+                .Terminal { .. } => "terminal"
+            }
+            .List { target, .. } => "list $target"
+            .Probe { .. } => "probe"
+            .Icons { .. } => "icons"
+            .Launch { .. } => "launch"
+            _ => "other"
+        }
+        out.push(name)
+    }
+    s.wanted.clear()
+    out
+}
+
+/// What was queued, without the looking about.
+priv fn acted(mut s: State) -> str {
+    let kept = Vec.new<str>()
+    for name in taken(mut s) {
+        if name != "check" && name != "status" && name != "reconcile" && name != "probe" { kept.push(name.clone()) }
+    }
+    std.text.join(kept, ",")
+}
+
+priv fn press(mut s: State, msg: Msg) needs { std.sys.Fs } { s.update(.Plain(msg)) }
+
+/// A saved VM on its page, as the platform last saw it.
+priv fn page(name: str, kind: VmKind, set_up: bool) -> State needs { std.sys.Env, std.sys.Fs } {
+    let s = fresh(name, true)
+    let machines = Vec.new<omcore.Machine>()
+    machines.push(omcore.Machine {
+        name: "Omarchy"
+        connection: .Vm { workspace: ID.clone(), user: "sam", port: 2222u16, unattended: true, specs: omcore.VmSpecs { cpus: .Some(8u32), memory_gib: .Some(16u32), disk_gib: .Some(128u32) } }
+    })
+    let _ = s.save(move machines, 0u64)
+    s.local_host(report(.Ready))
+    s.open_machines()
+    press(mut s, .Details)
+    saw(mut s, kind, set_up)
+    s.wanted.clear()
+    s
+}
+
+priv fn saw(mut s: State, kind: VmKind, set_up: bool) {
+    let address: str = if kind == .Running { "172.20.0.5" } else { "" }
+    s.local_status([VmInfo { id: ID.clone(), kind: kind, address: address, set_up: set_up }])
+}
+
+test "switched off, nothing of local VMs shows or runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = fresh("off", false)
+        s.start()
+        assert screen(s) == .Empty && manage_height(s) == 272
+        press(mut s, .AddLocal)
+        press(mut s, .CreateVm)
+        press(mut s, .SetupHyperV)
+        assert screen(s) == .Empty && s.machines.is_empty() && s.wanted.is_empty()
+        // Return still adds an SSH machine.
+        press(mut s, .MachineEnter)
+        assert screen(s) == .Add
+    }
+}
+
+test "switched off, a saved VM is kept and cannot be opened" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let on = page("off-saved", .Running, true)
+        let s = State { paths: on.paths.clone() }
+        s.start()
+        assert read_only(s, 0u64) && local_id(s, 0u64) is .None
+        press(mut s, .Details)
+        for msg in [Msg.StartVm, Msg.RemoveVm, Msg.RetrySetup, Msg.ConfirmVm, Msg.Connect] { press(mut s, msg) }
+        assert s.wanted.is_empty() && s.machines.len() == 1u64 && target_of(s) == ""
+    }
+}
+
+test "each state of the PC says why, and only some offer setup" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = fresh("host", true)
+        s.start()
+        assert acted(mut s) == "" && manage_height(s) == 356
+        press(mut s, .AddLocal)
+        assert screen(s) == .Create && s.name == "Omarchy"
+        for kind in [HostKind.Checking, HostKind.HomeEdition, HostKind.Unsupported, HostKind.Policy, HostKind.VirtualizationOff,
+            HostKind.FeatureOff, HostKind.NoRights, HostKind.RestartPending, HostKind.SignOutPending, HostKind.Unknown]
+        {
+            s.local.setting_up = false
+            s.local_host(report(kind))
+            assert !create_problem(s).is_empty()
+            press(mut s, .CreateVm)
+            assert s.machines.is_empty()
+            let _ = taken(mut s)
+            press(mut s, .SetupHyperV)
+            let queued: str = acted(mut s)
+            assert queued == (if kind == .FeatureOff || kind == .NoRights { "setup" } else { "" })
+        }
+        // One run of the helper at a time.
+        s.local.setting_up = false
+        s.local_host(report(.FeatureOff))
+        press(mut s, .SetupHyperV)
+        press(mut s, .SetupHyperV)
+        assert acted(mut s) == "setup" && s.local.setting_up
+        // Refusing the prompt says so, and it can be tried again.
+        s.local_setup("The Windows prompt was declined.")
+        assert !s.local.setting_up && s.local.setup_error == "The Windows prompt was declined."
+        press(mut s, .SetupHyperV)
+        assert acted(mut s) == "setup"
+    }
+}
+
+test "the form suggests settings for this PC and keeps within it" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = fresh("form", true)
+        s.start()
+        // The PC is read after the form is opened.
+        press(mut s, .AddLocal)
+        s.local_host(report(.Ready))
+        assert s.local.user == "sam" && s.local.cpus == 8u32 && s.local.memory_gib == 16u32 && s.local.disk_gib == 128u32
+        assert create_problem(s).is_empty()
+        for _ in 0..40 { press(mut s, .Step { spec: .Cpus, up: true }) }
+        for _ in 0..40 { press(mut s, .Step { spec: .Memory, up: true }) }
+        for _ in 0..40 { press(mut s, .Step { spec: .Disk, up: false }) }
+        assert s.local.cpus == 16u32 && s.local.memory_gib == 28u32 && s.local.disk_gib == 32u32
+        for _ in 0..40 { press(mut s, .Step { spec: .Cpus, up: false }) }
+        assert s.local.cpus == 4u32
+        s.update(.User("Root"))
+        assert !create_problem(s).is_empty()
+        s.update(.User("alarm"))
+        assert create_problem(s) == "The user name alarm is taken in the VM. Choose another."
+        s.update(.User("me_2"))
+        s.update(.Name("   "))
+        assert create_problem(s) == "Enter a VM name of 1 to 80 characters."
+        s.update(.Name("Work"))
+        let small = report(.Ready)
+        small.specs = omcore.HostSpecs { cpus: 4u32, memory_gib: 6u32, free_disk_gib: 500u32 }
+        s.local_host(move small)
+        assert create_problem(s) == "A local VM needs a PC with at least 8 GB of memory."
+        let full = report(.Ready)
+        full.specs = omcore.HostSpecs { cpus: 4u32, memory_gib: 16u32, free_disk_gib: 20u32 }
+        s.local_host(move full)
+        press(mut s, .CreateVm)
+        assert s.machines.is_empty() && s.manage.bad
+    }
+}
+
+priv fn creating(name: str) -> State needs { std.sys.Env, std.sys.Fs } {
+    let s = fresh(name, true)
+    s.local_host(report(.Ready))
+    s.start()
+    press(mut s, .AddLocal)
+    s.wanted.clear()
+    press(mut s, .CreateVm)
+    s
+}
+
+test "creating saves the machine first, and its progress survives leaving the page" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = creating("create")
+        assert s.machines.len() == 1u64 && screen(s) == .Details && s.selected == 0u64
+        assert s.machines[0u64].name == "Omarchy" && s.machines[0u64].kind() == "VM"
+        assert local_id(s, 0u64) == .Some(ID.clone()) && vm_user(s, 0u64) == "sam"
+        assert acted(mut s) == "build" && job_for(s, ID) && manage_height(s) == 330
+        assert s.local_progress(ID, .Download, 1048576u64, 2097152u64)
+        assert !s.local_progress(ID, .Download, 1048576u64, 2097152u64)
+        press(mut s, .Back)
+        press(mut s, .CloseMachines)
+        s.update(.Plain(.Close))
+        assert s.local_progress(ID, .Boot, 0u64, 0u64)
+        s.open_machines()
+        press(mut s, .Details)
+        let .Some(job) = s.local.job else { assert false; return }
+        assert job.stage == .Boot && job.stage.title() == "Starting Omarchy"
+        // Nothing else talks to it meanwhile.
+        for msg in [Msg.Connect, Msg.StartVm, Msg.StopVm, Msg.RemoveVm, Msg.ForceOffVm, Msg.RetrySetup, Msg.ShowPassword] { press(mut s, msg) }
+        assert acted(mut s) == ""
+        // A second VM waits its turn.
+        press(mut s, .Back)
+        press(mut s, .AddLocal)
+        assert create_problem(s) == "Another VM is being set up. Wait for it to finish, or cancel it."
+    }
+}
+
+test "a finished setup opens the apps if its page is still up" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = creating("finished")
+        s.wanted.clear()
+        s.local_built(ID, "", false)
+        assert s.local.job is .None && s.manage.connecting is .Some(_)
+        let queued = taken(mut s)
+        assert queued.contains("list omsubsys-$ID") && queued.contains("reconcile")
+    }
+}
+
+test "a setup is cancelled except while Hyper-V is creating, then retried" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = creating("cancel")
+        s.wanted.clear()
+        let _ = s.local_progress(ID, .Create, 0u64, 0u64)
+        press(mut s, .CancelJob)
+        assert acted(mut s) == ""
+        let _ = s.local_progress(ID, .Ssh, 0u64, 0u64)
+        press(mut s, .CancelJob)
+        press(mut s, .CancelJob)
+        assert acted(mut s) == "cancel"
+        s.local_built(ID, "The wait was cancelled.", false)
+        let .Some(failed) = failure_for(s, ID) else { assert false; return }
+        assert failed.error == "Setup was cancelled. Choose Retry setup to carry on."
+        assert s.local.job is .None
+        saw(mut s, .Stopped, false)
+        press(mut s, .RetrySetup)
+        assert acted(mut s) == "build" && failure_for(s, ID) is .None
+    }
+}
+
+test "a failed setup shows why and retries; turning off for a retry is asked every time" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = creating("failed")
+        s.wanted.clear()
+        s.local_built(ID, "The disk is full.", false)
+        let .Some(failed) = failure_for(s, ID) else { assert false; return }
+        assert failed.error == "The disk is full." && !failed.needs_power_off
+        press(mut s, .PowerOffRetry)
+        assert !s.manage.confirming
+        saw(mut s, .NotCreated, false)
+        assert primary_of(vm_info(s, 0u64)) == .Retry
+        press(mut s, .RetrySetup)
+        assert acted(mut s) == "build"
+        for _ in 0..2 {
+            s.local_built(ID, "First boot has not finished.", true)
+            saw(mut s, .Running, false)
+            s.wanted.clear()
+            // An ordinary retry never carries the power-off.
+            press(mut s, .ConfirmVm)
+            assert acted(mut s) == ""
+            press(mut s, .PowerOffRetry)
+            assert s.manage.confirming && s.local.confirm == .PowerOffRetry && acted(mut s) == ""
+            press(mut s, .ConfirmVm)
+            assert acted(mut s) == "build-force"
+        }
+        s.local_built(ID, "Still not finished.", false)
+        press(mut s, .RetrySetup)
+        assert acted(mut s) == "build"
+    }
+}
+
+test "each state offers what can be done in it, and nothing else runs" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("states", .Checking, false)
+        // kind, set up, primary, the messages that queue something.
+        let cases: Vec<(VmKind, bool, Primary, str)> = [
+            (.Checking, false, .Nothing, "password"),
+            (.NotCreated, false, .Retry, "build"),
+            (.Stopped, true, .Start, "start,password"),
+            (.Stopped, false, .Start, "start,build,password"),
+            (.Starting, false, .Nothing, "build,password"),
+            (.Running, true, .Connect, "stop,restart,terminal,password"),
+            (.Running, false, .Retry, "build,password"),
+            (.Offline, true, .Connect, "stop,restart,terminal,password"),
+            (.Saved, true, .Start, "start,password"),
+            (.NeedsRepair, false, .Retry, "build,password"),
+            (.PermissionDenied, true, .Check, "password"),
+            (.Missing, true, .Check, "password"),
+        ]
+        for case in cases {
+            let (kind, set_up, primary, expected) = case
+            saw(mut s, kind, set_up)
+            if kind == .Checking { s.local.vms.clear() }
+            assert primary_of(vm_info(s, 0u64)) == primary
+            let got = Vec.new<str>()
+            for msg in [Msg.StartVm, Msg.StopVm, Msg.RestartVm, Msg.RetrySetup, Msg.OpenTerminal, Msg.ShowPassword] {
+                if msg == .ShowPassword && kind == .Checking {
+                    // Nothing is known, so there is no password to show.
+                    press(mut s, msg)
+                    assert acted(mut s) == ""
+                    continue
+                }
+                press(mut s, msg)
+                let queued: str = acted(mut s)
+                if !queued.is_empty() { got.push(queued.clone()) }
+                s.local.job = .None
+                s.local.acting = .None
+            }
+            let all: str = std.text.join(got, ",")
+            assert all == (if kind == .Checking { "" } else { expected.clone() })
+        }
+    }
+}
+
+test "every destructive action asks first, says what is lost, and can be cancelled" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("confirm", .Stopped, true)
+        let cases: Vec<(VmKind, Msg, Confirm, str)> = [
+            (.Stopped, .RemoveVm, .Remove, "remove"),
+            (.Running, .ForceOffVm, .ForceOff, "force-off"),
+            (.Offline, .ForceOffVm, .ForceOff, "force-off"),
+            (.Saved, .DiscardSaved, .DiscardSaved, "force-off"),
+        ]
+        for case in cases {
+            let (kind, msg, confirm, command) = case
+            saw(mut s, kind, true)
+            press(mut s, msg)
+            assert s.manage.confirming && s.local.confirm == confirm && acted(mut s) == ""
+            assert s.manage.message == confirm_text(confirm, "Omarchy", kind) && s.manage.message.contains("lost")
+                || s.manage.message.contains("permanently deleted")
+            // Return, Escape and every other button leave it undone.
+            press(mut s, .MachineEnter)
+            assert !s.manage.confirming && acted(mut s) == ""
+            press(mut s, msg)
+            press(mut s, .StartVm)
+            press(mut s, .RetrySetup)
+            assert acted(mut s) == ""
+            press(mut s, .MachineEscape)
+            assert !s.manage.confirming && screen(s) == .Details
+            press(mut s, .ConfirmVm)
+            assert acted(mut s) == ""
+            press(mut s, msg)
+            press(mut s, .CancelRemove)
+            press(mut s, .ConfirmVm)
+            assert acted(mut s) == ""
+            press(mut s, msg)
+            press(mut s, .Back)
+            press(mut s, .Details)
+            press(mut s, .ConfirmVm)
+            assert acted(mut s) == ""
+            press(mut s, msg)
+            press(mut s, .ConfirmVm)
+            assert acted(mut s) == command
+            s.local.acting = .None
+        }
+        // A saved or running VM is not removed.
+        for kind in [VmKind.Saved, VmKind.Running, VmKind.Offline, VmKind.Starting] {
+            saw(mut s, kind, true)
+            press(mut s, .RemoveVm)
+            assert !s.manage.confirming
+        }
+    }
+}
+
+test "removing a VM Hyper-V does not list needs a second, separate confirmation" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("missing", .Missing, true)
+        press(mut s, .RemoveVm)
+        press(mut s, .ConfirmVm)
+        assert acted(mut s) == "remove"
+        s.local_removed(ID, .NotListed)
+        assert s.manage.confirming && s.local.confirm == .RemoveAnyway && s.machines.len() == 1u64
+        assert s.manage.message.contains("virtual disk") && acted(mut s) == ""
+        press(mut s, .CancelRemove)
+        press(mut s, .ConfirmVm)
+        assert acted(mut s) == ""
+        saw(mut s, .Missing, true)
+        press(mut s, .RemoveVm)
+        press(mut s, .ConfirmVm)
+        assert acted(mut s) == "remove"
+        s.local_removed(ID, .NotListed)
+        press(mut s, .ConfirmVm)
+        assert acted(mut s) == "remove-anyway"
+        s.local_removed(ID, .Removed)
+        assert s.machines.is_empty() && screen(s) == .Empty
+    }
+}
+
+test "a removal that fails keeps the machine and says why" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("remove-fails", .Stopped, true)
+        press(mut s, .RemoveVm)
+        press(mut s, .ConfirmVm)
+        s.local_removed(ID, .Failed("Hyper-V refused."))
+        let .Some(failed) = failure_for(s, ID) else { assert false; return }
+        assert failed.error == "Hyper-V refused." && s.machines.len() == 1u64 && s.local.acting is .None
+    }
+}
+
+test "a failed power change says why and can be tried again" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("power", .Stopped, true)
+        press(mut s, .StartVm)
+        assert acted(mut s) == "start" && acting_on(s, ID) == .Some(.Starting)
+        press(mut s, .Back)
+        press(mut s, .Details)
+        assert acting_on(s, ID) == .Some(.Starting)
+        s.local_acted(ID, "Not enough memory.")
+        let .Some(failed) = failure_for(s, ID) else { assert false; return }
+        assert failed.error == "Not enough memory."
+        saw(mut s, .Stopped, true)
+        s.wanted.clear()
+        press(mut s, .StartVm)
+        assert acted(mut s) == "start" && failure_for(s, ID) is .None
+    }
+}
+
+test "the password is read only on request and forgotten on leaving" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("password", .Running, true)
+        assert s.local.password.is_empty()
+        press(mut s, .ShowPassword)
+        assert acted(mut s) == "password" && s.local.password.is_empty()
+        s.local_password(ID, "hunter2", "")
+        assert s.local.password == "hunter2" && s.local.password_for == ID
+        press(mut s, .HidePassword)
+        assert s.local.password.is_empty()
+        for leave in [Msg.Back, Msg.CloseMachines, Msg.ForceOffVm] {
+            if !s.manage.open { s.open_machines() }
+            if screen(s) != .Details { press(mut s, .Details) }
+            saw(mut s, .Running, true)
+            s.local_password(ID, "hunter2", "")
+            press(mut s, leave)
+            assert s.local.password.is_empty()
+            s.end_confirm()
+        }
+        // An answer that arrives after the page has gone is dropped.
+        press(mut s, .Back)
+        s.local_password(ID, "hunter2", "")
+        assert s.local.password.is_empty()
+        s.wanted.clear()
+        press(mut s, .Details)
+        press(mut s, .CopyPassword)
+        assert acted(mut s) == "copy" && s.local.password.is_empty()
+    }
+}
+
+test "only a ready VM is connected to, by its own name for ssh" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("connect", .Stopped, true)
+        press(mut s, .Connect)
+        assert s.manage.connecting is .None && s.manage.bad
+        saw(mut s, .Running, true)
+        press(mut s, .Connect)
+        assert s.manage.connecting is .Some(_) && vm_address(s) == "172.20.0.5"
+        assert acted(mut s) == "list omsubsys-$ID" && shown_target(s) == "Omarchy"
+        s.probing = false
+        s.update_for_reply()
+        assert s.connection == .Offline && vm_info(s, 0u64).kind == .Offline
+    }
+}
+
+priv fn State.update_for_reply(mut s: State) needs { std.sys.Fs } {
+    let reply = Reply { code: 255, err: "ssh: connect to host: Connection timed out" }
+    s.listed(reply)
+}
+
+// ---- The screens ------------------------------------------------------------
+
+priv fn on_local(mut s: State, move event: Event, move cmds: ui.Cmds<Event>) -> ui.Cmds<Event> needs { std.sys.Fs } {
+    s.update(move event)
+    cmds
+}
+
+priv fn open_scene(s: State) -> ui.Scene<Event> {
+    ui.Scene.open<Event>(512, MANAGE_WIDTH.to_f32(), manage_height(s).to_f32())
+}
+
+/// Clicks the middle of the widget at `path` under the page, and says whether it was there.
+priv fn hit(mut s: State, path: [str]) -> bool needs { std.sys.Fs } {
+    let w = open_scene(s)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_machines)
+    let key = ui.key("machines").child("body")
+    for part in path { key = key.child(part) }
+    let .Some(at) = w.rect_of(key) else { return false }
+    // Inside the window, whole.
+    if at.y + at.h > manage_height(s).to_f32() || at.x + at.w > MANAGE_WIDTH.to_f32() { return false }
+    let x = at.x + at.w / 2.0
+    let y = at.y + at.h / 2.0
+    w.input_with(mut s, .Move { x, y }, draw_machines, on_local)
+    w.input_with(mut s, .Down { x, y }, draw_machines, on_local)
+    w.input_with(mut s, .Up { x, y }, draw_machines, on_local)
+    true
+}
+
+test "the onboarding card for this computer opens the create page, whose buttons fit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = fresh("view-create", true)
+        s.start()
+        s.local_host(report(.Ready))
+        assert hit(mut s, ["ssh", "use"]) && screen(s) == .Add
+        press(mut s, .Back)
+        assert hit(mut s, ["local", "use"]) && screen(s) == .Create
+        assert hit(mut s, ["actions", "options"]) && s.local.advanced && manage_height(s) == 540
+        assert hit(mut s, ["specs", "disk", "steps", "more"]) && s.local.disk_gib == 144u32
+        s.wanted.clear()
+        assert hit(mut s, ["actions", "create"])
+        assert s.machines.len() == 1u64 && acted(mut s) == "build"
+        assert hit(mut s, ["actions", "cancel"]) && acted(mut s) == "cancel"
+    }
+}
+
+test "a PC that is not ready shows its next step" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = fresh("view-host", true)
+        s.start()
+        press(mut s, .AddLocal)
+        s.local_host(report(.HomeEdition))
+        s.wanted.clear()
+        assert !hit(mut s, ["actions", "setup"])
+        assert hit(mut s, ["actions", "check"])
+        assert taken(mut s).contains("check")
+        s.local_host(report(.FeatureOff))
+        assert hit(mut s, ["actions", "setup"]) && acted(mut s) == "setup"
+        assert !hit(mut s, ["actions", "setup"])
+    }
+}
+
+test "a VM page's buttons fit, and the confirmation replaces them" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("view-page", .Running, true)
+        for name in ["stop", "restart", "force", "terminal"] {
+            assert hit(mut s, ["power", name.clone()])
+            s.local.acting = .None
+            s.end_confirm()
+            saw(mut s, .Running, true)
+        }
+        s.wanted.clear()
+        assert hit(mut s, ["password", "show"]) && acted(mut s) == "password"
+        s.local_password(ID, "correct-horse-battery-staple", "")
+        assert hit(mut s, ["password", "hide"]) && s.local.password.is_empty()
+        assert hit(mut s, ["actions", "primary"]) && s.manage.connecting is .Some(_)
+        s.manage.connecting = .None
+        saw(mut s, .Saved, true)
+        s.wanted.clear()
+        assert hit(mut s, ["power", "discard"]) && s.manage.confirming
+        assert !hit(mut s, ["actions", "primary"]) && !hit(mut s, ["power", "discard"])
+        assert hit(mut s, ["actions", "cancel"]) && !s.manage.confirming && acted(mut s) == ""
+        saw(mut s, .Stopped, false)
+        assert hit(mut s, ["actions", "remove"]) && s.manage.confirming
+        assert hit(mut s, ["actions", "confirm"]) && acted(mut s) == "remove"
+    }
+}
