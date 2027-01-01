@@ -132,7 +132,7 @@ test "a slow guest is never killed, and its disk stays until it is off" {
     }
 }
 
-test "a disk another program has open is not booted or removed" {
+test "a disk another program can write to is not booted or removed" {
     provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
         let root = scratch()?
         let storage = "$root/Development guest"
@@ -141,7 +141,7 @@ test "a disk another program has open is not booted or removed" {
         // Holds it open the way a runtime without our lock would.
         let command = std.sys.command("/bin/sh")
         std.sys.arg(mut command, "-c")
-        std.sys.arg(mut command, "exec 3<\"$$1\"; sleep 6 &")
+        std.sys.arg(mut command, "exec 3<>\"$$1\"; sleep 6 &")
         std.sys.arg(mut command, "hold")
         std.sys.arg(mut command, omcore.disk_image(storage))
         command.stdout = .Null
@@ -169,6 +169,33 @@ test "a disk another program has open is not booted or removed" {
         assert waited < 2_000_000_000
         assert !there("$storage/shutdown")
         assert there(omcore.disk_image(storage))
+        let _ = try std.sys.Fs.remove_tree(root)
+    }
+}
+
+test "a disk only open for reading, as Docker leaves it, boots and is removed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.SystemStdio, std.sys.Clock.Live, std.sys.Random.Live } {
+        let root = scratch()?
+        let storage = "$root/Development guest"
+        let helper = runtime(root, READY_BODY)?
+        std.sys.Fs.write(omcore.disk_image(storage), std.bytes.of_str("disk"))?
+        let command = std.sys.command("/bin/sh")
+        std.sys.arg(mut command, "-c")
+        std.sys.arg(mut command, "exec 3<\"$$1\"; sleep 20 &")
+        std.sys.arg(mut command, "hold")
+        std.sys.arg(mut command, omcore.disk_image(storage))
+        command.stdout = .Null
+        command.stderr = .Null
+        let _ = std.sys.Process.run_status(command)?
+        let run = start_stub(root, helper)?
+        let _ = poll_until(mut run, "VM started.")
+        let ready = run.ready
+        run.stop()
+        let gone = poll_until(mut run, "")
+        run.detach()
+        let removed = try omcore.remove_stopped(storage)
+        assert ready && gone
+        assert removed.is_ok() && !there(storage)
         let _ = try std.sys.Fs.remove_tree(root)
     }
 }
