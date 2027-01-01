@@ -1,0 +1,17 @@
+# The Linux viewer built from this checkout, with a virtual X display to run it
+# on. Used by bridge-test; the build context is src/.
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    binutils ca-certificates clang-16 curl git imagemagick openssh-client procps xauth xdotool xvfb \
+    && rm -rf /var/lib/apt/lists/*
+# The same compiler and checksum as scripts/Dockerfile.guest-build.
+RUN curl -fsSL --retry 3 https://github.com/anomalyco/blood/releases/download/v0.0.23/blood-0.0.23-linux-x86_64.tar.gz -o /tmp/blood.tar.gz \
+    && printf '%s  %s\n' 22bc7b4896607dfc0d69dab91db54416b94367b81646e77d12054f682866ec9a /tmp/blood.tar.gz | sha256sum -c - \
+    && mkdir /opt/blood && tar -xzf /tmp/blood.tar.gz -C /opt/blood && rm /tmp/blood.tar.gz
+# The host user's id, to read the throwaway key mounted into its home.
+ARG UID=1000
+RUN useradd -M -u "$UID" -d /home/tester tester
+COPY . /work/src
+ENV BLOOD_TOOLCHAIN=local BLOOD_CPU=generic
+RUN ln -s /usr/bin/clang-16 /usr/local/bin/clang && cd /work/src && /opt/blood/blood pkg fetch \
+    && /opt/blood/blood build linviewer.main --release -o /usr/local/bin/omsubsys-viewer

@@ -1,0 +1,40 @@
+#!/bin/bash
+# Grow the root partition and filesystem to fill the disk the system runs from,
+# which the host may have made larger than the image. Each step can be cut off
+# and run again on the next boot, and with nothing to grow nothing is written.
+# Only the disk holding / is ever opened for writing.
+set -Eeuo pipefail
+trap 'echo "grow-root: failed at line $LINENO: $BASH_COMMAND"' ERR
+fail() { echo "grow-root: failed: $*"; exit 1; }
+
+source=$(readlink -f "$(findmnt -nvo SOURCE /)")
+sys=/sys/class/block/${source##*/}
+[[ -b $source && -r $sys/partition ]] || fail "/ is on '$source', which is not a partition"
+number=$(<"$sys/partition")
+name=$(lsblk -dno PKNAME "$source")
+[[ -n $name ]] || fail "no disk holds $source"
+disk=/dev/$name
+
+# sysfs counts in 512-byte units, whatever the disk's sectors are.
+start=$(<"$sys/start")
+free=$(($(<"/sys/class/block/$name/size") - start - $(<"$sys/size")))
+# The backup table and alignment leave less than 2 MiB unused.
+if ((free > 4096)); then
+    for other in "/sys/class/block/$name/$name"*/start; do
+        (($(<"$other") <= start)) || fail "$source is not the last partition of $disk"
+    done
+    echo "grow-root: growing $source by $((free / 2048)) MiB on $disk"
+    # The backup table moves to the new end first, then the partition grows.
+    sfdisk --quiet --force --no-reread --no-tell-kernel --relocate gpt-bak-std "$disk"
+    echo ',+' | sfdisk --quiet --force --no-reread --no-tell-kernel -N "$number" "$disk"
+    partx --update --nr "$number" "$disk"
+fi
+
+# Asked separately, as power may have been lost after the partition grew.
+partition=$(blockdev --getsize64 "$source")
+filesystem=$(btrfs filesystem show --raw / | awk '$1 == "devid" { print $4 }')
+[[ $filesystem =~ ^[0-9]+$ ]] || fail 'cannot read the size of the filesystem'
+if ((partition - filesystem >= 1048576)); then
+    btrfs filesystem resize max /
+    echo "grow-root: the root filesystem now fills $source ($((partition >> 30)) GiB)"
+fi

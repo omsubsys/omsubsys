@@ -1,0 +1,44 @@
+#!/usr/bin/env python3
+"""provenance SCRIPTS INPUTS IMAGE REPORT: write IMAGE.provenance.json."""
+import hashlib, json, pathlib, platform, subprocess, sys, time
+
+scripts, inputs, image, report = (pathlib.Path(a) for a in sys.argv[1:])
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for block in iter(lambda: f.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def output(*argv):
+    r = subprocess.run(argv, capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+pins = output("bash", "-c", '. "$0"; printf "%s\\n" "$iso_url" "$iso_sha256" "$iso_signer" "$image_version" "${packages[@]}"',
+              str(scripts / "pins")).splitlines()
+iso_url, iso_sha256, signer, version, *packages = pins
+commit = output("git", "-C", str(scripts), "rev-parse", "HEAD")
+changes = output("git", "-C", str(scripts), "status", "--porcelain", "--", str(scripts))
+record = {
+    "schema_version": 1,
+    "image": {"file": image.name, "architecture": "x86_64", "image_version": version,
+              "size_bytes": image.stat().st_size, "sha256": digest(image),
+              "virtual_size_bytes": json.loads(output("qemu-img", "info", "--output=json", str(image)))["virtual-size"]},
+    "built_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    "inputs": [{"url": iso_url, "sha256": iso_sha256, "signed_by": signer}]
+    + [dict(zip(("sha256", "url"), p.split()[1:]), signature="Arch Linux keyring from the ISO") for p in packages],
+    "build_scripts": {str(p.relative_to(scripts)): digest(p)
+                      for p in sorted(scripts.rglob("*")) if p.is_file() and "__pycache__" not in p.parts},
+    # Both null when the scripts were copied out of the repository.
+    "source_commit": commit,
+    "source_dirty": None if changes is None else bool(changes),
+    "tools": {"qemu": output("qemu-system-x86_64", "--version").splitlines()[0],
+              "qemu_img": output("qemu-img", "--version").splitlines()[0],
+              "host_kernel": platform.release()},
+    "guest_packages": {"file": image.name + ".packages.txt", "sha256": digest(report / "packages.txt")},
+}
+pathlib.Path(str(image) + ".provenance.json").write_text(json.dumps(record, indent=2) + "\n")

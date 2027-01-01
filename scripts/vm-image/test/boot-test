@@ -1,0 +1,383 @@
+#!/bin/bash
+# Prove what QEMU/KVM can about a built image:
+#   scripts/vm-image/test/boot-test OUTPUT_DIRECTORY [--keep]
+# --keep leaves the seeded VM running for further tests and prints how to reach
+# it. Nothing here exercises Hyper-V.
+set -uo pipefail
+umask 077
+[[ $# == 1 || ($# == 2 && $2 == --keep) ]] || { echo 'usage: boot-test OUTPUT_DIRECTORY [--keep]' >&2; exit 2; }
+out=$(cd "$1" && pwd) || exit 1
+keep=${2:-}
+. "$(dirname "$0")/lib.sh"
+image=$out/omarchy-$image_version-x86_64.vhdx
+[[ -f $image ]] || fail "no image at $image"
+work=$out/test
+for d in "$work"/*/; do [[ ! -d $d ]] || stop_vm "${d%/}"; done
+rm -rf "$work"
+mkdir -p "$work"
+left_running=
+trap 'for d in "$work"/*/; do [[ -n $left_running && $d == "$work/seeded/" ]] || stop_vm "${d%/}"; done' EXIT
+failures=0
+pass() { echo "PASS $*"; }
+bad() { echo "FAIL $*"; failures=$((failures + 1)); }
+check() {
+    local name=$1
+    shift
+    if "$@" >/dev/null 2>&1 </dev/null; then pass "$name"; else bad "$name"; fi
+}
+sum_before=$(sha256sum "$image" | cut -d' ' -f1)
+check 'the image matches its provenance' grep -q "\"sha256\": \"$sum_before\"" "$image.provenance.json"
+check 'VHDX file signature' test "$(head -c 8 "$image")" = vhdxfile
+
+echo '== the shipped image, read offline'
+inspect "$work/inspect" "$image" vhdx "$here/inspect-image"
+cat "$work/inspect/report/checks.txt"
+grep -qx 'PASS inspection finished' "$work/inspect/report/checks.txt" || bad 'the inspection finished'
+failures=$((failures + $(grep -c '^FAIL' "$work/inspect/report/checks.txt")))
+
+echo '== first boot with a seed VHDX'
+user=dev
+seed=$work/seed
+# private_lines SEED_DIRECTORY: lines of the private key that hold secret bytes.
+# The first is a header every such key shares.
+private_lines() { grep -v -e '-----' "$1/media/ssh_host_ed25519_key" | tail -n +2 >"$1/keylines"; }
+make_seed "$seed" "$user"
+private_lines "$seed"
+make_media "$work/seed.vhdx" "$seed/media"
+rm -f "$seed/media/ssh_host_ed25519_key"
+check 'control: the raw seed disk holds the private key before first boot' media_holds "$work/seed.vhdx" "$seed/keylines"
+mkdir "$work/seeded"
+overlay "$work/seeded/disk.qcow2"
+start_vm "$work/seeded" "$work/seeded/disk.qcow2" "$work/seed.vhdx"
+g() { vm_ssh "$seed" "$user" "$@"; }
+# In the desktop session, as the client runs things there.
+desktop() { g "systemd-run --user --wait --pipe --quiet $*" </dev/null; }
+sudo_g() { g "sudo -S -p '' $*" <"$seed/password"; }
+wait_ssh "$seed" "$user" || fail "no SSH with the pinned host key; see $work/seeded/serial.log"
+pass 'SSH key login with the pinned host key'
+
+g cat /var/lib/omsubsys/first-boot/complete.json >"$work/complete.json" </dev/null
+check 'completion signal answers this seed' python3 -I -c '
+import base64, hashlib, json, sys
+seed, signal = (json.load(open(p)) for p in sys.argv[1:])
+blob = base64.b64decode(seed["guest_host_key"]["public_key"].split()[1])
+want = "SHA256:" + base64.b64encode(hashlib.sha256(blob).digest()).decode().rstrip("=")
+assert set(signal) == {"schema_version", "provisioning_id", "status", "ssh_host_key_fingerprint_sha256", "completed_at"}
+assert (signal["status"], signal["provisioning_id"], signal["ssh_host_key_fingerprint_sha256"]) == ("complete", seed["provisioning_id"], want)
+' "$seed/seed.json" "$work/complete.json"
+check 'no error signal' g test ! -e /var/lib/omsubsys/first-boot/error.json
+check 'no in-progress marker is left' g test ! -e /var/lib/omsubsys/first-boot/in-progress.json
+
+# The authentication methods sshd offers a client that brings no key.
+offered() {
+    ssh -v -F /dev/null -p "$port" -o "UserKnownHostsFile=$seed/known_hosts" -o GlobalKnownHostsFile=/dev/null \
+        -o StrictHostKeyChecking=yes -o PubkeyAuthentication=no -o BatchMode=yes "$user@127.0.0.1" true 2>&1 </dev/null |
+        tr -d '\r' | sed -n 's/^debug1: Authentications that can continue: //p' | head -1
+}
+check 'sshd offers public key authentication only' test "$(offered)" = publickey
+sudo_g "sshd -T -C user=$user,host=client,addr=10.0.2.2" >"$work/sshd-T.txt"
+for setting in 'pubkeyauthentication yes' 'passwordauthentication no' 'kbdinteractiveauthentication no' 'permitrootlogin no'; do
+    check "effective sshd setting: $setting" grep -qix "$setting" "$work/sshd-T.txt"
+done
+sudo_g "sh -c 'echo PasswordAuthentication yes >/etc/ssh/sshd_config.d/00-0-control.conf && systemctl reload sshd'"
+sleep 1
+check 'control: the offered methods show it when passwords are allowed' test "$(offered)" = publickey,password
+sudo_g "sh -c 'rm /etc/ssh/sshd_config.d/00-0-control.conf && systemctl reload sshd'"
+sleep 1
+
+ssh-keyscan -T 8 -p "$port" -t rsa,ecdsa,ed25519 127.0.0.1 2>/dev/null | grep -v '^#' >"$work/keyscan.txt"
+check 'only the seeded Ed25519 host key is offered' test "$(cut -d' ' -f2,3 "$work/keyscan.txt")" = "$(cut -d' ' -f1,2 "$seed/host.pub")"
+
+echo '== sudo'
+# Before anything types the password, so that no cached credential answers.
+check 'no general passwordless sudo' g '! sudo -k -n true && ! sudo -k -n /usr/bin/systemctl restart sshd'
+g 'sudo -k -n -l' </dev/null 2>&1 | grep -i nopasswd | grep -i systemctl
+# `sudo -l` also succeeds for commands that need a password, so these run them.
+# With another argument the rule must not match; --help would change nothing.
+check 'no other arguments are allowed without one' g '! sudo -k -n /usr/bin/systemctl poweroff --help && ! sudo -k -n /usr/bin/systemctl reboot --help'
+check 'sudo takes the seeded password' sudo_g true
+check 'root is locked' test "$(sudo_g passwd -S root | cut -d' ' -f2)" = L
+check 'host private key is root only' test "$(sudo_g stat -c '%U:%a' /etc/ssh/ssh_host_ed25519_key)" = root:600
+check 'hostname from the seed' test "$(g cat /etc/hostname </dev/null)" = oms-test
+check 'authorized_keys is the canonical seeded line' test "$(g cat .ssh/authorized_keys </dev/null)" = "$(cut -d' ' -f1,2 "$seed/client.pub")"
+machine_id=$(g cat /etc/machine-id </dev/null)
+check 'machine-id made on first boot' bash -c '[[ $0 =~ ^[0-9a-f]{32}$ && $0 != 00000000000000000000000000000000 ]]' "$machine_id"
+
+echo '== the network'
+sudo_g ufw status verbose >"$work/ufw.txt"
+cat "$work/ufw.txt"
+check 'the firewall is active' grep -qx 'Status: active' "$work/ufw.txt"
+check 'incoming is denied by default' grep -q '^Default: deny (incoming)' "$work/ufw.txt"
+g 'ss -H -lntu' </dev/null | awk '{ print $1, $5 }' | sort -u >"$work/listening.txt"
+sed 's/^/INFO listening: /' "$work/listening.txt"
+check 'listeners were read' grep -q '^tcp 0.0.0.0:22$' "$work/listening.txt"
+# Besides loopback: sshd, DNS on Docker's bridge, and the DHCP client.
+check 'nothing else listens' test -z "$(grep -vE ' (127\.[0-9.]+|\[::1\])(%[a-z0-9]+)?:[0-9]+$|^tcp (0\.0\.0\.0|\[::\]):22$|^(tcp|udp) 172\.17\.0\.1:53$|^udp .*:(68|546)$' "$work/listening.txt")"
+g 'cat >/tmp/netprobe' <"$here/netprobe"
+probe() { sudo_g python3 /tmp/netprobe "$@"; }
+probe >"$work/probe.txt"
+sed 's/^/INFO answered from outside: /' "$work/probe.txt"
+check 'only sshd answers from outside the guest' test "$(cat "$work/probe.txt")" = $'tcp 192.168.199.1 22\ntcp fd99::1 22'
+probe br-omsprobe >"$work/probe-bridge.txt"
+check 'a container on its own Docker network reaches DNS and sshd only' test "$(cat "$work/probe-bridge.txt")" = \
+    $'tcp 192.168.199.1 22\ntcp fd99::1 22\nudp 172.17.0.1 53'
+sudo_g "sh -c 'ufw allow 12345/tcp && ufw allow 5353/udp'" >/dev/null
+probe >"$work/probe-control.txt"
+check 'control: the probe sees an opened TCP port' grep -qx 'tcp 192.168.199.1 12345' "$work/probe-control.txt"
+check 'control: the probe sees an opened UDP port' grep -qx 'udp 192.168.199.1 5353' "$work/probe-control.txt"
+sudo_g "sh -c 'ufw delete allow 12345/tcp && ufw delete allow 5353/udp'" >/dev/null
+
+echo '== the headless session'
+session=
+for ((i = 0; i < 60; i++)); do
+    desktop xdpyinfo -queryExtensions >"$work/xdpyinfo.txt" 2>/dev/null && { session=1; break; }
+    sleep 2
+done
+check 'Xwayland answers in the session' test -n "$session"
+for ext in Composite DAMAGE X-Resource XTEST; do check "Xwayland has $ext" grep -qw "$ext" "$work/xdpyinfo.txt"; done
+check 'Hyprland is running' g pgrep -x Hyprland
+check 'no render node (no GPU)' g '! ls /dev/dri/renderD* 2>/dev/null'
+echo "INFO /dev/dri: $(g ls /dev/dri </dev/null | tr '\n' ' ')"
+desktop hyprctl monitors | head -3
+g 'grep -h -m3 -iE "llvmpipe|renderer|softpipe|swrast" /run/user/$(id -u)/hypr/*/hyprland.log' </dev/null || true
+check 'Omarchy provisioning finished' g test ! -e /var/lib/omarchy/provisioning/pending
+sudo_g grep -iE "'finalize-user failed|error:'" /var/log/omarchy-provision-owner.log | head -5
+for unit in $(g 'systemctl --failed --plain --no-legend | cut -d" " -f1' </dev/null); do echo "INFO failed unit: $unit"; done
+check 'boot entries renamed to this machine' sudo_g "sh -c 'ls /boot/EFI/Linux/omarchy-${machine_id:0:8}-*.efi'"
+check 'no placeholder boot image left' sudo_g "sh -c '! ls /boot/EFI/Linux | grep -q omarchy-00000000'"
+check 'pacman keyring made on this machine' sudo_g test -s /etc/pacman.d/gnupg/trustdb.gpg
+check 'pacman keyring finished' g test -e /var/lib/omsubsys/pacman-keyring-done
+
+echo '== Hyper-V daemons (no Hyper-V bus here)'
+check 'hv_kvp_daemon is enabled' g systemctl is-enabled hv_kvp_daemon
+check 'and skipped while there is no /dev/vmbus/hv_kvp' g '! systemctl is-active hv_kvp_daemon'
+check 'the udev rules parse' g udevadm verify /etc/udev/rules.d/70-omsubsys-hyperv.rules
+# A stand-in at the path shows the unit starts once the path exists, and that
+# the binary runs. It is not a KVP channel.
+sudo_g "sh -c 'mkdir -p /dev/vmbus && mkfifo /dev/vmbus/hv_kvp && systemctl start hv_kvp_daemon'"
+sleep 2
+state=$(g 'systemctl show hv_kvp_daemon -p ConditionResult -p ExecMainStartTimestampMonotonic' </dev/null | tr '\n' ' ')
+echo "INFO with a stand-in device: $state"
+check 'the unit runs its daemon once the device path exists' bash -c '[[ $0 == *ConditionResult=yes* && $0 != *Monotonic=0* ]]' "$state"
+sudo_g "sh -c 'systemctl stop hv_kvp_daemon; rm -rf /dev/vmbus'"
+
+echo '== a second boot, by reboot over SSH'
+g 'sudo -n /usr/bin/systemctl reboot' </dev/null
+sleep 15
+wait_ssh "$seed" "$user" && pass 'reboots without a password and comes back with the same host key' || bad 'SSH after reboot'
+check 'the same machine-id' test "$(g cat /etc/machine-id </dev/null)" = "$machine_id"
+session=
+for ((i = 0; i < 60; i++)); do desktop xdpyinfo >/dev/null 2>&1 && { session=1; break; }; sleep 2; done
+check 'the session logs in again by itself' test -n "$session"
+
+echo '== graceful stop, as the Hyper-V backend sends it'
+# POWEROFF_COMMAND of src/winlocalvm/lifecycle.blood on oms-23.
+g 'systemctl --no-ask-password poweroff 2>/dev/null || sudo -n /usr/bin/systemctl poweroff' </dev/null
+check 'the VM powers off' wait_off "$work/seeded" 90
+check 'the seed media holds no seed files' test -z "$(media_files "$work/seed.vhdx")"
+media_holds "$work/seed.vhdx" "$seed/keylines" && bad 'the private key is still on the raw seed disk' ||
+    pass 'the private key bytes are gone from the raw seed disk'
+
+echo '== boot again without seed media'
+start_vm "$work/seeded" "$work/seeded/disk.qcow2"
+wait_ssh "$seed" "$user" && pass 'SSH with the seed media removed' || bad 'SSH with the seed media removed'
+# The second half of the backend's command, which the first may have made unneeded.
+g 'sudo -k -n /usr/bin/systemctl poweroff' </dev/null
+check 'sudo -n poweroff needs no password' wait_off "$work/seeded" 90
+
+echo '== power lost during first boot (each boots a fresh copy)'
+# The refused and interrupted VMs use the same port.
+stop_vm "$work/seeded"
+# A test-only edit of a fresh copy: power off, without syncing, the first time
+# first boot reaches the named point.
+cat >"$work/inject" <<'EOS'
+#!/bin/bash
+exec >/run/report/inject.txt 2>&1
+set -eu
+d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
+mkdir -p /mnt/i
+mount -o subvol=@ "${d}2" /mnt/i
+cd /mnt/i/usr/lib/omsubsys
+python3 - <<'PY'
+point = open("/run/oms/point").read().strip()
+crash = '[[ -e /var/lib/omsubsys/crashed ]] || { touch /var/lib/omsubsys/crashed; sync /var/lib/omsubsys/crashed /var/lib/omsubsys; echo o >/proc/sysrq-trigger; sleep 60; }'
+def edit(path, old, new):
+    text = open(path).read()
+    assert text.count(old) == 1, (path, old)
+    open(path, "w").write(text.replace(old, new))
+python = "        run('crash', 'crash', 'bash', '-c', %r)\n" % crash
+if point == "after-host-key":
+    edit("first-boot", "        import_host_key(seed, resumed)\n", "        import_host_key(seed, resumed)\n" + python)
+elif point == "inside-provisioning":
+    # The account exists and Omarchy's finalization has not run.
+    edit("provision-account", "echo account >\"$STATE_FILE\"\n",
+         'eval "real_$(declare -f finalize_user)"\nfinalize_user() { ' + crash + '; real_finalize_user; }\necho account >"$STATE_FILE"\n')
+elif point == "after-provisioning":
+    # Omarchy has finished and removed its pending marker.
+    edit("provision-account", "run_provisioning >>\"$LOG_FILE\" 2>&1\n",
+         "run_provisioning >>\"$LOG_FILE\" 2>&1\n" + crash + "\n")
+elif point == "after-sshd-enabled":
+    # Sync everything first, so that the enablement this tests is on the disk.
+    crash = crash.replace("sync /var/lib/omsubsys/crashed /var/lib/omsubsys", "sync")
+    python = "        run('crash', 'crash', 'bash', '-c', %r)\n" % crash
+    edit("first-boot", "        enable_sshd()\n", "        enable_sshd()\n" + python)
+elif point == "after-seed-deleted":
+    edit("first-boot", "        drop(ERROR)\n        key = ", "        drop(ERROR)\n" + python + "        key = ")
+else:
+    raise SystemExit("unknown point")
+PY
+echo injected
+EOS
+cat >"$work/read-gate" <<'EOS'
+#!/bin/bash
+d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
+mkdir -p /mnt/i
+mount -o ro,subvol=@ "${d}2" /mnt/i || exit 1
+mount -o ro,subvol=@log "${d}2" /mnt/i/var/log || exit 1
+cp /mnt/i/var/lib/omsubsys/first-boot/error.json /run/report/
+test -L /mnt/i/etc/systemd/system/multi-user.target.wants/sshd.service && echo enabled >/run/report/enabled.txt
+cp /mnt/i/etc/greetd/config.toml /run/report/greetd.toml
+# The last boot only.
+for unit in sshd greetd omsubsys-first-boot; do
+    journalctl -D /mnt/i/var/log/journal -b 0 -u "$unit.service" -o cat >"/run/report/$unit.log"
+done
+journalctl -D /mnt/i/var/log/journal -b 0 -o cat >/run/report/boot.log
+EOS
+# gated DIRECTORY SEED: sshd is enabled and the autologin written, provisioning
+# is unfinished and there is no seed: neither may start.
+gated() {
+    local dir=$1 report=$1/gate/report
+    start_vm "$dir" "$dir/disk.qcow2"
+    sleep 100
+    check 'unfinished: the guest is alive and nothing listens on port 22' guest_refuses_ssh
+    monitor "$dir" stop
+    guest_refuses_ssh
+    [[ $? == 2 ]] && pass 'control: a frozen guest is told apart' || bad 'control: a frozen guest is told apart'
+    monitor "$dir" cont
+    sleep 5
+    cut_power "$dir"
+    inspect "$dir/gate" "$dir/disk.qcow2" qcow2 "$work/read-gate"
+    check 'unfinished: sshd is enabled on this disk' grep -qx enabled "$report/enabled.txt"
+    check 'unfinished: autologin is written for the user' grep -qx '\[initial_session\]' "$report/greetd.toml"
+    check 'unfinished: this boot ran first boot without a seed' grep -qF 'provisioning was interrupted' "$report/omsubsys-first-boot.log"
+    check 'unfinished: the signal says so' grep -qF '"seed-missing"' "$report/error.json"
+    check 'unfinished: systemd skipped sshd' grep -q 'skipped.*first-boot/complete.json' "$report/sshd.log"
+    check 'unfinished: systemd skipped the display manager' grep -q 'skipped.*first-boot/complete.json' "$report/greetd.log"
+    check 'unfinished: no session for the user' bash -c '[[ -s $0 ]] && ! grep -qF "session opened for user $1" "$0"' "$report/boot.log" "$user"
+}
+interrupted() {
+    local point=$1 dir=$work/$1 s=$work/$1/seed
+    mkdir -p "$dir/inject/drive"
+    make_seed "$s" "$user"
+    make_media "$dir/seed.vhdx" "$s/media"
+    overlay "$dir/disk.qcow2"
+    echo "$point" >"$dir/inject/drive/point"
+    inspect "$dir/inject" "$dir/disk.qcow2" qcow2 "$work/inject" writable
+    grep -qx injected "$dir/inject/report/inject.txt" || { bad "$point: could not inject"; return; }
+    start_vm "$dir" "$dir/disk.qcow2" "$dir/seed.vhdx"
+    check "$point: power was lost during first boot" wait_off "$dir" 240
+    [[ $point != after-sshd-enabled ]] || gated "$dir"
+    start_vm "$dir" "$dir/disk.qcow2" "$dir/seed.vhdx"
+    if ! wait_ssh "$s" "$user"; then
+        bad "$point: resumes to SSH with the pinned host key"
+        cut_power "$dir"
+        return
+    fi
+    pass "$point: resumes to SSH with the pinned host key"
+    check "$point: completion is the only signal" test "$(vm_ssh "$s" "$user" 'ls /var/lib/omsubsys/first-boot' </dev/null)" = complete.json
+    check "$point: the interruption happened" vm_ssh "$s" "$user" test -e /var/lib/omsubsys/crashed
+    check "$point: sudo and hostname" test "$(vm_ssh "$s" "$user" "sudo -S -p '' cat /etc/hostname" <"$s/password")" = oms-test
+    check "$point: Omarchy provisioning finished" vm_ssh "$s" "$user" test ! -e /var/lib/omarchy/provisioning/pending
+    local i session=
+    for ((i = 0; i < 60; i++)); do
+        vm_ssh "$s" "$user" 'systemd-run --user --wait --quiet xdpyinfo' >/dev/null 2>&1 </dev/null && { session=1; break; }
+        sleep 2
+    done
+    check "$point: the desktop session runs" test -n "$session"
+    vm_ssh "$s" "$user" 'sudo -n /usr/bin/systemctl poweroff' </dev/null
+    wait_off "$dir" 90 || stop_vm "$dir"
+    check "$point: seed files deleted" test -z "$(media_files "$dir/seed.vhdx")"
+    rm -rf "$dir/disk.qcow2" "$dir/seed.vhdx" "$s"
+}
+for point in after-host-key inside-provisioning after-provisioning after-sshd-enabled after-seed-deleted; do
+    interrupted "$point"
+done
+
+echo '== refusals (each boots a fresh copy)'
+cat >"$work/read-signals" <<'EOS'
+#!/bin/bash
+d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
+mkdir -p /mnt/i
+mount -o ro,subvol=@ "${d}2" /mnt/i || exit 1
+mount -o ro,subvol=@log "${d}2" /mnt/i/var/log || exit 1
+echo mounted >/run/report/mounted.txt
+# What first boot printed, as the guest's own journal has it.
+journalctl -D /mnt/i/var/log/journal -u omsubsys-first-boot.service -o cat >/run/report/first-boot.log
+cp /mnt/i/var/lib/omsubsys/first-boot/*.json /run/report/ 2>/dev/null
+ls /mnt/i/etc/ssh/ssh_host_* /mnt/i/etc/systemd/system/multi-user.target.wants/sshd.service >/run/report/ssh.txt 2>/dev/null
+awk -F: '$3 >= 1000 && $3 < 60000 { print $1 }' /mnt/i/etc/passwd >/run/report/users.txt
+EOS
+# refusal NAME MEDIA_OR_EMPTY MESSAGE: boot, give first boot time, cut the power
+# and read what the guest left. MESSAGE is what its journal must show, which
+# proves that it booted and reached the refusal being tested.
+refusal() {
+    local name=$1 media=$2 message=$3 report=$work/$1/read/report
+    mkdir "$work/$name"
+    overlay "$work/$name/disk.qcow2"
+    start_vm "$work/$name" "$work/$name/disk.qcow2" "$media"
+    sleep "${REFUSAL_WAIT:-110}"
+    check "$name: still running" vm_running "$work/$name"
+    check "$name: no SSH" test -z "$(ssh-keyscan -T 8 -p "$port" 127.0.0.1 2>/dev/null)"
+    cut_power "$work/$name"
+    inspect "$work/$name/read" "$work/$name/disk.qcow2" qcow2 "$work/read-signals"
+    check "$name: the disk was mounted" grep -qx mounted "$report/mounted.txt"
+    check "$name: first boot ran and said why" grep -qF "$message" "$report/first-boot.log"
+    check "$name: no completion signal" test ! -e "$report/complete.json"
+    check "$name: no account" test -f "$report/users.txt" -a ! -s "$report/users.txt"
+    check "$name: no host key or sshd" test -f "$report/ssh.txt" -a ! -s "$report/ssh.txt"
+}
+# error_is NAME SEED_JSON STAGE CODE
+error_is() {
+    check "$1: error signal for this seed, $3 $4" python3 -I -c '
+import json, sys
+seed, signal = (json.load(open(p)) for p in sys.argv[1:3])
+assert set(signal) == {"schema_version", "provisioning_id", "status", "stage", "code", "message", "failed_at"}
+assert (signal["status"], signal["stage"], signal["code"], signal["provisioning_id"]) == ("error", *sys.argv[3:5], seed["provisioning_id"])
+' "$2" "$work/$1/read/report/error.json" "$3" "$4"
+}
+refusal unseeded '' 'no seed media'
+check 'unseeded: no error signal, there being no provisioning_id' test ! -e "$work/unseeded/read/report/error.json"
+
+# A seed whose private key is not the pinned one.
+bad_seed=$work/badseed
+make_seed "$bad_seed" "$user"
+ssh-keygen -q -t ed25519 -N '' -f "$bad_seed/other"
+cp "$bad_seed/other" "$bad_seed/media/ssh_host_ed25519_key"
+private_lines "$bad_seed"
+make_media "$work/badseed.vhdx" "$bad_seed/media"
+check 'control: the refused private key is on the raw disk before' media_holds "$work/badseed.vhdx" "$bad_seed/keylines"
+refusal mismatched-key "$work/badseed.vhdx" 'failed at import-host-key'
+error_is mismatched-key "$bad_seed/seed.json" import-host-key host-key-mismatch
+check 'mismatched-key: seed files deleted' test -z "$(media_files "$work/badseed.vhdx")"
+media_holds "$work/badseed.vhdx" "$bad_seed/keylines" && bad 'mismatched-key: the private key is still on the raw seed disk' ||
+    pass 'mismatched-key: the private key bytes are gone from the raw seed disk'
+
+iso_seed=$work/isoseed
+make_seed "$iso_seed" "$user"
+make_iso "$work/seed.iso" "$iso_seed/media"
+refusal iso-media "$work/seed.iso" 'must be a FAT filesystem'
+error_is iso-media "$iso_seed/seed.json" validate-seed seed-media-unsupported
+
+check 'the built image was not written to' test "$(sha256sum "$image" | cut -d' ' -f1)" = "$sum_before"
+
+if [[ $keep == --keep ]]; then
+    start_vm "$work/seeded" "$work/seeded/disk.qcow2"
+    wait_ssh "$seed" "$user" || bad 'SSH in the kept VM'
+    left_running=1
+    echo "seeded VM left running: 127.0.0.1:$port user $user, key $seed/client, known_hosts $seed/known_hosts"
+else
+    # Throwaway credentials and disks; the logs and signals stay.
+    rm -rf "$seed" "$bad_seed" "$iso_seed" "$work"/*.vhdx "$work"/*.iso "$work"/*/disk.qcow2
+fi
+echo "== $failures failure(s)"
+((failures == 0))

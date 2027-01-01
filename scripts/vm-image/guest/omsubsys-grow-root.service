@@ -1,0 +1,16 @@
+[Unit]
+Description=omsubsys: grow the root partition and filesystem to fill the disk
+# Ordered first, but nothing requires it: a failure stops neither boot nor
+# provisioning.
+Before=omsubsys-first-boot.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/lib/omsubsys/grow-root
+StandardOutput=journal+console
+StandardError=journal+console
+TimeoutStartSec=5min
+
+[Install]
+WantedBy=multi-user.target
