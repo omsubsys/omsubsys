@@ -101,6 +101,7 @@ class Guest:
                  "PROVISIONING": self.root / "provisioning", "SSHD_CONFIG": self.root / "ssh/conf",
                  "SUDOERS": self.root / "ssh/sudoers", "SUDOERS_STAGED": self.root / "ssh/sudoers.staged"}
         self.patches = [mock.patch.object(first_boot, k, str(v)) for k, v in paths.items()]
+        self.patches.append(mock.patch.object(first_boot, "ACCOUNT_LOCKS", (str(self.root / "passwd.lock"),)))
         fakes = {"run": self.run, "exists": self.exists, "people": lambda: bool(self.users),
                  "find_seed": lambda wait: "seed" if self.attached else None,
                  "filesystem_type": lambda device: self.kind, "mount": self.mount, "umount": lambda: None,

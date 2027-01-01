@@ -24,6 +24,7 @@ ERROR = SIGNAL_DIR + "/error.json"
 IN_PROGRESS = SIGNAL_DIR + "/in-progress.json"
 HOMES = "/home"
 SHADOW = "/etc/shadow"
+ACCOUNT_LOCKS = ("/etc/passwd.lock", "/etc/shadow.lock", "/etc/group.lock", "/etc/gshadow.lock")
 SSHD_CONFIG = "/etc/ssh/sshd_config.d/00-omsubsys.conf"
 SUDOERS = "/etc/sudoers.d/10-omsubsys-power"
 SUDOERS_STAGED = "/run/omsubsys-sudoers"
@@ -317,7 +318,10 @@ def create_account(seed, marker):
     if marker["account_done"]:
         return
     # An interrupted attempt may have left part of the account: start it again.
-    # Nothing has run as this user, as nobody can log in before completion.
+    # Nothing has run as this user, as nobody can log in before completion. A
+    # lock file naming a process ID of the earlier boot would block useradd.
+    for lock in ACCOUNT_LOCKS:
+        drop(lock)
     if exists("passwd", user):
         run("create-account", "account-setup-failed", "userdel", "--force", "--remove", user)
     if exists("group", user):

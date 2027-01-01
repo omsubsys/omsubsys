@@ -69,13 +69,30 @@ seed = {"schema_version": 1, "provisioning_id": str(uuid.uuid4()),
 # overlay FILE: a scratch disk over the built VHDX, which stays untouched.
 overlay() { qemu-img create -q -f qcow2 -F vhdx -b "$image" "$1"; }
 
-# start_vm DIRECTORY DISK [SEED_VHDX]: UEFI without Secure Boot and with empty
+# make_iso ISO DIRECTORY: the same files on read-only media, which is refused.
+make_iso() { bsdtar -cf "$1" --format=iso9660 --options volume-id=OMSSEED -C "$2" .; }
+
+# media_holds VHDX FILE: any line of FILE is somewhere on the raw disk, in a file
+# or not. 0 yes, 1 no.
+media_holds() {
+    local raw=$1.raw status=0
+    [[ -s $2 ]] || fail "nothing to look for in $2"
+    qemu-img convert -f vhdx -O raw "$1" "$raw" || fail "cannot read $1"
+    grep -aqF -f "$2" "$raw" || status=$?
+    rm -f "$raw"
+    [[ $status -le 1 ]] || fail "cannot search $1"
+    return "$status"
+}
+
+# start_vm DIRECTORY DISK [SEED_VHDX_OR_ISO]: UEFI without Secure Boot and with empty
 # variables (so the disk boots by the fallback path, as in a new Hyper-V VM), a
 # display with no 3D, no window, SSH on loopback only.
 start_vm() {
     local dir=$1 disk=$2 seed=${3:-}
     local -a extra=()
-    [[ -z $seed ]] || extra=(-drive "file=$seed,format=vhdx,if=none,id=seed" -device virtio-blk-pci,drive=seed)
+    local format=vhdx
+    [[ $seed != *.iso ]] || format=raw
+    [[ -z $seed ]] || extra=(-drive "file=$seed,format=$format,if=none,id=seed" -device virtio-blk-pci,drive=seed)
     [[ -f $dir/vars.fd ]] || cp "$ovmf_vars" "$dir/vars.fd"
     [[ -z $(ss -ltnH "sport = :$port") ]] || fail "port $port is in use"
     qemu-system-x86_64 -name omsubsys-vm-test -machine q35,accel=kvm -cpu host -smp 4 -m 6G \
@@ -102,16 +119,31 @@ wait_off() {
     return 1
 }
 
+# monitor DIRECTORY COMMAND
+monitor() {
+    python3 -I -c 'import socket,sys,time
+s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(0.2); s.sendall((sys.argv[2] + "\n").encode()); time.sleep(0.5)' \
+        "$1/monitor.sock" "$2"
+}
+
 stop_vm() {
     local dir=$1
     vm_running "$dir" || return 0
-    # The power button, as Hyper-V's shutdown service would ask.
-    python3 -I -c 'import socket,sys,time
-s=socket.socket(socket.AF_UNIX); s.connect(sys.argv[1]); time.sleep(0.2); s.sendall(b"system_powerdown\n"); time.sleep(0.5)' "$dir/monitor.sock" || true
+    # The ACPI power button. Omarchy ignores it until someone is logged in, and
+    # Hyper-V's shutdown service is a different path, which no test here covers.
+    monitor "$dir" system_powerdown || true
     wait_off "$dir" 60 && return 0
     echo "vm-image test: guest ignored the power button; stopping QEMU" >&2
     kill "$(cat "$dir/vm.pid")"
     wait_off "$dir" 10
+}
+
+# cut_power DIRECTORY: have the guest sync what it has written, then stop QEMU.
+cut_power() {
+    monitor "$1" 'sendkey alt-sysrq-s' || fail 'cannot reach the QEMU monitor'
+    sleep 5
+    kill "$(cat "$1/vm.pid")"
+    wait_off "$1" 10
 }
 
 # vm_ssh SEED_DIRECTORY USER COMMAND: exactly the contract's connection options.
@@ -133,11 +165,12 @@ wait_ssh() {
     return 1
 }
 
-# inspect DIRECTORY DISK FORMAT SCRIPT: run SCRIPT as root in the ISO's live
-# system, with DISK attached read-only; what it writes to /run/report is left in
-# DIRECTORY/report.
+# inspect DIRECTORY DISK FORMAT SCRIPT [writable]: run SCRIPT as root in the
+# ISO's live system, with DISK attached, read-only unless "writable"; what it
+# writes to /run/report is left in DIRECTORY/report.
 inspect() {
-    local dir=$1 disk=$2 format=$3 script=$4 iso=$out/inputs/$iso_name
+    local dir=$1 disk=$2 format=$3 script=$4 iso=$out/inputs/$iso_name readonly=on
+    [[ ${5:-} != writable ]] || readonly=off
     mkdir -p "$dir/drive" "$dir/report"
     cp "$script" "$dir/drive/run"
     bsdtar -cf "$dir/drive.iso" --format=iso9660 --options volume-id=OMSBUILD -C "$dir/drive" .
@@ -145,7 +178,7 @@ inspect() {
     bsdtar -xOf "$iso" arch/boot/x86_64/initramfs-linux-omarchy.img >"$dir/initrd"
     truncate -s 32M "$dir/report.tar"
     timeout 240 qemu-system-x86_64 -machine q35,accel=kvm -cpu host -smp 4 -m 6G -display none -monitor none -nic none \
-        -drive "file=$disk,format=$format,if=none,id=os,readonly=on" -device virtio-blk-pci,drive=os,serial=omsimage \
+        -drive "file=$disk,format=$format,if=none,id=os,readonly=$readonly" -device virtio-blk-pci,drive=os,serial=omsimage \
         -drive "file=$dir/report.tar,format=raw,if=none,id=rep" -device virtio-blk-pci,drive=rep,serial=omsreport \
         -drive "file=$iso,media=cdrom,readonly=on,format=raw" -drive "file=$dir/drive.iso,media=cdrom,readonly=on,format=raw" \
         -serial "file:$dir/serial.log" -kernel "$dir/vmlinuz" -initrd "$dir/initrd" \

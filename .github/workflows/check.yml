@@ -21,6 +21,9 @@ jobs:
       - name: Install Blood
         run: .github/scripts/install-blood
 
+      - name: Test the VM image's first boot
+        run: python3 scripts/vm-image/test/test_first_boot.py
+
       - name: Check and test
         run: |
           make check
