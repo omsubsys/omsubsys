@@ -127,7 +127,9 @@ A VM's apps open in `omsubsys-viewer.exe --host vm://USER:22 --vm ID --address I
 --app DESKTOP_ID`. The launcher resolves the address and writes the VM's client
 key first; the viewer uses that key and the VM's pinned host key, and asks
 Hyper-V nothing. The key stays on disk while the VM may be connected and is
-removed when the VM is stopped, forced off or removed.
+removed on Stop or forced off, whenever the VM is next found off, and with the
+VM. A copied guest password is kept out of clipboard history and marked so that
+only that VM's viewers paste it.
 
 ## Linux client
 
