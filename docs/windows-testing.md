@@ -214,8 +214,10 @@ file you are about to check:
 VM records and disks are under `%LOCALAPPDATA%\omsubsys\vms`, images under
 `%LOCALAPPDATA%\omsubsys\images`.
 
-The disk is offered from 64 GB, the image's size. Whether a guest can use more
-than that is unproven: the image has to grow its filesystem at first boot.
+The disk is offered from 64 GiB (shown as GB), the smallest the image supports,
+and a disk is only ever enlarged, never shrunk. An image from OMS-4 at dfd2ecd
+or later grows its partition and filesystem at boot to fill a larger disk. That
+has been tested in QEMU only, not on Hyper-V; check 4 below.
 
 ### To check by hand on real Hyper-V
 
