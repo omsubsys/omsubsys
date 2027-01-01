@@ -4,7 +4,7 @@ namespace winhyperv_helper
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio } fails { std.sys.IoError } {
     let args = std.os.args()
     provide { std.Unsafe } {
-        provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.SetupApi, winhyperv.DismApi } {
+        provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, winhyperv.SetupApi, winhyperv.DismApi } {
             provide { winhyperv.HelperOps.Native } {
                 winhyperv.run_helper(args.view_of())?
             }

@@ -2,6 +2,14 @@
 /// language. Changes nothing.
 namespace winhyperv
 
+/// What reading the rights in a token takes, apart from the rest, so that a
+/// caller of `token_can_manage` cannot come to depend on anything else.
+pub shareable extern service TokenApi {
+    fn sid_from_text(@ptr text: [u16], @ptr mut sid: [u64]) -> i32 = "ConvertStringSidToSidW";
+    fn duplicate_token(token: u64, level: u32, @ptr mut out: [u64]) -> i32 = "DuplicateToken";
+    fn token_membership(token: u64, sid: u64, @ptr mut member: [i32]) -> i32 = "CheckTokenMembership";
+}
+
 pub shareable extern service HostApi {
     fn reg_open_key(root: u64, @ptr subkey: [u16], options: u32, access: u32, @ptr mut key: [u64]) -> u32 = "RegOpenKeyExW";
     fn reg_query_value(key: u64, @ptr value: [u16], reserved: u64, @ptr mut kind: [u32], @ptr mut data: [u8], @ptr mut size: [u32]) -> u32 = "RegQueryValueExW";
@@ -14,9 +22,6 @@ pub shareable extern service HostApi {
     fn open_service(manager: u64, @ptr name: [u16], access: u32) -> u64 = "OpenServiceW";
     fn service_status(service: u64, level: u32, @ptr mut buffer: [u32], size: u32, @ptr mut needed: [u32]) -> i32 = "QueryServiceStatusEx";
     fn close_service(handle: u64) -> i32 = "CloseServiceHandle";
-    fn sid_from_text(@ptr text: [u16], @ptr mut sid: [u64]) -> i32 = "ConvertStringSidToSidW";
-    fn duplicate_token(token: u64, level: u32, @ptr mut out: [u64]) -> i32 = "DuplicateToken";
-    fn token_membership(token: u64, sid: u64, @ptr mut member: [i32]) -> i32 = "CheckTokenMembership";
     fn equal_sid(left: u64, right: u64) -> i32 = "EqualSid";
     fn account_of_sid(system: u64, sid: u64, @ptr mut name: [u16], @ptr mut name_length: [u32], @ptr mut domain: [u16], @ptr mut domain_length: [u32], @ptr mut use_: [u32]) -> i32 = "LookupAccountSidW";
     fn group_members(server: u64, @ptr group: [u16], level: u32, @ptr mut buffer: [u64], preferred: u32, @ptr mut read: [u32], @ptr mut total: [u32], @ptr mut resume: [u64]) -> u32 = "NetLocalGroupGetMembers";
@@ -24,7 +29,7 @@ pub shareable extern service HostApi {
 }
 
 /// Everything the probe calls.
-pub bundle Probing = { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, HostApi }
+pub bundle Probing = { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, HostApi, TokenApi }
 
 @derive(Eq, Show)
 pub struct ProbeError { pub message: str }
@@ -229,15 +234,15 @@ priv fn features() -> Vec<FeatureStatus> needs { Probing } fails { ProbeError } 
 }
 
 /// A SID from its text; release it with `win.AclApi.local_free`.
-priv fn sid_of_text(text: str) -> u64 needs { HostApi, win.Kernel } fails { ProbeError } {
+priv fn sid_of_text(text: str) -> u64 needs { TokenApi, win.Kernel } fails { ProbeError } {
     let wide = win.wide(text)
     let sid = Vec.filled<u64>(1u64, 0u64)
-    if HostApi.sid_from_text(wide.view_of(), mut sid) == 0 || sid[0u64] == 0u64 { fail last("ConvertStringSidToSidW") }
+    if TokenApi.sid_from_text(wide.view_of(), mut sid) == 0 || sid[0u64] == 0u64 { fail last("ConvertStringSidToSidW") }
     sid[0u64]
 }
 
 /// The localized name of a well-known group, NUL-terminated.
-pub fn group_name_of(sid_text: str) -> Vec<u16> needs { HostApi, win.Kernel, win.AclApi } fails { ProbeError } {
+pub fn group_name_of(sid_text: str) -> Vec<u16> needs { HostApi, TokenApi, win.Kernel, win.AclApi } fails { ProbeError } {
     let sid = sid_of_text(sid_text)?
     defer win.AclApi.local_free(sid)
     let name = Vec.filled<u16>(257u64, 0u16)
@@ -252,15 +257,15 @@ pub fn group_name_of(sid_text: str) -> Vec<u16> needs { HostApi, win.Kernel, win
     name
 }
 
-priv fn token_member(token: u64, sid_text: str) -> bool needs { HostApi, win.Kernel, win.AclApi } fails { ProbeError } {
+priv fn token_member(token: u64, sid_text: str) -> bool needs { TokenApi, win.Kernel, win.AclApi } fails { ProbeError } {
     let sid = sid_of_text(sid_text)?
     defer win.AclApi.local_free(sid)
     // CheckTokenMembership wants an impersonation token (SecurityIdentification).
     let copy = Vec.filled<u64>(1u64, 0u64)
-    if HostApi.duplicate_token(token, 1u32, mut copy) == 0 { fail last("DuplicateToken") }
+    if TokenApi.duplicate_token(token, 1u32, mut copy) == 0 { fail last("DuplicateToken") }
     defer win.Kernel.close_handle(copy[0u64])
     let member = Vec.filled<i32>(1u64, 0)
-    if HostApi.token_membership(copy[0u64], sid, mut member) == 0 { fail last("CheckTokenMembership") }
+    if TokenApi.token_membership(copy[0u64], sid, mut member) == 0 { fail last("CheckTokenMembership") }
     member[0u64] != 0
 }
 
@@ -313,24 +318,36 @@ pub fn process_is_elevated() -> bool needs { win.AclApi, win.Kernel } {
 
 priv fn keep_words(_words: Vec<u64>) {}
 
-priv fn user_status() -> UserStatus needs { HostApi, win.AclApi, win.Kernel } fails { ProbeError } {
+/// The rights the token carries. `in_hyperv_administrators_group` is left
+/// false: it takes a listing of the group, which rights do not depend on.
+priv fn token_rights(token: u64) -> UserStatus needs { TokenApi, win.AclApi, win.Kernel } fails { ProbeError } {
+    UserStatus {
+        is_elevated: token_elevated(token)?,
+        is_admin: token_member(token, ADMINISTRATORS_SID)?,
+        has_hyperv_admin_token: token_member(token, HYPERV_ADMIN_GROUP_SID)?,
+    }
+}
+
+priv fn user_status() -> UserStatus needs { HostApi, TokenApi, win.AclApi, win.Kernel } fails { ProbeError } {
     let token = open_token()?
     defer win.Kernel.close_handle(token)
-    let elevated = token_elevated(token)?
-    let admin = token_member(token, ADMINISTRATORS_SID)?
-    let hyperv = token_member(token, HYPERV_ADMIN_GROUP_SID)?
+    let status = token_rights(token)?
     // TOKEN_USER: a pointer to the SID, which lies later in the same buffer.
     let buffer = Vec.filled<u64>(32u64, 0u64)
     defer keep_words(buffer)
     let needed = Vec.filled<u32>(1u64, 0u32)
     if win.AclApi.token_information(token, 1u32, mut buffer, 256u32, mut needed) == 0 { fail last("GetTokenInformation(TokenUser)") }
     let group = group_name_of(HYPERV_ADMIN_GROUP_SID)?
-    UserStatus {
-        is_elevated: elevated,
-        is_admin: admin,
-        has_hyperv_admin_token: hyperv,
-        in_hyperv_administrators_group: group_contains(group.view_of(), buffer[0u64])?,
-    }
+    status.in_hyperv_administrators_group = group_contains(group.view_of(), buffer[0u64])?
+    status
+}
+
+/// Whether this process's token may manage Hyper-V VMs. Without that, WMI
+/// queries can succeed and leave VMs out.
+pub fn token_can_manage() -> bool needs { TokenApi, win.AclApi, win.Kernel } fails { ProbeError } {
+    let token = open_token()?
+    defer win.Kernel.close_handle(token)
+    token_rights(token)?.can_manage_vms()
 }
 
 pub fn probe_host() -> HostSnapshot needs { Probing } fails { ProbeError } {

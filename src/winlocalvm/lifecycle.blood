@@ -1,0 +1,747 @@
+/// The operations. Each takes the VM's lock, asks Hyper-V what is there and
+/// touches only the VM that carries the record's marker and the files in the
+/// record's own folder.
+///
+///   <root>\<id>\vm.json, disk.vhdx, seed.iso|seed.vhdx, known_hosts, ssh.log
+///   <root>\<id>.lock
+namespace winlocalvm
+
+pub const STOP_TIMEOUT_MS: u64 = 120_000
+/// How long a guest that refused the command gets to be off all the same.
+pub const REFUSED_GRACE_MS: u64 = 10_000
+pub const MAX_PARENTS: u64 = 64
+priv const POLL_MS: u32 = 500
+/// Works with a polkit rule or with passwordless sudo for this one command; the
+/// guest image has to grant one of them. The first attempt is silent, so that
+/// what is left on stderr says why the command as a whole failed.
+pub const POWEROFF_COMMAND: str = "systemctl --no-ask-password poweroff 2>/dev/null || sudo -n /usr/bin/systemctl poweroff"
+
+/// The folder that holds the VMs, such as `%LOCALAPPDATA%\omsubsys\vms`.
+pub struct VmStore { pub root: str }
+
+pub fn VmStore.open(root: str) -> VmStore needs { HyperV } fails { VmError } {
+    try { HyperV.private_directory(root)? } catch {
+        HyperVError { message } => fail VmError.Storage { message: message }
+    }
+    VmStore { root: root.clone() }
+}
+
+pub fn VmStore.directory(s: VmStore, id: str) -> str fails { VmError } {
+    if !omcore.valid_vm_workspace(id) { fail VmError.Invalid { message: "Invalid VM workspace ID." } }
+    "${s.root}\\$id"
+}
+
+priv fn file_in(store: VmStore, id: str, name: str) -> str fails { VmError } { "${store.directory(id)?}\\$name" }
+
+priv fn hv(e: HyperVError) -> VmError { .HyperV { message: e.message.clone() } }
+
+priv fn storage(what: str, kind: std.sys.IoKind) -> VmError { .Storage { message: "$what: $kind" } }
+
+// Files.
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } { (try std.sys.Fs.lstat(path)).is_ok() }
+
+/// Succeeds when `path` is gone. `std.sys.Fs` calls much else "not found" on
+/// Windows, so that answer is checked.
+priv fn remove_file(path: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+    match try std.sys.Fs.remove(path) {
+        .Ok(_) => {}
+        .Err(e) => {
+            if !(e.kind is .NotFound) { fail storage("Could not remove $path", e.kind) }
+            let present = try { HyperV.disk_present(path)? } catch {
+                HyperVError { message } => fail VmError.Storage { message: "Could not remove $path: $message" }
+            }
+            if present { fail storage("Could not remove $path", e.kind) }
+        }
+    }
+}
+
+priv fn lock_file(store: VmStore, id: str) -> Option<std.os.Fd> needs { std.sys.Fs } fails { VmError } {
+    let path = "${store.directory(id)?}.lock"
+    let fd = try { std.sys.Fs.open(path, .ReadWriteCreate)? } catch {
+        std.sys.IoError { kind, .. } => fail storage("Could not open $path", kind)
+    }
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => .Some(fd)
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            if !(e.kind is .WouldBlock) { fail storage("Could not lock $path", e.kind) }
+            .None
+        }
+    }
+}
+
+priv fn lock(store: VmStore, id: str) -> std.os.Fd needs { std.sys.Fs } fails { VmError } {
+    let .Some(fd) = lock_file(store, id)? else { fail VmError.Refused { why: "Another operation is using this VM." } }
+    fd
+}
+
+/// `.None` when the VM has no record.
+pub fn read_record(store: VmStore, id: str) -> Option<VmRecord> needs { std.sys.Fs } fails { VmError } {
+    let path = file_in(store, id, RECORD_FILE)?
+    let bytes = match try std.sys.Fs.read(path) {
+        .Ok(found) => found.clone()
+        .Err(e) => {
+            if e.kind is .NotFound { return .None }
+            fail storage("Could not read $path", e.kind)
+        }
+    }
+    let unreadable = "The record of VM $id cannot be read, so its VM was left alone."
+    let text = std.text.from_utf8_slice(bytes.view_of()) catch { _ => fail VmError.Storage { message: unreadable } }
+    let record = try { std.json.decode<VmRecord>(text)? } catch {
+        std.json.Bad { .. } => fail VmError.Storage { message: unreadable }
+    }
+    if record.schema != RECORD_SCHEMA || record.id != id { fail VmError.Storage { message: unreadable } }
+    .Some(record)
+}
+
+priv fn require_record(store: VmStore, id: str) -> VmRecord needs { std.sys.Fs } fails { VmError } {
+    let .Some(record) = read_record(store, id)? else { fail VmError.NotFound { id: id.clone() } }
+    record
+}
+
+priv fn write_record(store: VmStore, record: VmRecord) needs { std.sys.Fs } fails { VmError } {
+    let path = file_in(store, record.id, RECORD_FILE)?
+    let text = std.json.encode(record.clone())
+    try { omcore.write_private(path, std.bytes.of_str(text).view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail storage("Could not save $path", kind)
+    }
+}
+
+// Finding the VM.
+
+/// Every conclusion about which VMs exist starts here: Hyper-V leaves out VMs
+/// an account may not manage, without an error.
+priv fn machines() -> Vec<HvMachine> needs { HyperV } fails { VmError } {
+    let allowed = try { HyperV.may_manage()? } catch {
+        e => fail hv(e)
+    }
+    if !allowed {
+        fail VmError.PermissionDenied { why: "This account may not manage Hyper-V, so nothing is known about its VMs. Nothing was changed." }
+    }
+    try { HyperV.machines()? } catch {
+        e => fail hv(e)
+    }
+}
+
+/// The record's VM, which must exist and be ready.
+priv fn machine_of(record: VmRecord) -> HvMachine needs { HyperV } fails { VmError } {
+    if record.phase != PHASE_READY { fail VmError.NotReady { state: "its ${record.phase} step was interrupted" } }
+    let all = machines()?
+    let .Some(i) = owned_machine(record, all.view_of())? else { fail VmError.HyperV { message: "Hyper-V no longer has this VM." } }
+    let found = all[i]
+    HvMachine { id: found.id.clone(), name: found.name.clone(), marker: found.marker.clone(), state: found.state, uptime_ms: found.uptime_ms }
+}
+
+// State.
+
+priv fn no_guest() -> HvGuest { HvGuest { heartbeat: false, addresses: Vec.new<str>() } }
+
+priv fn state_of(store: VmStore, id: str) -> VmState needs { HyperV, std.sys.Fs } fails { VmError } {
+    let .Some(record) = read_record(store, id)? else { return .Missing }
+    let all = machines()?
+    let .Some(i) = owned_machine(record, all.view_of())? else { return .Missing }
+    if !exists(file_in(store, id, DISK_FILE)?) { return .HyperVError { message: "The VM's disk is missing." } }
+    let state = all[i].state
+    // Integration services only answer from a guest that is on.
+    let off = state == STATE_OFF || is_saved(state)
+    let guest = if off { no_guest() } else {
+        try { HyperV.guest(all[i].id)? } catch {
+            e => fail hv(e)
+        }
+    }
+    classify(state, all[i].uptime_ms, guest)
+}
+
+/// Never fails: what stops the state being read is itself a state.
+pub fn status(store: VmStore, id: str) -> VmState needs { HyperV, std.sys.Fs } {
+    try { state_of(store, id)? } catch {
+        VmError.PermissionDenied { why } => .PermissionDenied { why: why }
+        e => .HyperVError { message: e.message() }
+    }
+}
+
+/// The address the VM has now, under the identity it always has. Ask again for
+/// every connection.
+pub fn resolve_endpoint(store: VmStore, id: str, user: str) -> omcore.VmEndpoint
+    needs { HyperV, std.sys.Fs }
+    fails { VmError }
+{
+    let _ = try { omcore.vm_host(user, 22u16)? } catch {
+        omcore.Invalid { message } => fail VmError.Invalid { message: message }
+    }
+    let state = status(store, id)
+    let address: str = match state {
+        .Running { address } => address.clone()
+        _ => fail VmError.NotReady { state: "$state" }
+    }
+    omcore.VmEndpoint {
+        address: address
+        user: user.trim().clone()
+        alias: host_alias(id)
+        known_hosts: file_in(store, id, KNOWN_HOSTS_FILE)?
+    }
+}
+
+/// Pins the guest's host key, `ssh-ed25519 <base64>`, as this VM's only one.
+/// First-boot seeding calls it before the first connection.
+pub fn pin_guest_key(store: VmStore, id: str, public_key: str) needs { std.sys.Fs } fails { VmError } {
+    let _ = require_record(store, id)?
+    let pin = try { vmcontract.pin_public_key(host_alias(id), 22u64, public_key)? } catch {
+        e => fail VmError.Invalid { message: e.message() }
+    }
+    let path = file_in(store, id, KNOWN_HOSTS_FILE)?
+    try { omcore.write_private(path, std.bytes.of_str(pin.known_hosts_file()).view_of())? } catch {
+        std.sys.IoError { kind, .. } => fail storage("Could not save $path", kind)
+    }
+}
+
+// Create.
+
+priv fn check_request(request: CreateRequest) fails { VmError } {
+    let name = request.name.trim()
+    if name.is_empty() || name.len() > 80u64 { fail VmError.Invalid { message: "Enter a VM name of 1 to 80 characters." } }
+    for c in name.chars() {
+        if c < 32u32 || c == 127u32 { fail VmError.Invalid { message: "The VM name holds a control character." } }
+    }
+    if request.cpus < 1u32 || request.cpus > 240u32 { fail VmError.Invalid { message: "Choose 1 to 240 virtual processors." } }
+    // Hyper-V takes memory in multiples of 2 MiB.
+    if request.memory_mib < 1024u64 || request.memory_mib % 2u64 != 0u64 {
+        fail VmError.Invalid { message: "Choose at least 1024 MiB of memory, in multiples of 2." }
+    }
+}
+
+priv fn check_host(required: vmcontract.CompatibilityRequirements) needs { HyperV } fails { VmError } {
+    let host = try { HyperV.host()? } catch {
+        e => fail hv(e)
+    }
+    if !host.can_manage { fail VmError.HostNotReady { why: host.reason.clone() } }
+    if host.windows_build < required.min_windows_build {
+        fail VmError.HostNotReady { why: "This image needs Windows build ${required.min_windows_build} or later; this is ${host.windows_build}." }
+    }
+    let supported = false
+    for edition in required.windows_editions {
+        if edition.name() == host.edition { supported = true }
+    }
+    if !supported { fail VmError.HostNotReady { why: "This image does not support this edition of Windows." } }
+    if required.hyperv_generation != 2u64 || !required.integration_services {
+        fail VmError.Invalid { message: "The image does not ask for a generation-2 VM with integration services." }
+    }
+}
+
+priv fn build(store: VmStore, mut record: VmRecord, disk: str, parent: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+    try { HyperV.create_differencing_disk(disk, parent)? } catch {
+        e => fail hv(e)
+    }
+    record.phase = PHASE_DEFINING.clone()
+    write_record(store, record)?
+    let spec = HvSpec { name: record.name.clone(), marker: marker(record.id), cpus: record.cpus, memory_mib: record.memory_mib }
+    let defined = try HyperV.define_machine(spec)
+    match defined {
+        .Ok(id) => record.hyperv_id = id.clone()
+        .Err(e) => {
+            // Nothing can still appear: the whole attempt is undone.
+            if !e.unfinished {
+                record.phase = PHASE_CREATING.clone()
+                write_record(store, record)?
+            }
+            fail hv(e)
+        }
+    }
+    record.phase = PHASE_CREATING.clone()
+    write_record(store, record)?
+    try {
+        HyperV.attach_boot_disk(record.hyperv_id, disk)?
+        HyperV.connect_default_switch(record.hyperv_id)?
+        HyperV.enable_integration_services(record.hyperv_id)?
+    } catch {
+        e => fail hv(e)
+    }
+    record.phase = PHASE_READY.clone()
+    write_record(store, record)?
+}
+
+priv fn create_locked(store: VmStore, cache: winvm.BaseImageCache, base: vmcontract.BaseImageRef, request: CreateRequest,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> VmRecord
+    needs { HyperV, std.sys.Fs }
+    fails { VmError }
+{
+    let directory = store.directory(request.id)?
+    if exists(directory) { fail VmError.Refused { why: "A VM with this id already exists." } }
+    // Size and hash, before anything is made from it.
+    let parent = try { cache.verify_base(base, cancel)? } catch {
+        e => fail VmError.Storage { message: e.message() }
+    }
+    let disk = file_in(store, request.id, DISK_FILE)?
+    let spec = vmcontract.DifferencingDiskSpec {
+        vm_id: request.id.clone()
+        child_path: disk.clone()
+        parent_path: parent.clone()
+        parent_sha256: base.sha256.clone()
+        parent_size_bytes: base.size_bytes
+    }
+    try { spec.validate_against(base)? } catch {
+        e => fail VmError.Invalid { message: e.message() }
+    }
+    try {
+        HyperV.protect_base(parent)?
+        HyperV.private_directory(directory)?
+    } catch {
+        e => fail hv(e)
+    }
+    let record = VmRecord {
+        schema: RECORD_SCHEMA
+        id: request.id.clone()
+        name: request.name.trim().clone()
+        cpus: request.cpus
+        memory_mib: request.memory_mib
+        base_version: base.image_version.clone()
+        base_sha256: base.sha256.clone()
+        base_size_bytes: base.size_bytes
+        hyperv_id: ""
+        phase: PHASE_CREATING.clone()
+    }
+    write_record(store, record)?
+    let made = record.clone()
+    let built = try build(store, mut made, disk, parent)
+    if built is .Err(e) {
+        // Undo what was made. What cannot be undone now, `reconcile` retries.
+        // A VM Hyper-V may still be making keeps its record, to be found by.
+        if require_record(store, request.id)?.phase != PHASE_DEFINING {
+            let _ = try remove_locked(store, request.id, .Refuse, true)
+        }
+        fail e
+    }
+    require_record(store, request.id)?
+}
+
+/// A stopped VM on the Default Switch over a differencing disk of `base`, which
+/// `cache` must hold. `compatibility` is the image's, from its signed manifest.
+pub fn create(store: VmStore, cache: winvm.BaseImageCache, base: vmcontract.BaseImageRef,
+    compatibility: vmcontract.CompatibilityRequirements, request: CreateRequest,
+    cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> VmRecord
+    needs { HyperV, std.sys.Fs }
+    fails { VmError }
+{
+    check_request(request)?
+    check_host(compatibility)?
+    let held = lock(store, request.id)?
+    defer std.sys.Fs.close_quiet(move held)
+    create_locked(store, cache, base, request, cancel)?
+}
+
+// Power.
+
+priv fn power(machine: str, wanted: Power) needs { HyperV } fails { VmError } {
+    try { HyperV.set_power(machine, wanted)? } catch {
+        e => fail hv(e)
+    }
+}
+
+/// Starts a stopped or saved VM; a running one is left running.
+pub fn start(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+    let held = lock(store, id)?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = require_record(store, id)?
+    let machine = machine_of(record)?
+    if !exists(file_in(store, id, DISK_FILE)?) { fail VmError.Storage { message: "The VM's disk is missing." } }
+    if machine.state != STATE_RUNNING { power(machine.id, .Running)? }
+}
+
+/// Polls until the VM has its tools and an address, or `timeout_ms` passes, and
+/// returns the state reached. A stopped or missing VM returns at once.
+pub fn wait_for_tools(store: VmStore, id: str, timeout_ms: u64, cancel: std.sync.Shared<std.sync.Atomic<bool>>) -> VmState
+    needs { HyperV, std.sys.Fs }
+{
+    let waited: u64 = 0
+    loop {
+        let state = status(store, id)
+        match state {
+            .Running { .. } | .Missing | .Stopped | .Saved | .PermissionDenied { .. } => return state
+            _ => {}
+        }
+        if waited >= timeout_ms || cancel.with({ flag => std.sync.Atomic.load(flag, .SeqCst) }) { return state }
+        HyperV.pause(POLL_MS)
+        waited += POLL_MS.to_u64()
+    }
+}
+
+priv fn wait_until_off(record: VmRecord, said: str, timeout_ms: u64) needs { HyperV } fails { VmError } {
+    let waited: u64 = 0
+    loop {
+        if machine_of(record)?.state == STATE_OFF { return }
+        if waited >= timeout_ms {
+            let what: str = if said.is_empty() { "the VM to turn off" } else { "the VM to turn off ($said)" }
+            fail VmError.TimedOut { what: what }
+        }
+        HyperV.pause(POLL_MS)
+        waited += POLL_MS.to_u64()
+    }
+}
+
+/// Runs ssh with its errors going to a file. Inside a Windows OpenSSH server
+/// session, ssh.exe writes an error to a piped stderr and then never exits; the
+/// log keeps the message and the exit there too.
+priv fn run_ssh(log: str, argv: Vec<str>) -> str needs { HyperV, std.sys.Fs } fails { VmError } {
+    let words: Vec<str> = [argv[0u64].clone(), "-E", log.clone()]
+    for i in 1u64..argv.len() { words.push(argv[i].clone()) }
+    let said = HyperV.run_guest_command(words)
+    // No log when ssh had nothing to say.
+    let found: Option<str> = try std.sys.Fs.read_text(log)
+    let logged = found ?? ""
+    remove_file(log)?
+    // A command the guest refused says so on stderr, not in ssh's log.
+    if said.is_empty() || logged.trim().is_empty() { said } else { "${logged.trim()}\n$said" }
+}
+
+/// Sends the guest the power-off command. False when it is already off.
+priv fn ask_to_power_off(store: VmStore, id: str, paths: omcore.Paths, user: str, mut said: str) -> bool
+    needs { HyperV, std.sys.Fs }
+    fails { VmError }
+{
+    let held = lock(store, id)?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = require_record(store, id)?
+    if machine_of(record)?.state == STATE_OFF { return false }
+    let endpoint = resolve_endpoint(store, id, user)?
+    let argv = omcore.vm_endpoint_argv(paths, endpoint, .Interactive, POWEROFF_COMMAND)
+    said = run_ssh(file_in(store, id, SSH_LOG_FILE)?, argv)?
+    // A changed or unpinned host key is never waited out. ssh does not translate this.
+    if said.contains("Host key verification failed") {
+        fail VmError.Guest { message: "The VM's SSH host key is not the pinned one. $said" }
+    }
+    true
+}
+
+/// A saved guest cannot be asked anything: resume it and wait for it.
+priv fn resume_if_saved(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+    {
+        let held = lock(store, id)?
+        defer std.sys.Fs.close_quiet(move held)
+        let machine = machine_of(require_record(store, id)?)?
+        if !is_saved(machine.state) { return }
+        power(machine.id, .Running)?
+    }
+    let cancel = std.sync.Shared.new_atomic<bool>(false)
+    let _ = wait_for_tools(store, id, STOP_TIMEOUT_MS, cancel)
+    std.sync.Shared.release_atomic(move cancel)
+}
+
+/// Asks the guest to power off over SSH and waits for Hyper-V to say it is off,
+/// resuming a saved VM first. Never cuts the power: see `force_stop`. The wait
+/// holds no lock, so that a forced stop can interrupt it.
+pub fn stop_gracefully(store: VmStore, id: str, paths: omcore.Paths, user: str)
+    needs { HyperV, std.sys.Fs }
+    fails { VmError }
+{
+    resume_if_saved(store, id)?
+    let said: str = ""
+    if !ask_to_power_off(store, id, paths, user, mut said)? { return }
+    let record = require_record(store, id)?
+    // A connection often drops as the guest goes down, so the VM's state
+    // decides. The wait is cut short only when the command cannot have run.
+    if never_ran(said) {
+        let waited = try wait_until_off(record, said, REFUSED_GRACE_MS)
+        match waited {
+            .Ok(_) => {}
+            .Err(e) => match e {
+                .TimedOut { .. } => fail VmError.Guest { message: "The VM did not take the power-off command. $said" }
+                _ => fail e
+            }
+        }
+    } else {
+        wait_until_off(record, said, STOP_TIMEOUT_MS)?
+    }
+}
+
+/// Cuts the power. Needs `.DiscardUnsavedGuestData`.
+pub fn force_stop(store: VmStore, id: str, confirmation: ForceStop) needs { HyperV, std.sys.Fs } fails { VmError } {
+    if confirmation != .DiscardUnsavedGuestData { fail VmError.Refused { why: "A forced stop needs to be confirmed." } }
+    let held = lock(store, id)?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = require_record(store, id)?
+    let machine = machine_of(record)?
+    if machine.state == STATE_OFF { return }
+    power(machine.id, .Off)?
+    wait_until_off(record, "", STOP_TIMEOUT_MS)?
+}
+
+/// A graceful stop and a start.
+pub fn restart(store: VmStore, id: str, paths: omcore.Paths, user: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+    stop_gracefully(store, id, paths, user)?
+    start(store, id)?
+}
+
+// Seed media.
+
+/// Where seed media of `kind` must be written before it is attached.
+pub fn seed_path(store: VmStore, id: str, kind: SeedKind) -> str fails { VmError } { file_in(store, id, kind.file_name())? }
+
+/// Attaches the seed media at `seed_path` to a stopped VM.
+pub fn attach_seed(store: VmStore, id: str, kind: SeedKind) needs { HyperV, std.sys.Fs } fails { VmError } {
+    let held = lock(store, id)?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = require_record(store, id)?
+    let machine = machine_of(record)?
+    if machine.state != STATE_OFF { fail VmError.Refused { why: "Stop the VM before attaching seed media." } }
+    let path = seed_path(store, id, kind)?
+    if !exists(path) { fail VmError.Storage { message: "There is no seed media at $path." } }
+    try { HyperV.attach_seed(machine.id, path, kind)? } catch {
+        e => fail hv(e)
+    }
+}
+
+/// Detaches the seed media and deletes it: it holds secrets and is used once.
+pub fn detach_seed(store: VmStore, id: str, kind: SeedKind) needs { HyperV, std.sys.Fs } fails { VmError } {
+    let held = lock(store, id)?
+    defer std.sys.Fs.close_quiet(move held)
+    let record = require_record(store, id)?
+    let machine = machine_of(record)?
+    let path = seed_path(store, id, kind)?
+    try { HyperV.detach_seed(machine.id, path)? } catch {
+        e => fail hv(e)
+    }
+    remove_file(path)?
+}
+
+// Remove.
+
+/// Disks that checkpoints of this VM wrote, next to its disk.
+priv fn checkpoint_disks(directory: str) -> Vec<str> needs { std.sys.Fs } fails { VmError } {
+    let entries = try { std.sys.Fs.list(directory)? } catch {
+        std.sys.IoError { kind, .. } => fail storage("Could not list $directory", kind)
+    }
+    let out = Vec.new<str>()
+    for entry in entries {
+        let name = std.text.lower(entry.name)
+        if entry.kind is .File && name.starts_with("disk_") && name.ends_with(".avhdx") { out.push("$directory\\${entry.name}") }
+    }
+    out
+}
+
+priv fn is_virtual_disk(path: str) -> bool {
+    let name = std.text.lower(path)
+    name.ends_with(".vhd") || name.ends_with(".vhdx") || name.ends_with(".avhdx") || name.ends_with(".vhds")
+}
+
+/// What other VMs have attached, and every disk those are children of.
+priv fn disks_in_use(own: str) -> Vec<HvDisk> needs { HyperV, std.sys.Fs } fails { VmError } {
+    let attached = try { HyperV.attached_disks()? } catch {
+        e => fail hv(e)
+    }
+    let out = Vec.new<HvDisk>()
+    for disk in attached {
+        out.push(HvDisk { machine: disk.machine.clone(), path: disk.path.clone() })
+        if !own.is_empty() && same_id(disk.machine, own) { continue }
+        let path = disk.path.clone()
+        // Bounded, in case a chain leads back to itself.
+        let depth: u64 = 0
+        while is_virtual_disk(path) {
+            // Only a disk that is certainly not there has nothing to tell.
+            // `std.sys.Fs` calls much else "not found" on Windows.
+            let present = try { HyperV.disk_present(path)? } catch {
+                HyperVError { message } => fail VmError.Refused { why: "Could not read $path, so nothing was removed. $message" }
+            }
+            if !present { break }
+            let parent = try { HyperV.disk_parent(path)? } catch {
+                HyperVError { message } => fail VmError.Refused { why: "Could not tell what $path was made from, so nothing was removed. $message" }
+            }
+            if parent.is_empty() { break }
+            if depth == MAX_PARENTS {
+                fail VmError.Refused { why: "${disk.path} has more than $MAX_PARENTS parents, so nothing was removed." }
+            }
+            depth += 1u64
+            out.push(HvDisk { machine: disk.machine.clone(), path: parent.clone() })
+            path = parent.clone()
+        }
+    }
+    out
+}
+
+/// `may_destroy` is false where only files are expected to be left.
+priv fn remove_locked(store: VmStore, id: str, missing: MissingVm, may_destroy: bool) needs { HyperV, std.sys.Fs } fails { VmError } {
+    let record = require_record(store, id)?
+    if !known_phase(record.phase) { fail VmError.Refused { why: "Unknown phase ${record.phase}, so nothing was removed." } }
+    let directory = store.directory(id)?
+    // A link or junction would lead the deletes somewhere else.
+    match try std.sys.Fs.lstat(directory) {
+        .Ok(found) => if !(found.kind is .Dir) { fail VmError.Refused { why: "$directory is not a folder." } }
+        .Err(e) => fail storage("Could not read $directory", e.kind)
+    }
+    // Fixed names and checkpoint disks in the VM's own folder: no path read
+    // from the record is deleted.
+    let files: Vec<str> = [
+        file_in(store, id, DISK_FILE)?
+        file_in(store, id, SeedKind.Iso.file_name())?
+        file_in(store, id, SeedKind.Vhdx.file_name())?
+    ]
+    for path in checkpoint_disks(directory)? { files.push(path.clone()) }
+    let all = machines()?
+    let disks = disks_in_use(record.hyperv_id)?
+    let plan = plan_remove(record, all.view_of(), disks.view_of(), files.view_of())?
+    if !plan.destroy.is_empty() {
+        if !may_destroy { fail VmError.Refused { why: "Hyper-V lists ${record.name} again, so nothing was removed." } }
+        // Listed after all: a finished VM, whatever the record said.
+        if record.phase == PHASE_DESTROYED {
+            record.phase = PHASE_READY.clone()
+            write_record(store, record)?
+        }
+    }
+    // The phase says what an interruption leaves to do. A half-made VM that is
+    // still `creating` keeps it: it is still one to abandon.
+    let finished = record.phase == PHASE_READY || record.phase == PHASE_REMOVING
+    if plan.destroy.is_empty() {
+        if finished {
+            if missing != .RemoveAnyway {
+                fail VmError.MachineMissing { why: "Hyper-V does not list ${record.name}. It may still be loading; remove it anyway only if the VM is gone." }
+            }
+            record.phase = PHASE_DESTROYED.clone()
+            write_record(store, record)?
+        } else if record.phase == PHASE_DEFINING {
+            record.phase = PHASE_DISCARDING.clone()
+            write_record(store, record)?
+        }
+    } else {
+        if finished {
+            record.phase = PHASE_REMOVING.clone()
+            write_record(store, record)?
+        } else if record.phase == PHASE_DEFINING {
+            record.phase = PHASE_DISCARDING.clone()
+            write_record(store, record)?
+        }
+        let destroyed = try HyperV.destroy_machine(plan.destroy)
+        if destroyed is .Err(e) {
+            // The caller is told it failed, so nothing may finish it later.
+            if record.phase == PHASE_REMOVING {
+                record.phase = PHASE_READY.clone()
+                write_record(store, record)?
+            } else if record.phase == PHASE_DISCARDING {
+                record.phase = PHASE_DEFINING.clone()
+                write_record(store, record)?
+            }
+            fail hv(e)
+        }
+        if record.phase == PHASE_REMOVING {
+            record.phase = PHASE_DESTROYED.clone()
+            write_record(store, record)?
+        }
+    }
+    for path in files { remove_file(path)? }
+    remove_file(file_in(store, id, KNOWN_HOSTS_FILE)?)?
+    remove_file(file_in(store, id, SSH_LOG_FILE)?)?
+    // The record goes last, so an interrupted removal is finished later.
+    remove_file(file_in(store, id, RECORD_FILE)?)?
+    // Only an empty folder: anything else in it was not made here.
+    HyperV.remove_empty_directory(directory)
+}
+
+/// Removes a stopped VM, its differencing disk and its seed state. The shared
+/// base image, and any VM without this record's marker, are never touched. For a
+/// finished VM that Hyper-V does not list, nothing is deleted without
+/// `.RemoveAnyway`.
+pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.sys.Fs } fails { VmError } {
+    let held = lock(store, id)?
+    defer std.sys.Fs.close_quiet(move held)
+    remove_locked(store, id, missing, true)?
+}
+
+// Reconcile.
+
+priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Finding> needs { HyperV, std.sys.Fs } fails { VmError } {
+    let .Some(record) = read_record(store, id)? else {
+        // A crash before the first record leaves an empty folder.
+        HyperV.remove_empty_directory(store.directory(id)?)
+        return .None
+    }
+    let disk = exists(file_in(store, id, DISK_FILE)?)
+    match recovery(record, disk, all) {
+        .Keep => .None
+        .Adopt { hyperv_id } => {
+            record.hyperv_id = hyperv_id.clone()
+            write_record(store, record)?
+            .Some(.Adopted { id: id.clone() })
+        }
+        .Abandon => {
+            remove_locked(store, id, .Refuse, true)?
+            .Some(.Abandoned { id: id.clone() })
+        }
+        .Unfinished => .Some(.Unfinished { id: id.clone() })
+        .CancelRemove => {
+            record.phase = PHASE_READY.clone()
+            write_record(store, record)?
+            .Some(.RemoveCancelled { id: id.clone() })
+        }
+        .UnconfirmedRemove => .Some(.RemovalUnconfirmed { id: id.clone() })
+        .FinishRemove => {
+            // A VM that has appeared since is left for the next reconcile.
+            remove_locked(store, id, .Refuse, false)?
+            .Some(.Removed { id: id.clone() })
+        }
+        .MachineMissing => .Some(.MachineMissing { id: id.clone() })
+        .DiskMissing => .Some(.DiskMissing { id: id.clone() })
+        .Blocked { why } => .Some(.Blocked { id: id.clone(), why: why.clone() })
+    }
+}
+
+priv fn recover(store: VmStore, id: str) -> Option<Finding> needs { HyperV, std.sys.Fs } fails { VmError } {
+    let .Some(held) = lock_file(store, id)? else { return .Some(.Busy { id: id.clone() }) }
+    defer std.sys.Fs.close_quiet(move held)
+    // Read under the lock: a creation may have finished since `reconcile` began.
+    let all = machines()?
+    recover_locked(store, id, all.view_of())?
+}
+
+/// The Hyper-V id the record of `id` holds, or "".
+priv fn recorded_machine(store: VmStore, id: str) -> str needs { std.sys.Fs } {
+    let record = try read_record(store, id)
+    match record {
+        .Ok(found) => if found is .Some(r) { r.hyperv_id.clone() } else { "" }
+        .Err(_) => ""
+    }
+}
+
+priv struct Known {
+    marker: str
+    hyperv_id: str
+}
+
+/// Brings the records back in step with Hyper-V and the disks after a crash or
+/// restart. Never destroys the VM of a finished creation. Fails, changing
+/// nothing, when Hyper-V cannot be read or this account may not manage it.
+pub fn reconcile(store: VmStore) -> Vec<Finding> needs { HyperV, std.sys.Fs } fails { VmError } {
+    let all = machines()?
+    let entries = try { std.sys.Fs.list(store.root)? } catch {
+        std.sys.IoError { kind, .. } => fail storage("Could not list ${store.root}", kind)
+    }
+    let findings = Vec.new<Finding>()
+    let known = Vec.new<Known>()
+    for entry in entries {
+        if !(entry.kind is .Dir) || !omcore.valid_vm_workspace(entry.name) { continue }
+        let recorded = exists(file_in(store, entry.name, RECORD_FILE)?)
+        let before = recorded_machine(store, entry.name)
+        let found = try recover(store, entry.name)
+        match found {
+            .Ok(finding) => if finding is .Some(value) { findings.push(value.clone()) }
+            .Err(e) => findings.push(.Blocked { id: entry.name.clone(), why: e.message() })
+        }
+        if recorded {
+            let after = recorded_machine(store, entry.name)
+            let hyperv_id: str = if after.is_empty() { before.clone() } else { after.clone() }
+            known.push(Known { marker: marker(entry.name), hyperv_id: hyperv_id })
+        }
+    }
+    for i in 0u64..all.len() {
+        if all[i].marker.is_empty() { continue }
+        let recorded = false
+        for k in 0u64..known.len() {
+            if known[k].marker != all[i].marker { continue }
+            recorded = true
+            if !known[k].hyperv_id.is_empty() && !same_id(known[k].hyperv_id, all[i].id) {
+                let id = known[k].marker.replace(MARKER_PREFIX, "")
+                findings.push(.Copy { id: id, hyperv_id: all[i].id.clone(), name: all[i].name.clone() })
+            }
+        }
+        if !recorded { findings.push(.Orphan { hyperv_id: all[i].id.clone(), name: all[i].name.clone() }) }
+    }
+    findings
+}

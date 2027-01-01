@@ -15,12 +15,13 @@ Everything is written in Blood and lives in the workspace under `src/`
 | `winviewer` | `omsubsys-viewer.exe`, one process per remote app | Windows |
 | `winhyperv` | Probes the host and, elevated, sets up Hyper-V | Windows |
 | `winhyperv_helper` | `omsubsys-hyperv-helper.exe`, the elevated program around `winhyperv` | Windows |
+| `winlocalvm` | The Hyper-V VM lifecycle: records, state, removal, recovery and the guest's address | No program yet |
 | `panels` | The launcher and Manage Machines, drawn with Blood's `ui` packages, without a platform | Windows and Linux |
 | `linwindow` | The viewer's window interface, naming no display system, its X11 backend and a fake of it for tests | Linux |
 | `lininput` | Pure key and pointer rules | Linux |
 | `linclient` | `omsubsys`, the launcher | Linux |
 | `linviewer` | `omsubsys-viewer`, one process per remote app | Linux |
-| `winvm` | Delivers the signed VM base image: resumable download, verification, cache and registry | No program yet |
+| `winvm` | Delivers the signed VM base image: resumable download, verification, cache and registry | `winlocalvm` |
 | `vmcontract` | The signed VM image manifest, disk, first-boot seed, host key pin and guest signal contracts | No program yet; see [contracts](contracts/) |
 | `smoke`, `proof` | End-to-end scenarios and AppKit checks, never packaged | macOS tests |
 
@@ -64,6 +65,47 @@ State lives in `%LOCALAPPDATA%\omsubsys`, which is made private to the user.
 The viewer asks the direct agent to open the application, then holds one SSH
 stream per window, up to 32. Frames, resizing and input rules are the ones in
 `omcore/window_stream.blood`, which follow the macOS client's.
+
+## Local VMs on Windows
+
+`winlocalvm` drives Hyper-V through WMI (`root\virtualization\v2`, in
+`win/wmi.blood`). The operations ask the `HyperV` service, which `HyperV.Wmi`
+answers from Windows and `HyperV.Fake` from memory in tests. Nothing calls it
+yet.
+
+Each VM has a folder, `<store>\<workspace id>`, with `vm.json`, `disk.vhdx`,
+`seed.iso` or `seed.vhdx`, `known_hosts` and, during a guest command, `ssh.log`. The VM's notes carry
+`omsubsys-vm:<id>`, and only a VM with that marker is changed. Removal deletes
+those fixed names and is refused while another VM has one attached. `reconcile`
+finishes or undoes what a crash interrupted and only reports what it cannot
+prove is its own.
+
+Hyper-V leaves VMs out of its answers, without an error, for an account that may
+not manage them. So nothing is concluded from those answers until the process
+token is an administrator's, elevated, or a Hyper-V Administrators member's;
+otherwise the state is `PermissionDenied`.
+
+- A removal that fails to destroy the VM is cancelled. `reconcile` deletes a
+  finished VM's files only if the record says the destroy succeeded, and never
+  destroys a finished VM.
+- Nothing shows that Hyper-V has loaded all its VMs, so a finished VM that it
+  does not list keeps its disk unless `remove` is given `.RemoveAnyway`.
+- A record whose VM Hyper-V may still be making stays in the `defining` phase,
+  reported as `Unfinished`, until the VM appears or `remove` clears it.
+- The VM saves its state when the host shuts down. `start` resumes it; a saved
+  VM cannot be removed.
+- Removal takes the `disk_*.avhdx` checkpoint disks in the VM's folder. It is
+  refused while another VM has a child of one of its files attached, or has a
+  disk whose parents cannot be read. A child that no VM has attached cannot be
+  found.
+
+The guest is on the Default Switch, where its address changes. `resolve_endpoint`
+asks Hyper-V for it before each connection, and `omcore.vm_endpoint_argv` checks
+the host key under the alias `omsubsys-<id>`, so the pin holds at any address.
+Secure boot is off, because the guest's boot loader is unsigned.
+
+The guest image must run the Hyper-V KVP daemon, which reports its addresses,
+and let its user power it off without a password.
 
 ## Linux client
 

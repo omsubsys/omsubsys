@@ -115,7 +115,7 @@ priv fn all_installed(dism: Dism, session: u32) -> bool needs { DismApi, win.Acl
     }
 }
 
-priv fn start_services() needs { HostApi, SetupApi, win.Kernel } fails { HelperError } {
+priv fn start_services() needs { HostApi, TokenApi, SetupApi, win.Kernel } fails { HelperError } {
     let manager = HostApi.open_manager(0u64, 0u64, 1u32)
     if manager == 0u64 { fail enable_failed("OpenSCManagerW failed: Windows error ${win.Kernel.get_last_error()}") }
     defer HostApi.close_service(manager)
@@ -133,7 +133,7 @@ priv fn start_services() needs { HostApi, SetupApi, win.Kernel } fails { HelperE
     }
 }
 
-priv fn enable_in(dism: Dism, session: u32) -> EnableOutcome needs { DismApi, HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+priv fn enable_in(dism: Dism, session: u32) -> EnableOutcome needs { DismApi, HostApi, TokenApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
     let installed = true
     let needs_enable = false
     let pending = false
@@ -171,7 +171,7 @@ priv fn enable_in(dism: Dism, session: u32) -> EnableOutcome needs { DismApi, Ho
     EnableOutcome { already_enabled: false, reboot_required: reboot }
 }
 
-priv fn in_session(dism: Dism) -> EnableOutcome needs { DismApi, HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+priv fn in_session(dism: Dism) -> EnableOutcome needs { DismApi, HostApi, TokenApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
     let image = win.wide(ONLINE_IMAGE)
     let session = Vec.filled<u32>(1u64, 0u32)
     let opened = DismApi.dism_open_session(dism.open_session, image.view_of(), 0u64, 0u64, mut session)
@@ -196,7 +196,7 @@ pub fn read_feature_states(dism: Dism) -> Vec<i32> needs { DismApi, win.AclApi }
     out
 }
 
-priv fn enable_native() -> EnableOutcome needs { DismApi, HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+priv fn enable_native() -> EnableOutcome needs { DismApi, HostApi, TokenApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
     let dism = load_dism()?
     // DismLogErrorsWarningsInfo; default log and scratch paths.
     let started = DismApi.dism_initialize(dism.initialize, 2, 0u64, 0u64)
@@ -238,7 +238,7 @@ pub fn interactive_user() -> str needs { SetupApi, win.AclApi, win.Kernel } fail
     if domain.is_empty() { user } else { "$domain\\$user" }
 }
 
-priv fn grant_native() -> GrantOutcome needs { HostApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
+priv fn grant_native() -> GrantOutcome needs { HostApi, TokenApi, SetupApi, win.AclApi, win.Kernel } fails { HelperError } {
     let user = interactive_user()?
     let group = try {
         group_name_of(HYPERV_ADMIN_GROUP_SID)?

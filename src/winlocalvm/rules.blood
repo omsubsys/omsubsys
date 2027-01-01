@@ -1,0 +1,186 @@
+/// The decisions, with no Windows and no files: state, ownership, what may be
+/// removed and what to do after a crash.
+namespace winlocalvm
+
+/// A guest that has been up this long without a heartbeat has no tools.
+pub const TOOLS_GRACE_MS: u64 = 120_000
+
+/// The first IPv4 address someone else could connect to.
+pub fn usable_ipv4(addresses: [str]) -> Option<str> {
+    for i in 0u64..addresses.len() {
+        let address = addresses[i].clone()
+        let parts = address.split(".")
+        if parts.len() != 4u64 { continue }
+        let numbers = Vec.new<u64>()
+        for part in parts {
+            if part.is_empty() || part.len() > 3u64 { break }
+            let n = std.num.parse_u64(part) ?? 256u64
+            if n > 255u64 { break }
+            numbers.push(n)
+        }
+        if numbers.len() != 4u64 { continue }
+        // Unspecified, loopback, link-local, multicast and broadcast.
+        if numbers[0u64] == 0u64 || numbers[0u64] == 127u64 || numbers[0u64] >= 224u64 { continue }
+        if numbers[0u64] == 169u64 && numbers[1u64] == 254u64 { continue }
+        return .Some(address)
+    }
+    .None
+}
+
+/// One property of a disk's settings.
+priv fn disk_setting(settings: str, name: str) -> Option<str> fails { HyperVError } {
+    try { win.embedded_text(settings, name)? } catch {
+        e => fail HyperVError { message: "$e" }
+    }
+}
+
+/// The disk `Msvm_VirtualHardDiskSettingData` text says a disk was made from,
+/// or "" for a fixed or dynamic one. Only a differencing disk has a parent, and
+/// it must name it.
+pub fn parent_in(settings: str) -> str fails { HyperVError } {
+    let kind: str = disk_setting(settings, "Type")? ?? ""
+    // Fixed and dynamic.
+    if kind == "2" || kind == "3" { return "" }
+    if kind != "4" { fail HyperVError { message: "The disk's type is unknown: \"$kind\"." } }
+    let parent: str = disk_setting(settings, "ParentPath")? ?? ""
+    if parent.is_empty() { fail HyperVError { message: "A differencing disk names no parent." } }
+    parent
+}
+
+/// Saved, suspended and fast-saved.
+pub fn is_saved(state: u16) -> bool { state == 6u16 || state == 32769u16 || state == 32779u16 }
+
+/// Whether ssh's complaint proves the power-off command never ran: the login or
+/// the connection was refused, or the guest refused the command itself.
+pub fn never_ran(said: str) -> bool {
+    said.contains("Permission denied (") || said.contains("Connection refused")
+        || said.contains("sudo: a password is required") || said.contains("sudo: a terminal is required")
+        || said.contains("is not in the sudoers file") || said.contains("is not allowed to execute")
+}
+
+/// `guest` is what the integration services said, if they were asked.
+pub fn classify(state: u16, uptime_ms: u64, guest: HvGuest) -> VmState {
+    if state == STATE_OFF { return .Stopped }
+    if is_saved(state) { return .Saved }
+    // Starting, and resuming.
+    if state == 10u16 || state == 32770u16 || state == 32777u16 { return .Starting }
+    // Paused, and pausing.
+    if state == 9u16 || state == 32768u16 || state == 32776u16 { return .HyperVError { message: "The VM is paused." } }
+    // Running, shutting down, stopping, snapshotting and saving.
+    if !(state == STATE_RUNNING || state == 4u16 || state == 32771u16 || state == 32773u16 || state == 32774u16) {
+        return .HyperVError { message: "The VM is in Hyper-V state $state." }
+    }
+    if !guest.heartbeat {
+        return if uptime_ms < TOOLS_GRACE_MS { .Starting } else { .ToolsUnavailable }
+    }
+    match usable_ipv4(guest.addresses.view_of()) {
+        .Some(address) => .Running { address: address }
+        .None => .AddressUnavailable
+    }
+}
+
+priv fn lower_path(path: str) -> str { std.text.lower(path.replace("/", "\\")) }
+
+pub fn same_path(a: str, b: str) -> bool { lower_path(a) == lower_path(b) }
+
+pub fn same_id(a: str, b: str) -> bool { std.text.eq_ignore_ascii_case(a, b) }
+
+/// The Hyper-V VM that is `record`'s, or `.None` when there is none. A VM
+/// without the record's marker is never it.
+pub fn owned_machine(record: VmRecord, machines: [HvMachine]) -> Option<u64> fails { VmError } {
+    let wanted = marker(record.id)
+    if !record.hyperv_id.is_empty() {
+        for i in 0u64..machines.len() {
+            if !same_id(machines[i].id, record.hyperv_id) { continue }
+            if machines[i].marker != wanted {
+                fail VmError.Refused { why: "The Hyper-V VM ${machines[i].name} does not carry this VM's omsubsys marker, so it was left alone." }
+            }
+            return .Some(i)
+        }
+        return .None
+    }
+    let found: Option<u64> = .None
+    for i in 0u64..machines.len() {
+        if machines[i].marker != wanted { continue }
+        if found.is_some() { fail VmError.Refused { why: "More than one Hyper-V VM carries the marker of ${record.name}. Delete the copy in Hyper-V Manager." } }
+        found = .Some(i)
+    }
+    found
+}
+
+pub struct RemovePlan {
+    /// The VM to destroy, or "" when Hyper-V has none.
+    pub destroy: str
+}
+
+/// `files` are the disk and seed paths about to be deleted.
+pub fn plan_remove(record: VmRecord, machines: [HvMachine], disks: [HvDisk], files: [str]) -> RemovePlan fails { VmError } {
+    let owned = owned_machine(record, machines)?
+    let destroy: str = ""
+    if owned is .Some(i) {
+        if is_saved(machines[i].state) {
+            fail VmError.Refused { why: "${record.name} is saved. Start it to resume, then shut it down, before removing it." }
+        }
+        if machines[i].state != STATE_OFF { fail VmError.Refused { why: "Stop ${record.name} before removing it." } }
+        destroy = machines[i].id.clone()
+    }
+    for d in 0u64..disks.len() {
+        if !destroy.is_empty() && same_id(disks[d].machine, destroy) { continue }
+        for f in 0u64..files.len() {
+            if same_path(disks[d].path, files[f]) {
+                fail VmError.Refused { why: "Another Hyper-V VM uses ${files[f]}, so nothing was removed." }
+            }
+        }
+    }
+    RemovePlan { destroy: destroy }
+}
+
+@derive(Eq, Show)
+pub enum Recovery {
+    Keep
+    Adopt { hyperv_id: str }
+    Abandon
+    Unfinished
+    CancelRemove
+    UnconfirmedRemove
+    FinishRemove
+    MachineMissing
+    DiskMissing
+    Blocked { why: str }
+}
+
+pub fn known_phase(phase: str) -> bool {
+    phase == PHASE_CREATING || phase == PHASE_DEFINING || phase == PHASE_READY || phase == PHASE_REMOVING
+        || phase == PHASE_DESTROYED || phase == PHASE_DISCARDING
+}
+
+/// What a record found at start-up calls for. No operation holds the VM.
+pub fn recovery(record: VmRecord, disk_exists: bool, machines: [HvMachine]) -> Recovery {
+    if record.phase == PHASE_CREATING { return .Abandon }
+    if !known_phase(record.phase) { return .Blocked { why: "Unknown phase ${record.phase}." } }
+    let found = try owned_machine(record, machines)
+    match found {
+        .Err(e) => .Blocked { why: e.message() }
+        .Ok(owned) => if record.phase == PHASE_DEFINING {
+            if owned.is_some() { .Abandon } else { .Unfinished }
+        } else if record.phase == PHASE_REMOVING {
+            // Destroying a VM takes someone asking for it, not a restart; and a
+            // VM Hyper-V does not list is not proof that it was destroyed.
+            if owned.is_some() { .CancelRemove } else { .UnconfirmedRemove }
+        } else if record.phase == PHASE_DESTROYED {
+            if owned.is_some() { .CancelRemove } else { .FinishRemove }
+        } else if record.phase == PHASE_DISCARDING {
+            // Never a finished VM, so its disk holds nothing.
+            if owned.is_some() { .Abandon } else { .FinishRemove }
+        } else { match owned {
+            .None => .MachineMissing
+            .Some(i) => if !disk_exists {
+                .DiskMissing
+            } else if record.hyperv_id.is_empty() {
+                .Adopt { hyperv_id: machines[i].id.clone() }
+            } else {
+                .Keep
+            }
+        } }
+    }
+}

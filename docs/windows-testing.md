@@ -84,7 +84,49 @@ accepts full repository branch and tag refs (`refs/heads/…` or `refs/tags/…`
 The workflow runs `scripts/windows/provision-tools.ps1` and
 `scripts/windows/test.ps1`. These are the hosted x64 tests again, on a real
 desktop with Hyper-V: a test that needs elevation checks for it as it runs. No
-test creates a VM or drives a window yet, so those are still checked by hand.
+test drives a window yet, so that is still checked by hand. The one test that
+creates a VM is skipped unless asked for; see below.
+
+`winlocalvm`'s check of a host without Hyper-V skips where Hyper-V is present,
+as it is on the hosted x64 runner.
+
+### Hyper-V hardware test
+
+`hardware: create, start, stop, reconcile and remove a real VM`, in
+`src/winlocalvm/hardware_tests.blood`. Without `OMSUBSYS_HYPERV_TESTS=1` it
+skips, and `blood test` counts it under `skipped`. It makes a VM named
+`omsubsys-hardware-test` under `%LOCALAPPDATA%\omsubsys-hyperv-test` and removes
+it again. It has not yet been run on a host with Hyper-V.
+
+It needs Hyper-V enabled, an account in Hyper-V Administrators (or an elevated
+shell) and a bootable generation-2 VHDX, which is copied and not changed:
+
+    $env:OMSUBSYS_HYPERV_TESTS = '1'
+    $env:OMSUBSYS_HYPERV_TEST_IMAGE = 'C:\path\to\image.vhdx'
+    . scripts\windows\env.ps1
+    cd src
+    & $env:BLOOD pkg fetch
+    & $env:BLOOD test winlocalvm -k hardware --show-output
+
+With any image it checks creation, start, the refusal to remove a running VM,
+forced stop and removal. To check the SSH stop and restart too, use an Omarchy
+image whose guest already trusts `%LOCALAPPDATA%\omsubsys\ssh\vm\client.pub`,
+and set `OMSUBSYS_HYPERV_TEST_USER` to its user and
+`OMSUBSYS_HYPERV_TEST_HOST_KEY` to its `ssh-ed25519 <base64>` host key.
+
+### To prove on real Hyper-V before OMS-25 uses `winlocalvm`
+
+None of these has been run.
+
+- Create, start, stop and remove on a real VM.
+- `Type` and `ParentPath` for fixed, dynamic, differencing and checkpoint disks.
+- A profile path with characters outside ASCII.
+- What `ssh` and the guest print when the guest powers off.
+- An unelevated account outside Hyper-V Administrators gets `PermissionDenied`.
+- What Hyper-V lists just after the host reboots.
+
+If the hardware test is cut off, the VM stays: delete `omsubsys-hardware-test` in Hyper-V
+Manager, then the scratch folder.
 
 ## The development VM
 

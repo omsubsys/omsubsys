@@ -1,0 +1,74 @@
+/// The WMI calls Hyper-V is driven through, against classes every Windows has.
+/// Nothing here changes Windows.
+namespace win
+
+@target(os: "windows")
+test "an object's properties read as typed values, text arrays included" {
+    provide { std.Unsafe } { provide { Secure, ComApi, VariantApi, WbemApi } {
+        let names: Vec<str> = ["Version", "NumberOfProcesses", "MUILanguages", "Primary", "OtherTypeDescription"]
+        let values = wmi_get("ROOT\\CIMV2", "Win32_OperatingSystem=@", names.view_of())?
+        assert values[0u64] is .Text { .. }
+        assert values[1u64] is .Int { .. }
+        assert values[2u64] is .Texts { .. }
+        assert values[3u64] == WmiValue.Flag { on: true }
+        assert values[4u64] == WmiValue.Missing
+    } }
+}
+
+@target(os: "windows")
+test "a method takes typed inputs and gives back its outputs" {
+    provide { std.Unsafe } { provide { Secure, ComApi, VariantApi, WbemApi } {
+        // HKEY_LOCAL_MACHINE, as the signed integer WMI takes for a uint32.
+        let params: Vec<WmiParam> = [
+            wmi_param("hDefKey", .Int { number: -2147483646 })
+            wmi_param("sSubKeyName", .Text { text: "SYSTEM\\CurrentControlSet\\Services\\LanmanWorkstation" })
+            wmi_param("sValueName", .Text { text: "DependOnService" })
+        ]
+        let outputs: Vec<str> = ["ReturnValue", "sValue"]
+        let out = wmi_invoke("ROOT\\CIMV2", "StdRegProv", "StdRegProv", "GetMultiStringValue", params.view_of(), outputs.view_of())?
+        assert out[0u64] == WmiValue.Int { number: 0 }
+        assert out[1u64] is .Texts { .. }
+        if out[1u64] is .Texts(items) { assert !items.is_empty() }
+    } }
+}
+
+@target(os: "windows")
+test "an embedded instance is rendered with text, array, flag and 64-bit values" {
+    provide { std.Unsafe } { provide { Secure, ComApi, VariantApi, WbemApi } {
+        let params: Vec<WmiParam> = [
+            wmi_param("IPAddress", .Texts { items: ["10.1.2.3", "fe80::9"] })
+            wmi_param("DHCPEnabled", .Flag { on: false })
+            wmi_param("Index", .Int { number: 7 })
+            wmi_param("Description", .Text { text: "omsubsys <&> test" })
+        ]
+        let text = wmi_render("ROOT\\CIMV2", .Class { name: "Win32_NetworkAdapterConfiguration" }, params.view_of())?
+        assert text.starts_with("<INSTANCE")
+        assert text.contains("<VALUE>10.1.2.3</VALUE><VALUE>fe80::9</VALUE>")
+        // Markup in a value arrives as data.
+        assert text.contains("<![CDATA[omsubsys <&> test]]>")
+        let size: Vec<WmiParam> = [wmi_param("Size", .Long { number: 9_000_000_000u64 })]
+        assert wmi_render("ROOT\\CIMV2", .Class { name: "Win32_LogicalDisk" }, size.view_of())?.contains("9000000000")
+    } }
+}
+
+@target(os: "windows")
+test "a string in an embedded instance's text is read back exactly" {
+    provide { std.Unsafe } { provide { Secure, ComApi, VariantApi, WbemApi } {
+        let paths: Vec<str> = ["C:\\vms\\disk.vhdx", "C:\\vms\\a & b\\it's <x> &amp;.vhdx"]
+        for path in paths {
+            let params: Vec<WmiParam> = [wmi_param("Description", .Text { text: path.clone() })]
+            let text = wmi_render("ROOT\\CIMV2", .Class { name: "Win32_NetworkAdapterConfiguration" }, params.view_of())?
+            assert embedded_text(text, "Description")? == .Some(path.clone())
+            assert embedded_text(text, "Caption")? == .Some("")
+            assert embedded_text(text, "NoSuchProperty")? == .None
+        }
+    } }
+}
+
+@target(os: "windows")
+test "a missing namespace is an error, not a crash" {
+    provide { std.Unsafe } { provide { Secure, ComApi, VariantApi, WbemApi } {
+        let columns: Vec<str> = ["Name"]
+        assert (try wmi_query("ROOT\\omsubsys_no_such_namespace", "SELECT * FROM Msvm_ComputerSystem", columns.view_of())) is .Err(.Os { .. })
+    } }
+}

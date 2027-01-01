@@ -1,0 +1,146 @@
+/// The pure decisions; no Windows, no files.
+namespace winlocalvm
+
+priv fn record(phase: str, hyperv_id: str) -> VmRecord {
+    VmRecord {
+        schema: RECORD_SCHEMA, id: ID, name: "Work", cpus: 4, memory_mib: 4096,
+        base_version: "1.0.0", base_sha256: "ab", base_size_bytes: 10,
+        hyperv_id: hyperv_id.clone(), phase: phase.clone()
+    }
+}
+
+priv fn machine(id: str, mark: str, state: u16) -> HvMachine {
+    HvMachine { id: id.clone(), name: "Work", marker: mark.clone(), state: state, uptime_ms: 600000 }
+}
+
+priv fn addresses(move list: Vec<str>) -> HvGuest { HvGuest { heartbeat: true, addresses: list } }
+
+priv fn ipv4(list: Vec<str>) -> str { usable_ipv4(list.view_of()) ?? "" }
+
+test "only an address someone else could reach is used" {
+    assert ipv4(["fe80::1", "169.254.3.4", "127.0.0.1", "0.0.0.0", "172.20.1.5"]) == "172.20.1.5"
+    assert ipv4(["fe80::1", "169.254.3.4"]) == ""
+    assert ipv4(["300.1.1.1", "1.2.3", "a.b.c.d", "1.2.3.4x"]) == ""
+    assert ipv4(Vec.new<str>()) == ""
+}
+
+test "each Hyper-V and guest answer has one structured state" {
+    let silent = HvGuest { heartbeat: false, addresses: Vec.new<str>() }
+    assert classify(3, 0, silent) == VmState.Stopped
+    assert classify(6, 0, silent) == VmState.Saved
+    assert classify(32769, 0, silent) == VmState.Saved
+    assert classify(32779, 0, silent) == VmState.Saved
+    assert classify(10, 0, silent) == VmState.Starting
+    assert classify(2, 5000, silent) == VmState.Starting
+    assert classify(2, 600000, silent) == VmState.ToolsUnavailable
+    assert classify(2, 600000, addresses(["169.254.1.1"])) == VmState.AddressUnavailable
+    assert classify(2, 600000, addresses(["172.20.1.5"])) == VmState.Running { address: "172.20.1.5" }
+    assert classify(9, 0, silent) is .HyperVError { .. }
+    assert classify(999, 0, silent) is .HyperVError { .. }
+}
+
+test "a VM is ours only with the record's marker" {
+    let theirs: Vec<HvMachine> = [machine("A", "", 3), machine("B", "omsubsys-vm:ffffffffffffffffffffffffffffffff", 3)]
+    assert (try owned_machine(record(PHASE_READY, ""), theirs.view_of())).ok() == .Some(.None)
+    // The recorded id without the marker is refused, not adopted.
+    assert (try owned_machine(record(PHASE_READY, "a"), theirs.view_of())).is_err()
+    let ours: Vec<HvMachine> = [machine("A", marker(ID), 3)]
+    assert (try owned_machine(record(PHASE_READY, "a"), ours.view_of())).ok() == .Some(.Some(0u64))
+    // Two copies and no recorded id: neither is chosen.
+    let copies: Vec<HvMachine> = [machine("A", marker(ID), 3), machine("B", marker(ID), 3)]
+    assert (try owned_machine(record(PHASE_CREATING, ""), copies.view_of())).is_err()
+    // A copy is not the recorded VM.
+    assert (try owned_machine(record(PHASE_READY, "gone"), ours.view_of())).ok() == .Some(.None)
+}
+
+priv fn planned(record_: VmRecord, machines: Vec<HvMachine>, disks: Vec<HvDisk>) -> Option<str> {
+    let files: Vec<str> = ["C:\\vms\\x\\disk.vhdx", "C:\\vms\\x\\seed.iso"]
+    match try plan_remove(record_, machines.view_of(), disks.view_of(), files.view_of()) {
+        .Ok(plan) => .Some(plan.destroy.clone())
+        .Err(_) => .None
+    }
+}
+
+test "removal is planned only for a stopped VM of ours whose files nobody else uses" {
+    let mine = HvDisk { machine: "a", path: "c:/VMS/x/Disk.vhdx" }
+    assert planned(record(PHASE_READY, "A"), [machine("A", marker(ID), 3)], [mine]) == .Some("A")
+    // Running, and saved with unwritten state.
+    assert planned(record(PHASE_READY, "A"), [machine("A", marker(ID), 2)], []) == .None
+    assert planned(record(PHASE_READY, "A"), [machine("A", marker(ID), 32769)], []) == .None
+    // Not ours.
+    assert planned(record(PHASE_READY, "A"), [machine("A", "", 3)], []) == .None
+    // Someone else's VM has our disk attached, in any case or slash style.
+    let other = HvDisk { machine: "Z", path: "C:\\vms\\x\\disk.vhdx" }
+    assert planned(record(PHASE_READY, "A"), [machine("A", marker(ID), 3)], [other]) == .None
+    let held = HvDisk { machine: "Z", path: "c:/vms/X/SEED.ISO" }
+    assert planned(record(PHASE_READY, ""), [], [held]) == .None
+    // Nothing in Hyper-V: only files to delete.
+    assert planned(record(PHASE_READY, "A"), [], []) == .Some("")
+}
+
+test "recovery after a crash follows the record's phase and what exists" {
+    let ours: Vec<HvMachine> = [machine("A", marker(ID), 3)]
+    let none = Vec.new<HvMachine>()
+    assert recovery(record(PHASE_CREATING, ""), true, ours.view_of()) == Recovery.Abandon
+    assert recovery(record(PHASE_DEFINING, ""), true, ours.view_of()) == Recovery.Abandon
+    assert recovery(record(PHASE_DEFINING, ""), true, none.view_of()) == Recovery.Unfinished
+    // A removal that never destroyed the VM is given up, not finished.
+    assert recovery(record(PHASE_REMOVING, "A"), true, ours.view_of()) == Recovery.CancelRemove
+    assert recovery(record(PHASE_REMOVING, "A"), false, none.view_of()) == Recovery.UnconfirmedRemove
+    assert recovery(record(PHASE_DESTROYED, "A"), false, none.view_of()) == Recovery.FinishRemove
+    assert recovery(record(PHASE_DISCARDING, ""), true, none.view_of()) == Recovery.FinishRemove
+    assert recovery(record(PHASE_DISCARDING, ""), true, ours.view_of()) == Recovery.Abandon
+    assert recovery(record(PHASE_READY, "A"), true, ours.view_of()) == Recovery.Keep
+    assert recovery(record(PHASE_READY, ""), true, ours.view_of()) == Recovery.Adopt { hyperv_id: "A" }
+    assert recovery(record(PHASE_READY, "A"), true, none.view_of()) == Recovery.MachineMissing
+    assert recovery(record(PHASE_READY, "A"), false, ours.view_of()) == Recovery.DiskMissing
+    let stranger: Vec<HvMachine> = [machine("A", "", 3)]
+    assert recovery(record(PHASE_READY, "A"), true, stranger.view_of()) is .Blocked { .. }
+    assert recovery(record("upgrading", "A"), true, ours.view_of()) is .Blocked { .. }
+}
+
+test "only proof that the command never ran shortens the wait" {
+    let proof: Vec<str> = [
+        "dev@172.20.1.5: Permission denied (publickey)."
+        "ssh: connect to host 172.20.1.5 port 22: Connection refused"
+        "sudo: a password is required"
+    ]
+    for said in proof { assert never_ran(said) }
+    let unclear: Vec<str> = [
+        ""
+        "The command failed."
+        "ssh did not answer."
+        "Received disconnect from 172.20.1.5 port 22:11: disconnected by user"
+        "Timeout, server 172.20.1.5 not responding."
+        "Connection to 172.20.1.5 closed by remote host."
+        // polkit refusing the first attempt says nothing about the sudo after it.
+        "Failed to power off system via logind: Interactive authentication required."
+        "Failed to power off system via logind: Access denied"
+    ]
+    for said in unclear { assert !never_ran(said) }
+}
+
+priv fn disk_property(name: str, value: str) -> str { "<PROPERTY NAME=\"$name\" TYPE=\"string\"><VALUE>$value</VALUE></PROPERTY>" }
+
+priv fn parent_read(settings: str) -> Option<str> {
+    match try parent_in(settings) {
+        .Ok(parent) => .Some(parent.clone())
+        .Err(_) => .None
+    }
+}
+
+test "only a differencing disk needs a parent, and it must name one" {
+    let parent = disk_property("ParentPath", "C:\\base.vhdx")
+    // Fixed and dynamic disks, with or without the property.
+    assert parent_read(disk_property("Type", "2")) == .Some("")
+    assert parent_read("${disk_property("Type", "3")}${disk_property("ParentPath", "")}") == .Some("")
+    assert parent_read("${disk_property("Type", "4")}${parent}") == .Some("C:\\base.vhdx")
+    assert parent_read(disk_property("Type", "4")) == .None
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "")}") == .None
+    assert parent_read("${disk_property("Type", "0")}${parent}") == .None
+    assert parent_read(parent) == .None
+    // A numeric character reference is refused; inside CDATA it is just text.
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "C:\\a&#233;.vhdx")}") == .None
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "C:\\a&#xE9;.vhdx")}") == .None
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "<![CDATA[C:\\a&#1;.vhdx]]>")}") == .Some("C:\\a&#1;.vhdx")
+}

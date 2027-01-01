@@ -4,7 +4,7 @@ namespace winhyperv
 @target(os: "windows")
 test "the probe reads the host and evaluates it" {
     provide { std.Unsafe } {
-        provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, HostApi } {
+        provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, HostApi, TokenApi } {
             let s = probe_host()?
             let r = evaluate_host(s)
             let _ = dbg(snapshot_json(s))
@@ -22,7 +22,7 @@ test "the probe reads the host and evaluates it" {
 @target(os: "windows")
 test "dismapi loads and, when elevated, reads a feature without changing it" {
     provide { std.Unsafe } {
-        provide { win.Secure, HostApi, SetupApi, DismApi } {
+        provide { win.Secure, HostApi, TokenApi, SetupApi, DismApi } {
             let path = dismapi_path()?
             assert std.text.lower(path).ends_with("\\system32\\dismapi.dll")
             let dism = load_dism()?
@@ -39,7 +39,7 @@ test "dismapi loads and, when elevated, reads a feature without changing it" {
 @target(os: "windows")
 test "the group name comes from its SID and the session has a user" {
     provide { std.Unsafe } {
-        provide { win.Secure, HostApi, SetupApi } {
+        provide { win.Secure, HostApi, TokenApi, SetupApi } {
             assert !win.narrow(group_name_of(HYPERV_ADMIN_GROUP_SID)?.view_of()).is_empty()
             // An SSH session has no WTS user; a desktop one does. Either is a clean answer.
             let _ = dbg(try interactive_user())
@@ -66,5 +66,13 @@ test "a state record round-trips through the owner-only app data file" {
             assert !std.sys.Fs.exists(app.root)?
             done?
         }
+    } }
+}
+
+@target(os: "windows")
+test "the token's rights are read without listing any group" {
+    // No `HostApi` here, so this cannot compile if the group listing comes back.
+    provide { std.Unsafe } { provide { win.Secure, TokenApi } {
+        let _ = token_can_manage()?
     } }
 }

@@ -1,0 +1,102 @@
+/// The parts of `HyperV.Wmi` that work on any Windows. The first test skips
+/// where Hyper-V is present; see `hardware_tests`.
+namespace winlocalvm
+
+@target(os: "windows")
+test "without Hyper-V every read is a clean error and the state says so" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
+        let columns: Vec<str> = ["Name"]
+        if (try win.wmi_query("ROOT\\virtualization\\v2", "SELECT * FROM Msvm_VirtualSystemManagementService", columns.view_of())).is_ok() {
+            std.test.skip("Hyper-V is present")
+            return
+        }
+        provide { HyperV.Wmi } {
+            assert (try HyperV.machines()) is .Err(_)
+            assert (try HyperV.attached_disks()) is .Err(_)
+            assert (try HyperV.disk_parent("C:\\no-such.vhdx")) is .Err(_)
+            assert !HyperV.host()?.can_manage
+            let temp = std.r#test.TempDir.with_prefix("vms")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let store = VmStore.open("${temp.path()}\\vms")?
+            // No record: missing, without asking Hyper-V anything.
+            assert status(store, "0123456789abcdef0123456789abcdef") == VmState.Missing
+            // By the token where the account has no rights, by WMI otherwise.
+            assert (try reconcile(store)) is .Err(_)
+        }
+    } } }
+}
+
+@target(os: "windows")
+test "a guest command's failure is reported, and success is silence" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
+        provide { HyperV.Wmi } {
+            let cmd = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\cmd.exe"
+            assert HyperV.run_guest_command([cmd.clone(), "/d", "/c", "exit 0"]) == ""
+            assert HyperV.run_guest_command([cmd.clone(), "/d", "/c", "echo no such host 1>&2 & exit 3"]).contains("no such host")
+        }
+    } } }
+}
+
+/// Runs the real `ssh.exe` through `run_ssh`, which has it log to a file: these
+/// tests may run over SSH, where an error on a piped stderr hangs it. It never gets as far as logging in: nothing is
+/// pinned, so a server that answers is refused.
+@target(os: "windows")
+@timeout(ms: 90000)
+test "ssh.exe takes the endpoint's options and refuses an unpinned host" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
+        provide { HyperV.Wmi } {
+            let temp = std.r#test.TempDir.with_prefix("vm keys")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let paths = omcore.paths()
+            assert !paths.ssh.is_empty()
+            let endpoint = omcore.VmEndpoint {
+                address: "127.0.0.1", user: "nobody", alias: "omsubsys-0123456789abcdef0123456789abcdef",
+                known_hosts: "${temp.path()}\\known_hosts"
+            }
+            std.sys.write_text(endpoint.known_hosts, "")?
+            let argv = omcore.vm_endpoint_argv(paths, endpoint, .Interactive, "true")
+            let log = "${temp.path()}\\ssh.log"
+            let said = run_ssh(log.clone(), argv)?
+            assert !std.sys.Fs.exists(log)?
+            // With no SSH server listening the connection is refused instead.
+            assert said.contains("Host key verification failed") || said.contains("port 22")
+        }
+    } } }
+}
+
+@target(os: "windows")
+test "only a disk that is certainly not there counts as missing" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
+        provide { HyperV.Wmi } {
+            let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            assert HyperV.disk_present("$system\\System32\\cmd.exe")?
+            assert !HyperV.disk_present("$system\\no-such.vhdx")?
+            assert !HyperV.disk_present("$system\\no-such\\child.vhdx")?
+            let doubtful: Vec<str> = [
+                "$system\\a|b.vhdx"
+                "Q:\\no-such-drive.vhdx"
+                "\\\\localhost\\no-such-share\\x.vhdx"
+            ]
+            for path in doubtful { assert (try HyperV.disk_present(path)) is .Err(_) }
+        }
+    } } }
+}
+
+@target(os: "windows")
+test "a file with a path over 260 characters is still found" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
+        provide { HyperV.Wmi } {
+            let temp = std.r#test.TempDir.with_prefix("long")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let folder = temp.path().clone()
+            for _ in 0u64..6u64 { folder = "$folder\\abcdefghijklmnopqrstuvwxyz0123456789abcdefghijklmnopqrstuvwxyz" }
+            std.sys.Fs.make_dir_all(folder)?
+            let file = "$folder\\disk.vhdx"
+            std.sys.write_text(file, "x")?
+            assert file.len() > 260
+            assert HyperV.disk_present(file)?
+            std.sys.Fs.remove(file)?
+            assert !HyperV.disk_present(file)?
+        }
+    } } }
+}
