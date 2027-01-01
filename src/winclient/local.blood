@@ -94,6 +94,7 @@ pub fn vm_kind(phase: str, state: winlocalvm.VmState) -> (panels.VmKind, str, st
         .Missing => (.Missing, "", "")
         .Stopped => (.Stopped, "", "")
         .Saved => (.Saved, "", "")
+        .Paused => (.Paused, "", "")
         .Starting => (.Starting, "", "")
         .Running { address } => (.Running, "", address.clone())
         .ToolsUnavailable => (.Offline, "The VM is on, but its integration services are not answering yet.", "")
@@ -125,7 +126,7 @@ pub struct Progressed { pub id: str, pub stage: panels.Stage, pub done: u64, pub
 pub enum LocalAnswer {
     Host(panels.HostReport)
     Setup(str)
-    Built { id: str, error: str, needs_power_off: bool }
+    Built { id: str, error: str, warning: str, needs_power_off: bool }
     Status(Vec<panels.VmInfo>)
     Acted { id: str, error: str }
     Removed { id: str, removal: panels.Removal }
@@ -202,10 +203,26 @@ priv fn probe(windows_user: str, processors: str, fresh_id: str) -> panels.HostR
 
 /// Raises the helper's UAC prompt. The caller waits for it off the UI thread.
 pub fn launch_setup(here: str) -> winhyperv.ElevatedProcess
-    needs { winhyperv.UacApi, win.Kernel, std.Unsafe }
+    needs { winhyperv.UacApi, win.Secure, win.Kernel, std.Unsafe }
     fails { winhyperv.UacError }
 {
+    // What runs elevated must not be something another account could replace.
+    let problem = helper_problem(here)
+    if !problem.is_empty() { fail winhyperv.UacError.InvalidProgram { why: problem.clone() } }
     winhyperv.build_uac_launch("$here\\omsubsys-hyperv-helper.exe", .Setup)?.launch()?
+}
+
+/// Why the setup helper in `here` must not be run elevated, or "".
+pub fn helper_problem(here: str) -> str needs { win.Secure } {
+    for path in [here.clone(), "$here\\omsubsys-hyperv-helper.exe"] {
+        match try win.writable_by_others(path) {
+            .Ok(open) => if open {
+                return "other users can write to $path. Put omsubsys in a folder only you can write, such as one under %LOCALAPPDATA%"
+            }
+            .Err(e) => return "could not check who can write to $path. $e"
+        }
+    }
+    ""
 }
 
 pub fn setup_not_started(e: winhyperv.UacError) -> str {
@@ -374,7 +391,7 @@ priv fn requirements() -> vmcontract.CompatibilityRequirements {
 
 // ---- Setting a VM up --------------------------------------------------------
 
-priv struct Built { error: str = "", needs_power_off: bool = false }
+priv struct Built { error: str = "", warning: str = "", needs_power_off: bool = false }
 
 priv fn build_vm(job: LocalJob, id: str, name: str, user: str, specs: omcore.VmSpecs, force_off: bool) -> Built
     needs { winlocalvm.HyperV, winlocalvm.GuestLink, win.Secure, win.HttpApi, winvm.DiskApi, std.sys.Fs, std.sys.Clock }
@@ -413,8 +430,7 @@ priv fn build_vm(job: LocalJob, id: str, name: str, user: str, specs: omcore.VmS
         if !(outcome.stage == .Preparing && outcome.error.contains("busy")) || tries >= 20u64 || set(job.cancel) { break outcome }
         win.Kernel.sleep(500u32)
     }
-    let error: str = if outcome.seed_media.is_empty() { outcome.error.clone() } else { "${outcome.error} ${outcome.seed_media}" }
-    Built { error: error.clone(), needs_power_off: outcome.stage == .NeedsPowerOff }
+    Built { error: outcome.error.clone(), warning: outcome.seed_media.clone(), needs_power_off: outcome.stage == .NeedsPowerOff }
 }
 
 // ---- Looking and acting -----------------------------------------------------
@@ -428,6 +444,9 @@ priv fn info_of(store: winlocalvm.VmStore, id: str) -> panels.VmInfo needs { win
     let .Some(record) = move found else { return panels.VmInfo { id: id.clone(), kind: .NotCreated } }
     let state = if record.phase == winlocalvm.PHASE_READY { winlocalvm.status(store, id) } else { winlocalvm.VmState.Missing }
     let (kind, why, address) = vm_kind(record.phase, state)
+    // Its key is on disk only while the VM may be reached. A failure leaves it
+    // for the next look.
+    if kind == .Stopped || kind == .Saved || kind == .Missing { let _ = try winlocalvm.remove_client_key(store, id) }
     let set_up = match try winlocalvm.setup_finished(store, id) {
         .Ok(done) => done
         .Err(_) => false
@@ -526,8 +545,8 @@ priv fn answer(job: LocalJob) -> LocalAnswer
         .Build { id, name, user, specs, force_off } => {
             let built = try build_vm(job, id, name, user, specs, force_off)
             match move built {
-                .Ok(b) => .Built { id: id.clone(), error: b.error.clone(), needs_power_off: b.needs_power_off }
-                .Err(e) => .Built { id: id.clone(), error: e.message(), needs_power_off: false }
+                .Ok(b) => .Built { id: id.clone(), error: b.error.clone(), warning: b.warning.clone(), needs_power_off: b.needs_power_off }
+                .Err(e) => .Built { id: id.clone(), error: e.message(), warning: "", needs_power_off: false }
             }
         }
         // `panels` keeps the flag and sets it; nothing to run.

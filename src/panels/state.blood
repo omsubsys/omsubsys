@@ -57,6 +57,7 @@ pub enum Msg {
     RetrySetup
     PowerOffRetry
     ConfirmVm
+    CancelVm
     OpenTerminal
     ShowPassword
     HidePassword
@@ -435,6 +436,7 @@ pub fn State.tick(mut s: State, now: u64) -> bool {
     }
     s.probe_when_due(now)
     s.watch_vms(now)
+    s.settle_confirm(now)
     moved
 }
 
@@ -673,11 +675,14 @@ pub fn State.update(mut s: State, move event: Event) needs { std.sys.Fs } {
                 s.top = omcore.scroll_top(s.top, s.cursor, s.shown.len(), launcher_rows(s))
             }
             .Submit => s.open_app(s.cursor)
-            .Escape | .Close => s.visible = false
+            .Escape | .Close => {
+                s.forget_password()
+                s.visible = false
+            }
             .Tick => {}
             .AddLocal | .Customize | .Step { .. } | .CreateVm | .CheckHost | .SetupHyperV | .CancelJob | .StartVm | .StopVm
                 | .RestartVm | .ForceOffVm | .DiscardSaved | .RemoveVm | .RetrySetup | .PowerOffRetry | .ConfirmVm | .OpenTerminal
-                | .ShowPassword | .HidePassword | .CopyPassword => s.local_update(msg)
+                | .ShowPassword | .HidePassword | .CopyPassword | .CancelVm => s.local_update(msg)
             _ => s.machines_update(msg)
         }
     }

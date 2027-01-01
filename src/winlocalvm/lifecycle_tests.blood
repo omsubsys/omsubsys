@@ -558,6 +558,9 @@ test "a finished VM that Hyper-V does not list keeps its disk until told otherwi
         assert there(in_vm(l, DISK_FILE))
         FakeHost.put(off(GUID, marker(ID)))
         assert reconcile(l.store)? == [Finding.RemoveCancelled { id: ID }]
+        // Listed again: consent to remove a missing VM does not destroy it.
+        assert (try remove(l.store, ID, .RemoveAnyway)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE))
         FakeHost.forget(GUID)
         remove(l.store, ID, .RemoveAnyway)?
         assert !there("${l.store.root}\\$ID")

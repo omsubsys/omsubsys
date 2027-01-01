@@ -138,7 +138,7 @@ priv fn raise(flag: std.sync.Shared<std.sync.Atomic<bool>>) { flag.with({ f => s
 
 /// Starts the worker thread of one local VM command.
 priv fn run_local(mut s: panels.State, host: Host, mut locals: Locals, move command: panels.LocalCommand)
-    needs { std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, LocalApis, winhyperv.UacApi, winlocalvm.HyperV, winlocalvm.GuestLink, std.Unsafe }
+    needs { std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Fs, std.sys.Env, std.sys.Random, win.Secure, LocalApis, winhyperv.UacApi, winlocalvm.HyperV, winlocalvm.GuestLink, std.Unsafe }
 {
     // `panels` only sends these with the switch on.
     if !s.caps.local_vms { return }
@@ -204,7 +204,7 @@ priv fn run_local(mut s: panels.State, host: Host, mut locals: Locals, move comm
 priv fn never_ran(mut s: panels.State, command: panels.LocalCommand) needs { std.sys.Fs } {
     let why: str = "Could not start a worker thread."
     match command {
-        .Build { id, .. } => s.local_built(id, why, false)
+        .Build { id, .. } => s.local_built(id, why, "", false)
         .Start { id } | .Stop { id, .. } | .Restart { id, .. } | .ForceOff { id } => s.local_acted(id, why)
         .Remove { id, .. } => s.local_removed(id, .Failed(why.clone()))
         .Status { .. } => s.local_status(Vec.new<panels.VmInfo>())
@@ -214,7 +214,7 @@ priv fn never_ran(mut s: panels.State, command: panels.LocalCommand) needs { std
 
 /// Passes on what the threads have said; true when the window changed.
 priv fn hear(mut s: panels.State, mut locals: Locals, window: u64) -> bool
-    needs { std.sys.Fs, std.sys.Threads, win.Shell, win.Clip, win.Kernel, std.Unsafe }
+    needs { std.sys.Fs, std.sys.Env, std.sys.Threads, win.Shell, win.Clip, win.Kernel, std.Unsafe }
 {
     let changed = false
     loop {
@@ -245,19 +245,22 @@ priv fn hear(mut s: panels.State, mut locals: Locals, window: u64) -> bool
         match std.sys.Thread.join(move job) {
             .Host(report) => s.local_host(report)
             .Setup(error) => s.local_setup(error)
-            .Built { id, error, needs_power_off } => s.local_built(id, error, needs_power_off)
+            .Built { id, error, warning, needs_power_off } => s.local_built(id, error, warning, needs_power_off)
             .Status(found) => s.local_status(found)
             .Acted { id, error } => s.local_acted(id, error)
             .Removed { id, removal } => s.local_removed(id, removal)
             .Password { id, copy, password, error } => if copy && error.is_empty() {
                 // Only ever after a press of Copy.
-                let copied = win.clipboard_write(window, password)
+                // Kept out of clipboard history, and given to this VM's viewers only.
+                let copied = win.clipboard_write_secret(window, password, id)
                 s.local_copied(if copied { "" } else { "Could not copy the password." })
             } else {
                 s.local_password(id, password, error)
             }
             .Terminal { argv, error } => {
-                let started = error.is_empty() && win.launch_console(argv.view_of())
+                // CREATE_NEW_CONSOLE
+                let cmd = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\cmd.exe"
+                let started = error.is_empty() && win.launch_console_held(cmd, argv.view_of(), 0x00000010u32)
                 s.local_terminal(if !error.is_empty() { error.clone() } else if started { "" } else { "Could not open a terminal." })
             }
         }
@@ -327,12 +330,15 @@ priv fn serve(class: str, local_vms: bool) -> u8
     r.set_idle_wait_ms(100u64)
     let opened = false
     let quit = false
+    // Quitting, with the windows gone, until the local VM work has ended: a
+    // stop or a forced off is not waited for on a window that is on screen.
+    let leaving = false
     let was_active = false
     let manager = 0u64
     let manager_height = 0
     let shown = false
     let manager_shown = false
-    while !quit && !r.should_exit() {
+    while !r.should_exit() && !(leaving && locals.jobs.len() == 0u64 && s.wanted.is_empty()) {
         r.sh.clear()
         // A window is made a panel while still hidden, so it never flashes.
         let managing = manager != 0u64
@@ -422,9 +428,30 @@ priv fn serve(class: str, local_vms: bool) -> u8
             match status_menu(mut s, host, tray) {
                 .Show => s.show_launcher()
                 .Manage => s.open_machines()
-                .Quit => quit = true
+                // While a VM is being set up, it asks first.
+                .Quit => if s.request_quit() { quit = true }
                 _ => {}
             }
+            changed = true
+        }
+        if asked == win.TRAY_SHOW && leaving {
+            // Wanted after all.
+            leaving = false
+            let old = std.mem.replace(mut locals.quit, new_flag())
+            std.sync.Shared.release_atomic(move old)
+        }
+        if s.local.quit_now {
+            s.local.quit_now = false
+            quit = true
+        }
+        if quit {
+            quit = false
+            leaving = true
+            raise(locals.cancel)
+            raise(locals.quit)
+            s.visible = false
+            s.show_pending = false
+            s.manage.open = false
             changed = true
         }
         // Only the window with the progress bar, and only when the bar moves.

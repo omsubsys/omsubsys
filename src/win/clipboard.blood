@@ -10,6 +10,7 @@ pub shareable extern service Clip {
     fn data(format: u32) -> u64 = "GetClipboardData";
     fn set_data(format: u32, handle: u64) -> u64 = "SetClipboardData";
     fn sequence() -> u32 = "GetClipboardSequenceNumber";
+    fn register_format(name: u64) -> u32 = "RegisterClipboardFormatW";
     fn global_alloc(flags: u32, bytes: u64) -> u64 = "GlobalAlloc";
     fn global_free(handle: u64) -> u64 = "GlobalFree";
     fn global_lock(handle: u64) -> u64 = "GlobalLock";
@@ -65,4 +66,109 @@ pub fn clipboard_write(owner: u64, text: str) -> bool needs { Clip, Kernel, std.
     }
     if !written { let _ = Clip.global_free(handle) }
     written
+}
+
+/// Names the one VM a secret on the clipboard may be typed into.
+priv const SECRET_FOR: str = "omsubsys.secret-for"
+
+/// The formats that keep a copy out of clipboard history and cloud sync, as
+/// Windows documents them: the first by being there, the others by a zero.
+priv const KEPT_OUT: str = "ExcludeClipboardContentFromMonitorProcessing"
+priv const NO_HISTORY: str = "CanIncludeInClipboardHistory"
+priv const NO_CLOUD: str = "CanUploadToCloudClipboard"
+
+priv fn format_of(name: str) -> u32 needs { Clip, Kernel, std.Unsafe } {
+    let wide = wide_alloc(name)
+    let format = Clip.register_format(wide)
+    free(wide)
+    format
+}
+
+/// The ids of the formats a secret is written with; each is nonzero.
+pub fn secret_formats() -> Vec<u32> needs { Clip, Kernel, std.Unsafe } {
+    [format_of(KEPT_OUT), format_of(NO_HISTORY), format_of(NO_CLOUD), format_of(SECRET_FOR)]
+}
+
+/// A movable block holding `units`, or 0. The caller frees it unless the
+/// clipboard takes it.
+priv fn block_of(units: [u16]) -> u64 needs { Clip, std.Unsafe } {
+    // GMEM_MOVEABLE
+    let handle = Clip.global_alloc(2u32, units.len() * 2u64)
+    if handle == 0u64 { return 0u64 }
+    let at = Clip.global_lock(handle)
+    if at == 0u64 {
+        let _ = Clip.global_free(handle)
+        return 0u64
+    }
+    let p = std.ffi.MutPtr.from_raw<u16>(at)
+    for i in 0u64..units.len() { p.write_at(i, units[i]) }
+    let _ = Clip.global_unlock(handle)
+    handle
+}
+
+/// Puts one format on the open clipboard.
+priv fn give(format: u32, units: [u16]) -> bool needs { Clip, std.Unsafe } {
+    if format == 0u32 { return false }
+    let handle = block_of(units)
+    if handle == 0u64 { return false }
+    if Clip.set_data(format, handle) != 0u64 { return true }
+    let _ = Clip.global_free(handle)
+    false
+}
+
+/// `text` on the clipboard, kept out of its history and of cloud sync, and
+/// marked as only for the VM `owner`. Nothing is left there unless all of it was
+/// written.
+pub fn clipboard_write_secret(owner: u64, text: str, only_for: str) -> bool needs { Clip, Kernel, std.Unsafe } {
+    let formats = secret_formats()
+    let units = wide(text)
+    let guest = wide(only_for)
+    let zero: Vec<u16> = [0u16, 0u16]
+    if !open_patiently(owner) { return false }
+    let _ = Clip.empty()
+    // The marks first: the text is never there without them.
+    let written = give(formats[0u64], zero.view_of()) && give(formats[1u64], zero.view_of())
+        && give(formats[2u64], zero.view_of()) && give(formats[3u64], guest.view_of())
+        && give(UNICODE_TEXT, units.view_of())
+    if !written { let _ = Clip.empty() }
+    let _ = Clip.close()
+    written
+}
+
+/// Whether a viewer of the VM `guest` ("" for another machine) may send a
+/// clipboard marked for `marked`.
+pub fn may_paste_into(marked: Option<str>, guest: str) -> bool {
+    match marked {
+        .Some(only) => !guest.is_empty() && only == guest
+        .None => true
+    }
+}
+
+/// `clipboard_read` for a viewer: nothing when the text is a secret of another
+/// machine.
+pub fn clipboard_read_for(owner: u64, guest: str) -> Option<str> needs { Clip, Kernel, std.Unsafe } {
+    let mark = format_of(SECRET_FOR)
+    if !open_patiently(owner) { return .None }
+    let marked: Option<str> = .None
+    let handle = Clip.data(mark)
+    if handle != 0u64 {
+        let at = Clip.global_lock(handle)
+        if at != 0u64 {
+            marked = .Some(wide_at(at))
+            let _ = Clip.global_unlock(handle)
+        }
+    }
+    let text: Option<str> = .None
+    if may_paste_into(marked, guest) {
+        let data = Clip.data(UNICODE_TEXT)
+        if data != 0u64 {
+            let at = Clip.global_lock(data)
+            if at != 0u64 {
+                text = .Some(wide_at(at))
+                let _ = Clip.global_unlock(data)
+            }
+        }
+    }
+    let _ = Clip.close()
+    text
 }

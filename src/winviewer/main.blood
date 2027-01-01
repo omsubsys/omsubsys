@@ -51,6 +51,14 @@ priv fn Agent.run(a: Agent, remote: str) -> Vec<str> {
     }
 }
 
+/// The local VM's id, or "".
+priv fn Agent.guest(a: Agent) -> str {
+    match a.vm {
+        .Some(route) => route.endpoint.alias.replace("omsubsys-", "")
+        .None => ""
+    }
+}
+
 /// What a person is told the machine is.
 priv fn Agent.machine(a: Agent) -> str { if a.vm is .Some(_) { "your VM" } else { a.host.name() } }
 
@@ -304,7 +312,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
                             errors.push(LIMIT_NOTICE.clone())
                         } else {
                             let attach: Vec<str> = ["attach-app", agent.token.clone(), id.clone(), app.clone()]
-                            if open_remote(agent.argv(attach.view_of()), agent.machine(), app, factory, owner, windows.len() > 0, id.clone()) is .Some(remote) {
+                            if open_remote(agent.argv(attach.view_of()), agent.machine(), app, factory, owner, windows.len() > 0, id.clone(), agent.guest()) is .Some(remote) {
                                 windows.push_linear(remote)
                                 opened = true
                             } else {

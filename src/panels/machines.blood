@@ -72,14 +72,24 @@ pub fn manage_height(s: State) -> i32 {
         .List => 256 + list_height(s)
         .Add | .Edit => 330
         .Create => if s.local.host.kind == .Ready && s.local.advanced { 540 } else { 380 }
-        .Details => if s.manage.connecting is .Some(_) {
+        .Details => if s.local.confirm != .Nothing {
+            vm_height(s)
+        } else if s.manage.connecting is .Some(_) {
             330
         } else if local_id(s, s.manage.at) is .Some(id) {
-            if job_for(s, id) || acting_on(s, id).is_some() { 330 } else { 440 }
+            if job_for(s, id) || acting_on(s, id).is_some() { 330 } else { vm_height(s) }
         } else {
             400
         }
     }
+}
+
+/// A VM's page is taller when it has an error to show.
+priv fn vm_height(s: State) -> i32 {
+    if local_id(s, s.manage.at) is .Some(id) {
+        if failure_for(s, id).is_some() { return 476 }
+    }
+    440
 }
 
 pub fn State.open_machines(mut s: State) {
@@ -132,8 +142,10 @@ pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
             s.forget_password()
         }
         .MachineEscape => if s.manage.confirming {
+            s.forget_password()
             s.machines_update(.CancelRemove)
         } else if shown == .List || shown == .Empty || busy {
+            s.forget_password()
             s.manage.open = false
         } else {
             s.show_list()
@@ -224,13 +236,15 @@ pub fn State.machines_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
         .Machine { .. } | .ConnectTo { .. } | .MachineWheelUp | .MachineWheelDown => {}
         _ => s.reveal()
     }
-    // Only a form has a field to give the keyboard.
-    if (!s.manage.open || (screen(s) != .Add && screen(s) != .Edit)) && s.focus != "search" { s.focus = "" }
+    // Only a form has a field to give the keyboard, and a question its Cancel.
+    if (!s.manage.open || (screen(s) != .Add && screen(s) != .Edit)) && s.focus != "search"
+        && !(s.manage.open && s.local.confirm != .Nothing) { s.focus = "" }
 }
 
 /// Reads the highlighted machine's apps, installing the agent first if asked.
 priv fn State.begin_connect(mut s: State, install: bool) {
     let at = s.manage.at
+    s.forget_password()
     if s.manage.connecting is .Some(_) || s.manage.confirming || at >= s.machines.len() || read_only(s, at) || vm_busy(s, at) { return }
     if is_vm(s, at) {
         let info = vm_info(s, at)

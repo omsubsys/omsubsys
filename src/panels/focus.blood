@@ -13,7 +13,7 @@ pub enum Pane {
 /// moved by Tab stays where it is. True when the window needs drawing again.
 pub fn keep_focus(mut s: State, mut r: ui.app.Runner<Pane, Event>, mut was_active: bool) -> bool needs { ui.WindowHost } {
     let typing = screen(s) == .Add || screen(s) == .Edit
-    let pane: Pane = if s.manage.open && typing && !s.focus.is_empty() && s.focus != "search" { .Machines } else { .Launcher }
+    let pane: Pane = if s.manage.open && ((typing && !s.focus.is_empty() && s.focus != "search") || s.focus == "cancel") { .Machines } else { .Launcher }
     let changed = false
     let active = (r.window(.Launcher)).map({ move w => w.focused }) ?? false
     if active && !was_active { s.focus = "search" }

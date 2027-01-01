@@ -365,7 +365,7 @@ pub fn wait_for_tools(store: VmStore, id: str, timeout_ms: u64, cancel: std.sync
     loop {
         let state = status(store, id)
         match state {
-            .Running { .. } | .Missing | .Stopped | .Saved | .PermissionDenied { .. } => return state
+            .Running { .. } | .Missing | .Stopped | .Saved | .Paused | .PermissionDenied { .. } => return state
             _ => {}
         }
         if waited >= timeout_ms || cancel.with({ flag => std.sync.Atomic.load(flag, .SeqCst) }) { return state }
@@ -677,7 +677,9 @@ pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.s
     defer std.sys.Fs.close_quiet(move setting_up)
     let held = lock(store, id)?
     defer std.sys.Fs.close_quiet(move held)
-    remove_locked(store, id, missing, true)?
+    // `.RemoveAnyway` is consent to lose the disk of a VM that is not there, not
+    // to destroy one that has turned up since.
+    remove_locked(store, id, missing, missing != .RemoveAnyway)?
 }
 
 // Reconcile.

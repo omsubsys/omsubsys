@@ -69,6 +69,17 @@ priv fn acted(mut s: State) -> str {
 
 priv fn press(mut s: State, msg: Msg) needs { std.sys.Fs } { s.update(.Plain(msg)) }
 
+/// The question has been on screen longer than a double click.
+priv fn settle(mut s: State) {
+    s.settle_confirm(1_000_000_000u64)
+    s.settle_confirm(1_700_000_000u64)
+}
+
+priv fn yes(mut s: State) needs { std.sys.Fs } {
+    settle(mut s)
+    press(mut s, .ConfirmVm)
+}
+
 /// A saved VM on its page, as the platform last saw it.
 priv fn page(name: str, kind: VmKind, set_up: bool) -> State needs { std.sys.Env, std.sys.Fs } {
     let s = fresh(name, true)
@@ -164,7 +175,8 @@ test "the form suggests settings for this PC and keeps within it" {
         for _ in 0..40 { press(mut s, .Step { spec: .Cpus, up: true }) }
         for _ in 0..40 { press(mut s, .Step { spec: .Memory, up: true }) }
         for _ in 0..40 { press(mut s, .Step { spec: .Disk, up: false }) }
-        assert s.local.cpus == 16u32 && s.local.memory_gib == 28u32 && s.local.disk_gib == 32u32
+        // The disk never goes below the image's.
+        assert s.local.cpus == 16u32 && s.local.memory_gib == 28u32 && s.local.disk_gib == IMAGE_DISK_GIB
         for _ in 0..40 { press(mut s, .Step { spec: .Cpus, up: false }) }
         assert s.local.cpus == 4u32
         s.update(.User("Root"))
@@ -228,7 +240,7 @@ test "a finished setup opens the apps if its page is still up" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = creating("finished")
         s.wanted.clear()
-        s.local_built(ID, "", false)
+        s.local_built(ID, "", "", false)
         assert s.local.job is .None && s.manage.connecting is .Some(_)
         let queued = taken(mut s)
         assert queued.contains("list omsubsys-$ID") && queued.contains("reconcile")
@@ -246,7 +258,7 @@ test "a setup is cancelled except while Hyper-V is creating, then retried" {
         press(mut s, .CancelJob)
         press(mut s, .CancelJob)
         assert acted(mut s) == "cancel"
-        s.local_built(ID, "The wait was cancelled.", false)
+        s.local_built(ID, "The wait was cancelled.", "", false)
         let .Some(failed) = failure_for(s, ID) else { assert false; return }
         assert failed.error == "Setup was cancelled. Choose Retry setup to carry on."
         assert s.local.job is .None
@@ -260,7 +272,7 @@ test "a failed setup shows why and retries; turning off for a retry is asked eve
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = creating("failed")
         s.wanted.clear()
-        s.local_built(ID, "The disk is full.", false)
+        s.local_built(ID, "The disk is full.", "", false)
         let .Some(failed) = failure_for(s, ID) else { assert false; return }
         assert failed.error == "The disk is full." && !failed.needs_power_off
         press(mut s, .PowerOffRetry)
@@ -270,18 +282,18 @@ test "a failed setup shows why and retries; turning off for a retry is asked eve
         press(mut s, .RetrySetup)
         assert acted(mut s) == "build"
         for _ in 0..2 {
-            s.local_built(ID, "First boot has not finished.", true)
+            s.local_built(ID, "First boot has not finished.", "", true)
             saw(mut s, .Running, false)
             s.wanted.clear()
             // An ordinary retry never carries the power-off.
-            press(mut s, .ConfirmVm)
+            yes(mut s)
             assert acted(mut s) == ""
             press(mut s, .PowerOffRetry)
             assert s.manage.confirming && s.local.confirm == .PowerOffRetry && acted(mut s) == ""
-            press(mut s, .ConfirmVm)
+            yes(mut s)
             assert acted(mut s) == "build-force"
         }
-        s.local_built(ID, "Still not finished.", false)
+        s.local_built(ID, "Still not finished.", "", false)
         press(mut s, .RetrySetup)
         assert acted(mut s) == "build"
     }
@@ -344,8 +356,9 @@ test "every destructive action asks first, says what is lost, and can be cancell
             saw(mut s, kind, true)
             press(mut s, msg)
             assert s.manage.confirming && s.local.confirm == confirm && acted(mut s) == ""
-            assert s.manage.message == confirm_text(confirm, "Omarchy", kind) && s.manage.message.contains("lost")
-                || s.manage.message.contains("permanently deleted")
+            assert question(s) == confirm_text(confirm, "Omarchy", kind)
+            assert question(s).contains("lost") || question(s).contains("permanently deleted")
+            assert s.focus == "cancel"
             // Return, Escape and every other button leave it undone.
             press(mut s, .MachineEnter)
             assert !s.manage.confirming && acted(mut s) == ""
@@ -355,19 +368,19 @@ test "every destructive action asks first, says what is lost, and can be cancell
             assert acted(mut s) == ""
             press(mut s, .MachineEscape)
             assert !s.manage.confirming && screen(s) == .Details
-            press(mut s, .ConfirmVm)
+            yes(mut s)
             assert acted(mut s) == ""
             press(mut s, msg)
             press(mut s, .CancelRemove)
-            press(mut s, .ConfirmVm)
+            yes(mut s)
             assert acted(mut s) == ""
             press(mut s, msg)
             press(mut s, .Back)
             press(mut s, .Details)
-            press(mut s, .ConfirmVm)
+            yes(mut s)
             assert acted(mut s) == ""
             press(mut s, msg)
-            press(mut s, .ConfirmVm)
+            yes(mut s)
             assert acted(mut s) == command
             s.local.acting = .None
         }
@@ -384,20 +397,20 @@ test "removing a VM Hyper-V does not list needs a second, separate confirmation"
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = page("missing", .Missing, true)
         press(mut s, .RemoveVm)
-        press(mut s, .ConfirmVm)
+        yes(mut s)
         assert acted(mut s) == "remove"
         s.local_removed(ID, .NotListed)
         assert s.manage.confirming && s.local.confirm == .RemoveAnyway && s.machines.len() == 1u64
-        assert s.manage.message.contains("virtual disk") && acted(mut s) == ""
+        assert question(s).contains("virtual disk") && acted(mut s) == ""
         press(mut s, .CancelRemove)
-        press(mut s, .ConfirmVm)
+        yes(mut s)
         assert acted(mut s) == ""
         saw(mut s, .Missing, true)
         press(mut s, .RemoveVm)
-        press(mut s, .ConfirmVm)
+        yes(mut s)
         assert acted(mut s) == "remove"
         s.local_removed(ID, .NotListed)
-        press(mut s, .ConfirmVm)
+        yes(mut s)
         assert acted(mut s) == "remove-anyway"
         s.local_removed(ID, .Removed)
         assert s.machines.is_empty() && screen(s) == .Empty
@@ -408,7 +421,7 @@ test "a removal that fails keeps the machine and says why" {
     provide { std.sys.SystemFs, std.sys.SystemEnv } {
         let s = page("remove-fails", .Stopped, true)
         press(mut s, .RemoveVm)
-        press(mut s, .ConfirmVm)
+        yes(mut s)
         s.local_removed(ID, .Failed("Hyper-V refused."))
         let .Some(failed) = failure_for(s, ID) else { assert false; return }
         assert failed.error == "Hyper-V refused." && s.machines.len() == 1u64 && s.local.acting is .None
@@ -557,7 +570,9 @@ test "a VM page's buttons fit, and the confirmation replaces them" {
         }
         s.wanted.clear()
         assert hit(mut s, ["password", "show"]) && acted(mut s) == "password"
-        s.local_password(ID, "correct-horse-battery-staple", "")
+        // The generated password's real length: 64 hex characters.
+        s.local_password(ID, PASSWORD, "")
+        assert hit(mut s, ["password", "copy"]) && acted(mut s) == "copy"
         assert hit(mut s, ["password", "hide"]) && s.local.password.is_empty()
         assert hit(mut s, ["actions", "primary"]) && s.manage.connecting is .Some(_)
         s.manage.connecting = .None
@@ -565,9 +580,205 @@ test "a VM page's buttons fit, and the confirmation replaces them" {
         s.wanted.clear()
         assert hit(mut s, ["power", "discard"]) && s.manage.confirming
         assert !hit(mut s, ["actions", "primary"]) && !hit(mut s, ["power", "discard"])
-        assert hit(mut s, ["actions", "cancel"]) && !s.manage.confirming && acted(mut s) == ""
+        settle(mut s)
+        assert hit(mut s, ["answer", "cancel"]) && !s.manage.confirming && acted(mut s) == ""
         saw(mut s, .Stopped, false)
         assert hit(mut s, ["actions", "remove"]) && s.manage.confirming
-        assert hit(mut s, ["actions", "confirm"]) && acted(mut s) == "remove"
+        settle(mut s)
+        assert hit(mut s, ["actions", "confirm"]) == false
+        assert hit(mut s, ["answer", "confirm"]) && acted(mut s) == "remove"
+    }
+}
+
+priv const PASSWORD: str = "9f2c41d07ab3e8655c1e4fb29a06d7c3814be05a92dc6f7b13a8c40e5d29b7f1"
+
+/// Where the widget at `path` under the page is drawn, whole and inside the window.
+priv fn place(s: State, path: [str]) -> Option<ui.Rect> needs { std.sys.Fs } {
+    let w = open_scene(s)
+    let sh = ui.FakeShell {}
+    w.prefer(.Instant)
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_machines)
+    let key = ui.key("machines").child("body")
+    for part in path { key = key.child(part) }
+    let .Some(at) = w.rect_of(key) else { return .None }
+    if at.y + at.h > manage_height(s).to_f32() || at.x + at.w > MANAGE_WIDTH.to_f32() { return .None }
+    .Some(at)
+}
+
+priv fn inside(at: ui.Rect, x: f32, y: f32) -> bool { x >= at.x && x < at.x + at.w && y >= at.y && y < at.y + at.h }
+
+/// The second press of a double click on `opener` finds Cancel there, never the
+/// button that destroys.
+priv fn safe(s: State, opener: ui.Rect) -> bool needs { std.sys.Fs } {
+    let x = opener.x + opener.w / 2.0
+    let y = opener.y + opener.h / 2.0
+    let found = place(s, ["answer", "confirm"])
+    let destroys: Option<ui.Rect> = if found is .Some(at) { .Some(at) } else { place(s, ["actions", "confirm"]) }
+    let .Some(red) = destroys else { return false }
+    let .Some(cancel) = place(s, ["answer", "cancel"]) else { return false }
+    !inside(red, x, y) && inside(cancel, x, y)
+}
+
+test "no destructive button lies where the press that asked was made" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("geometry", .Stopped, true)
+        // With and without an error above the buttons, which moves them.
+        let cases: Vec<(VmKind, bool, str, str, bool)> = [
+            (.Stopped, true, "actions", "remove", false),
+            (.Running, true, "power", "force", false),
+            (.Offline, true, "power", "force", false),
+            (.Paused, true, "power", "force", false),
+            (.Saved, true, "power", "discard", false),
+            (.Stopped, true, "actions", "remove", true),
+            (.Running, true, "power", "force", true),
+            (.Saved, true, "power", "discard", true),
+            (.Running, false, "power", "power-off-retry", true),
+        ]
+        for case in cases {
+            let (kind, set_up, row, name, failed) = case
+            s.end_confirm()
+            s.local.failures.clear()
+            if failed { s.local.failures.push(Failure { id: ID.clone(), error: "It did not work.", needs_power_off: name == "power-off-retry" }) }
+            saw(mut s, kind, set_up)
+            let .Some(opener) = place(s, [row.clone(), name.clone()]) else { assert false; return }
+            assert hit(mut s, [row.clone(), name.clone()]) && s.manage.confirming
+            assert safe(s, opener)
+        }
+        // "Remove anyway" follows "Confirm remove".
+        s.end_confirm()
+        s.local.failures.clear()
+        saw(mut s, .Missing, true)
+        press(mut s, .RemoveVm)
+        let .Some(confirm) = place(s, ["answer", "confirm"]) else { assert false; return }
+        yes(mut s)
+        s.local_removed(ID, .NotListed)
+        assert s.local.confirm == .RemoveAnyway && safe(s, confirm)
+    }
+}
+
+test "a question does not answer the second press of a double click" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("double", .Stopped, true)
+        press(mut s, .RemoveVm)
+        s.wanted.clear()
+        s.settle_confirm(1_000_000_000u64)
+        for msg in [Msg.ConfirmVm, Msg.CancelVm] { press(mut s, msg) }
+        s.settle_confirm(1_500_000_000u64)
+        press(mut s, .ConfirmVm)
+        assert s.manage.confirming && acted(mut s) == ""
+        s.settle_confirm(1_600_000_000u64)
+        press(mut s, .ConfirmVm)
+        assert acted(mut s) == "remove"
+    }
+}
+
+test "a question is dropped when the VM or its state changes" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("stale", .Running, true)
+        press(mut s, .ForceOffVm)
+        saw(mut s, .Running, true)
+        assert s.local.confirm == .ForceOff
+        saw(mut s, .Stopped, true)
+        assert s.local.confirm == .Nothing && !s.manage.confirming
+        saw(mut s, .Running, true)
+        s.wanted.clear()
+        yes(mut s)
+        assert acted(mut s) == ""
+        // A VM that Hyper-V lists again is never removed "anyway".
+        saw(mut s, .Missing, true)
+        press(mut s, .RemoveVm)
+        yes(mut s)
+        s.local_removed(ID, .NotListed)
+        assert s.local.confirm == .RemoveAnyway
+        s.wanted.clear()
+        saw(mut s, .Stopped, true)
+        yes(mut s)
+        assert !s.manage.confirming && acted(mut s) == ""
+        // Nor is one whose state was changed without an answer passing through.
+        saw(mut s, .Running, true)
+        press(mut s, .ForceOffVm)
+        settle(mut s)
+        s.local.vms.clear()
+        press(mut s, .ConfirmVm)
+        assert acted(mut s) == "" && !s.manage.confirming
+    }
+}
+
+test "the question is drawn from what was asked, whatever else is said" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("drawn", .Running, true)
+        press(mut s, .ForceOffVm)
+        let asked: str = question(s)
+        s.local_copied("")
+        s.local_terminal("Could not open a terminal.")
+        assert question(s) == asked && asked.starts_with("Force Omarchy off?")
+    }
+}
+
+test "quitting during a setup asks first; otherwise it quits at once" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let idle = page("quit-idle", .Running, true)
+        assert idle.request_quit()
+        let s = creating("quit")
+        s.wanted.clear()
+        press(mut s, .Back)
+        press(mut s, .CloseMachines)
+        assert !s.request_quit() && s.manage.open && s.local.confirm == .Quit && manage_height(s) == 440
+        assert question(s).contains("cancels")
+        settle(mut s)
+        assert hit(mut s, ["answer", "cancel"]) && !s.local.quit_now && s.local.job.is_some()
+        assert !s.request_quit()
+        yes(mut s)
+        assert s.local.quit_now
+        // The setup ending on its own takes the question with it.
+        s.local.quit_now = false
+        assert !s.request_quit()
+        s.local_built(ID, "The disk is full.", "", false)
+        settle(mut s)
+        assert s.local.confirm == .Nothing && s.request_quit()
+    }
+}
+
+test "the password is gone after Connect and Escape" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("password-gone", .Running, true)
+        for leave in [Msg.Connect, Msg.MachineEscape, Msg.Escape] {
+            s.manage.connecting = .None
+            if !s.manage.open { s.open_machines() }
+            if screen(s) != .Details { press(mut s, .Details) }
+            saw(mut s, .Running, true)
+            s.local_password(ID, PASSWORD, "")
+            assert !s.local.password.is_empty()
+            press(mut s, leave)
+            assert s.local.password.is_empty()
+        }
+    }
+}
+
+test "long text is cut to its box, and the warning left after a cancel comes first" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let run = "x".repeat(300u64)
+        let long: str = "ssh: $run and more words after it to fill the remaining lines of the box"
+        let lines = fitted(long, 70u64, 3u64)
+        assert lines.len() == 3u64 && lines[2u64].ends_with("…")
+        for line in lines { assert line.len() <= 74u64 }
+        assert fitted(PASSWORD, 32u64, 2u64).len() == 2u64 && std.text.join(fitted(PASSWORD, 32u64, 2u64), "") == PASSWORD
+        let s = creating("warning")
+        press(mut s, .CancelJob)
+        s.local_built(ID, "cancelled", "The setup disk with the VM's key is still on this PC.", false)
+        let .Some(failed) = failure_for(s, ID) else { assert false; return }
+        assert failed.error.starts_with("The setup disk") && failed.error.contains("Setup was cancelled")
+        saw(mut s, .Stopped, false)
+        assert manage_height(s) == 476 && place(s, ["actions", "primary"]).is_some()
+    }
+}
+
+test "a paused VM says so and can be resumed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let s = page("paused", .Paused, true)
+        let info = vm_info(s, 0u64)
+        assert info.kind.title() == "Paused" && primary_of(info) == .Start && !can_remove(.Paused)
+        press(mut s, .StartVm)
+        assert acted(mut s) == "start"
     }
 }

@@ -6,10 +6,22 @@ namespace winclient_dev
 
 pub fn dev_switch(value: str) -> bool { value == "1" }
 
+/// Why this launcher will not run, or "".
+pub fn refusal(elevated: bool) -> str {
+    if !elevated { return "" }
+    "Do not run omsubsys as administrator. It starts programs and keeps VM keys, which belong to your own account; only the Hyper-V setup asks for administrator rights, by itself. Close this, and start it normally."
+}
+
 pub fn main() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Threads, std.sys.Process, std.sys.Clock, std.sys.Random } {
     provide { ui.WindowHost, win.Shell, win.Tray, win.TraySymbols, win.Secure, win.User, win.Panel, win.Clip, std.Unsafe } {
         provide { std.tasks.PoolTasks, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, winlocalvm.FileAttributeApi, win.HttpApi, winvm.DiskApi, winhyperv.UacApi } {
-            provide { winlocalvm.HyperV.Wmi, winlocalvm.GuestLink.Ssh } { winclient.launcher(dev_switch(std.sys.Env.var("OMSUBSYS_LOCAL_VMS") ?? "")) }
+            let refused = refusal(winhyperv.process_is_elevated())
+            if !refused.is_empty() {
+                win.error_box("omsubsys", refused)
+                1u8
+            } else {
+                provide { winlocalvm.HyperV.Wmi, winlocalvm.GuestLink.Ssh } { winclient.launcher(dev_switch(std.sys.Env.var("OMSUBSYS_LOCAL_VMS") ?? "")) }
+            }
         }
     }
 }

@@ -104,6 +104,8 @@ pub enum VmState {
     Stopped
     /// Suspended to disk. `start` resumes it.
     Saved
+    /// Held in memory. `start` resumes it.
+    Paused
     Starting
     Running { address: str }
     /// Running, but the integration services do not answer.

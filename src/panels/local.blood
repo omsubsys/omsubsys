@@ -47,6 +47,8 @@ pub enum VmKind {
     Stopped
     Starting
     Running
+    /// Held in memory, until resumed.
+    Paused
     Saved
     /// On, but not answering.
     Offline
@@ -63,6 +65,7 @@ pub fn VmKind.title(k: VmKind) -> str {
         .Stopped => "Stopped"
         .Starting => "Starting"
         .Running => "Running"
+        .Paused => "Paused"
         .Saved => "Saved"
         .Offline => "Offline"
         .NeedsRepair => "Needs repair"
@@ -153,7 +156,7 @@ pub struct Acting { pub id: str, pub action: Action }
 
 /// What the confirmation on screen would do.
 @derive(Copy, Eq, Show)
-pub enum Confirm { Nothing, Remove, RemoveAnyway, ForceOff, DiscardSaved, PowerOffRetry }
+pub enum Confirm { Nothing, Remove, RemoveAnyway, ForceOff, DiscardSaved, PowerOffRetry, Quit }
 
 /// Says plainly what is lost.
 pub fn confirm_text(confirm: Confirm, name: str, kind: VmKind) -> str {
@@ -168,6 +171,7 @@ pub fn confirm_text(confirm: Confirm, name: str, kind: VmKind) -> str {
         .ForceOff => "Force $name off? This cuts its power, like pulling the plug. Anything not saved inside the VM is lost, and files being written may be damaged."
         .DiscardSaved => "Discard the saved state of $name? Its open apps and the unsaved work it was holding in memory are lost. Its disk is kept, and it starts fresh next time."
         .PowerOffRetry => "$name is on, but its first boot has not finished. Turn it off and retry setup? Anything not saved inside the VM is lost. A VM that has only just finished setup can briefly look unfinished: if in doubt, cancel and retry in a few minutes."
+        .Quit => "Quit omsubsys? $name is still being set up, and quitting cancels that. You can choose Retry setup later."
     }
 }
 
@@ -179,6 +183,7 @@ pub fn confirm_button(confirm: Confirm) -> str {
         .ForceOff => "Force off"
         .DiscardSaved => "Discard state"
         .PowerOffRetry => "Turn off and retry"
+        .Quit => "Quit and cancel"
     }
 }
 
@@ -201,6 +206,17 @@ pub struct Local {
     pub acting: Option<Acting> = Option.None
     pub failures: Vec<Failure> = Vec.new()
     pub confirm: Confirm = Confirm.Nothing
+    /// The VM and the state the question was asked about; it is dropped when
+    /// either changes.
+    pub confirm_id: str = ""
+    pub confirm_kind: VmKind = VmKind.Checking
+    pub confirm_set_up: bool = false
+    /// When the question was first on screen, and whether its buttons answer
+    /// yet: not to the second press of the double click that asked it.
+    pub confirm_since: u64 = 0u64
+    pub confirm_ready: bool = false
+    /// Quitting was confirmed.
+    pub quit_now: bool = false
     /// Shown on request only, and dropped on leaving the page.
     pub password: str = ""
     pub password_for: str = ""
@@ -339,7 +355,7 @@ pub fn primary_of(info: VmInfo) -> Primary {
     match info.kind {
         .Checking | .Starting => .Nothing
         .NotCreated | .NeedsRepair => .Retry
-        .Stopped | .Saved => .Start
+        .Stopped | .Saved | .Paused => .Start
         .Running | .Offline => if info.set_up { .Connect } else { .Retry }
         .PermissionDenied | .Missing => .Check
     }
@@ -349,7 +365,7 @@ pub fn can_stop(info: VmInfo) -> bool { (info.kind == .Running || info.kind == .
 
 pub fn can_restart(info: VmInfo) -> bool { can_stop(info) }
 
-pub fn can_force_off(kind: VmKind) -> bool { kind == .Running || kind == .Offline || kind == .Starting }
+pub fn can_force_off(kind: VmKind) -> bool { kind == .Running || kind == .Offline || kind == .Starting || kind == .Paused }
 
 pub fn can_open_terminal(info: VmInfo) -> bool { can_stop(info) }
 
@@ -372,9 +388,18 @@ pub fn has_password(info: VmInfo) -> bool { info.kind != .NotCreated && info.kin
 @derive(Copy, Eq, Show)
 pub enum Spec { Cpus, Memory, Disk }
 
+/// The virtual size of the Omarchy image's disk. A smaller one cannot be made
+/// from it.
+pub const IMAGE_DISK_GIB: u32 = 64u32
+
 pub fn spec_range(s: State, spec: Spec) -> omcore.SpecRange {
     let ranges = s.local.host.specs.ranges()
-    ranges[match spec { .Cpus => 0u64, .Memory => 1u64, .Disk => 2u64 }]
+    let range = ranges[match spec { .Cpus => 0u64, .Memory => 1u64, .Disk => 2u64 }]
+    if spec != .Disk { return range }
+    // The disk starts small on the PC, so the image's size is offered even
+    // where less than that is free.
+    let most = std.num.max(range.max, IMAGE_DISK_GIB)
+    omcore.SpecRange { min: IMAGE_DISK_GIB, suggested: std.num.clamp(range.suggested, IMAGE_DISK_GIB, most), max: most }
 }
 
 priv fn spec_step(spec: Spec) -> u32 {
@@ -568,6 +593,8 @@ pub fn State.forget_password(mut s: State) {
 pub fn State.end_confirm(mut s: State) {
     s.manage.confirming = false
     s.local.confirm = .Nothing
+    s.local.confirm_id = ""
+    if s.focus == "cancel" { s.focus = "" }
     s.manage.say("", false)
 }
 
@@ -575,8 +602,73 @@ priv fn State.ask(mut s: State, confirm: Confirm, id: str) {
     let info = vm_info(s, s.manage.at)
     s.forget_password()
     s.local.confirm = confirm
+    s.local.confirm_id = id.clone()
+    s.local.confirm_kind = info.kind
+    s.local.confirm_set_up = info.set_up
+    s.local.confirm_since = 0u64
+    s.local.confirm_ready = false
     s.manage.confirming = true
-    s.manage.say(confirm_text(confirm, name_of(s, id), info.kind), false)
+    s.manage.say("", false)
+    // Return and Space answer no.
+    s.focus = "cancel"
+}
+
+/// The question on screen, in full. It is drawn from the confirmation, so that
+/// no other message can stand in for it.
+pub fn question(s: State) -> str {
+    confirm_text(s.local.confirm, name_of(s, s.local.confirm_id), s.local.confirm_kind)
+}
+
+/// Whether the question still fits what is there.
+priv fn confirm_stands(s: State) -> bool {
+    let .Some(id) = local_id(s, s.manage.at) else { return false }
+    if id != s.local.confirm_id { return false }
+    if s.local.confirm == .Quit { return job_for(s, id) }
+    let info = vm_info(s, s.manage.at)
+    if info.kind != s.local.confirm_kind || info.set_up != s.local.confirm_set_up { return false }
+    if s.local.confirm == .PowerOffRetry {
+        let .Some(f) = failure_for(s, id) else { return false }
+        return f.needs_power_off
+    }
+    true
+}
+
+/// Drops a question about a VM, or a state, that is no longer the one shown.
+pub fn State.check_confirm(mut s: State) {
+    if s.local.confirm == .Nothing || confirm_stands(s) { return }
+    s.end_confirm()
+    s.manage.say("The VM changed, so nothing was done.", false)
+}
+
+priv const DOUBLE_CLICK_NS: u64 = 600000000u64
+
+/// Call each turn.
+pub fn State.settle_confirm(mut s: State, now: u64) {
+    if s.local.confirm == .Nothing { return }
+    if s.local.confirm_since == 0u64 {
+        s.local.confirm_since = now
+    } else if now >= s.local.confirm_since + DOUBLE_CLICK_NS {
+        s.local.confirm_ready = true
+    }
+    s.check_confirm()
+}
+
+/// True when the launcher may quit at once. While a VM is being set up it asks
+/// first, on that VM's page, and `quit_now` is set by the answer.
+pub fn State.request_quit(mut s: State) -> bool {
+    if !s.caps.local_vms { return true }
+    let .Some(job) = s.local.job else { return true }
+    let .Some(at) = saved_at(s, job.id) else { return true }
+    s.manage.open = true
+    s.manage.raise = true
+    s.manage.connecting = .None
+    s.manage.adding = false
+    s.manage.editing = false
+    s.manage.creating = false
+    s.manage.details = true
+    s.manage.at = at
+    s.ask(.Quit, job.id.clone())
+    false
 }
 
 priv fn State.begin_action(mut s: State, id: str, action: Action, move command: LocalCommand) {
@@ -604,6 +696,10 @@ priv fn State.begin_action(mut s: State, id: str, action: Action, move command: 
 /// The confirmation on screen was accepted.
 priv fn State.confirmed(mut s: State) {
     let confirm = s.local.confirm
+    if !confirm_stands(s) {
+        s.check_confirm()
+        return
+    }
     let .Some(id) = local_id(s, s.manage.at) else { return }
     let info = vm_info(s, s.manage.at)
     s.end_confirm()
@@ -622,6 +718,7 @@ priv fn State.confirmed(mut s: State) {
         // `force_off` is only ever set here, from this press: a retry asks
         // again.
         .PowerOffRetry => s.build(id, true)
+        .Quit => s.local.quit_now = true
     }
 }
 
@@ -647,7 +744,10 @@ pub fn State.local_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
     if shown != .Details { return }
     let .Some(id) = local_id(s, s.manage.at) else { return }
     if s.manage.confirming {
+        // A button press only: the keys that answer no do so at once.
+        if !s.local.confirm_ready { return }
         if msg == .ConfirmVm { s.confirmed() }
+        if msg == .CancelVm { s.end_confirm() }
         return
     }
     let info = vm_info(s, s.manage.at)
@@ -663,7 +763,7 @@ pub fn State.local_update(mut s: State, msg: Msg) needs { std.sys.Fs } {
     }
     if busy { return }
     match msg {
-        .StartVm => if info.kind == .Stopped || info.kind == .Saved {
+        .StartVm => if info.kind == .Stopped || info.kind == .Saved || info.kind == .Paused {
             s.begin_action(id, .Starting, .Start { id: id.clone() })
         }
         .StopVm => if can_stop(info) {
@@ -716,7 +816,7 @@ priv fn State.status(mut s: State, reconcile: bool) {
     let ids = Vec.new<str>()
     for i in 0u64..s.machines.len() {
         if local_id(s, i) is .Some(id) {
-            if !job_for(s, id) { ids.push(id.clone()) }
+            if !job_for(s, id) && acting_on(s, id).is_none() { ids.push(id.clone()) }
         }
     }
     if ids.is_empty() && !reconcile { return }
@@ -761,15 +861,18 @@ pub fn State.local_progress(mut s: State, id: str, stage: Stage, done: u64, tota
     true
 }
 
-/// The setup of `id` ended; `error` is "" when the VM is ready.
-pub fn State.local_built(mut s: State, id: str, error: str, needs_power_off: bool) needs { std.sys.Fs } {
+/// The setup of `id` ended; `error` is "" when the VM is ready. `warning` is
+/// what is left on the PC, if anything, and is shown however the setup ended.
+pub fn State.local_built(mut s: State, id: str, error: str, warning: str, needs_power_off: bool) needs { std.sys.Fs } {
     let .Some(job) = s.local.job else { return }
     if job.id != id { return }
     let cancelled = job.cancelling
     s.local.job = .None
     let watching = s.manage.open && screen(s) == .Details && saved_at(s, id) == .Some(s.manage.at)
     if !error.is_empty() || needs_power_off {
-        let why: str = if cancelled && !needs_power_off { "Setup was cancelled. Choose Retry setup to carry on." } else { error.clone() }
+        let said: str = if cancelled && !needs_power_off { "Setup was cancelled. Choose Retry setup to carry on." } else { error.clone() }
+        // First, so that a long error cannot push it off the page.
+        let why: str = if warning.is_empty() { said.clone() } else { "$warning $said" }
         s.fail_vm(id, why, needs_power_off)
         s.reconcile_vms()
         return
@@ -793,6 +896,7 @@ pub fn State.local_status(mut s: State, move found: Vec<VmInfo>) {
         s.local.vms.retain({ v => v.id != info.id })
         s.local.vms.push(VmInfo { id: info.id.clone(), kind: info.kind, why: info.why.clone(), address: info.address.clone(), set_up: info.set_up })
     }
+    s.check_confirm()
 }
 
 /// A start, stop, restart or forced off ended; `error` is "" on success.

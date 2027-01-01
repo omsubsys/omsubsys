@@ -182,6 +182,14 @@ test "a job makes a VM from a verified image, retries, and removes it in two ste
             && argv == omcore.vm_endpoint_argv(route.paths, route.endpoint, .Interactive, "true")
         assert (try std.sys.Fs.exists("${route.paths.vm_ssh}\\client")) is .Ok(true)
         assert viewer_arguments(vm, "a.desktop") is .Ok(words) && words.contains("172.20.0.5")
+        // Shut down from inside: the next look takes the key off the disk.
+        if (try winlocalvm.HyperV.machines()) is .Ok(found) {
+            for machine in found { assert (try winlocalvm.HyperV.set_power(machine.id, .Off)) is .Ok(_) }
+        }
+        assert seen(l).0 == panels.VmKind.Stopped
+        assert (try std.sys.Fs.exists("${route.paths.vm_ssh}\\client")) is .Ok(false)
+        // The helper is refused where it is not there to be checked.
+        assert !helper_problem(l.paths.directory).is_empty()
         assert acted_error(carry(l, .ForceOff { id: ID.clone() }, l.digest, false)) == ""
         // Hyper-V no longer lists it: only the second confirmation's request removes it.
         if (try winlocalvm.HyperV.machines()) is .Ok(found) {
