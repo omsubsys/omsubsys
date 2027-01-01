@@ -72,8 +72,10 @@ and writes `complete.json` or `error.json` under
 `/var/lib/omsubsys/first-boot/`. Without seed media it provisions nothing and
 tries again on the next boot.
 
-sshd starts only once `complete.json` exists, so an SSH connection that succeeds
-means provisioning finished.
+sshd and the login screen start only once `complete.json` exists, so an SSH
+connection that succeeds means provisioning finished, and a partly made account
+is never logged in. Until then the console shows no login screen, and nor does a
+VM that was never seeded.
 
 ### Interruption and retry
 
@@ -85,6 +87,12 @@ The host side can rely on this:
   unmodified, until there is a signal or SSH answers.
 - "Same seed" means every field of `seed.json` is unchanged. Whitespace and key
   comments do not count.
+- `ufw` or `systemctl` failing to open the port or to start sshd is retried
+  three times. If it still fails, `error.json` has code `firewall-failed` or
+  `sshd-start-failed`, which is **not** final: boot again with the same media
+  attached.
+- A `seed.json` that cannot be read or parsed on a partly provisioned disk gets
+  an error signal and is left on the media. This is not final either.
 - A different seed on a partly provisioned disk is refused: `error.json` carries
   the new seed's `provisioning_id`, code `other-seed-in-progress`, and that
   seed's files are deleted. The disk still waits for the original seed, and
@@ -92,13 +100,20 @@ The host side can rely on this:
 - Booting a partly provisioned disk without seed media writes `error.json` with
   code `seed-missing`. This one is not final either. The exception: if only the
   signal was still to be written, it completes without the media.
-- A step that **fails** is final: `error.json`, the seed files deleted, sshd
+- Any other step that **fails** is final: `error.json`, the seed files deleted, sshd
   off. Later seeds do not retry it. Discard the disk.
 - After completion or a final error, a seed with files on it has them deleted and
   no new signal is written.
 - Media that is not FAT is refused with code `seed-media-unsupported` if its
-  `seed.json` can be read. This is final. Media that cannot be mounted, or a
-  `seed.json` with no readable `provisioning_id`, gets no signal.
+  `seed.json` can be read. It is final on a fresh disk. On a partly provisioned
+  one it is not: attaching the original seed still completes. Media that cannot
+  be mounted, or on a fresh disk a `seed.json` with no readable
+  `provisioning_id`, gets no signal.
+
+`error.json` does not say whether it is final. These codes are not:
+`seed-missing`, `other-seed-in-progress`, `firewall-failed` and
+`sshd-start-failed`, and on a partly provisioned disk `invalid-seed`,
+`internal-error` from an unreadable seed, and `seed-media-unsupported`.
 
 There is at most one signal file at any time. While sshd is off the host cannot
 read it: from outside, an error and a boot still in progress look the same, so

@@ -146,6 +146,19 @@ cut_power() {
     wait_off "$1" 10
 }
 
+# guest_refuses_ssh: the guest is answering the network and nothing listens on
+# port 22. A hung guest, or one with the port still firewalled, stays silent.
+guest_refuses_ssh() {
+    python3 -I -c 'import socket, sys
+s = socket.create_connection(("127.0.0.1", int(sys.argv[1])), timeout=10)
+try:
+    sys.exit(0 if s.recv(1) == b"" else 1)
+except ConnectionResetError:
+    sys.exit(0)
+except TimeoutError:
+    sys.exit(2)' "$port"
+}
+
 # vm_ssh SEED_DIRECTORY USER COMMAND: exactly the contract's connection options.
 vm_ssh() {
     local dir=$1 user=$2

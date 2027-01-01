@@ -217,6 +217,9 @@ elif point == "after-provisioning":
     edit("provision-account", "run_provisioning >>\"$LOG_FILE\" 2>&1\n",
          "run_provisioning >>\"$LOG_FILE\" 2>&1\n" + crash + "\n")
 elif point == "after-sshd-enabled":
+    # Sync everything first, so that the enablement this tests is on the disk.
+    crash = crash.replace("sync /var/lib/omsubsys/crashed /var/lib/omsubsys", "sync")
+    python = "        run('crash', 'crash', 'bash', '-c', %r)\n" % crash
     edit("first-boot", "        enable_sshd()\n", "        enable_sshd()\n" + python)
 elif point == "after-seed-deleted":
     edit("first-boot", "        drop(ERROR)\n        key = ", "        drop(ERROR)\n" + python + "        key = ")
@@ -225,6 +228,43 @@ else:
 PY
 echo injected
 EOS
+cat >"$work/read-gate" <<'EOS'
+#!/bin/bash
+d=$(readlink -f /dev/disk/by-id/virtio-omsimage)
+mkdir -p /mnt/i
+mount -o ro,subvol=@ "${d}2" /mnt/i || exit 1
+mount -o ro,subvol=@log "${d}2" /mnt/i/var/log || exit 1
+cp /mnt/i/var/lib/omsubsys/first-boot/error.json /run/report/
+test -L /mnt/i/etc/systemd/system/multi-user.target.wants/sshd.service && echo enabled >/run/report/enabled.txt
+cp /mnt/i/etc/greetd/config.toml /run/report/greetd.toml
+# The last boot only.
+for unit in sshd greetd omsubsys-first-boot; do
+    journalctl -D /mnt/i/var/log/journal -b 0 -u "$unit.service" -o cat >"/run/report/$unit.log"
+done
+journalctl -D /mnt/i/var/log/journal -b 0 -o cat >/run/report/boot.log
+EOS
+# gated DIRECTORY SEED: sshd is enabled and the autologin written, provisioning
+# is unfinished and there is no seed: neither may start.
+gated() {
+    local dir=$1 report=$1/gate/report
+    start_vm "$dir" "$dir/disk.qcow2"
+    sleep 100
+    check 'unfinished: the guest is alive and nothing listens on port 22' guest_refuses_ssh
+    monitor "$dir" stop
+    guest_refuses_ssh
+    [[ $? == 2 ]] && pass 'control: a frozen guest is told apart' || bad 'control: a frozen guest is told apart'
+    monitor "$dir" cont
+    sleep 5
+    cut_power "$dir"
+    inspect "$dir/gate" "$dir/disk.qcow2" qcow2 "$work/read-gate"
+    check 'unfinished: sshd is enabled on this disk' grep -qx enabled "$report/enabled.txt"
+    check 'unfinished: autologin is written for the user' grep -qx '\[initial_session\]' "$report/greetd.toml"
+    check 'unfinished: this boot ran first boot without a seed' grep -qF 'provisioning was interrupted' "$report/omsubsys-first-boot.log"
+    check 'unfinished: the signal says so' grep -qF '"seed-missing"' "$report/error.json"
+    check 'unfinished: systemd skipped sshd' grep -q 'skipped.*first-boot/complete.json' "$report/sshd.log"
+    check 'unfinished: systemd skipped the display manager' grep -q 'skipped.*first-boot/complete.json' "$report/greetd.log"
+    check 'unfinished: no session for the user' bash -c '[[ -s $0 ]] && ! grep -qF "session opened for user $1" "$0"' "$report/boot.log" "$user"
+}
 interrupted() {
     local point=$1 dir=$work/$1 s=$work/$1/seed
     mkdir -p "$dir/inject/drive"
@@ -236,14 +276,7 @@ interrupted() {
     grep -qx injected "$dir/inject/report/inject.txt" || { bad "$point: could not inject"; return; }
     start_vm "$dir" "$dir/disk.qcow2" "$dir/seed.vhdx"
     check "$point: power was lost during first boot" wait_off "$dir" 240
-    if [[ $point == after-sshd-enabled ]]; then
-        # sshd is enabled and provisioning unfinished: without the seed, it must
-        # stay off.
-        start_vm "$dir" "$dir/disk.qcow2"
-        sleep 100
-        check "$point: no sshd before completion" test -z "$(ssh-keyscan -T 8 -p "$port" 127.0.0.1 2>/dev/null)"
-        cut_power "$dir"
-    fi
+    [[ $point != after-sshd-enabled ]] || gated "$dir"
     start_vm "$dir" "$dir/disk.qcow2" "$dir/seed.vhdx"
     if ! wait_ssh "$s" "$user"; then
         bad "$point: resumes to SSH with the pinned host key"

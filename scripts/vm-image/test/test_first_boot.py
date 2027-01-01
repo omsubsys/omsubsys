@@ -94,7 +94,8 @@ class Guest:
         self.users, self.groups, self.started = set(), set(), []
         (self.root / "shadow").write_text("root:!:1::::::\n")
         self.operations, self.fail_at, self.dead = 0, None, False
-        self.fail_command = None
+        self.fail_command, self.failures, self.log = None, None, []
+        self.fail_restart = False
         paths = {"MOUNT": self.media, "SIGNAL_DIR": self.state, "COMPLETE": self.state / "complete.json",
                  "ERROR": self.state / "error.json", "IN_PROGRESS": self.state / "in-progress.json",
                  "HOMES": self.homes, "SHADOW": self.root / "shadow", "HOST_KEY": self.root / "ssh/host_key",
@@ -106,10 +107,13 @@ class Guest:
                  "find_seed": lambda wait: "seed" if self.attached else None,
                  "filesystem_type": lambda device: self.kind, "mount": self.mount, "umount": lambda: None,
                  "subprocess_run": lambda argv: self.step()}
+        self.patches.append(mock.patch.object(first_boot.time, "sleep", lambda seconds: None))
+        save = first_boot.save_marker
+        fakes["save_marker"] = lambda marker: (self.log.append("marker " + marker["stage"]), save(marker))
         self.patches += [mock.patch.object(first_boot, k, v) for k, v in fakes.items()]
         for name in ("unlink", "rename", "chmod", "makedirs"):
             self.patches.append(mock.patch.object(first_boot.os, name, self.counted(getattr(os, name))))
-        self.patches.append(mock.patch.object(first_boot.os, "sync", lambda: None))
+        self.patches.append(mock.patch.object(first_boot.os, "sync", lambda: self.log.append("sync")))
         self.patches.append(mock.patch("builtins.print"))
         self.attached, self.kind = True, "vfat"
         self.seed((fixtures / "seed.json").read_text())
@@ -141,7 +145,10 @@ class Guest:
     def run(self, stage, code, *argv, **kw):
         self.step()
         command = os.path.basename(argv[0])
-        if command == self.fail_command:
+        self.log.append(" ".join([command, *argv[1:2]]))
+        if command == self.fail_command and self.failures != 0:
+            if self.failures:
+                self.failures -= 1
             raise first_boot.Failure(stage, code, command + " failed")
         if command == "ssh-keygen":
             return pathlib.Path(argv[-1]).read_text()
@@ -155,6 +162,8 @@ class Guest:
             return ("pubkeyauthentication yes\npasswordauthentication no\nkbdinteractiveauthentication no\n"
                     "permitrootlogin no\nhostkey /etc/ssh/ssh_host_ed25519_key\n")
         elif command == "systemctl" and argv[1] == "restart":
+            if self.fail_restart:
+                raise first_boot.Failure(stage, code, "sshd did not start")
             # The condition on sshd.service.
             assert (self.state / "complete.json").exists(), "sshd started before completion"
             self.started.append(True)
@@ -272,7 +281,7 @@ class Interrupted(unittest.TestCase):
 
     def test_a_failed_step_is_final(self):
         for command, stage in (("ssh-keygen", "import-host-key"), ("provision-account", "create-account"),
-                               ("ufw", "configure-sshd")):
+                               ("visudo", "sudo-credential")):
             with self.subTest(command):
                 guest = Guest(self)
                 guest.fail_command = command
@@ -285,6 +294,65 @@ class Interrupted(unittest.TestCase):
                 self.assertEqual(guest.boot(), 1)
                 self.assertEqual(list(guest.signals()), ["error.json"])
                 self.assertEqual(guest.started, [])
+
+    def test_sync_before_the_steps_are_marked_done(self):
+        guest = Guest(self)
+        guest.boot()
+        between = guest.log[guest.log.index("systemctl enable"):guest.log.index("marker finish")]
+        self.assertIn("sync", between)
+
+    def test_a_seed_json_that_does_not_read_is_kept(self):
+        good = (fixtures / "seed.json").read_text()
+        for name, text in (("unparsable", good[:40]), ("empty", ""), ("unreadable", None)):
+            with self.subTest(name):
+                guest = self.part_way()
+                manifest = guest.media / "seed.json"
+                manifest.unlink()
+                if text is None:
+                    manifest.mkdir()
+                else:
+                    manifest.write_text(text)
+                self.assertEqual(guest.boot(), 1)
+                self.assertEqual(guest.signals()["error.json"]["provisioning_id"], ID)
+                self.assertTrue(manifest.exists())
+                self.assertTrue((guest.media / "ssh_host_ed25519_key").exists())
+                manifest.rmdir() if text is None else manifest.unlink()
+                manifest.write_text(good)
+                self.assertEqual(guest.boot(), 0)
+                self.assert_complete(guest)
+
+    def test_a_command_that_fails_once_or_twice_is_retried(self):
+        for command in ("ufw", "systemctl"):
+            with self.subTest(command):
+                guest = Guest(self)
+                guest.fail_command, guest.failures = command, 2
+                self.assertEqual(guest.boot(), 0)
+                self.assert_complete(guest)
+
+    def test_a_command_that_keeps_failing_leaves_the_disk_resumable(self):
+        for command, code, seed_left in (("ufw", "firewall-failed", True),
+                                         ("systemctl", "sshd-start-failed", True),
+                                         ("restart", "sshd-start-failed", False)):
+            with self.subTest(command):
+                guest = Guest(self)
+                if command == "restart":
+                    # Only once every other step is done.
+                    guest.fail_restart = True
+                else:
+                    guest.fail_command = command
+                self.assertEqual(guest.boot(), 1)
+                signals = guest.signals()
+                self.assertEqual(signals["error.json"]["code"], code)
+                self.assertEqual(sorted(signals), ["error.json", "in-progress.json"])
+                self.assertEqual(bool(list(guest.media.iterdir())), seed_left)
+                self.assertEqual(guest.users, {"dev"})
+                self.assertEqual(guest.started, [])
+                guest.fail_command, guest.fail_restart = None, False
+                self.assertEqual(guest.boot(), 0)
+                self.assert_complete(guest)
+
+    def test_account_locks_cover_subordinate_ids(self):
+        self.assertTrue({"/etc/subuid.lock", "/etc/subgid.lock"} <= set(first_boot.ACCOUNT_LOCKS))
 
     def test_a_username_in_the_image_is_not_taken_over(self):
         guest = Guest(self)

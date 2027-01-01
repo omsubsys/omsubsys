@@ -56,6 +56,8 @@ grep -q '^-A ufw-before-input -i br-+ -d 172.17.0.1 ' /mnt/etc/ufw/before.rules
 in_target systemctl disable avahi-daemon.service avahi-daemon.socket
 in_target systemctl mask avahi-daemon.service avahi-daemon.socket
 
+install -Dm644 "$drive/guest/greetd-provisioned.conf" /mnt/etc/systemd/system/greetd.service.d/20-omsubsys-provisioned.conf
+
 # A headless session that nobody sits at must not idle-lock, and Xwayland pixels
 # follow Hyprland's logical size (as on the Mac's VM).
 skel=/mnt/etc/skel/.local/state/omarchy

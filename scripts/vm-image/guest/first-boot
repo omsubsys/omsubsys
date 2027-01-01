@@ -24,7 +24,8 @@ ERROR = SIGNAL_DIR + "/error.json"
 IN_PROGRESS = SIGNAL_DIR + "/in-progress.json"
 HOMES = "/home"
 SHADOW = "/etc/shadow"
-ACCOUNT_LOCKS = ("/etc/passwd.lock", "/etc/shadow.lock", "/etc/group.lock", "/etc/gshadow.lock")
+ACCOUNT_LOCKS = ("/etc/passwd.lock", "/etc/shadow.lock", "/etc/group.lock", "/etc/gshadow.lock",
+                 "/etc/subuid.lock", "/etc/subgid.lock")
 SSHD_CONFIG = "/etc/ssh/sshd_config.d/00-omsubsys.conf"
 SUDOERS = "/etc/sudoers.d/10-omsubsys-power"
 SUDOERS_STAGED = "/run/omsubsys-sudoers"
@@ -37,6 +38,11 @@ class Failure(Exception):
     def __init__(self, stage, code, message):
         super().__init__(message)
         self.stage, self.code, self.message = stage, code, message
+
+
+class Transient(Failure):
+    """A command that kept failing but may work on another boot: the disk and
+    its seed are kept."""
 
 
 def invalid(message):
@@ -204,6 +210,16 @@ def run(stage, code, *argv, **kw):
     return r.stdout
 
 
+def run_retrying(stage, code, *argv):
+    for attempt in range(1, 4):
+        try:
+            return run(stage, code, *argv)
+        except Failure as e:
+            if attempt == 3:
+                raise Transient(e.stage, e.code, e.message) from None
+            time.sleep(5)
+
+
 def sync_dir(path):
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
@@ -318,8 +334,9 @@ def create_account(seed, marker):
     if marker["account_done"]:
         return
     # An interrupted attempt may have left part of the account: start it again.
-    # Nothing has run as this user, as nobody can log in before completion. A
-    # lock file naming a process ID of the earlier boot would block useradd.
+    # Nobody has logged in as this user: the display manager and sshd both wait
+    # for completion. Only Omarchy's finalization has run as them, and it runs
+    # again. A lock file naming a process ID of the earlier boot would block useradd.
     for lock in ACCOUNT_LOCKS:
         drop(lock)
     if exists("passwd", user):
@@ -383,17 +400,17 @@ def configure_sshd():
             raise Failure(stage, code, "sshd does not have the required setting: " + setting.split()[0])
     if sum(line.startswith("hostkey ") for line in effective) != 1:
         raise Failure(stage, code, "sshd has more than the seeded host key")
-    run(stage, "firewall-failed", "ufw", "allow", "22/tcp")
+    run_retrying(stage, "firewall-failed", "ufw", "allow", "22/tcp")
 
 
 def enable_sshd():
-    run("enable-sshd", "sshd-start-failed", "systemctl", "enable", "sshd.service")
+    run_retrying("enable-sshd", "sshd-start-failed", "systemctl", "enable", "sshd.service")
 
 
 def start_sshd():
-    run("enable-sshd", "sshd-start-failed", "systemctl", "restart", "sshd.service")
+    run_retrying("enable-sshd", "sshd-start-failed", "systemctl", "restart", "sshd.service")
     # A unit skipped by its condition "starts" successfully, so ask.
-    run("enable-sshd", "sshd-start-failed", "systemctl", "is-active", "sshd.service")
+    run_retrying("enable-sshd", "sshd-start-failed", "systemctl", "is-active", "sshd.service")
 
 
 # --- state ---------------------------------------------------------------------
@@ -475,6 +492,11 @@ def finish(marker):
         signal(COMPLETE, {"schema_version": 1, "provisioning_id": ident, "status": "complete",
                           "ssh_host_key_fingerprint_sha256": fingerprint, "completed_at": now()})
         start_sshd()
+    except Transient as e:
+        # Without COMPLETE, sshd stays off; the next boot finishes from the marker.
+        subprocess_run(["systemctl", "stop", "sshd.service"])
+        error_signal(ident, e)
+        return 1
     except Exception as e:
         return give_up(ident, unexpected(e, ident))
     drop(IN_PROGRESS)
@@ -512,13 +534,22 @@ def provision(marker):
         allow_power_off(seed["username"])
         configure_sshd()
         enable_sshd()
+        # The firewall rule and sshd's enablement must be on disk before a
+        # later boot may skip these steps.
+        os.sync()
         marker["stage"] = "finish"
         save_marker(marker)
+    except Transient as e:
+        error_signal(ident, e)
+        return 1
     except Exception as e:
         if marker and digest != marker["digest"]:
             # Not the seed this disk is waiting for: refuse it and keep waiting.
+            # Only a seed that reads as another one is deleted; a seed.json that
+            # cannot be read may be this disk's own.
             error_signal(ident or marker["provisioning_id"], unexpected(e, ident))
-            destroy_seed()
+            if digest is not None:
+                destroy_seed()
             return 1
         return give_up(ident, unexpected(e, ident))
     return finish(marker)
