@@ -167,6 +167,63 @@ hangs, so a Windows client must leave the control options out.
 
 A window stays attached only while `open`'s standard input stays open.
 
+## Local VMs in the launcher (development only)
+
+Local VMs are off. None of this has run on real Hyper-V, and no signed hosted
+image exists. Both of these are needed to turn them on:
+
+1. The development program, which is never released or uploaded. Build the
+   viewer and the Hyper-V helper first, then put the development launcher over
+   the release one:
+
+       scripts\windows\build.ps1 -Out C:\dev\target\dev
+       scripts\windows\build.ps1 -Out C:\dev\target\dev -Program winclient_dev.main=omsubsys.exe
+
+2. `OMSUBSYS_LOCAL_VMS=1` in its environment.
+
+The release program, `winclient.main`, passes `false` in code, so the variable
+does nothing to it.
+
+For the image, set either a local generation-2 VHDX and its hash, which is
+checked before use:
+
+| Variable | Value |
+| --- | --- |
+| `OMSUBSYS_LOCAL_VM_IMAGE` | The `.vhdx` file. |
+| `OMSUBSYS_LOCAL_VM_IMAGE_SHA256` | Its SHA-256, 64 lowercase hexadecimal characters. |
+
+or a signed manifest (untried, as no image is hosted):
+`OMSUBSYS_LOCAL_VM_MANIFEST`, `OMSUBSYS_LOCAL_VM_KEY_ID` and
+`OMSUBSYS_LOCAL_VM_KEY`.
+
+    $env:OMSUBSYS_LOCAL_VMS = '1'
+    $env:OMSUBSYS_LOCAL_VM_IMAGE = 'C:\path\to\omarchy.vhdx'
+    $env:OMSUBSYS_LOCAL_VM_IMAGE_SHA256 = (Get-FileHash $env:OMSUBSYS_LOCAL_VM_IMAGE).Hash.ToLower()
+    C:\dev\target\dev\omsubsys.exe
+
+VM records and disks are under `%LOCALAPPDATA%\omsubsys\vms`, images under
+`%LOCALAPPDATA%\omsubsys\images`.
+
+### To check by hand on real Hyper-V
+
+None of these has been done. Use a Windows 11 Pro, Enterprise or Education PC,
+signed in to its desktop.
+
+1. With Hyper-V off: **On this computer** names the reason and the next step.
+   **Set up Hyper-V** asks through UAC; declining it says so. No restart happens
+   by itself. **Check again** follows the state after a restart or sign-out.
+2. Create a VM. Each stage shows, and progress is still there after closing the
+   window and reopening it from the tray. The guest's root filesystem has the
+   chosen disk size (`df -h /`).
+3. Cancel during the image copy and during first boot, then **Retry setup**.
+4. **Connect** opens apps; **Open terminal**, **Restart**, **Stop** and **Start**
+   work.
+5. **Show** and **Copy** give the password that `sudo` in the VM accepts.
+6. **Force off…**, **Discard saved state…** and **Remove…** each ask first, and
+   do nothing on **Cancel**.
+7. Delete the VM in Hyper-V Manager: the launcher says it is missing and
+   **Remove…** asks twice.
+
 ## Where release evidence is recorded
 
 Hosted Windows results are the GitHub Actions run logs on the pull request or
