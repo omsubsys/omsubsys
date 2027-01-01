@@ -721,7 +721,8 @@ priv fn State.status(mut s: State, reconcile: bool) {
     }
     if ids.is_empty() && !reconcile { return }
     s.local.asking_status = true
-    s.wanted.push(.Local(.Status { ids: ids, reconcile: reconcile }))
+    // Reconcile takes each VM's setup lock, so it is not run beside a setup.
+    s.wanted.push(.Local(.Status { ids: ids, reconcile: reconcile && s.local.job is .None }))
 }
 
 /// Call each turn: watches the VM on screen.

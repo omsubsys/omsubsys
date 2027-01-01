@@ -405,7 +405,14 @@ priv fn build_vm(job: LocalJob, id: str, name: str, user: str, specs: omcore.VmS
     let confirmed: winlocalvm.ForceStop = if force_off { .DiscardUnsavedGuestData } else { .NotConfirmed }
     let request = winlocalvm.ProvisionRequest { id: id.clone(), username: user.clone(), hostname: HOSTNAME.clone(), force_off: confirmed }
     let agents = winlocalvm.AgentBundle { installer: "${job.here}\\install-linux.sh", archive: "${job.here}\\linux-agents.tar" }
-    let outcome = winlocalvm.provision(store, request, job.paths, agents, winlocalvm.provision_timeouts(), job.stages, job.cancel)
+    let tries = 0u64
+    let outcome = loop {
+        let outcome = winlocalvm.provision(store, request, job.paths, agents, winlocalvm.provision_timeouts(), job.stages, job.cancel)
+        tries += 1u64
+        // A look at the VM's state holds the same lock for a moment.
+        if !(outcome.stage == .Preparing && outcome.error.contains("busy")) || tries >= 20u64 || set(job.cancel) { break outcome }
+        win.Kernel.sleep(500u32)
+    }
     let error: str = if outcome.seed_media.is_empty() { outcome.error.clone() } else { "${outcome.error} ${outcome.seed_media}" }
     Built { error: error.clone(), needs_power_off: outcome.stage == .NeedsPowerOff }
 }
