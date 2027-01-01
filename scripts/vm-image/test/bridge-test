@@ -78,7 +78,10 @@ app=$1
 text=$2
 Xvfb :99 -screen 0 1400x900x24 -nolisten tcp >/dev/null 2>&1 &
 export DISPLAY=:99
-sleep 1
+for _ in $(seq 50); do
+    xdotool getmouselocation >/dev/null 2>&1 && break
+    sleep 0.2
+done
 omsubsys-viewer --host vmtest --app "$app" >/home/tester/viewer-$app.log 2>&1 &
 viewer=$!
 window=
