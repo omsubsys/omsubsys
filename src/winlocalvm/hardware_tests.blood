@@ -11,13 +11,13 @@ priv fn scratch_root() -> str needs { std.sys.Env } {
 
 priv fn abandon(store: VmStore, id: str) needs { HyperV, std.sys.Fs } {
     let _ = try force_stop(store, id, .DiscardUnsavedGuestData)
-    let _ = try remove(store, id)
+    let _ = try remove(store, id, .Refuse)
 }
 
 @target(os: "windows")
 @timeout(ms: 1200000)
 test "hardware: create, start, stop, reconcile and remove a real VM" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, FileAttributeApi } {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
         if setting("OMSUBSYS_HYPERV_TESTS") != "1" {
             std.test.skip("set OMSUBSYS_HYPERV_TESTS=1")
             return
@@ -57,7 +57,7 @@ test "hardware: create, start, stop, reconcile and remove a real VM" {
             // With an Omarchy image this is `Running`; a blank one never has tools.
             let _ = dbg("$reached")
             assert !(reached is .HyperVError { .. }) && !(reached is .Missing) && !(reached is .Stopped)
-            assert (try remove(store, id)) is .Err(.Refused { .. })
+            assert (try remove(store, id, .Refuse)) is .Err(.Refused { .. })
             let user = setting("OMSUBSYS_HYPERV_TEST_USER")
             if !user.is_empty() {
                 // Needs the guest to hold this machine's client key and to
@@ -71,7 +71,7 @@ test "hardware: create, start, stop, reconcile and remove a real VM" {
                 force_stop(store, id, .DiscardUnsavedGuestData)?
             }
             assert status(store, id) == VmState.Stopped
-            remove(store, id)?
+            remove(store, id, .Refuse)?
             assert status(store, id) == VmState.Missing
             assert std.sys.Fs.exists(base_path)?
         }

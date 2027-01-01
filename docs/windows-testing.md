@@ -87,6 +87,9 @@ desktop with Hyper-V: a test that needs elevation checks for it as it runs. No
 test drives a window yet, so that is still checked by hand. The one test that
 creates a VM is skipped unless asked for; see below.
 
+`winlocalvm`'s check of a host without Hyper-V skips where Hyper-V is present,
+as it is on the hosted x64 runner.
+
 ### Hyper-V hardware test
 
 `hardware: create, start, stop, reconcile and remove a real VM`, in

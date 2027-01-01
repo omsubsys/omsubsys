@@ -58,9 +58,9 @@ test "a string in an embedded instance's text is read back exactly" {
         for path in paths {
             let params: Vec<WmiParam> = [wmi_param("Description", .Text { text: path.clone() })]
             let text = wmi_render("ROOT\\CIMV2", .Class { name: "Win32_NetworkAdapterConfiguration" }, params.view_of())?
-            assert embedded_text(text, "Description") == .Some(path.clone())
-            assert embedded_text(text, "Caption") == .Some("")
-            assert embedded_text(text, "NoSuchProperty") == .None
+            assert embedded_text(text, "Description")? == .Some(path.clone())
+            assert embedded_text(text, "Caption")? == .Some("")
+            assert embedded_text(text, "NoSuchProperty")? == .None
         }
     } }
 }

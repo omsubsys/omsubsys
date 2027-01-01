@@ -22,6 +22,10 @@ pub const PHASE_CREATING: str = "creating"
 pub const PHASE_DEFINING: str = "defining"
 pub const PHASE_READY: str = "ready"
 pub const PHASE_REMOVING: str = "removing"
+/// The VM is destroyed, or the user said it is gone: only files are left.
+pub const PHASE_DESTROYED: str = "destroyed"
+/// A VM still `defining` is being removed.
+pub const PHASE_DISCARDING: str = "discarding"
 
 /// `<root>\<id>\vm.json`.
 @derive(std.Json)
@@ -120,6 +124,8 @@ pub enum VmError {
     HostNotReady { why: str }
     /// This account may not manage Hyper-V. Nothing was changed.
     PermissionDenied { why: str }
+    /// Hyper-V does not list the VM, which does not prove it is gone.
+    MachineMissing { why: str }
     HyperV { message: str }
     /// The guest or `ssh` refused; the message is `ssh`'s own.
     Guest { message: str }
@@ -135,6 +141,7 @@ pub fn VmError.message(e: VmError) -> str {
         .Refused { why } => why.clone()
         .HostNotReady { why } => why.clone()
         .PermissionDenied { why } => why.clone()
+        .MachineMissing { why } => why.clone()
         .HyperV { message } => "Hyper-V: $message"
         .Guest { message } => message.clone()
         .NotReady { state } => "The VM is not ready: $state."
@@ -147,6 +154,11 @@ pub fn VmError.message(e: VmError) -> str {
 /// written.
 @derive(Copy, Eq)
 pub enum ForceStop { NotConfirmed, DiscardUnsavedGuestData }
+
+/// What `remove` does when Hyper-V does not list a VM that was finished. It may
+/// be deleted, or Hyper-V may not have loaded it yet.
+@derive(Copy, Eq)
+pub enum MissingVm { Refuse, RemoveAnyway }
 
 /// What first-boot seed media is. Producing it is OMS-24.
 @derive(Copy, Eq)
@@ -176,6 +188,9 @@ pub enum Finding {
     Abandoned { id: str }
     /// An interrupted removal was completed.
     Removed { id: str }
+    /// A removal was interrupted and Hyper-V does not list the VM. Nothing was
+    /// deleted: `remove` with `.RemoveAnyway` finishes it.
+    RemovalUnconfirmed { id: str }
     /// A removal that had not destroyed the VM was given up.
     RemoveCancelled { id: str }
     /// Creation stopped while Hyper-V was defining the VM, which is not there

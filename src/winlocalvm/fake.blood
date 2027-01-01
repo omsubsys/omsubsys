@@ -11,6 +11,8 @@ pub service FakeHost {
     /// Later failures say the work may still happen.
     fn leave_unfinished(on: bool);
     fn put_parent(child: str, parent: str);
+    /// What the next `run_guest_command` calls leave in ssh's log.
+    fn ssh_logs(text: str);
     /// Adds a VM, or replaces the one with its id.
     fn put(machine: HvMachine);
     /// The VM and its attachments vanish, as when deleted in Hyper-V Manager.
@@ -41,6 +43,7 @@ priv struct FakeState {
     allowed: bool = true
     hidden: bool = false
     unfinished: bool = false
+    log: str = ""
     children: Vec<str>
     parents: Vec<str>
 }
@@ -89,6 +92,10 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     fn may_manage() -> bool fails { HyperVError } {
         note(state, "may_manage")?
         std.sync.Shared.with_mutex<FakeState, bool>(state, { (mut s: FakeState) -> bool => s.allowed })
+    }
+    fn disk_present(path: str) -> bool fails { HyperVError } {
+        note(state, "disk_present")?
+        (try std.sys.Fs.lstat(path)).is_ok()
     }
     fn disk_parent(path: str) -> str fails { HyperVError } {
         note(state, "disk_parent")?
@@ -167,6 +174,9 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     }
     fn protect_base(path: str) fails { HyperVError } { note(state, "protect_base")? }
     fn run_guest_command(argv: Vec<str>) -> str {
+        let log = std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str => s.log.clone() })
+        // `-E <file>` follows the program.
+        if !log.is_empty() && argv.len() > 2u64 { let _ = try std.sys.write_text(argv[2u64], log) }
         std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str =>
             s.calls.push("run_guest_command")
             s.command = argv.clone()
@@ -189,6 +199,9 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     }
     fn leave_unfinished(on: bool) {
         std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.unfinished = on })
+    }
+    fn ssh_logs(text: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.log = text.clone() })
     }
     fn put_parent(child: str, parent: str) {
         std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>

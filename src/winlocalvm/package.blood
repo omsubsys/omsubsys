@@ -12,6 +12,6 @@ Package {
         Dep { name: "winhyperv", allow_ffi: true }
     ]
     ffi: Ffi {
-        symbols: ["SetFileAttributesW", "RemoveDirectoryW"]
+        symbols: ["SetFileAttributesW","GetFileAttributesW", "RemoveDirectoryW"]
     }
 }

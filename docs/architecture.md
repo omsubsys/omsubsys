@@ -85,15 +85,19 @@ not manage them. So nothing is concluded from those answers until the process
 token is an administrator's, elevated, or a Hyper-V Administrators member's;
 otherwise the state is `PermissionDenied`.
 
-- A removal that fails to destroy the VM is cancelled. `reconcile` deletes files
-  left by a removal only once the VM is gone, and never destroys a finished VM.
+- A removal that fails to destroy the VM is cancelled. `reconcile` deletes a
+  finished VM's files only if the record says the destroy succeeded, and never
+  destroys a finished VM.
+- Nothing shows that Hyper-V has loaded all its VMs, so a finished VM that it
+  does not list keeps its disk unless `remove` is given `.RemoveAnyway`.
 - A record whose VM Hyper-V may still be making stays in the `defining` phase,
   reported as `Unfinished`, until the VM appears or `remove` clears it.
 - The VM saves its state when the host shuts down. `start` resumes it; a saved
   VM cannot be removed.
 - Removal takes the `disk_*.avhdx` checkpoint disks in the VM's folder. It is
-  refused while another VM has a child of one of its files attached; a child
-  that no VM has attached cannot be found.
+  refused while another VM has a child of one of its files attached, or has a
+  disk whose parents cannot be read. A child that no VM has attached cannot be
+  found.
 
 The guest is on the Default Switch, where its address changes. `resolve_endpoint`
 asks Hyper-V for it before each connection, and `omcore.vm_endpoint_argv` checks

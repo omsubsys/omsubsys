@@ -27,13 +27,36 @@ pub fn usable_ipv4(addresses: [str]) -> Option<str> {
     .None
 }
 
+/// One property of a disk's settings.
+priv fn disk_setting(settings: str, name: str) -> Option<str> fails { HyperVError } {
+    try { win.embedded_text(settings, name)? } catch {
+        e => fail HyperVError { message: "$e" }
+    }
+}
+
+/// The disk `Msvm_VirtualHardDiskSettingData` text says a disk was made from,
+/// or "" for a fixed or dynamic one. Only a differencing disk has a parent, and
+/// it must name it.
+pub fn parent_in(settings: str) -> str fails { HyperVError } {
+    let kind: str = disk_setting(settings, "Type")? ?? ""
+    // Fixed and dynamic.
+    if kind == "2" || kind == "3" { return "" }
+    if kind != "4" { fail HyperVError { message: "The disk's type is unknown: \"$kind\"." } }
+    let parent: str = disk_setting(settings, "ParentPath")? ?? ""
+    if parent.is_empty() { fail HyperVError { message: "A differencing disk names no parent." } }
+    parent
+}
+
 /// Saved, suspended and fast-saved.
 pub fn is_saved(state: u16) -> bool { state == 6u16 || state == 32769u16 || state == 32779u16 }
 
-/// Whether ssh's complaint is one a guest going down can cause.
-pub fn connection_dropped(said: str) -> bool {
-    said.contains("closed by remote host") || said.contains("Connection reset") || said.contains("client_loop:")
-        || said.contains("Broken pipe") || said.contains("ssh did not answer")
+/// Whether ssh's complaint proves the power-off command never ran: the login or
+/// the connection was refused, or the guest refused the command itself.
+pub fn never_ran(said: str) -> bool {
+    said.contains("Permission denied (") || said.contains("Connection refused")
+        || said.contains("sudo: a password is required") || said.contains("sudo: a terminal is required")
+        || said.contains("is not in the sudoers file") || said.contains("is not allowed to execute")
+        || said.contains("Interactive authentication required") || said.contains("Access denied")
 }
 
 /// `guest` is what the integration services said, if they were asked.
@@ -120,6 +143,7 @@ pub enum Recovery {
     Abandon
     Unfinished
     CancelRemove
+    UnconfirmedRemove
     FinishRemove
     MachineMissing
     DiskMissing
@@ -129,7 +153,9 @@ pub enum Recovery {
 /// What a record found at start-up calls for. No operation holds the VM.
 pub fn recovery(record: VmRecord, disk_exists: bool, machines: [HvMachine]) -> Recovery {
     if record.phase == PHASE_CREATING { return .Abandon }
-    if record.phase != PHASE_READY && record.phase != PHASE_DEFINING && record.phase != PHASE_REMOVING {
+    let known = record.phase == PHASE_READY || record.phase == PHASE_DEFINING || record.phase == PHASE_REMOVING
+        || record.phase == PHASE_DESTROYED || record.phase == PHASE_DISCARDING
+    if !known {
         return .Blocked { why: "Unknown phase ${record.phase}." }
     }
     let found = try owned_machine(record, machines)
@@ -138,8 +164,14 @@ pub fn recovery(record: VmRecord, disk_exists: bool, machines: [HvMachine]) -> R
         .Ok(owned) => if record.phase == PHASE_DEFINING {
             if owned.is_some() { .Abandon } else { .Unfinished }
         } else if record.phase == PHASE_REMOVING {
-            // Destroying a VM takes someone asking for it, not a restart.
+            // Destroying a VM takes someone asking for it, not a restart; and a
+            // VM Hyper-V does not list is not proof that it was destroyed.
+            if owned.is_some() { .CancelRemove } else { .UnconfirmedRemove }
+        } else if record.phase == PHASE_DESTROYED {
             if owned.is_some() { .CancelRemove } else { .FinishRemove }
+        } else if record.phase == PHASE_DISCARDING {
+            // Never a finished VM, so its disk holds nothing.
+            if owned.is_some() { .Abandon } else { .FinishRemove }
         } else { match owned {
             .None => .MachineMissing
             .Some(i) => if !disk_exists {

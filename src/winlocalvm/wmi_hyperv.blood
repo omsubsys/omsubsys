@@ -20,6 +20,7 @@ priv const JOB_POLLS: u64 = 3000
 
 pub shareable extern service FileAttributeApi {
     fn set_attributes(@ptr path: [u16], attributes: u32) -> i32 = "SetFileAttributesW";
+    fn get_attributes(@ptr path: [u16]) -> u32 = "GetFileAttributesW";
     fn remove_directory(@ptr path: [u16]) -> i32 = "RemoveDirectoryW";
 }
 
@@ -430,8 +431,7 @@ priv fn parent_of(path: str) -> str needs { win.Wmi } fails { HyperVError } {
     }
     let text = text_of(out[2u64])
     if text.is_empty() { fail failed("Hyper-V gave no settings for the disk.") }
-    let .Some(parent) = win.embedded_text(text, "ParentPath") else { fail failed("The disk's settings name no ParentPath.") }
-    parent
+    parent_in(text)?
 }
 
 priv fn detach(machine: str, path: str) needs { win.Wmi } fails { HyperVError } {
@@ -461,6 +461,22 @@ priv fn read_only(path: str) needs { FileAttributeApi } fails { HyperVError } {
     if FileAttributeApi.set_attributes(win.wide(path).view_of(), 1u32) == 0 { fail failed("Could not protect the base image.") }
 }
 
+priv fn answers(path: str) -> bool needs { FileAttributeApi } {
+    // INVALID_FILE_ATTRIBUTES
+    FileAttributeApi.get_attributes(win.wide(path).view_of()) != 0xFFFF_FFFFu32
+}
+
+priv fn present(path: str) -> bool needs { FileAttributeApi, win.Kernel } fails { HyperVError } {
+    if answers(path) { return true }
+    let code = win.Kernel.get_last_error()
+    // ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND. A drive that is not there
+    // gives the second too, so its root has to answer.
+    if (code == 2u32 || code == 3u32) && (path.len() < 3u64 || path[1u64..3u64] != ":\\" || answers(path[0u64..3u64])) {
+        return false
+    }
+    fail failed("Windows error $code")
+}
+
 priv fn guest_command(argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Clock } {
     let cancel = std.sync.Shared.new_atomic<bool>(false)
     let said = omcore.run_until(argv, 30_000_000_000u64, cancel, "ssh did not answer.")
@@ -475,6 +491,7 @@ pub layer HyperV.Wmi: HyperV needs { Virtualization } {
             winhyperv.ProbeError { message } => fail failed(message)
         }
     }
+    fn disk_present(path: str) -> bool fails { HyperVError } { present(path)? }
     fn disk_parent(path: str) -> str fails { HyperVError } { parent_of(path)? }
     fn machines() -> Vec<HvMachine> fails { HyperVError } { list_machines()? }
     fn attached_disks() -> Vec<HvDisk> fails { HyperVError } { list_disks()? }

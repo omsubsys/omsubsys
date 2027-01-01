@@ -385,8 +385,9 @@ priv fn connect_and_get(namespace_: str, path: str, properties: [str]) -> Vec<Wm
 
 /// A string property of an embedded instance that a method returned as text:
 /// `.None` when it has no such property, "" when the property has no value.
-/// `IWbemObjectTextSrc` writes this text but will not read it back.
-pub fn embedded_text(text: str, name: str) -> Option<str> {
+/// `IWbemObjectTextSrc` writes this text but will not read it back. A numeric
+/// character reference is refused rather than passed on as part of the value.
+pub fn embedded_text(text: str, name: str) -> Option<str> fails { WinError } {
     let after = text.split("<PROPERTY NAME=\"$name\"")
     if after.len() < 2u64 { return .None }
     let body = after[1u64].split("</PROPERTY>")[0u64].clone()
@@ -394,6 +395,7 @@ pub fn embedded_text(text: str, name: str) -> Option<str> {
     if values.len() < 2u64 { return .Some("") }
     let value = values[1u64].split("</VALUE>")[0u64].clone()
     if value.starts_with("<![CDATA[") { return .Some(value.replace("<![CDATA[", "").replace("]]>", "")) }
+    if value.contains("&#") { fail .Invalid { why: "The value of $name holds a numeric character reference." } }
     // The ampersand last, so that what it protects is not read twice.
     .Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
 }

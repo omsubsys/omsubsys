@@ -148,11 +148,11 @@ test "remove deletes only this VM's disk and seed state" {
         pin_guest_key(l.store, ID, PUBLIC_KEY)?
         let stranger = off("99999999-9999-9999-9999-999999999999", "")
         FakeHost.put(stranger)
-        remove(l.store, ID)?
+        remove(l.store, ID, .Refuse)?
         assert !there("${l.store.root}\\$ID") && there(l.base_path)
         let left = HyperV.machines()?
         assert left.len() == 1 && left[0u64].id == "99999999-9999-9999-9999-999999999999"
-        assert (try remove(l.store, ID)) is .Err(.NotFound { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.NotFound { .. })
     } }
 }
 
@@ -164,19 +164,19 @@ test "remove refuses a running VM, a VM without the marker and a shared disk" {
         let l = lab(temp.path())?
         ready(l)?
         FakeHost.put(running(GUID, marker(ID)))
-        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         FakeHost.put(off(GUID, ""))
-        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         FakeHost.put(off(GUID, marker(ID)))
         FakeHost.put_disk(HvDisk { machine: "99999999-9999-9999-9999-999999999999", path: in_vm(l, DISK_FILE) })
-        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         assert there(in_vm(l, DISK_FILE)) && there(in_vm(l, RECORD_FILE))
         assert !contains(FakeHost.calls(), "destroy_machine")
         let record = read_record(l.store, ID)?
         if record is .Some(r) { assert r.phase == PHASE_READY }
         // Without Hyper-V's answer nothing is deleted.
         FakeHost.fail_at("attached_disks")
-        assert (try remove(l.store, ID)) is .Err(.HyperV { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.HyperV { .. })
         assert there(in_vm(l, DISK_FILE))
     } }
 }
@@ -189,9 +189,9 @@ test "remove keeps a file it did not make, and ids cannot leave the store" {
         let l = lab(temp.path())?
         ready(l)?
         std.sys.write_text(in_vm(l, "notes.txt"), "mine")?
-        remove(l.store, ID)?
+        remove(l.store, ID, .Refuse)?
         assert there(in_vm(l, "notes.txt")) && !there(in_vm(l, DISK_FILE))
-        assert (try remove(l.store, "..\\images")) is .Err(.Invalid { .. })
+        assert (try remove(l.store, "..\\images", .Refuse)) is .Err(.Invalid { .. })
         assert there(l.base_path)
     } }
 }
@@ -223,7 +223,7 @@ test "reconcile adopts, finishes removals, reports the rest and leaves strangers
         // A crash during removal.
         FakeHost.forget("77777777-7777-7777-7777-777777777777")
         let now = std.sys.Fs.read_text(path)?
-        std.sys.write_text(path, now.replace("\"ready\"", "\"removing\""))?
+        std.sys.write_text(path, now.replace("\"ready\"", "\"destroyed\""))?
         assert reconcile(l.store)? == [Finding.Removed { id: ID }]
         assert !there("${l.store.root}\\$ID") && there(l.base_path)
     } }
@@ -293,8 +293,11 @@ test "stop asks the guest, force stop needs confirming, restart does both" {
         assert status(l.store, ID) is .Running { .. }
         // A guest that will not go down is not cut off.
         FakeHost.guest_answers("sudo: a password is required", false)
+        // A warning in ssh's log does not hide what the guest said.
+        FakeHost.ssh_logs("Warning: something unrelated.")
         assert (try stop_gracefully(l.store, ID, paths, "dev")) is .Err(.Guest { .. })
         assert !contains(FakeHost.calls(), "set_power Off")
+        FakeHost.ssh_logs("")
         FakeHost.guest_answers("Host key verification failed.", false)
         assert (try stop_gracefully(l.store, ID, paths, "dev")) is .Err(.Guest { .. })
         force_stop(l.store, ID, .DiscardUnsavedGuestData)?
@@ -355,7 +358,7 @@ test "an account that may not manage Hyper-V deletes and concludes nothing" {
         FakeHost.restrict(false, true)
         assert HyperV.machines()?.is_empty() && HyperV.attached_disks()?.is_empty()
         assert status(l.store, ID) is .PermissionDenied { .. }
-        assert (try remove(l.store, ID)) is .Err(.PermissionDenied { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.PermissionDenied { .. })
         assert (try start(l.store, ID)) is .Err(.PermissionDenied { .. })
         assert (try force_stop(l.store, ID, .DiscardUnsavedGuestData)) is .Err(.PermissionDenied { .. })
         for phase in [PHASE_READY, PHASE_CREATING, PHASE_REMOVING] {
@@ -377,7 +380,7 @@ test "a removal that failed never destroys the VM later" {
         let l = lab(temp.path())?
         ready(l)?
         FakeHost.fail_at("destroy_machine")
-        assert (try remove(l.store, ID)) is .Err(.HyperV { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.HyperV { .. })
         assert phase_of(l)? == PHASE_READY
         FakeHost.fail_at("")
         assert reconcile(l.store)?.is_empty()
@@ -400,7 +403,7 @@ test "a saved VM says so, and resuming is its way out" {
         FakeHost.put(saved)
         FakeHost.answer(up("172.20.1.5"))
         assert status(l.store, ID) == VmState.Saved
-        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         assert there(in_vm(l, DISK_FILE))
         start(l.store, ID)?
         assert status(l.store, ID) is .Running { .. }
@@ -408,7 +411,7 @@ test "a saved VM says so, and resuming is its way out" {
         FakeHost.put(saved)
         stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")?
         assert status(l.store, ID) == VmState.Stopped
-        remove(l.store, ID)?
+        remove(l.store, ID, .Refuse)?
     } }
 }
 
@@ -424,10 +427,18 @@ test "a command the guest refused is not waited out" {
         FakeHost.guest_answers("dev@172.20.1.5: Permission denied (publickey).", false)
         assert (try stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")) is .Err(.Guest { .. })
         assert pauses() <= REFUSED_GRACE_MS / 500u64
-        FakeHost.guest_answers("Connection to 172.20.1.5 closed by remote host.", false)
-        let before = pauses()
-        assert (try stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")) is .Err(.TimedOut { .. })
-        assert pauses() - before == STOP_TIMEOUT_MS / 500u64
+        // Nothing else proves the command did not arrive.
+        let unclear: Vec<str> = [
+            "Received disconnect from 172.20.1.5 port 22:2: bye"
+            "Timeout, server 172.20.1.5 not responding."
+            "The command failed."
+        ]
+        for said in unclear {
+            FakeHost.guest_answers(said, false)
+            let before = pauses()
+            assert (try stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")) is .Err(.TimedOut { .. })
+            assert pauses() - before == STOP_TIMEOUT_MS / 500u64
+        }
     } }
 }
 
@@ -473,10 +484,10 @@ test "remove sees children of the disk and takes checkpoint disks with it" {
         FakeHost.put_parent(middle, in_vm(l, DISK_FILE))
         FakeHost.put(off(OTHER, ""))
         FakeHost.put_disk(HvDisk { machine: OTHER, path: leaf })
-        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         assert there(in_vm(l, DISK_FILE)) && there(checkpoint) && phase_of(l)? == PHASE_READY
         FakeHost.forget(OTHER)
-        remove(l.store, ID)?
+        remove(l.store, ID, .Refuse)?
         assert !there(checkpoint) && !there("${l.store.root}\\$ID")
     } }
 }
@@ -512,12 +523,117 @@ test "remove does not follow a junction" {
         assert said == ""
         // The link is not a folder to lstat, though it leads to one.
         assert std.sys.Fs.lstat(folder)?.kind == std.sys.FileKind.Symlink
-        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
         assert reconcile(l.store)? == [Finding.Orphan { hyperv_id: GUID, name: "Work" }]
         assert there("$elsewhere\\$DISK_FILE") && there("$elsewhere\\$RECORD_FILE")
         assert !contains(FakeHost.calls(), "destroy_machine")
         // Only the link goes, so that the cleanup cannot follow it either.
         std.sys.Fs.remove(folder)?
         assert there("$elsewhere\\$DISK_FILE")
+    } }
+}
+
+priv fn other_vm_on(l: Lab, path: str) needs { HyperV, FakeHost, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.write_text(path, "x")?
+    FakeHost.put(off(OTHER, ""))
+    FakeHost.put_disk(HvDisk { machine: OTHER, path: path.clone() })
+}
+
+@target(os: "windows")
+test "a finished VM that Hyper-V does not list keeps its disk until told otherwise" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        // Hyper-V answers, without this VM, as it may while it is still loading.
+        FakeHost.forget(GUID)
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.MachineMissing { .. })
+        assert reconcile(l.store)? == [Finding.MachineMissing { id: ID }]
+        assert there(in_vm(l, DISK_FILE)) && phase_of(l)? == PHASE_READY
+        // A removal cut off here is not finished on that evidence either.
+        set_phase(l, PHASE_READY, PHASE_REMOVING)?
+        assert reconcile(l.store)? == [Finding.RemovalUnconfirmed { id: ID }]
+        assert there(in_vm(l, DISK_FILE))
+        FakeHost.put(off(GUID, marker(ID)))
+        assert reconcile(l.store)? == [Finding.RemoveCancelled { id: ID }]
+        FakeHost.forget(GUID)
+        remove(l.store, ID, .RemoveAnyway)?
+        assert !there("${l.store.root}\\$ID")
+    } }
+}
+
+@target(os: "windows")
+test "a removal interrupted after the destroy is finished by reconcile" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        // A folder where a file should be stops the deletes.
+        let stuck = seed_path(l.store, ID, .Iso)?
+        std.sys.Fs.make_dir_all("$stuck\\x")?
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Storage { .. })
+        assert phase_of(l)? == PHASE_DESTROYED && HyperV.machines()?.is_empty()
+        std.sys.Fs.remove_tree(stuck)?
+        assert reconcile(l.store)? == [Finding.Removed { id: ID }]
+        assert !there("${l.store.root}\\$ID")
+    } }
+}
+
+@target(os: "windows")
+test "an interrupted removal of a VM still being defined is finished" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        FakeHost.fail_at("define_machine")
+        FakeHost.leave_unfinished(true)
+        assert make(l) is .Err(.HyperV { .. })
+        FakeHost.fail_at("")
+        let stuck = seed_path(l.store, ID, .Iso)?
+        std.sys.Fs.make_dir_all("$stuck\\x")?
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Storage { .. })
+        assert phase_of(l)? == PHASE_DISCARDING
+        std.sys.Fs.remove_tree(stuck)?
+        assert reconcile(l.store)? == [Finding.Removed { id: ID }]
+        assert !there("${l.store.root}\\$ID")
+    } }
+}
+
+
+@target(os: "windows")
+test "another VM's disk that cannot be read refuses removal, a missing one does not" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        other_vm_on(l, "${temp.path()}\\theirs.vhdx")?
+        FakeHost.fail_at("disk_present")
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE))
+        FakeHost.fail_at("")
+        std.sys.Fs.remove("${temp.path()}\\theirs.vhdx")?
+        remove(l.store, ID, .Refuse)?
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "a chain of more than 64 parents refuses removal" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        for i in 0u64..65u64 {
+            std.sys.write_text("${temp.path()}\\$i.vhdx", "x")?
+            let next = i + 1u64
+            FakeHost.put_parent("${temp.path()}\\$i.vhdx", "${temp.path()}\\$next.vhdx")
+        }
+        other_vm_on(l, "${temp.path()}\\0.vhdx")?
+        assert (try remove(l.store, ID, .Refuse)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE))
     } }
 }

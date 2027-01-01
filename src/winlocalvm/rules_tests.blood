@@ -86,7 +86,10 @@ test "recovery after a crash follows the record's phase and what exists" {
     assert recovery(record(PHASE_DEFINING, ""), true, none.view_of()) == Recovery.Unfinished
     // A removal that never destroyed the VM is given up, not finished.
     assert recovery(record(PHASE_REMOVING, "A"), true, ours.view_of()) == Recovery.CancelRemove
-    assert recovery(record(PHASE_REMOVING, "A"), false, none.view_of()) == Recovery.FinishRemove
+    assert recovery(record(PHASE_REMOVING, "A"), false, none.view_of()) == Recovery.UnconfirmedRemove
+    assert recovery(record(PHASE_DESTROYED, "A"), false, none.view_of()) == Recovery.FinishRemove
+    assert recovery(record(PHASE_DISCARDING, ""), true, none.view_of()) == Recovery.FinishRemove
+    assert recovery(record(PHASE_DISCARDING, ""), true, ours.view_of()) == Recovery.Abandon
     assert recovery(record(PHASE_READY, "A"), true, ours.view_of()) == Recovery.Keep
     assert recovery(record(PHASE_READY, ""), true, ours.view_of()) == Recovery.Adopt { hyperv_id: "A" }
     assert recovery(record(PHASE_READY, "A"), true, none.view_of()) == Recovery.MachineMissing
@@ -96,10 +99,46 @@ test "recovery after a crash follows the record's phase and what exists" {
     assert recovery(record("upgrading", "A"), true, ours.view_of()) is .Blocked { .. }
 }
 
-test "only a dropped connection can be a guest going down" {
-    assert connection_dropped("Connection to 172.20.1.5 closed by remote host.")
-    assert connection_dropped("client_loop: send disconnect: Connection reset")
-    assert !connection_dropped("dev@172.20.1.5: Permission denied (publickey).")
-    assert !connection_dropped("ssh: connect to host 172.20.1.5 port 22: Connection refused")
-    assert !connection_dropped("sudo: a password is required")
+test "only proof that the command never ran shortens the wait" {
+    let proof: Vec<str> = [
+        "dev@172.20.1.5: Permission denied (publickey)."
+        "ssh: connect to host 172.20.1.5 port 22: Connection refused"
+        "sudo: a password is required"
+        "Failed to power off system via logind: Interactive authentication required."
+    ]
+    for said in proof { assert never_ran(said) }
+    let unclear: Vec<str> = [
+        ""
+        "The command failed."
+        "ssh did not answer."
+        "Received disconnect from 172.20.1.5 port 22:11: disconnected by user"
+        "Timeout, server 172.20.1.5 not responding."
+        "Connection to 172.20.1.5 closed by remote host."
+    ]
+    for said in unclear { assert !never_ran(said) }
+}
+
+priv fn disk_property(name: str, value: str) -> str { "<PROPERTY NAME=\"$name\" TYPE=\"string\"><VALUE>$value</VALUE></PROPERTY>" }
+
+priv fn parent_read(settings: str) -> Option<str> {
+    match try parent_in(settings) {
+        .Ok(parent) => .Some(parent.clone())
+        .Err(_) => .None
+    }
+}
+
+test "only a differencing disk needs a parent, and it must name one" {
+    let parent = disk_property("ParentPath", "C:\\base.vhdx")
+    // Fixed and dynamic disks, with or without the property.
+    assert parent_read(disk_property("Type", "2")) == .Some("")
+    assert parent_read("${disk_property("Type", "3")}${disk_property("ParentPath", "")}") == .Some("")
+    assert parent_read("${disk_property("Type", "4")}${parent}") == .Some("C:\\base.vhdx")
+    assert parent_read(disk_property("Type", "4")) == .None
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "")}") == .None
+    assert parent_read("${disk_property("Type", "0")}${parent}") == .None
+    assert parent_read(parent) == .None
+    // A numeric character reference is refused; inside CDATA it is just text.
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "C:\\a&#233;.vhdx")}") == .None
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "C:\\a&#xE9;.vhdx")}") == .None
+    assert parent_read("${disk_property("Type", "4")}${disk_property("ParentPath", "<![CDATA[C:\\a&#1;.vhdx]]>")}") == .Some("C:\\a&#1;.vhdx")
 }

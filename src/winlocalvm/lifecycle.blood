@@ -9,6 +9,7 @@ namespace winlocalvm
 pub const STOP_TIMEOUT_MS: u64 = 120_000
 /// How long a guest that refused the command gets to be off all the same.
 pub const REFUSED_GRACE_MS: u64 = 10_000
+pub const MAX_PARENTS: u64 = 64
 priv const POLL_MS: u32 = 500
 /// Works with a polkit rule or with passwordless sudo for this one command; the
 /// guest image has to grant one of them.
@@ -298,7 +299,7 @@ priv fn create_locked(store: VmStore, cache: winvm.BaseImageCache, base: vmcontr
         // Undo what was made. What cannot be undone now, `reconcile` retries.
         // A VM Hyper-V may still be making keeps its record, to be found by.
         if require_record(store, request.id)?.phase != PHASE_DEFINING {
-            let _ = try remove_locked(store, request.id)
+            let _ = try remove_locked(store, request.id, .Refuse)
         }
         fail e
     }
@@ -380,7 +381,8 @@ priv fn run_ssh(log: str, argv: Vec<str>) -> str needs { HyperV, std.sys.Fs } fa
     let found: Option<str> = try std.sys.Fs.read_text(log)
     let logged = found ?? ""
     remove_file(log)?
-    if said.is_empty() || logged.trim().is_empty() { said } else { "${logged.trim()}" }
+    // A command the guest refused says so on stderr, not in ssh's log.
+    if said.is_empty() || logged.trim().is_empty() { said } else { "${logged.trim()}\n$said" }
 }
 
 /// Sends the guest the power-off command. False when it is already off.
@@ -428,10 +430,8 @@ pub fn stop_gracefully(store: VmStore, id: str, paths: omcore.Paths, user: str)
     if !ask_to_power_off(store, id, paths, user, mut said)? { return }
     let record = require_record(store, id)?
     // A connection often drops as the guest goes down, so the VM's state
-    // decides. Anything else ssh reports means the command did not get there.
-    if said.is_empty() || connection_dropped(said) {
-        wait_until_off(record, said, STOP_TIMEOUT_MS)?
-    } else {
+    // decides. The wait is cut short only when the command cannot have run.
+    if never_ran(said) {
         let waited = try wait_until_off(record, said, REFUSED_GRACE_MS)
         match waited {
             .Ok(_) => {}
@@ -440,6 +440,8 @@ pub fn stop_gracefully(store: VmStore, id: str, paths: omcore.Paths, user: str)
                 _ => fail e
             }
         }
+    } else {
+        wait_until_off(record, said, STOP_TIMEOUT_MS)?
     }
 }
 
@@ -524,12 +526,22 @@ priv fn disks_in_use(own: str) -> Vec<HvDisk> needs { HyperV, std.sys.Fs } fails
         if !own.is_empty() && same_id(disk.machine, own) { continue }
         let path = disk.path.clone()
         // Bounded, in case a chain leads back to itself.
-        for _ in 0u64..64u64 {
-            if !is_virtual_disk(path) || !exists(path) { break }
+        let depth: u64 = 0
+        while is_virtual_disk(path) {
+            // Only a disk that is certainly not there has nothing to tell.
+            // `std.sys.Fs` calls much else "not found" on Windows.
+            let present = try { HyperV.disk_present(path)? } catch {
+                HyperVError { message } => fail VmError.Refused { why: "Could not read $path, so nothing was removed. $message" }
+            }
+            if !present { break }
             let parent = try { HyperV.disk_parent(path)? } catch {
                 HyperVError { message } => fail VmError.Refused { why: "Could not tell what $path was made from, so nothing was removed. $message" }
             }
             if parent.is_empty() { break }
+            if depth == MAX_PARENTS {
+                fail VmError.Refused { why: "${disk.path} has more than $MAX_PARENTS parents, so nothing was removed." }
+            }
+            depth += 1u64
             out.push(HvDisk { machine: disk.machine.clone(), path: parent.clone() })
             path = parent.clone()
         }
@@ -537,7 +549,7 @@ priv fn disks_in_use(own: str) -> Vec<HvDisk> needs { HyperV, std.sys.Fs } fails
     out
 }
 
-priv fn remove_locked(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+priv fn remove_locked(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.sys.Fs } fails { VmError } {
     let record = require_record(store, id)?
     let directory = store.directory(id)?
     // A link or junction would lead the deletes somewhere else.
@@ -556,20 +568,43 @@ priv fn remove_locked(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fail
     let all = machines()?
     let disks = disks_in_use(record.hyperv_id)?
     let plan = plan_remove(record, all.view_of(), disks.view_of(), files.view_of())?
-    // A half-made VM keeps its phase: interrupted, it is still one to abandon.
-    if record.phase == PHASE_READY {
-        record.phase = PHASE_REMOVING.clone()
-        write_record(store, record)?
-    }
-    if !plan.destroy.is_empty() {
+    // The phase says what an interruption leaves to do. A half-made VM that is
+    // still `creating` keeps it: it is still one to abandon.
+    let finished = record.phase == PHASE_READY || record.phase == PHASE_REMOVING
+    if plan.destroy.is_empty() {
+        if finished {
+            if missing != .RemoveAnyway {
+                fail VmError.MachineMissing { why: "Hyper-V does not list ${record.name}. It may still be loading; remove it anyway only if the VM is gone." }
+            }
+            record.phase = PHASE_DESTROYED.clone()
+            write_record(store, record)?
+        } else if record.phase == PHASE_DEFINING {
+            record.phase = PHASE_DISCARDING.clone()
+            write_record(store, record)?
+        }
+    } else {
+        if finished {
+            record.phase = PHASE_REMOVING.clone()
+            write_record(store, record)?
+        } else if record.phase == PHASE_DEFINING {
+            record.phase = PHASE_DISCARDING.clone()
+            write_record(store, record)?
+        }
         let destroyed = try HyperV.destroy_machine(plan.destroy)
         if destroyed is .Err(e) {
             // The caller is told it failed, so nothing may finish it later.
             if record.phase == PHASE_REMOVING {
                 record.phase = PHASE_READY.clone()
                 write_record(store, record)?
+            } else if record.phase == PHASE_DISCARDING {
+                record.phase = PHASE_DEFINING.clone()
+                write_record(store, record)?
             }
             fail hv(e)
+        }
+        if record.phase == PHASE_REMOVING {
+            record.phase = PHASE_DESTROYED.clone()
+            write_record(store, record)?
         }
     }
     for path in files { remove_file(path)? }
@@ -582,11 +617,13 @@ priv fn remove_locked(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fail
 }
 
 /// Removes a stopped VM, its differencing disk and its seed state. The shared
-/// base image, and any VM without this record's marker, are never touched.
-pub fn remove(store: VmStore, id: str) needs { HyperV, std.sys.Fs } fails { VmError } {
+/// base image, and any VM without this record's marker, are never touched. For a
+/// finished VM that Hyper-V does not list, nothing is deleted without
+/// `.RemoveAnyway`.
+pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.sys.Fs } fails { VmError } {
     let held = lock(store, id)?
     defer std.sys.Fs.close_quiet(move held)
-    remove_locked(store, id)?
+    remove_locked(store, id, missing)?
 }
 
 // Reconcile.
@@ -606,7 +643,7 @@ priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Find
             .Some(.Adopted { id: id.clone() })
         }
         .Abandon => {
-            remove_locked(store, id)?
+            remove_locked(store, id, .Refuse)?
             .Some(.Abandoned { id: id.clone() })
         }
         .Unfinished => .Some(.Unfinished { id: id.clone() })
@@ -615,8 +652,9 @@ priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Find
             write_record(store, record)?
             .Some(.RemoveCancelled { id: id.clone() })
         }
+        .UnconfirmedRemove => .Some(.RemovalUnconfirmed { id: id.clone() })
         .FinishRemove => {
-            remove_locked(store, id)?
+            remove_locked(store, id, .Refuse)?
             .Some(.Removed { id: id.clone() })
         }
         .MachineMissing => .Some(.MachineMissing { id: id.clone() })

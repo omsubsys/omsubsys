@@ -4,7 +4,7 @@ namespace winlocalvm
 
 @target(os: "windows")
 test "without Hyper-V every read is a clean error and the state says so" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, FileAttributeApi } {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
         let columns: Vec<str> = ["Name"]
         if (try win.wmi_query("ROOT\\virtualization\\v2", "SELECT * FROM Msvm_VirtualSystemManagementService", columns.view_of())).is_ok() {
             std.test.skip("Hyper-V is present")
@@ -28,7 +28,7 @@ test "without Hyper-V every read is a clean error and the state says so" {
 
 @target(os: "windows")
 test "a guest command's failure is reported, and success is silence" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, FileAttributeApi } {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
         provide { HyperV.Wmi } {
             let cmd = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\cmd.exe"
             assert HyperV.run_guest_command([cmd.clone(), "/d", "/c", "exit 0"]) == ""
@@ -43,7 +43,7 @@ test "a guest command's failure is reported, and success is silence" {
 @target(os: "windows")
 @timeout(ms: 90000)
 test "ssh.exe takes the endpoint's options and refuses an unpinned host" {
-    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, FileAttributeApi } {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
         provide { HyperV.Wmi } {
             let temp = std.r#test.TempDir.with_prefix("vm keys")?
             defer std.r#test.TempDir.close_quiet(move temp)
@@ -60,6 +60,24 @@ test "ssh.exe takes the endpoint's options and refuses an unpinned host" {
             assert !std.sys.Fs.exists(log)?
             // With no SSH server listening the connection is refused instead.
             assert said.contains("Host key verification failed") || said.contains("port 22")
+        }
+    } } }
+}
+
+@target(os: "windows")
+test "only a disk that is certainly not there counts as missing" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi, FileAttributeApi } {
+        provide { HyperV.Wmi } {
+            let system = std.sys.Env.var("SystemRoot") ?? "C:\\Windows"
+            assert HyperV.disk_present("$system\\System32\\cmd.exe")?
+            assert !HyperV.disk_present("$system\\no-such.vhdx")?
+            assert !HyperV.disk_present("$system\\no-such\\child.vhdx")?
+            let doubtful: Vec<str> = [
+                "$system\\a|b.vhdx"
+                "Q:\\no-such-drive.vhdx"
+                "\\\\localhost\\no-such-share\\x.vhdx"
+            ]
+            for path in doubtful { assert (try HyperV.disk_present(path)) is .Err(_) }
         }
     } } }
 }
