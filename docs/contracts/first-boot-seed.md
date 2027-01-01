@@ -336,9 +336,11 @@ through a mounted volume.
   completion signal is verified**, so that every retry can attach the very same
   seed. It is then erased from the record.
 * The client SSH key is written to an owner-only file only while `ssh` needs it.
-* The guest (`docs/vm-image-x64.md`, "Interruption and retry") keeps both files
-  until every step is done, resumes a boot that was cut off from the same seed,
-  and refuses another seed. A step that *fails* is final.
+* The guest (`docs/vm-image-x64.md`, "Interruption and retry"; compared with
+  `guest/first-boot` at commit `ef3b0f3` on `oms-4`) resumes, from the same
+  seed, a boot that was cut off and a boot that ended in one of the retryable
+  cases in the table below, and refuses another seed. Only the other failures
+  are final.
 * The guest tries once per start. A retry that finds the VM on and unfinished
   reports that it must be turned off, and cuts its power only when the caller
   confirms it.
@@ -377,9 +379,31 @@ The value is one ASCII line of at most 200 characters, seven fields separated by
 | `provisioning_id` | The seed's. |
 | boot id | `/proc/sys/kernel/random/boot_id`. |
 | attempt | Decimal, counted up by the guest at every boot that runs first boot, and kept on its disk. |
-| stage | One of the contract's stage names. |
+| stage | `validate-seed`, `create-account`, `authorized-key`, `sudo-credential`, `import-host-key`, `configure-sshd`, `enable-sshd`, or `first-boot` (the guest's name for an unexpected error; not one of the contract's recommended stage names). |
 | code | One of a fixed list of codes, at most 40 characters. |
-| outcome | `retryable` (`seed-missing`, `other-seed-in-progress`) or `final`. |
+| outcome | `retryable` or `final`, from what the guest did (below), not from the code alone. |
+
+A failure is `retryable` when the disk still waits for its seed:
+
+| Code | When it is retryable | Otherwise |
+| --- | --- | --- |
+| `seed-missing` | always (only written for a part-provisioned disk) | |
+| `other-seed-in-progress` | always | |
+| `firewall-failed` | always | |
+| `sshd-start-failed` | always | |
+| `invalid-seed` | part-provisioned disk, and the seed cannot be read or parsed | final |
+| `internal-error` | part-provisioned disk, and the error came from reading the seed | final, including any failed step |
+| `seed-media-unsupported` | part-provisioned disk | final |
+
+Every other code is final: `host-key-import-failed`, `host-key-mismatch`,
+`username-taken`, `account-setup-failed`, `account-missing`,
+`authorized-key-failed`, `credential-failed`, `root-not-locked`,
+`power-rule-failed`, `sshd-config-failed` and `seed-cleanup-failed`.
+
+`error.json` does not carry the outcome, so the guest would have to set it where
+it decides: `final` only where it gives up on the disk, `retryable` everywhere
+it keeps its marker. When in doubt it writes `retryable`, as a wrong `final`
+could cost a VM that would have resumed.
 
 The guest would keep it in `/var/lib/hyperv/.kvp_pool_1` (the guest-to-host
 pool: a 512-byte NUL-padded key `omsubsys.first-boot`, a 2048-byte NUL-padded
@@ -391,14 +415,20 @@ The host would read it from `GuestExchangeItems` of the VM's
 `Msvm_KvpExchangeComponent` while it waits, and treat it as untrusted text from
 the guest:
 
-* Anything that does not match the fields above exactly is ignored.
-* So is a record with another `provisioning_id`, or with an attempt or boot id
-  the host had already seen before the start it is waiting on (left from an
-  earlier boot).
+* Anything that does not match the fields above is ignored, except that an
+  unknown code or outcome is read as `retryable`.
+* So is a record with another `provisioning_id`, or from an earlier boot. The
+  host saves the last boot id and attempt it saw in `provision.dpapi`, so that
+  this holds after it restarts, and ignores a record with that boot id or an
+  attempt no higher.
 * The host shows its own wording for a code, never text from the guest.
 * A record can only end a wait early and say why. It never proves success: only
-  the SSH connection with the pinned key does. `final` means the seed disk is
-  destroyed and the VM should be removed and created again.
+  the SSH connection with the pinned key does.
+* `retryable` keeps the VM and its identity: the next start with the same seed
+  carries on.
+* `final` lets the host destroy the seed disk and suggest removing the VM and
+  creating it again. The host never removes a VM because of a record, and treats
+  a code or outcome it does not know as retryable.
 
 Neither side is implemented.
 
@@ -413,8 +443,8 @@ Neither side is implemented.
    resuming. The files stay until every step is done.
 4. Guest sequence step 5, "on any failure write `error.json` with the stage/code
    and still remove usable seed secret material": a boot that is cut off writes
-   nothing and removes nothing, and `seed-missing` and `other-seed-in-progress`
-   leave the original seed usable.
+   nothing and removes nothing, and after a retryable failure (the table above)
+   the original seed stays usable and on its media.
 5. Guest sequence step 6 and the security review, "Seed media one-use and
    cleanup" ("delete the seed files in both success and failure paths", "On
    `complete.json` or `error.json` the host destroys the seed media"): the host

@@ -563,7 +563,8 @@ test "nothing is made for a VM that is on, a taken name or lost credentials" {
             defer std.sys.Fs.close_quiet(move held)
             assert (try remove(s.lab.store, ID, .Refuse)) is .Err(_)
             assert reconcile(s.lab.store)? == [Finding.Busy { id: ID }]
-            assert run(s).outcome.error.contains("already being set up")
+            let held_off = run(s).outcome.error
+            assert held_off.contains("busy") && !held_off.contains("already being set up")
         }
         // Removing the VM takes all of it.
         std.sys.Fs.make_dir_all(in_vm(s.lab, KEY_DIRECTORY))?
@@ -574,6 +575,63 @@ test "nothing is made for a VM that is on, a taken name or lost credentials" {
         std.sys.Fs.make_dir_all("${s.lab.store.root}\\$ID")?
         std.sys.write_text(in_vm(s.lab, "seed.vhdx"), "left over")?
         assert reconcile(s.lab.store)? == [Finding.SeedRemoved { id: ID }] && !there("${s.lab.store.root}\\$ID")
+    } } } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 300000)
+test "reconcile removes the seed of an off VM beside what else it finds" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup(temp.path())?
+        FakeGuest.behave("silent")
+        assert run(s).outcome.stage == ProvisionStage.WaitingForSsh && seed_attached(s)?
+        turn_off()
+        std.sys.Fs.remove(in_vm(s.lab, DISK_FILE))?
+        assert reconcile(s.lab.store)? == [Finding.DiskMissing { id: ID }, Finding.SeedRemoved { id: ID }]
+        assert clean(s)?
+    } } } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 300000)
+test "a seed is not retired while another operation holds the VM" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup(temp.path())?
+        FakeGuest.behave("silent")
+        assert run(s).outcome.stage == ProvisionStage.WaitingForSsh && seed_attached(s)?
+        turn_off()
+        {
+            let held = lock(s.lab.store, ID)?
+            defer std.sys.Fs.close_quiet(move held)
+            // `start` takes this lock: the state cannot be trusted meanwhile.
+            retire_seed(s.lab.store, ID)?
+            assert there(in_vm(s.lab, "seed.vhdx")) && seed_attached(s)?
+        }
+        retire_seed(s.lab.store, ID)?
+        assert clean(s)?
+    } } } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 300000)
+test "a record still saying prepared asks the running guest first" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup(temp.path())?
+        FakeGuest.behave("silent")
+        assert run(s).outcome.stage == ProvisionStage.WaitingForSsh && seed_attached(s)?
+        let secrets = saved(s)?
+        secrets.phase = SEED_PREPARED.clone()
+        save_secrets(s.lab.store, ID, secrets)?
+        FakeGuest.behave("")
+        let done = run(s)
+        assert done.outcome.error == "" && done.outcome.stage == ProvisionStage.Ready
+        assert cuts() == 0u64 && clean(s)?
     } } } } }
 }
 

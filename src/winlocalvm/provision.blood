@@ -29,6 +29,7 @@ priv const SEED_HANDED_OVER: str = "handed_over"
 priv const SEED_TAKEN: str = "seeded"
 priv const SEED_DONE: str = "ready"
 priv const RETRY_MS: u32 = 2000
+priv const BUSY: str = "This VM is busy: it is being set up or checked. Try again shortly."
 priv const ARCHIVE_LIMIT: u64 = 536870912
 
 /// Every account and group name of the x86-64 image (/etc/passwd and
@@ -292,12 +293,20 @@ priv fn media_left(store: VmStore, id: str) -> str needs { HyperV } {
 }
 
 /// Removes a seed disk that no start is using: the VM is off. A retry of an
-/// unfinished setup writes it again. The caller holds the provisioning lock.
+/// unfinished setup writes it again. The caller holds the provisioning lock; the
+/// VM's lock is held here, so that nothing starts it in between. A VM that
+/// another operation holds keeps its seed disk.
 priv fn retire_seed_locked(store: VmStore, id: str) -> bool needs { HyperV, std.sys.Fs } fails { VmError } {
     if !on_disk(seed_path(store, id, .Vhdx)?)? { return false }
+    let .Some(held) = lock_file(store, id)? else { return false }
+    defer std.sys.Fs.close_quiet(move held)
     let .Some(record) = read_record(store, id)? else { return false }
-    if record.phase != PHASE_READY || machine_of(record)?.state != STATE_OFF { return false }
-    detach_seed(store, id, .Vhdx)?
+    if record.phase != PHASE_READY { return false }
+    // A VM Hyper-V does not list is not known to be off.
+    let all = machines()?
+    let .Some(i) = owned_machine(record, all.view_of())? else { return false }
+    if all[i].state != STATE_OFF { return false }
+    detach_seed_locked(store, id, .Vhdx)?
     true
 }
 
@@ -602,7 +611,7 @@ priv fn run_provision(store: VmStore, request: ProvisionRequest, paths: omcore.P
     } else {
         let own = client_paths(paths, write_client_key(store, id)?)
         // Only a guest that already finished can be carried on with as it is.
-        let finished = secrets.phase == SEED_HANDED_OVER && look_for_signal(store, id, own, secrets, 30u64, cancel)?.is_empty()
+        let finished = look_for_signal(store, id, own, secrets, 30u64, cancel)?.is_empty()
         if !finished {
             if request.force_off != ForceStop.DiscardUnsavedGuestData {
                 enter(mut reached, progress, .NeedsPowerOff)
@@ -665,7 +674,8 @@ pub fn provision(store: VmStore, request: ProvisionRequest, paths: omcore.Paths,
     let lock = match move held {
         .Ok(found) => match move found {
             .Some(fd) => fd
-            .None => return ProvisionOutcome { stage: .Preparing, error: "This VM is already being set up.", seed_media: "", apps: 0 }
+            // `reconcile` takes this lock too.
+            .None => return ProvisionOutcome { stage: .Preparing, error: BUSY, seed_media: "", apps: 0 }
         }
         .Err(e) => return ProvisionOutcome { stage: .Preparing, error: e.message(), seed_media: "", apps: 0 }
     }

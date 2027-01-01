@@ -510,6 +510,10 @@ pub fn attach_seed(store: VmStore, id: str, kind: SeedKind) needs { HyperV, std.
 pub fn detach_seed(store: VmStore, id: str, kind: SeedKind) needs { HyperV, std.sys.Fs } fails { VmError } {
     let held = lock(store, id)?
     defer std.sys.Fs.close_quiet(move held)
+    detach_seed_locked(store, id, kind)?
+}
+
+priv fn detach_seed_locked(store: VmStore, id: str, kind: SeedKind) needs { HyperV, std.sys.Fs } fails { VmError } {
     let record = require_record(store, id)?
     let machine = machine_of(record)?
     let path = seed_path(store, id, kind)?
@@ -661,7 +665,7 @@ priv fn remove_locked(store: VmStore, id: str, missing: MissingVm, may_destroy: 
 pub fn remove(store: VmStore, id: str, missing: MissingVm) needs { HyperV, std.sys.Fs } fails { VmError } {
     // A running setup would write its secrets back.
     let .Some(setting_up) = try_provision_lock(store, id)? else {
-        fail VmError.Refused { why: "This VM is being set up. Cancel that first." }
+        fail VmError.Refused { why: "This VM is busy: it is being set up or checked. Cancel any setup, or try again shortly." }
     }
     defer std.sys.Fs.close_quiet(move setting_up)
     let held = lock(store, id)?
@@ -717,20 +721,32 @@ priv fn recover_locked(store: VmStore, id: str, all: [HvMachine]) -> Option<Find
     }
 }
 
-priv fn recover(store: VmStore, id: str) -> Option<Finding> needs { HyperV, std.sys.Fs } fails { VmError } {
-    let .Some(setting_up) = try_provision_lock(store, id)? else { return .Some(.Busy { id: id.clone() }) }
+/// What was found or done, and then whether a seed disk was removed: a VM with
+/// another problem can still hold one.
+priv fn recover(store: VmStore, id: str) -> Vec<Finding> needs { HyperV, std.sys.Fs } fails { VmError } {
+    let out = Vec.new<Finding>()
+    let .Some(setting_up) = try_provision_lock(store, id)? else {
+        out.push(.Busy { id: id.clone() })
+        return out
+    }
     defer std.sys.Fs.close_quiet(move setting_up)
     {
-        let .Some(held) = lock_file(store, id)? else { return .Some(.Busy { id: id.clone() }) }
+        let .Some(held) = lock_file(store, id)? else {
+            out.push(.Busy { id: id.clone() })
+            return out
+        }
         defer std.sys.Fs.close_quiet(move held)
         // Read under the lock: a creation may have finished since `reconcile` began.
         let all = machines()?
-        let found = recover_locked(store, id, all.view_of())?
-        if found.is_some() { return found }
+        if recover_locked(store, id, all.view_of())? is .Some(found) { out.push(found.clone()) }
     }
-    // Outside the VM's lock: `detach_seed` takes it.
-    if retire_seed_locked(store, id)? { return .Some(.SeedRemoved { id: id.clone() }) }
-    .None
+    // Outside the VM's lock: retiring takes it.
+    match try retire_seed_locked(store, id) {
+        .Ok(removed) => { if removed { out.push(.SeedRemoved { id: id.clone() }) } }
+        // Beside the finding above, not in place of it.
+        .Err(e) => out.push(.Blocked { id: id.clone(), why: e.message() })
+    }
+    out
 }
 
 /// The Hyper-V id the record of `id` holds, or "".
@@ -763,7 +779,7 @@ pub fn reconcile(store: VmStore) -> Vec<Finding> needs { HyperV, std.sys.Fs } fa
         let before = recorded_machine(store, entry.name)
         let found = try recover(store, entry.name)
         match found {
-            .Ok(finding) => if finding is .Some(value) { findings.push(value.clone()) }
+            .Ok(found_) => for value in found_ { findings.push(value.clone()) }
             .Err(e) => findings.push(.Blocked { id: entry.name.clone(), why: e.message() })
         }
         if recorded {
