@@ -1,0 +1,159 @@
+/// A small disk with one FAT16 partition labelled OMSSEED: an MBR, and a few
+/// files in the root directory under their long names.
+namespace vmseed
+
+pub const DISK_BYTES: u64 = 8388608
+priv const SECTOR: u64 = 512
+/// The partition starts at 1 MiB, as partitioning tools align it.
+priv const FIRST: u64 = 2048
+priv const SECTORS: u64 = 14336
+priv const FAT_SECTORS: u64 = 56
+priv const ROOT_ENTRIES: u64 = 512
+priv const ROOT_SECTORS: u64 = 32
+/// Of the partition; cluster 2 starts here. One sector per cluster.
+priv const DATA: u64 = 145
+priv const LABEL: str = "OMSSEED    "
+
+priv struct SeedFile {
+    name: str
+    /// The 8.3 alias: eleven characters, space padded.
+    short: str
+    data: Vec<u8>
+}
+
+priv fn put8(mut disk: Vec<u8>, at: u64, value: u64) { disk[at] = (value & 255u64).to_u8() }
+
+priv fn put16(mut disk: Vec<u8>, at: u64, value: u64) {
+    put8(mut disk, at, value)
+    put8(mut disk, at + 1u64, value >> 8u64)
+}
+
+priv fn put32(mut disk: Vec<u8>, at: u64, value: u64) {
+    put16(mut disk, at, value)
+    put16(mut disk, at + 2u64, value >> 16u64)
+}
+
+priv fn put64(mut disk: Vec<u8>, at: u64, value: u64) {
+    put32(mut disk, at, value)
+    put32(mut disk, at + 4u64, value >> 32u64)
+}
+
+priv fn put_str(mut disk: Vec<u8>, at: u64, text: str) {
+    for i in 0u64..text.len() { disk[at + i] = text.byte(i) }
+}
+
+priv fn mbr(mut disk: Vec<u8>, serial: u32) {
+    put32(mut disk, 440u64, serial.to_u64())
+    let entry: u64 = 446
+    // CHS of sector 2048, then FAT16 addressed by LBA, then the last sector.
+    put8(mut disk, entry + 1u64, 32u64)
+    put8(mut disk, entry + 2u64, 33u64)
+    put8(mut disk, entry + 4u64, 0x0eu64)
+    put8(mut disk, entry + 5u64, 254u64)
+    put8(mut disk, entry + 6u64, 255u64)
+    put8(mut disk, entry + 7u64, 255u64)
+    put32(mut disk, entry + 8u64, FIRST)
+    put32(mut disk, entry + 12u64, SECTORS)
+    put16(mut disk, 510u64, 0xaa55u64)
+}
+
+priv fn boot_sector(mut disk: Vec<u8>, serial: u32) {
+    let at = FIRST * SECTOR
+    put8(mut disk, at, 0xebu64)
+    put8(mut disk, at + 1u64, 0x3cu64)
+    put8(mut disk, at + 2u64, 0x90u64)
+    put_str(mut disk, at + 3u64, "MSWIN4.1")
+    put16(mut disk, at + 11u64, SECTOR)
+    put8(mut disk, at + 13u64, 1u64)
+    put16(mut disk, at + 14u64, 1u64)
+    put8(mut disk, at + 16u64, 2u64)
+    put16(mut disk, at + 17u64, ROOT_ENTRIES)
+    put16(mut disk, at + 19u64, SECTORS)
+    put8(mut disk, at + 21u64, 0xf8u64)
+    put16(mut disk, at + 22u64, FAT_SECTORS)
+    put16(mut disk, at + 24u64, 63u64)
+    put16(mut disk, at + 26u64, 255u64)
+    put32(mut disk, at + 28u64, FIRST)
+    put8(mut disk, at + 36u64, 0x80u64)
+    put8(mut disk, at + 38u64, 0x29u64)
+    put32(mut disk, at + 39u64, serial.to_u64())
+    put_str(mut disk, at + 43u64, LABEL)
+    put_str(mut disk, at + 54u64, "FAT16   ")
+    put16(mut disk, at + 510u64, 0xaa55u64)
+}
+
+/// The checksum that ties long name entries to their 8.3 entry.
+priv fn short_checksum(short: str) -> u64 {
+    let sum: u64 = 0
+    for i in 0u64..11u64 { sum = (((sum & 1u64) << 7u64) + (sum >> 1u64) + short.byte(i).to_u64()) & 255u64 }
+    sum
+}
+
+/// Where the thirteen characters of a long name entry go.
+priv const LONG_AT: [u64; 13] = [1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30]
+
+/// Writes the long name entries and the 8.3 entry at `at`; returns what follows.
+priv fn file_entry(mut disk: Vec<u8>, at: u64, file: SeedFile, cluster: u64) -> u64 {
+    let length = file.name.len()
+    let count = (length + 12u64) / 13u64
+    let next = at
+    for i in 0u64..count {
+        // The last part of the name comes first.
+        let part = count - 1u64 - i
+        let order: u64 = if i == 0u64 { (part + 1u64) | 0x40u64 } else { part + 1u64 }
+        put8(mut disk, next, order)
+        put8(mut disk, next + 11u64, 0x0fu64)
+        put8(mut disk, next + 13u64, short_checksum(file.short))
+        for k in 0u64..13u64 {
+            let index = part * 13u64 + k
+            let unit: u64 = if index < length {
+                file.name.byte(index).to_u64()
+            } else if index == length {
+                0u64
+            } else {
+                0xffffu64
+            }
+            put16(mut disk, next + LONG_AT[k], unit)
+        }
+        next += 32u64
+    }
+    put_str(mut disk, next, file.short)
+    // Archive, and never read-only: the guest overwrites and deletes these.
+    put8(mut disk, next + 11u64, 0x20u64)
+    // 1980-01-01: a valid date, and the same bytes every time.
+    put16(mut disk, next + 16u64, 0x21u64)
+    put16(mut disk, next + 18u64, 0x21u64)
+    put16(mut disk, next + 24u64, 0x21u64)
+    put16(mut disk, next + 26u64, cluster)
+    put32(mut disk, next + 28u64, file.data.len())
+    next + 32u64
+}
+
+/// The whole disk. The files are small: they fit the root directory and FAT.
+priv fn fat_disk(files: [SeedFile], serial: u32) -> Vec<u8> {
+    let disk = Vec.filled<u8>(DISK_BYTES, 0u8)
+    mbr(mut disk, serial)
+    boot_sector(mut disk, serial)
+    let fat = (FIRST + 1u64) * SECTOR
+    let root = (FIRST + 1u64 + 2u64 * FAT_SECTORS) * SECTOR
+    put16(mut disk, fat, 0xfff8u64)
+    put16(mut disk, fat + 2u64, 0xffffu64)
+    put_str(mut disk, root, LABEL)
+    put8(mut disk, root + 11u64, 0x08u64)
+    let entry = root + 32u64
+    let cluster: u64 = 2
+    for file in files {
+        entry = file_entry(mut disk, entry, file, cluster)
+        let clusters = (file.data.len() + SECTOR - 1u64) / SECTOR
+        let data = (FIRST + DATA + cluster - 2u64) * SECTOR
+        for i in 0u64..file.data.len() { disk[data + i] = file.data[i] }
+        for i in 0u64..clusters {
+            let link: u64 = if i + 1u64 == clusters { 0xffffu64 } else { cluster + i + 1u64 }
+            put16(mut disk, fat + (cluster + i) * 2u64, link)
+        }
+        cluster += clusters
+    }
+    // The second copy of the FAT.
+    for i in 0u64..FAT_SECTORS * SECTOR { disk[fat + FAT_SECTORS * SECTOR + i] = disk[fat + i] }
+    disk
+}

@@ -15,13 +15,14 @@ Everything is written in Blood and lives in the workspace under `src/`
 | `winviewer` | `omsubsys-viewer.exe`, one process per remote app | Windows |
 | `winhyperv` | Probes the host and, elevated, sets up Hyper-V | Windows |
 | `winhyperv_helper` | `omsubsys-hyperv-helper.exe`, the elevated program around `winhyperv` | Windows |
-| `winlocalvm` | The Hyper-V VM lifecycle: records, state, removal, recovery and the guest's address | No program yet |
+| `winlocalvm` | The Hyper-V VM lifecycle: records, state, removal, recovery and the guest's address; first-boot provisioning | No program yet |
 | `panels` | The launcher and Manage Machines, drawn with Blood's `ui` packages, without a platform | Windows and Linux |
 | `linwindow` | The viewer's window interface, naming no display system, its X11 backend and a fake of it for tests | Linux |
 | `lininput` | Pure key and pointer rules | Linux |
 | `linclient` | `omsubsys`, the launcher | Linux |
 | `linviewer` | `omsubsys-viewer`, one process per remote app | Linux |
 | `winvm` | Delivers the signed VM base image: resumable download, verification, cache and registry | `winlocalvm` |
+| `vmseed` | A new VM's identity and secrets, and the first-boot seed disk, written byte by byte | `winlocalvm` |
 | `vmcontract` | The signed VM image manifest, disk, first-boot seed, host key pin and guest signal contracts | No program yet; see [contracts](contracts/) |
 | `smoke`, `proof` | End-to-end scenarios and AppKit checks, never packaged | macOS tests |
 
@@ -31,7 +32,7 @@ scripts ship them beside the programs.
 
 `scripts/build-linux` builds the Linux programs into `dist/linux`.
 
-`omcore`, `vmcontract`, the Linux packages and the pure parts of the Windows
+`omcore`, `vmcontract`, `vmseed`, the Linux packages and the pure parts of the Windows
 packages have headless tests. Tests that need Windows are marked `@target(os: "windows")`; see
 [Windows testing](windows-testing.md).
 

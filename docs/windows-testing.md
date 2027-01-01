@@ -185,3 +185,35 @@ this repository yet. Proposed convention until one is added:
   record is needed later, add it under `docs/release-evidence/windows/`. Do
   not store generated credentials, VM images or seeds, or signed binaries as
   evidence; store only the results and hashes.
+
+## First-boot seeding against a real guest
+
+`winlocalvm`'s `qemu:` test runs `provision` with the real `ssh.exe`, DPAPI,
+seed disk and agents against the x86-64 image under QEMU; only Hyper-V is
+faked. It skips unless these are set:
+
+| Variable | Value |
+| --- | --- |
+| `OMSUBSYS_SEED_E2E` | An empty scratch folder. |
+| `OMSUBSYS_SEED_E2E_AGENTS` | A folder with `install-linux.sh` and `linux-agents.tar`. |
+| `OMSUBSYS_SEED_E2E_PORT` | The guest's forwarded SSH port on the QEMU host. |
+| `OMSUBSYS_SEED_E2E_ADDRESS` | That host as seen from Windows; by default `10.0.2.2`, for a Windows VM on QEMU user networking on the same host. |
+
+The test expects the guest to lose power part way through its first boot, so the
+overlay needs the injection `scripts/vm-image/test/boot-test` makes for its
+`inside-provisioning` case (a test-only edit of a throwaway overlay that powers
+off once). Then:
+
+1. Once `vms\0123456789abcdef0123456789abcdef\seed.vhdx` appears in the scratch
+   folder, copy it to the Linux host and run
+   `scripts/vm-seed/boot-seed IMAGE seed.vhdx WORK PORT`, with the overlay
+   already in `WORK/disk.qcow2`. The guest powers off.
+2. Once a file `stopped` appears in the scratch folder, run `boot-seed` again
+   with an unmodified copy of the seed.
+
+`scripts/vm-seed/check-seed` reads the disk with other people's tools, and with
+`--used` checks that a finished guest left no private key in any block.
+
+Do not run the test from a shell reached over SSH into Windows. There `ssh.exe`
+does not exit once it has written to a pipe, and does not forward a piped stdin.
+Start it from the desktop, or from a scheduled task with an S4U logon.

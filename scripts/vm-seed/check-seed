@@ -1,0 +1,52 @@
+#!/bin/bash
+# Read a seed disk with tools that share no code with its writer: qemu's VHDX
+# driver, util-linux, dosfstools, mtools and OpenSSH.
+#
+#   scripts/vm-seed/check-seed SEED.vhdx            the disk as the client wrote it
+#   scripts/vm-seed/check-seed --used SEED.vhdx     after a guest consumed it
+#
+# Needs qemu-img, sfdisk, blkid, fsck.vfat, ssh-keygen and mtools (or docker,
+# for an mtools container). Prints no secret.
+set -euo pipefail
+umask 077
+used=
+[[ ${1:-} != --used ]] || { used=1; shift; }
+[[ $# == 1 ]] || { echo 'usage: check-seed [--used] SEED.vhdx' >&2; exit 2; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+fail() { echo "check-seed: $*" >&2; exit 1; }
+
+mtool() {
+    if command -v "$1" >/dev/null; then
+        MTOOLS_SKIP_CHECK=1 "$@"
+        return
+    fi
+    printf 'FROM debian:bookworm-slim\nRUN apt-get update && apt-get install -y --no-install-recommends mtools\n' |
+        docker build -q -t omsubsys-vm-test-mtools - >/dev/null
+    docker run --rm --network none --user "$(id -u):$(id -g)" -v "$work:$work" \
+        -e MTOOLS_SKIP_CHECK=1 omsubsys-vm-test-mtools "$@"
+}
+
+qemu-img check -q -f vhdx "$1" || fail 'qemu-img check refuses the VHDX'
+qemu-img info -f vhdx "$1" | grep -E '^(file format|virtual size|cluster_size)'
+qemu-img convert -f vhdx -O raw "$1" "$work/disk.raw"
+sfdisk -d "$work/disk.raw" | grep -E '^label:|start='
+dd if="$work/disk.raw" of="$work/part.raw" bs=512 skip=2048 count=14336 status=none
+echo "blkid: $(blkid -p -o export "$work/part.raw" | grep -E '^(TYPE|VERSION|LABEL)=' | tr '\n' ' ')"
+[[ $(blkid -p -s LABEL -o value "$work/part.raw") == OMSSEED ]] || fail 'the label is not OMSSEED'
+fsck.vfat -n "$work/part.raw" || fail 'fsck.vfat finds faults'
+mtool mdir -b -i "$work/part.raw" ::/ >"$work/names" || true
+echo "files: $(tr '\n' ' ' <"$work/names")"
+if [[ -n $used ]]; then
+    [[ ! -s $work/names ]] || fail 'seed files are left on the disk'
+    ! grep -qa 'BEGIN OPENSSH PRIVATE KEY' "$work/disk.raw" || fail 'the private key is still in the blocks'
+    echo 'no private key in any block'
+    exit 0
+fi
+[[ $(sort "$work/names") == $'::/seed.json\n::/ssh_host_ed25519_key' ]] || fail 'not exactly the two contract files'
+mtool mcopy -n -i "$work/part.raw" ::/seed.json ::/ssh_host_ed25519_key "$work/"
+chmod 600 "$work/ssh_host_ed25519_key"
+derived=$(ssh-keygen -y -P '' -f "$work/ssh_host_ed25519_key" | cut -d' ' -f1,2)
+pinned=$(python3 -I -c 'import json,sys; print(" ".join(json.load(open(sys.argv[1]))["guest_host_key"]["public_key"].split()[:2]))' "$work/seed.json")
+[[ $derived == "$pinned" ]] || fail 'the private key does not match the public key in seed.json'
+echo 'ssh-keygen reads the host key, and it matches seed.json'

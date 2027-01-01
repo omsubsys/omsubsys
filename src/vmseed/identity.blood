@@ -1,0 +1,188 @@
+/// One VM's generated identity, and everything derived from it. The same
+/// identity always gives the same seed disk, byte for byte, so a retry hands
+/// the guest the seed it was first given.
+namespace vmseed
+
+/// Random bytes `identity` needs.
+pub const RANDOM_BYTES: u64 = 124
+
+/// Holds secrets: never log it, and store it only sealed.
+pub struct Identity {
+    pub provisioning_id: str
+    pub username: str
+    pub hostname: str
+    /// The initial sudo credential, 64 hex characters.
+    pub password: str
+    pub salt: str
+    /// Ed25519 private seeds as 64 hex characters. `host_seed` is "" once the
+    /// guest has the key.
+    pub client_seed: str
+    pub host_seed: str
+    /// The host key's public line, kept after `host_seed` is gone.
+    pub host_public: str
+}
+
+priv fn hex(bytes: [u8]) -> str { vmcontract.encode_lower_hex(bytes) }
+
+priv fn nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' { c - '0' } else { c - 'a' + 10u8 }
+}
+
+/// The 32 bytes of 64 lowercase hex characters, or nothing.
+priv fn unhex(text: str) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(32u64)
+    if text.len() != 64u64 { return out }
+    for i in 0u64..32u64 { out.push((nibble(text.byte(i * 2u64)) << 4u8) | nibble(text.byte(i * 2u64 + 1u64))) }
+    out
+}
+
+priv fn public_key_of(seed: str) -> Vec<u8> {
+    let secret = unhex(seed)
+    let public = std.crypto.ed25519_public_slice(secret.view_of())
+    let out = Vec.with_capacity<u8>(32u64)
+    for i in 0u64..32u64 { out.push(public[i]) }
+    out
+}
+
+priv fn public_line(seed: str, comment: str) -> str fails { vmcontract.ContractError } {
+    let public = public_key_of(seed)
+    vmcontract.encode_ssh_ed25519_public_key(public.view_of(), .Some(comment.clone()))?
+}
+
+/// A lowercase UUID v4 from 16 random bytes.
+priv fn uuid_v4(random: [u8]) -> str {
+    let bytes = Vec.with_capacity<u8>(16u64)
+    for b in random { bytes.push(b) }
+    bytes[6u64] = (bytes[6u64] & 0x0fu8) | 0x40u8
+    bytes[8u64] = (bytes[8u64] & 0x3fu8) | 0x80u8
+    let text = hex(bytes.view_of())
+    "${text[0u64..8u64]}-${text[8u64..12u64]}-${text[12u64..16u64]}-${text[16u64..20u64]}-${text[20u64..32u64]}"
+}
+
+/// An identity from `RANDOM_BYTES` of system randomness.
+pub fn identity(random: [u8], username: str, hostname: str) -> Identity fails { vmcontract.ContractError } {
+    if random.len() != RANDOM_BYTES {
+        fail vmcontract.ContractError.InvalidField { field: "random", reason: "wrong number of random bytes" }
+    }
+    let host_seed = hex(random[32..64])
+    // 16 of the salt's 64 characters, so no hex digit pattern is needed.
+    let salt = hex(random[96..104])
+    let made = Identity {
+        provisioning_id: uuid_v4(random[104..120])
+        username: username.clone()
+        hostname: hostname.clone()
+        password: hex(random[64..96])
+        salt: salt
+        client_seed: hex(random[0..32])
+        host_seed: host_seed.clone()
+        host_public: public_line(host_seed, "omsubsys-guest-host")?
+    }
+    made.seed()?.validate()?
+    made
+}
+
+pub fn Identity.client_public(i: Identity) -> str fails { vmcontract.ContractError } {
+    public_line(i.client_seed, "omsubsys-client")?
+}
+
+/// The contract's `seed.json`, as a value.
+pub fn Identity.seed(i: Identity) -> vmcontract.FirstBootSeed fails { vmcontract.ContractError } {
+    vmcontract.FirstBootSeed {
+        schema_version: vmcontract.SEED_SCHEMA_VERSION
+        provisioning_id: i.provisioning_id.clone()
+        username: i.username.clone()
+        hostname: i.hostname.clone()
+        authorized_ssh_public_key: i.client_public()?
+        password_hash: sha512_crypt(std.bytes.of_str(i.password).view_of(), i.salt)
+        sshd_enabled: true
+        password_authentication: false
+        permit_root_login: false
+        host_public_key: i.host_public.clone()
+        private_key_file: vmcontract.SEED_HOST_PRIVATE_KEY_FILE.clone()
+    }
+}
+
+priv fn push_string(mut to: std.bytes.Bytes, data: [u8]) {
+    to.push_u32_be(data.len().to_u32())
+    to.push_bytes(data)
+}
+
+/// An unencrypted `openssh-key-v1` Ed25519 private key file.
+priv fn openssh_private_key(seed: str, comment: str) -> Vec<u8> {
+    let secret = unhex(seed)
+    let public = public_key_of(seed)
+    let blob = std.bytes.Bytes.new()
+    push_string(mut blob, std.bytes.of_str("ssh-ed25519").view_of())
+    push_string(mut blob, public.view_of())
+
+    let private = std.bytes.Bytes.new()
+    // Two equal check words, which tell ssh the key was decrypted.
+    let check = std.crypto.sha256(public.view_of())
+    for _ in 0u64..2u64 {
+        for i in 0u64..4u64 { private.push_byte(check[i]) }
+    }
+    push_string(mut private, std.bytes.of_str("ssh-ed25519").view_of())
+    push_string(mut private, public.view_of())
+    private.push_u32_be(64u32)
+    private.push_bytes(secret.view_of())
+    private.push_bytes(public.view_of())
+    push_string(mut private, std.bytes.of_str(comment).view_of())
+    let pad: u8 = 1
+    while private.len() % 8u64 != 0u64 {
+        private.push_byte(pad)
+        pad += 1u8
+    }
+
+    let key = std.bytes.Bytes.new()
+    key.push_str("openssh-key-v1")
+    key.push_byte(0u8)
+    push_string(mut key, std.bytes.of_str("none").view_of())
+    push_string(mut key, std.bytes.of_str("none").view_of())
+    key.push_u32_be(0u32)
+    key.push_u32_be(1u32)
+    push_string(mut key, blob.view_of())
+    push_string(mut key, private.view_of())
+
+    let encoded = std.enc.base64_str(key.view_of(), .Standard)
+    let text = std.bytes.Bytes.new()
+    text.push_str("-----BEGIN OPENSSH PRIVATE KEY-----\n")
+    let at: u64 = 0
+    while at < encoded.len() {
+        let end = std.num.min(at + 70u64, encoded.len())
+        text.push_str(encoded[at..end])
+        text.push_str("\n")
+        at = end
+    }
+    text.push_str("-----END OPENSSH PRIVATE KEY-----\n")
+    std.bytes.Bytes.into_vec(move text)
+}
+
+/// The key file `ssh -i` takes.
+pub fn Identity.client_key_file(i: Identity) -> Vec<u8> { openssh_private_key(i.client_seed, "omsubsys-client") }
+
+/// The seed disk: a VHDX holding the contract's two files on a FAT filesystem
+/// labelled OMSSEED. Fails once `host_seed` is gone.
+pub fn Identity.seed_disk(i: Identity) -> Vec<u8> fails { vmcontract.ContractError } {
+    if i.host_seed.len() != 64u64 {
+        fail vmcontract.ContractError.InvalidField { field: "host_seed", reason: "the guest host key is no longer held" }
+    }
+    let seed = i.seed()?
+    seed.validate()?
+    let manifest = seed.to_json()
+    // Refused here rather than by a guest that cannot be seeded twice.
+    let _ = vmcontract.parse_seed(std.bytes.of_str(manifest).view_of())?
+    let files: Vec<SeedFile> = [
+        SeedFile { name: vmcontract.SEED_MANIFEST_FILE.clone(), short: "SEED~1  JSO", data: copied(std.bytes.of_str(manifest).view_of()) }
+        SeedFile { name: vmcontract.SEED_HOST_PRIVATE_KEY_FILE.clone(), short: "SSH_HO~1   ", data: openssh_private_key(i.host_seed, "omsubsys-guest-host") }
+    ]
+    let raw = fat_disk(files.view_of(), serial(i.provisioning_id))
+    vhdx(raw.view_of(), i.provisioning_id)
+}
+
+priv fn copied(data: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(data.len())
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn serial(id: str) -> u32 { std.hash.crc32c(std.bytes.of_str(id).view_of()) }

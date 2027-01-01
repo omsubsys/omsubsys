@@ -198,6 +198,8 @@ pub enum Finding {
     Unfinished { id: str }
     MachineMissing { id: str }
     DiskMissing { id: str }
+    /// A seed disk left by an unfinished setup, holding its secrets, was removed.
+    SeedRemoved { id: str }
     /// Left alone: another operation holds it.
     Busy { id: str }
     /// Left alone: `why` needs a person.

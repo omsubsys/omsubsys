@@ -1,0 +1,8 @@
+/// The first-boot seed disk: a VM's generated identity and the bytes of the
+/// OMSSEED VHDX that carries it. No FFI and no I/O, so its tests run anywhere.
+/// See docs/contracts/first-boot-seed.md.
+Package {
+    name: "vmseed"
+    version: "0.1.0"
+    deps: [Dep { name: "vmcontract" }]
+}

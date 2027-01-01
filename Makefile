@@ -44,7 +44,8 @@ test-linux-shared:
 	. scripts/blood-env && cd src && "$$BLOOD" pkg fetch && \
 		"$$BLOOD" test omcore --all-reaching && \
 		"$$BLOOD" test wininput && \
-		"$$BLOOD" test vmcontract
+		"$$BLOOD" test vmcontract && \
+		"$$BLOOD" test vmseed
 # `ui` does not compile on Linux without the BLOOD_CC wrapper scripts/linux-cc.
 test-linux-ui:
 	. scripts/blood-env && export BLOOD_CC="$${BLOOD_CC:-$$PWD/scripts/linux-cc}" && \

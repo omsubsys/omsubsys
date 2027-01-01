@@ -1,0 +1,91 @@
+/// SHA-512 crypt (`$6$`), as glibc's `chpasswd --encrypted` takes it. Windows
+/// has no tool for it, and one would see the password.
+namespace vmseed
+
+priv const ALPHABET: str = "./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+/// The digest bytes of each group of four characters, highest first.
+priv const ORDER: [u64; 63] = [
+    0, 21, 42, 22, 43, 1, 44, 2, 23, 3, 24, 45, 25, 46, 4, 47, 5, 26, 6, 27, 48, 28, 49, 7, 50, 8, 29, 9, 30, 51,
+    31, 52, 10, 53, 11, 32, 12, 33, 54, 34, 55, 13, 56, 14, 35, 15, 36, 57, 37, 58, 16, 59, 17, 38, 18, 39, 60,
+    40, 61, 19, 62, 20, 41
+]
+
+priv fn digest_of(data: [u8]) -> Vec<u8> {
+    let digest = std.crypto.sha512(data)
+    let out = Vec.with_capacity<u8>(64u64)
+    for i in 0u64..64u64 { out.push(digest[i]) }
+    out
+}
+
+priv fn add(mut to: Vec<u8>, data: [u8]) {
+    for b in data { to.push(b) }
+}
+
+/// `data` repeated up to `length` bytes.
+priv fn add_repeated(mut to: Vec<u8>, data: [u8], length: u64) {
+    for i in 0u64..length { to.push(data[i % data.len()]) }
+}
+
+priv fn encode(mut out: str, value: u64, count: u64) {
+    let rest = value
+    for _ in 0u64..count {
+        let at = rest & 63u64
+        out.push(ALPHABET[at..at + 1u64])
+        rest = rest >> 6u64
+    }
+}
+
+/// `$6$<salt>$<digest>`, with the default 5000 rounds. `salt` is 1 to 16
+/// characters of `ALPHABET`, and `password` is not empty.
+pub fn sha512_crypt(password: [u8], salt: str) -> str {
+    let salt_bytes = std.bytes.of_str(salt).view_of()
+
+    let second = Vec.new<u8>()
+    add(mut second, password)
+    add(mut second, salt_bytes)
+    add(mut second, password)
+    let b = digest_of(second.view_of())
+
+    let first = Vec.new<u8>()
+    add(mut first, password)
+    add(mut first, salt_bytes)
+    add_repeated(mut first, b.view_of(), password.len())
+    let bits = password.len()
+    while bits > 0u64 {
+        if bits & 1u64 == 1u64 { add(mut first, b.view_of()) } else { add(mut first, password) }
+        bits = bits >> 1u64
+    }
+    let a = digest_of(first.view_of())
+
+    let repeated = Vec.new<u8>()
+    for _ in 0u64..password.len() { add(mut repeated, password) }
+    let dp = digest_of(repeated.view_of())
+    let p = Vec.new<u8>()
+    add_repeated(mut p, dp.view_of(), password.len())
+
+    let salts = Vec.new<u8>()
+    for _ in 0u64..16u64 + a[0u64].to_u64() { add(mut salts, salt_bytes) }
+    let ds = digest_of(salts.view_of())
+    let s = Vec.new<u8>()
+    add_repeated(mut s, ds.view_of(), salt_bytes.len())
+
+    let current = a
+    for round in 0u64..5000u64 {
+        let next = Vec.with_capacity<u8>(256u64)
+        if round & 1u64 == 1u64 { add(mut next, p.view_of()) } else { add(mut next, current.view_of()) }
+        if round % 3u64 != 0u64 { add(mut next, s.view_of()) }
+        if round % 7u64 != 0u64 { add(mut next, p.view_of()) }
+        if round & 1u64 == 1u64 { add(mut next, current.view_of()) } else { add(mut next, p.view_of()) }
+        current = digest_of(next.view_of())
+    }
+
+    let out = "$$6$$$salt$$"
+    for group in 0u64..21u64 {
+        let value = (current[ORDER[group * 3u64]].to_u64() << 16u64) | (current[ORDER[group * 3u64 + 1u64]].to_u64() << 8u64)
+            | current[ORDER[group * 3u64 + 2u64]].to_u64()
+        encode(mut out, value, 4u64)
+    }
+    encode(mut out, current[63u64].to_u64(), 2u64)
+    out
+}

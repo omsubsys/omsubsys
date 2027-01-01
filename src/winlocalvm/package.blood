@@ -7,6 +7,7 @@ Package {
     deps: [
         Dep { name: "omcore" }
         Dep { name: "vmcontract" }
+        Dep { name: "vmseed" }
         Dep { name: "win", allow_ffi: true }
         Dep { name: "winvm", allow_ffi: true }
         Dep { name: "winhyperv", allow_ffi: true }
