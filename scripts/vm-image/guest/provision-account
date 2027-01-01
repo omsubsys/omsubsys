@@ -8,6 +8,10 @@ program=/usr/bin/omarchy-provision-owner
 owner=$1
 host=$2
 IFS= read -r owner_hash
+# Sourced without its pending marker, the program exits successfully having done
+# nothing; an interrupted run may already have removed it.
+mkdir -p /var/lib/omarchy/provisioning
+touch /var/lib/omarchy/provisioning/pending
 source <(sed '$d' "$program")
 
 username=$owner

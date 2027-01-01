@@ -33,6 +33,7 @@ install -m644 "$drive"/guest/*.service /mnt/etc/systemd/system/
 in_target systemctl enable omsubsys-first-boot.service omsubsys-machine-setup.service
 # sshd runs only once seeded, with only the seeded key.
 in_target systemctl disable sshd.service
+install -Dm644 "$drive/guest/sshd-provisioned.conf" /mnt/etc/systemd/system/sshd.service.d/10-omsubsys-provisioned.conf
 in_target systemctl mask sshdgenkeys.service sleep.target suspend.target hibernate.target hybrid-sleep.target
 
 # A headless session that nobody sits at must not idle-lock, and Xwayland pixels

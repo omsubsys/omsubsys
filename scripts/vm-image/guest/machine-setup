@@ -1,10 +1,16 @@
 #!/bin/bash
 # What each copy of the image must make for itself, whether or not it is seeded.
 set -euo pipefail
-# pacman's private signing key.
-if [[ ! -s /etc/pacman.d/gnupg/trustdb.gpg ]]; then
+# pacman's private signing key. The stamp follows both steps, so an interrupted
+# keyring is made again.
+stamp=/var/lib/omsubsys/pacman-keyring-done
+if [[ ! -e $stamp ]]; then
+    rm -rf /etc/pacman.d/gnupg
     pacman-key --init
     pacman-key --populate
+    sync
+    mkdir -p "${stamp%/*}"
+    touch "$stamp"
 fi
 # The image's boot entries carry a placeholder in place of a machine-id.
 if compgen -G '/boot/EFI/Linux/omarchy-00000000-*.efi' >/dev/null; then
