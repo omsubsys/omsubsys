@@ -217,9 +217,9 @@ test "cancel stops an SSH call that is blocked on a worker thread" {
         let spawned = std.sys.Thread.spawn(Blocked { cancel: cancel.share(), program: program.clone() }, std.sys.Thread.Options {}, blocked_call)
         match move spawned {
             .Ok(thread) => {
-                let _ = try std.tasks.sleep(std.time.millis(1500))
-                // Still in the call.
-                assert !thread.is_finished()
+                // Long enough for ssh to be started and the write to it to block:
+                // it stays in the call all that time.
+                while std.sys.Clock.now() - started < 1_500_000_000u64 { assert !thread.is_finished() }
                 cancel.with({ f => std.sync.Atomic.store(f, true, .SeqCst) })
                 assert std.sys.Thread.join(move thread) == -1
                 assert std.sys.Clock.now() - started < 10_000_000_000u64
