@@ -70,6 +70,7 @@ grep -h '^### tuple ###' etc/ufw/user.rules etc/ufw/user6.rules >/run/report/ufw
 cat /run/report/ufw-rules.txt
 # Only DNS to containers, from the containers' own bridge.
 check 'the only opening is DNS on docker0' test "$(awk '{ print $4, $5, $6, $7, $10 }' /run/report/ufw-rules.txt)" = 'allow udp 53 172.17.0.1 in_docker0'
+check 'DNS for containers on their own bridges' grep -qx -e '-A ufw-before-input -i br-+ -d 172.17.0.1 -p udp --dport 53 -j ACCEPT' etc/ufw/before.rules
 check 'avahi is masked' test "$(readlink etc/systemd/system/avahi-daemon.service) $(readlink etc/systemd/system/avahi-daemon.socket)" = '/dev/null /dev/null'
 
 # Private key blocks anywhere a person's or a machine's key would sit.

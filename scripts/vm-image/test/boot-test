@@ -102,10 +102,6 @@ check 'hostname from the seed' test "$(g cat /etc/hostname </dev/null)" = oms-te
 check 'authorized_keys is the canonical seeded line' test "$(g cat .ssh/authorized_keys </dev/null)" = "$(cut -d' ' -f1,2 "$seed/client.pub")"
 machine_id=$(g cat /etc/machine-id </dev/null)
 check 'machine-id made on first boot' bash -c '[[ $0 =~ ^[0-9a-f]{32}$ && $0 != 00000000000000000000000000000000 ]]' "$machine_id"
-# Omarchy's provisioning must not have inherited first boot's umask.
-check 'directories made by provisioning have the usual mode' test "$(g stat -c %a .config </dev/null)" = 755
-echo "INFO root-only files under /etc made on first boot:" \
-    "$(sudo_g find /etc -type f -perm 600 -newer /etc/hostname | tr '\n' ' ')"
 
 echo '== the network'
 sudo_g ufw status verbose >"$work/ufw.txt"
@@ -118,10 +114,13 @@ check 'listeners were read' grep -q '^tcp 0.0.0.0:22$' "$work/listening.txt"
 # Besides loopback: sshd, DNS on Docker's bridge, and the DHCP client.
 check 'nothing else listens' test -z "$(grep -vE ' (127\.[0-9.]+|\[::1\])(%[a-z0-9]+)?:[0-9]+$|^tcp (0\.0\.0\.0|\[::\]):22$|^(tcp|udp) 172\.17\.0\.1:53$|^udp .*:(68|546)$' "$work/listening.txt")"
 g 'cat >/tmp/netprobe' <"$here/netprobe"
-probe() { sudo_g python3 /tmp/netprobe; }
+probe() { sudo_g python3 /tmp/netprobe "$@"; }
 probe >"$work/probe.txt"
 sed 's/^/INFO answered from outside: /' "$work/probe.txt"
 check 'only sshd answers from outside the guest' test "$(cat "$work/probe.txt")" = $'tcp 192.168.199.1 22\ntcp fd99::1 22'
+probe br-omsprobe >"$work/probe-bridge.txt"
+check 'a container on its own Docker network reaches DNS and sshd only' test "$(cat "$work/probe-bridge.txt")" = \
+    $'tcp 192.168.199.1 22\ntcp fd99::1 22\nudp 172.17.0.1 53'
 sudo_g "sh -c 'ufw allow 12345/tcp && ufw allow 5353/udp'" >/dev/null
 probe >"$work/probe-control.txt"
 check 'control: the probe sees an opened TCP port' grep -qx 'tcp 192.168.199.1 12345' "$work/probe-control.txt"

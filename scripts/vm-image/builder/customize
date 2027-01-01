@@ -49,6 +49,10 @@ for source in 172.16.0.0/12 192.168.0.0/16; do
 done
 in_target ufw allow in on docker0 proto udp to 172.17.0.1 port 53 comment allow-docker-dns
 sed -i 's/^ENABLED=no$/ENABLED=yes/' /mnt/etc/ufw/ufw.conf
+# Containers on networks of their own arrive on br-*, which ufw's own commands
+# cannot name with a wildcard.
+sed -i '/^-A ufw-before-input -i lo -j ACCEPT$/a -A ufw-before-input -i br-+ -d 172.17.0.1 -p udp --dport 53 -j ACCEPT' /mnt/etc/ufw/before.rules
+grep -q '^-A ufw-before-input -i br-+ -d 172.17.0.1 ' /mnt/etc/ufw/before.rules
 in_target systemctl disable avahi-daemon.service avahi-daemon.socket
 in_target systemctl mask avahi-daemon.service avahi-daemon.socket
 
