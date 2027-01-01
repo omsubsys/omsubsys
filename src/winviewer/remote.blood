@@ -59,6 +59,8 @@ pub linear struct Remote {
     /// The window is finished.
     priv closed: bool
     priv has_icon: bool
+    /// Word of a copy not passed on, until the loop shows it.
+    pub notice: str
 }
 
 priv fn stream_thread(move args: omcore.StreamArgs) -> u8 needs { std.sys.Process, std.sys.Clock } {
@@ -133,6 +135,7 @@ pub fn open_remote(move argv: Vec<str>, host: str, app: str, factory: u64, owner
         focused: false
         closed: false
         has_icon: false
+        notice: ""
     })
 }
 
@@ -157,7 +160,7 @@ pub fn Remote.reconnect(move r: Remote) -> Remote
     let .Some(fresh) = connect(r.argv.clone()) else { return r }
     let Remote { window, block, link, argv, host, retries, adopted, write_failed, high, unsent, own_size, id, place, parent, owner, owner_guest, by_pointer, decided, taken, asked, close_at, engine, clipboard, frame, title, name, focused, closed, has_icon, .. } = r
     link.close()
-    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, own_size: own_size, id: id, place: place, parent: parent, owner: owner, owner_guest: owner_guest, by_pointer: by_pointer, decided: decided, taken: taken, asked: asked, close_at: close_at, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon }
+    Remote { window: window, block: block, link: fresh, argv: argv, host: host, retry_at: 0, retries: retries, adopted: adopted, write_failed: write_failed, high: high, unsent: unsent, stale: true, own_size: own_size, id: id, place: place, parent: parent, owner: owner, owner_guest: owner_guest, by_pointer: by_pointer, decided: decided, taken: taken, asked: asked, close_at: close_at, engine: engine, clipboard: clipboard, frame: frame, title: title, name: name, focused: focused, closed: closed, has_icon: has_icon, notice: "" }
 }
 
 /// Once there is a window: lets a second launch find it.
@@ -222,6 +225,8 @@ pub fn Remote.tick(mut r: Remote, mut errors: Vec<str>) -> bool needs { Desktop,
             fresh = true
         }
         if update.clipboard is .Some(text) { r.clipboard.receive(text.clone(), win.clipboard_sequence()) }
+        // Every window's agent hears of a copy; the one in use speaks.
+        if update.notice is .Some(text) && r.focused && !r.stale { r.notice = omcore.alert_text(text) }
         if !update.failed.is_empty() {
             match lost(r.window != 0, update.failed, r.retries) {
                 .Retry(seconds) => r.lose_for(seconds)

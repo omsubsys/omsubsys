@@ -409,6 +409,7 @@ fn Server.apply(mut s: Server, at: u64, move update: omcore.StreamUpdate, now: u
             }
         }
     }
+    if update.notice is .Some(text) && s.remotes[at].view.clipboard.tells() { s.errors.push(omcore.alert_text(text)) }
     let drawn = update.frame.is_some()
     s.remotes[at].view.update(update)
     if drawn {

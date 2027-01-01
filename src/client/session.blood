@@ -539,6 +539,8 @@ pub fn Session.tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
             let short = omcore.alert_text(message)
             if short != message { std.sys.Stdio.eprintln("[session] ${omcore.printable(message)}") }
             out.push(.Report { message: short })
+        } else if command is .Notice { message } {
+            out.push(.Notice { message: omcore.alert_text(message) })
         } else {
             out.push(command.clone())
         }
@@ -706,7 +708,9 @@ priv fn guest_tick(mut s: Session, mut g: Guest, paths: omcore.Paths, delegate: 
     if !alive {
         let drew = viewer.frames > 0
         // A report means the stream failed; without one the window was destroyed.
-        if reports.len() > 0 { g.stand_in(s.app.name, move viewer) } else { viewer.close() }
+        let failed = false
+        for report in reports { if report is .Report { .. } { failed = true } }
+        if failed { g.stand_in(s.app.name, move viewer) } else { viewer.close() }
         end_link(mut g.holding)
         for report in reports {
             if report is .Report { message } { return g.retry(message, "", drew, limit, mut out) }

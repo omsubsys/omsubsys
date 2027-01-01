@@ -255,6 +255,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
     let lock = instance
     let boxes = Vec.new<u64>()
     let said_once = Vec.new<str>()
+    let copy_box: u64 = 0
     let small: u64 = 0
     let big: u64 = 0
     while true {
@@ -335,6 +336,14 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
         }
         held.drain_with({ move r => r.close() })
         let ended = viewer_ended(windows.len(), opened, watching)
+        let copies = Vec.new<str>()
+        for i in 0u64..windows.len() { copies.push(std.mem.replace(mut windows[i].notice, "")) }
+        let copied = copy_notice(copies.view_of(), win.box_open(copy_box))
+        if !copied.is_empty() {
+            std.sys.Stdio.eprintln(copied)
+            if copy_box != 0u64 { win.wait_box(copy_box) }
+            copy_box = win.show_box(copied)
+        }
         if !errors.is_empty() {
             let text = std.text.join(errors, "\n")
             let shown = if ended { "" } else { notice(errors.view_of(), mut said_once) }
@@ -352,6 +361,7 @@ priv fn serve(agent: Agent, app: str, factory: u64, found: std.sync.Channel<omco
     }
     windows.drain_with({ move r => r.close() })
     if lock != 0u64 { let _ = win.Kernel.close_handle(lock) }
+    if copy_box != 0u64 { win.wait_box(copy_box) }
     for thread in boxes { if thread != 0u64 { win.wait_box(thread) } }
     failure
 }

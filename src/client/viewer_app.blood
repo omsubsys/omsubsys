@@ -16,6 +16,9 @@ pub linear struct ViewerApp {
     priv extra: u64
     /// A session ended with something to say while others remain.
     priv lost: bool
+    /// Notifications still being delivered, and what posts them.
+    priv notices: Vec<Fetch>
+    priv notifier: str
     paths: omcore.Paths
     delegate: appkit.Obj
     /// "Close Remote Window"; nil without the guest server.
@@ -72,6 +75,7 @@ pub fn new_viewer_app(paths: omcore.Paths, delegate: appkit.Obj, move entry: Doc
     ViewerApp {
         session: session, host: host, app: app, guest_server: guest_server
         requests: requests, extra: if taken > 1 { taken - 1 } else { 0 }, lost: false
+        notices: Vec.new_linear<Fetch>(), notifier: OSASCRIPT
         paths: paths.clone(), delegate: delegate, close_item: close_item, quit_item: quit_item
     }
 }
@@ -123,6 +127,7 @@ pub fn ViewerApp.turn(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Cl
             return false
         }
         v.answer_requests()
+        collect_notifications(mut v.notices)
         let events = appkit.drain()
         let quit = false
         for event in events {
@@ -153,6 +158,12 @@ pub fn ViewerApp.turn(mut v: ViewerApp, mut errors: Vec<str>) -> bool needs { Cl
                 if command is .Report { message } {
                     errors.push(message.clone())
                     reported = true
+                }
+                // Not an alert: that would hold up every window until it is
+                // dismissed. One at a time, as an app can copy over and over.
+                if command is .Notice { message } {
+                    std.sys.Stdio.eprintln(message)
+                    if v.notices.len() == 0 { post_notification(mut v.notices, v.notifier, v.app.name, message) }
                 }
             }
             if keep {
@@ -298,8 +309,12 @@ pub fn ViewerApp.release_input(mut v: ViewerApp) needs { appkit.Ui } {
 }
 
 pub fn ViewerApp.close(move v: ViewerApp) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
-    let ViewerApp { session, .. } = v
+    let ViewerApp { session, notices, .. } = v
     session.drain_with({ move s => s.close() })
+    notices.drain_with({ move n =>
+        n.cancel()
+        let _ = n.take()
+    })
 }
 
 /// Asks for an agent if a session is waiting for one. Tests choose no agent.
