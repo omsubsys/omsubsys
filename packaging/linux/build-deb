@@ -2,7 +2,7 @@
 # The part of scripts/make-deb that needs Ubuntu:
 #   packaging/linux/build-deb INPUT OUTPUT VERSION EPOCH
 # INPUT holds the programs and their files, libwgpu_native.so and, optionally,
-# linux-agents.tar or the folder agents/. The package is written to OUTPUT, and
+# linux-agents.tar or the folder agents/, and linux-agents-NOTICES.txt. The package is written to OUTPUT, and
 # is the same, byte for byte, for the same input, version, epoch and tools.
 set -eu
 [ $# -eq 4 ] || { echo 'Usage: packaging/linux/build-deb INPUT OUTPUT VERSION EPOCH' >&2; exit 2; }
@@ -97,6 +97,11 @@ install -m 644 "$here/copyright" "$doc/copyright"
 for notice in "$here"/licenses/*; do
     gzip -9n < "$notice" > "$doc/$(basename "$notice").gz"
 done
+if [ -f "$input/linux-agents-NOTICES.txt" ]; then
+    gzip -9n < "$input/linux-agents-NOTICES.txt" > "$doc/linux-agents-NOTICES.txt.gz"
+elif [ -f "$private/linux-agents.tar" ]; then
+    echo 'No linux-agents-NOTICES.txt: do not publish this package.' >&2
+fi
 cat <<CHANGELOG | gzip -9n > "$doc/changelog.gz"
 omsubsys ($version) resolute; urgency=medium
 

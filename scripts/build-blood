@@ -8,7 +8,8 @@
 #                                    sign it again (test and lab bundles)
 # Only an executable called omsubsys (or a Dock app's copy) may start without
 # OMSUBSYS_CONFIG and use the real profile, so development builds are not.
-# OMSUBSYS_LINUX_AGENTS names a directory of prebuilt Linux agents to bundle.
+# OMSUBSYS_LINUX_AGENTS names a directory of prebuilt Linux agents to bundle, with
+# their linux-agents-NOTICES.txt (scripts/agent-notices) if the app is published.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -23,6 +24,7 @@ add_resources() {
     install -m 644 src/remote/vm_apps.py src/remote/icons.py \
         src/remote/install-linux.sh .github/guest-server-rev \
         packaging/omarchy-icon.png "$resources"
+    mkdir -p "$resources/licenses"
     if [ -n "${OMSUBSYS_LINUX_AGENTS:-}" ]; then
         set -- x11-bridge-agent-aarch64 x11-bridge-agent-x86_64
         for arch in aarch64 x86_64; do
@@ -35,6 +37,11 @@ add_resources() {
         done
         COPYFILE_DISABLE=1 tar -C "$OMSUBSYS_LINUX_AGENTS" --no-xattrs \
             -cf "$resources/linux-agents.tar" "$@"
+        if [ -f "$OMSUBSYS_LINUX_AGENTS/linux-agents-NOTICES.txt" ]; then
+            install -m 644 "$OMSUBSYS_LINUX_AGENTS/linux-agents-NOTICES.txt" "$resources/licenses"
+        else
+            echo 'No linux-agents-NOTICES.txt: do not publish this app.' >&2
+        fi
     else
         rm -f "$resources/linux-agents.tar"
     fi

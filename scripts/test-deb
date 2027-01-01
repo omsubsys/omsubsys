@@ -32,6 +32,7 @@ if [ -z "$agents" ]; then
         done
     done
     rm "$agents"/x11-bridge-agent-*.sha256
+    echo 'stand-in notices' > "$agents/linux-agents-NOTICES.txt"
 fi
 export OMSUBSYS_LINUX_AGENTS="$agents"
 
