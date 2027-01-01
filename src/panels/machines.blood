@@ -301,5 +301,6 @@ priv fn State.remove_machine(mut s: State) needs { std.sys.Fs } {
     }
     s.show_list()
     s.manage.at = std.num.min(at, if s.machines.is_empty() { 0u64 } else { s.machines.len() - 1u64 })
-    s.manage.say("Removed $removed.", false)
+    // With no machines left the panel shows onboarding, where the message is noise.
+    if !s.machines.is_empty() { s.manage.say("Removed $removed.", false) }
 }

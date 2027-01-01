@@ -717,7 +717,8 @@ priv fn Machines.delete_machine(mut m: Machines, row: u64) -> bool needs { Clien
     } else {
         m.selection_changed()
     }
-    m.message("Removed ${removed.name}.")
+    // Onboarding shows once the last machine is gone, with no place for this.
+    if count > 0 { m.message("Removed ${removed.name}.") }
     if !elsewhere { m.focus(m.controls.table) }
     was_current
 }
