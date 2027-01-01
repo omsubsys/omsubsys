@@ -52,6 +52,20 @@ test "an embedded instance is rendered with text, array, flag and 64-bit values"
 }
 
 @target(os: "windows")
+test "a string in an embedded instance's text is read back exactly" {
+    provide { std.Unsafe } { provide { Secure, ComApi, VariantApi, WbemApi } {
+        let paths: Vec<str> = ["C:\\vms\\disk.vhdx", "C:\\vms\\a & b\\it's <x> &amp;.vhdx"]
+        for path in paths {
+            let params: Vec<WmiParam> = [wmi_param("Description", .Text { text: path.clone() })]
+            let text = wmi_render("ROOT\\CIMV2", .Class { name: "Win32_NetworkAdapterConfiguration" }, params.view_of())?
+            assert embedded_text(text, "Description") == .Some(path.clone())
+            assert embedded_text(text, "Caption") == .Some("")
+            assert embedded_text(text, "NoSuchProperty") == .None
+        }
+    } }
+}
+
+@target(os: "windows")
 test "a missing namespace is an error, not a crash" {
     provide { std.Unsafe } { provide { Secure, ComApi, VariantApi, WbemApi } {
         let columns: Vec<str> = ["Name"]

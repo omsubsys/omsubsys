@@ -28,6 +28,9 @@ pub bundle Virtualization = { winhyperv.Probing, FileAttributeApi, std.sys.Fs, s
 
 priv fn failed(message: str) -> HyperVError { HyperVError { message: message.clone() } }
 
+/// A failure after which Hyper-V may still do what was asked.
+priv fn unfinished(message: str) -> HyperVError { HyperVError { message: message.clone(), unfinished: true } }
+
 priv fn query(wql: str, properties: [str]) -> Vec<Vec<win.WmiValue>> needs { win.Wmi } fails { HyperVError } {
     try { win.wmi_query(NAMESPACE, wql, properties)? } catch {
         e => fail failed("$e")
@@ -86,7 +89,7 @@ priv fn wait_for_job(job: str, what: str) needs { win.Wmi } fails { HyperVError 
     let columns: Vec<str> = ["JobState", "ErrorDescription"]
     for _ in 0u64..JOB_POLLS {
         let values = try { win.wmi_get(NAMESPACE, job, columns.view_of())? } catch {
-            e => fail failed("$what: $e")
+            e => fail unfinished("$what: $e")
         }
         let state = number_of(values[0u64])
         // Completed, and completed with warnings.
@@ -95,14 +98,14 @@ priv fn wait_for_job(job: str, what: str) needs { win.Wmi } fails { HyperVError 
         if state >= 8 { fail failed("$what: ${text_of(values[1u64])}") }
         win.Kernel.sleep(JOB_POLL_MS)
     }
-    fail failed("$what: the Hyper-V job did not finish.")
+    fail unfinished("$what: the Hyper-V job did not finish.")
 }
 
 /// Runs a method of the object at `object`, waiting for its job.
 priv fn invoke(object: str, class: str, method: str, params: [win.WmiParam]) needs { win.Wmi } fails { HyperVError } {
     let outputs: Vec<str> = ["ReturnValue", "Job"]
     let out = try { win.wmi_invoke(NAMESPACE, object, class, method, params, outputs.view_of())? } catch {
-        e => fail failed("$e")
+        e => fail unfinished("$e")
     }
     let code = number_of(out[0u64])
     if code == 0 { return }
@@ -275,6 +278,7 @@ priv fn list_machines() -> Vec<HvMachine> needs { win.Wmi } fails { HyperVError 
     let system_columns: Vec<str> = ["Name", "EnabledState", "OnTimeInMilliseconds"]
     // The host is a `Msvm_ComputerSystem` too, but has no settings to join.
     let systems = query("SELECT * FROM Msvm_ComputerSystem", system_columns.view_of())?
+    if systems.is_empty() { fail failed("Hyper-V reported no computers, not even this one, so its list of VMs cannot be trusted.") }
     let out = Vec.new<HvMachine>()
     for row in settings {
         let id = text_of(row[0u64])
@@ -346,6 +350,9 @@ priv fn define(spec: HvSpec) -> str needs { win.Wmi } fails { HyperVError } {
         // A checkpoint would move the guest onto a disk this package does not know.
         win.wmi_param("AutomaticSnapshotsEnabled", .Flag { on: false })
         win.wmi_param("UserSnapshotType", .Int { number: 2 })
+        // Save state when the host shuts down: 2 is turn off, 4 shut down.
+        // Saving loses nothing, and `start` resumes.
+        win.wmi_param("AutomaticShutdownAction", .Int { number: 3 })
     ]
     let settings = render(.Class { name: "Msvm_VirtualSystemSettingData" }, system.view_of())?
     let memory: Vec<win.WmiParam> = [
@@ -360,10 +367,13 @@ priv fn define(spec: HvSpec) -> str needs { win.Wmi } fails { HyperVError } {
     devices.push(device("Msvm_ProcessorSettingData", "", processors.view_of())?)
     let params: Vec<win.WmiParam> = [reference("SystemSettings", settings), list("ResourceSettings", devices)]
     management("DefineSystem", params.view_of())?
-    for machine in list_machines()? {
+    let made = try { list_machines()? } catch {
+        HyperVError { message } => fail unfinished(message)
+    }
+    for machine in made {
         if machine.marker == spec.marker { return machine.id.clone() }
     }
-    fail failed("Hyper-V did not create the VM.")
+    fail unfinished("Hyper-V did not list the VM it created.")
 }
 
 priv fn computer_path(machine: str) -> str needs { win.Wmi } fails { HyperVError } {
@@ -404,6 +414,26 @@ priv fn differencing_disk(child: str, parent: str) needs { win.Wmi } fails { Hyp
     invoke(service, "Msvm_ImageManagementService", "CreateVirtualHardDisk", params.view_of())?
 }
 
+/// The `ParentPath` of a virtual disk, or "".
+priv fn parent_of(path: str) -> str needs { win.Wmi } fails { HyperVError } {
+    let service = path_of("SELECT * FROM Msvm_ImageManagementService", "The Hyper-V image service is not available.")?
+    let params: Vec<win.WmiParam> = [reference("Path", path)]
+    let outputs: Vec<str> = ["ReturnValue", "Job", "SettingData"]
+    let out = try { win.wmi_invoke(NAMESPACE, service, "Msvm_ImageManagementService", "GetVirtualHardDiskSettingData", params.view_of(), outputs.view_of())? } catch {
+        e => fail failed("$e")
+    }
+    let code = number_of(out[0u64])
+    if code == 4096 {
+        wait_for_job(text_of(out[1u64]), "GetVirtualHardDiskSettingData")?
+    } else if code != 0 {
+        fail failed("GetVirtualHardDiskSettingData returned $code.")
+    }
+    let text = text_of(out[2u64])
+    if text.is_empty() { fail failed("Hyper-V gave no settings for the disk.") }
+    let .Some(parent) = win.embedded_text(text, "ParentPath") else { fail failed("The disk's settings name no ParentPath.") }
+    parent
+}
+
 priv fn detach(machine: str, path: str) needs { win.Wmi } fails { HyperVError } {
     check_id(machine)?
     let columns: Vec<str> = ["__PATH", "Parent", "HostResource"]
@@ -440,6 +470,12 @@ priv fn guest_command(argv: Vec<str>) -> str needs { std.sys.Process, std.sys.Cl
 
 pub layer HyperV.Wmi: HyperV needs { Virtualization } {
     fn host() -> HvHost fails { HyperVError } { host_facts()? }
+    fn may_manage() -> bool fails { HyperVError } {
+        try { winhyperv.token_can_manage()? } catch {
+            winhyperv.ProbeError { message } => fail failed(message)
+        }
+    }
+    fn disk_parent(path: str) -> str fails { HyperVError } { parent_of(path)? }
     fn machines() -> Vec<HvMachine> fails { HyperVError } { list_machines()? }
     fn attached_disks() -> Vec<HvDisk> fails { HyperVError } { list_disks()? }
     fn guest(machine: str) -> HvGuest fails { HyperVError } { guest_of(machine)? }

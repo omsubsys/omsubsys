@@ -5,6 +5,12 @@
 namespace winlocalvm
 
 pub service FakeHost {
+    /// `allowed` is what `may_manage` says; `hidden` makes the VM and disk lists
+    /// come back empty without an error.
+    fn restrict(allowed: bool, hidden: bool);
+    /// Later failures say the work may still happen.
+    fn leave_unfinished(on: bool);
+    fn put_parent(child: str, parent: str);
     /// Adds a VM, or replaces the one with its id.
     fn put(machine: HvMachine);
     /// The VM and its attachments vanish, as when deleted in Hyper-V Manager.
@@ -32,6 +38,11 @@ priv struct FakeState {
     calls: Vec<str>
     command: Vec<str>
     defined: u64 = 0
+    allowed: bool = true
+    hidden: bool = false
+    unfinished: bool = false
+    children: Vec<str>
+    parents: Vec<str>
 }
 
 priv fn copy_machine(m: HvMachine) -> HvMachine {
@@ -46,7 +57,8 @@ priv fn FakeState.set_state(mut s: FakeState, id: str, state: u16) {
 
 pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
     let state: std.sync.Shared<std.sync.Mutex<FakeState>> = std.sync.Shared.new_mutex<FakeState>(FakeState {
-        machines: Vec.new<HvMachine>(), disks: Vec.new<HvDisk>(), addresses: Vec.new<str>(), calls: Vec.new<str>(), command: Vec.new<str>()
+        machines: Vec.new<HvMachine>(), disks: Vec.new<HvDisk>(), addresses: Vec.new<str>(), calls: Vec.new<str>(), command: Vec.new<str>(),
+        children: Vec.new<str>(), parents: Vec.new<str>()
     })
 
     fn host() -> HvHost fails { HyperVError } {
@@ -58,7 +70,9 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
         note(state, "machines")?
         std.sync.Shared.with_mutex<FakeState, Vec<HvMachine>>(state, { (mut s: FakeState) -> Vec<HvMachine> =>
             let out = Vec.new<HvMachine>()
-            for i in 0u64..s.machines.len() { out.push(copy_machine(s.machines[i])) }
+            if !s.hidden {
+                for i in 0u64..s.machines.len() { out.push(copy_machine(s.machines[i])) }
+            }
             out
         })
     }
@@ -66,8 +80,24 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
         note(state, "attached_disks")?
         std.sync.Shared.with_mutex<FakeState, Vec<HvDisk>>(state, { (mut s: FakeState) -> Vec<HvDisk> =>
             let out = Vec.new<HvDisk>()
-            for i in 0u64..s.disks.len() { out.push(HvDisk { machine: s.disks[i].machine.clone(), path: s.disks[i].path.clone() }) }
+            if !s.hidden {
+                for i in 0u64..s.disks.len() { out.push(HvDisk { machine: s.disks[i].machine.clone(), path: s.disks[i].path.clone() }) }
+            }
             out
+        })
+    }
+    fn may_manage() -> bool fails { HyperVError } {
+        note(state, "may_manage")?
+        std.sync.Shared.with_mutex<FakeState, bool>(state, { (mut s: FakeState) -> bool => s.allowed })
+    }
+    fn disk_parent(path: str) -> str fails { HyperVError } {
+        note(state, "disk_parent")?
+        std.sync.Shared.with_mutex<FakeState, str>(state, { (mut s: FakeState) -> str =>
+            let found: str = ""
+            for i in 0u64..s.children.len() {
+                if same_path(s.children[i], path) { found = s.parents[i].clone() }
+            }
+            found
         })
     }
     fn guest(machine: str) -> HvGuest fails { HyperVError } {
@@ -148,7 +178,24 @@ pub layer HyperV.Fake: HyperV, FakeHost needs { std.sys.Fs } {
             s.said.clone()
         })
     }
-    fn pause(ms: u32) {}
+    fn pause(ms: u32) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.calls.push("pause") })
+    }
+    fn restrict(allowed: bool, hidden: bool) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.allowed = allowed
+            s.hidden = hidden
+        })
+    }
+    fn leave_unfinished(on: bool) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () => s.unfinished = on })
+    }
+    fn put_parent(child: str, parent: str) {
+        std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
+            s.children.push(child.clone())
+            s.parents.push(parent.clone())
+        })
+    }
     fn put(machine: HvMachine) {
         std.sync.Shared.with_mutex<FakeState, ()>(state, { (mut s: FakeState) -> () =>
             s.machines.retain({ m => m.id != machine.id })
@@ -198,5 +245,8 @@ priv fn note(state: std.sync.Shared<std.sync.Mutex<FakeState>>, operation: str) 
         s.calls.push(operation.clone())
         !s.failing.is_empty() && operation.starts_with(s.failing)
     })
-    if broken { fail HyperVError { message: "$operation failed" } }
+    if broken {
+        let left = std.sync.Shared.with_mutex<FakeState, bool>(state, { (mut s: FakeState) -> bool => s.unfinished })
+        fail HyperVError { message: "$operation failed", unfinished: left }
+    }
 }

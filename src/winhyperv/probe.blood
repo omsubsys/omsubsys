@@ -333,6 +333,12 @@ priv fn user_status() -> UserStatus needs { HostApi, win.AclApi, win.Kernel } fa
     }
 }
 
+/// Whether this process's token may manage Hyper-V VMs. Without that, WMI
+/// queries can succeed and leave VMs out.
+pub fn token_can_manage() -> bool needs { HostApi, win.AclApi, win.Kernel } fails { ProbeError } {
+    user_status()?.can_manage_vms()
+}
+
 pub fn probe_host() -> HostSnapshot needs { Probing } fails { ProbeError } {
     let edition_id = reg_string(CURRENT_VERSION_KEY, "EditionID")? ?? ""
     let product_name = reg_string(CURRENT_VERSION_KEY, "ProductName")?

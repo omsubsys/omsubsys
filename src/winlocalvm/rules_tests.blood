@@ -1,9 +1,6 @@
 /// The pure decisions; no Windows, no files.
 namespace winlocalvm
 
-priv const RULES_ID: str = "0123456789abcdef0123456789abcdef"
-
-
 priv fn record(phase: str, hyperv_id: str) -> VmRecord {
     VmRecord {
         schema: RECORD_SCHEMA, id: ID, name: "Work", cpus: 4, memory_mib: 4096,
@@ -30,7 +27,9 @@ test "only an address someone else could reach is used" {
 test "each Hyper-V and guest answer has one structured state" {
     let silent = HvGuest { heartbeat: false, addresses: Vec.new<str>() }
     assert classify(3, 0, silent) == VmState.Stopped
-    assert classify(32769, 0, silent) == VmState.Stopped
+    assert classify(6, 0, silent) == VmState.Saved
+    assert classify(32769, 0, silent) == VmState.Saved
+    assert classify(32779, 0, silent) == VmState.Saved
     assert classify(10, 0, silent) == VmState.Starting
     assert classify(2, 5000, silent) == VmState.Starting
     assert classify(2, 600000, silent) == VmState.ToolsUnavailable
@@ -83,6 +82,10 @@ test "recovery after a crash follows the record's phase and what exists" {
     let ours: Vec<HvMachine> = [machine("A", marker(ID), 3)]
     let none = Vec.new<HvMachine>()
     assert recovery(record(PHASE_CREATING, ""), true, ours.view_of()) == Recovery.Abandon
+    assert recovery(record(PHASE_DEFINING, ""), true, ours.view_of()) == Recovery.Abandon
+    assert recovery(record(PHASE_DEFINING, ""), true, none.view_of()) == Recovery.Unfinished
+    // A removal that never destroyed the VM is given up, not finished.
+    assert recovery(record(PHASE_REMOVING, "A"), true, ours.view_of()) == Recovery.CancelRemove
     assert recovery(record(PHASE_REMOVING, "A"), false, none.view_of()) == Recovery.FinishRemove
     assert recovery(record(PHASE_READY, "A"), true, ours.view_of()) == Recovery.Keep
     assert recovery(record(PHASE_READY, ""), true, ours.view_of()) == Recovery.Adopt { hyperv_id: "A" }
@@ -91,4 +94,12 @@ test "recovery after a crash follows the record's phase and what exists" {
     let stranger: Vec<HvMachine> = [machine("A", "", 3)]
     assert recovery(record(PHASE_READY, "A"), true, stranger.view_of()) is .Blocked { .. }
     assert recovery(record("upgrading", "A"), true, ours.view_of()) is .Blocked { .. }
+}
+
+test "only a dropped connection can be a guest going down" {
+    assert connection_dropped("Connection to 172.20.1.5 closed by remote host.")
+    assert connection_dropped("client_loop: send disconnect: Connection reset")
+    assert !connection_dropped("dev@172.20.1.5: Permission denied (publickey).")
+    assert !connection_dropped("ssh: connect to host 172.20.1.5 port 22: Connection refused")
+    assert !connection_dropped("sudo: a password is required")
 }

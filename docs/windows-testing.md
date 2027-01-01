@@ -91,7 +91,7 @@ creates a VM is skipped unless asked for; see below.
 
 `hardware: create, start, stop, reconcile and remove a real VM`, in
 `src/winlocalvm/hardware_tests.blood`. Without `OMSUBSYS_HYPERV_TESTS=1` it
-returns at once, and Blood counts it as passed. It makes a VM named
+skips, and `blood test` counts it under `skipped`. It makes a VM named
 `omsubsys-hardware-test` under `%LOCALAPPDATA%\omsubsys-hyperv-test` and removes
 it again. It has not yet been run on a host with Hyper-V.
 

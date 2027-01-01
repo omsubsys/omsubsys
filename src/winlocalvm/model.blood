@@ -16,8 +16,10 @@ pub fn marker(id: str) -> str { "$MARKER_PREFIX$id" }
 /// The `known_hosts` name of a VM, whatever its address.
 pub fn host_alias(id: str) -> str { "omsubsys-$id" }
 
-/// `Creating` and `Removing` survive only a crash, and say what to finish.
+/// Every phase but `ready` survives only a crash or a failure, and says what
+/// is left to do. `defining` is the time in which Hyper-V may still make the VM.
 pub const PHASE_CREATING: str = "creating"
+pub const PHASE_DEFINING: str = "defining"
 pub const PHASE_READY: str = "ready"
 pub const PHASE_REMOVING: str = "removing"
 
@@ -85,19 +87,27 @@ pub enum Power { Running, Off }
 pub const STATE_RUNNING: u16 = 2
 pub const STATE_OFF: u16 = 3
 
-pub struct HyperVError { pub message: str }
+pub struct HyperVError {
+    pub message: str
+    /// What was asked may still happen: a job outlived the wait for it.
+    pub unfinished: bool = false
+}
 
 /// The structured state of one VM.
 @derive(Eq, Show)
 pub enum VmState {
     Missing
     Stopped
+    /// Suspended to disk. `start` resumes it.
+    Saved
     Starting
     Running { address: str }
     /// Running, but the integration services do not answer.
     ToolsUnavailable
     /// The services answer but report no usable IPv4 address.
     AddressUnavailable
+    /// This account may not manage Hyper-V, so nothing is known about the VM.
+    PermissionDenied { why: str }
     HyperVError { message: str }
 }
 
@@ -108,6 +118,8 @@ pub enum VmError {
     /// Something is not provably ours, or is in use. Nothing was changed.
     Refused { why: str }
     HostNotReady { why: str }
+    /// This account may not manage Hyper-V. Nothing was changed.
+    PermissionDenied { why: str }
     HyperV { message: str }
     /// The guest or `ssh` refused; the message is `ssh`'s own.
     Guest { message: str }
@@ -122,6 +134,7 @@ pub fn VmError.message(e: VmError) -> str {
         .NotFound { id } => "There is no local VM $id."
         .Refused { why } => why.clone()
         .HostNotReady { why } => why.clone()
+        .PermissionDenied { why } => why.clone()
         .HyperV { message } => "Hyper-V: $message"
         .Guest { message } => message.clone()
         .NotReady { state } => "The VM is not ready: $state."
@@ -163,6 +176,11 @@ pub enum Finding {
     Abandoned { id: str }
     /// An interrupted removal was completed.
     Removed { id: str }
+    /// A removal that had not destroyed the VM was given up.
+    RemoveCancelled { id: str }
+    /// Creation stopped while Hyper-V was defining the VM, which is not there
+    /// (yet). The record stays; `remove` clears it.
+    Unfinished { id: str }
     MachineMissing { id: str }
     DiskMissing { id: str }
     /// Left alone: another operation holds it.
@@ -171,4 +189,6 @@ pub enum Finding {
     Blocked { id: str, why: str }
     /// A marked VM without a record. Never removed.
     Orphan { hyperv_id: str, name: str }
+    /// Another VM carries this record's marker. Never changed.
+    Copy { id: str, hyperv_id: str, name: str }
 }

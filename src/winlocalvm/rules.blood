@@ -27,10 +27,19 @@ pub fn usable_ipv4(addresses: [str]) -> Option<str> {
     .None
 }
 
+/// Saved, suspended and fast-saved.
+pub fn is_saved(state: u16) -> bool { state == 6u16 || state == 32769u16 || state == 32779u16 }
+
+/// Whether ssh's complaint is one a guest going down can cause.
+pub fn connection_dropped(said: str) -> bool {
+    said.contains("closed by remote host") || said.contains("Connection reset") || said.contains("client_loop:")
+        || said.contains("Broken pipe") || said.contains("ssh did not answer")
+}
+
 /// `guest` is what the integration services said, if they were asked.
 pub fn classify(state: u16, uptime_ms: u64, guest: HvGuest) -> VmState {
-    // Off, and the two saved states.
-    if state == STATE_OFF || state == 6u16 || state == 32769u16 { return .Stopped }
+    if state == STATE_OFF { return .Stopped }
+    if is_saved(state) { return .Saved }
     // Starting, and resuming.
     if state == 10u16 || state == 32770u16 || state == 32777u16 { return .Starting }
     // Paused, and pausing.
@@ -87,6 +96,9 @@ pub fn plan_remove(record: VmRecord, machines: [HvMachine], disks: [HvDisk], fil
     let owned = owned_machine(record, machines)?
     let destroy: str = ""
     if owned is .Some(i) {
+        if is_saved(machines[i].state) {
+            fail VmError.Refused { why: "${record.name} is saved. Start it to resume, then shut it down, before removing it." }
+        }
         if machines[i].state != STATE_OFF { fail VmError.Refused { why: "Stop ${record.name} before removing it." } }
         destroy = machines[i].id.clone()
     }
@@ -106,6 +118,8 @@ pub enum Recovery {
     Keep
     Adopt { hyperv_id: str }
     Abandon
+    Unfinished
+    CancelRemove
     FinishRemove
     MachineMissing
     DiskMissing
@@ -115,12 +129,18 @@ pub enum Recovery {
 /// What a record found at start-up calls for. No operation holds the VM.
 pub fn recovery(record: VmRecord, disk_exists: bool, machines: [HvMachine]) -> Recovery {
     if record.phase == PHASE_CREATING { return .Abandon }
-    if record.phase == PHASE_REMOVING { return .FinishRemove }
-    if record.phase != PHASE_READY { return .Blocked { why: "Unknown phase ${record.phase}." } }
+    if record.phase != PHASE_READY && record.phase != PHASE_DEFINING && record.phase != PHASE_REMOVING {
+        return .Blocked { why: "Unknown phase ${record.phase}." }
+    }
     let found = try owned_machine(record, machines)
     match found {
         .Err(e) => .Blocked { why: e.message() }
-        .Ok(owned) => match owned {
+        .Ok(owned) => if record.phase == PHASE_DEFINING {
+            if owned.is_some() { .Abandon } else { .Unfinished }
+        } else if record.phase == PHASE_REMOVING {
+            // Destroying a VM takes someone asking for it, not a restart.
+            if owned.is_some() { .CancelRemove } else { .FinishRemove }
+        } else { match owned {
             .None => .MachineMissing
             .Some(i) => if !disk_exists {
                 .DiskMissing
@@ -129,6 +149,6 @@ pub fn recovery(record: VmRecord, disk_exists: bool, machines: [HvMachine]) -> R
             } else {
                 .Keep
             }
-        }
+        } }
     }
 }

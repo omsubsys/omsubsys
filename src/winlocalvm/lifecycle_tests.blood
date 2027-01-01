@@ -293,7 +293,7 @@ test "stop asks the guest, force stop needs confirming, restart does both" {
         assert status(l.store, ID) is .Running { .. }
         // A guest that will not go down is not cut off.
         FakeHost.guest_answers("sudo: a password is required", false)
-        assert (try stop_gracefully(l.store, ID, paths, "dev")) is .Err(.TimedOut { .. })
+        assert (try stop_gracefully(l.store, ID, paths, "dev")) is .Err(.Guest { .. })
         assert !contains(FakeHost.calls(), "set_power Off")
         FakeHost.guest_answers("Host key verification failed.", false)
         assert (try stop_gracefully(l.store, ID, paths, "dev")) is .Err(.Guest { .. })
@@ -319,5 +319,205 @@ test "seed media is attached while stopped and deleted when detached" {
         assert !there(seed)
         let attached = HyperV.attached_disks()?
         assert attached.len() == 1
+    } }
+}
+
+priv const OTHER: str = "99999999-9999-9999-9999-999999999999"
+
+priv fn phase_of(l: Lab) -> str needs { std.sys.Fs } fails { VmError } {
+    let found = read_record(l.store, ID)?
+    if found is .Some(r) { r.phase.clone() } else { "" }
+}
+
+priv fn set_phase(l: Lab, from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let path = in_vm(l, RECORD_FILE)
+    let text = std.sys.Fs.read_text(path)?
+    std.sys.write_text(path, text.replace("\"$from\"", "\"$to\""))?
+}
+
+priv fn pauses() -> u64 needs { FakeHost } {
+    let n: u64 = 0
+    for call in FakeHost.calls() {
+        if call == "pause" { n += 1u64 }
+    }
+    n
+}
+
+@target(os: "windows")
+test "an account that may not manage Hyper-V deletes and concludes nothing" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        std.sys.write_text(seed_path(l.store, ID, .Iso)?, "secret")?
+        // What WMI does for such an account: short answers and no error.
+        FakeHost.restrict(false, true)
+        assert HyperV.machines()?.is_empty() && HyperV.attached_disks()?.is_empty()
+        assert status(l.store, ID) is .PermissionDenied { .. }
+        assert (try remove(l.store, ID)) is .Err(.PermissionDenied { .. })
+        assert (try start(l.store, ID)) is .Err(.PermissionDenied { .. })
+        assert (try force_stop(l.store, ID, .DiscardUnsavedGuestData)) is .Err(.PermissionDenied { .. })
+        for phase in [PHASE_READY, PHASE_CREATING, PHASE_REMOVING] {
+            let before = phase_of(l)?
+            set_phase(l, before, phase)?
+            assert (try reconcile(l.store)) is .Err(.PermissionDenied { .. })
+            assert there(in_vm(l, DISK_FILE)) && there(in_vm(l, RECORD_FILE)) && there(seed_path(l.store, ID, .Iso)?)
+            assert phase_of(l)? == phase
+        }
+        assert !contains(FakeHost.calls(), "destroy_machine")
+    } }
+}
+
+@target(os: "windows")
+test "a removal that failed never destroys the VM later" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        FakeHost.fail_at("destroy_machine")
+        assert (try remove(l.store, ID)) is .Err(.HyperV { .. })
+        assert phase_of(l)? == PHASE_READY
+        FakeHost.fail_at("")
+        assert reconcile(l.store)?.is_empty()
+        assert HyperV.machines()?.len() == 1 && there(in_vm(l, DISK_FILE))
+        // Cut off before Hyper-V destroyed it: the removal is given up.
+        set_phase(l, PHASE_READY, PHASE_REMOVING)?
+        assert reconcile(l.store)? == [Finding.RemoveCancelled { id: ID }]
+        assert HyperV.machines()?.len() == 1 && there(in_vm(l, DISK_FILE)) && phase_of(l)? == PHASE_READY
+    } }
+}
+
+@target(os: "windows")
+test "a saved VM says so, and resuming is its way out" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        let saved = HvMachine { id: GUID, name: "Work", marker: marker(ID), state: 6u16, uptime_ms: 600000 }
+        FakeHost.put(saved)
+        FakeHost.answer(up("172.20.1.5"))
+        assert status(l.store, ID) == VmState.Saved
+        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE))
+        start(l.store, ID)?
+        assert status(l.store, ID) is .Running { .. }
+        // A graceful stop resumes first.
+        FakeHost.put(saved)
+        stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")?
+        assert status(l.store, ID) == VmState.Stopped
+        remove(l.store, ID)?
+    } }
+}
+
+@target(os: "windows")
+test "a command the guest refused is not waited out" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        start(l.store, ID)?
+        FakeHost.answer(up("172.20.1.5"))
+        FakeHost.guest_answers("dev@172.20.1.5: Permission denied (publickey).", false)
+        assert (try stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")) is .Err(.Guest { .. })
+        assert pauses() <= REFUSED_GRACE_MS / 500u64
+        FakeHost.guest_answers("Connection to 172.20.1.5 closed by remote host.", false)
+        let before = pauses()
+        assert (try stop_gracefully(l.store, ID, test_paths(temp.path()), "dev")) is .Err(.TimedOut { .. })
+        assert pauses() - before == STOP_TIMEOUT_MS / 500u64
+    } }
+}
+
+@target(os: "windows")
+test "a VM Hyper-V may still be making keeps its record until it appears" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        // A definite failure leaves nothing.
+        FakeHost.fail_at("define_machine")
+        assert make(l) is .Err(.HyperV { .. })
+        assert !there("${l.store.root}\\$ID")
+        FakeHost.leave_unfinished(true)
+        assert make(l) is .Err(.HyperV { .. })
+        FakeHost.fail_at("")
+        assert phase_of(l)? == PHASE_DEFINING
+        assert reconcile(l.store)? == [Finding.Unfinished { id: ID }]
+        assert status(l.store, ID) == VmState.Missing && there(in_vm(l, RECORD_FILE))
+        // The job finishes after all.
+        FakeHost.put(off(OTHER, marker(ID)))
+        assert reconcile(l.store)? == [Finding.Abandoned { id: ID }]
+        assert HyperV.machines()?.is_empty() && !there("${l.store.root}\\$ID") && there(l.base_path)
+    } }
+}
+
+@target(os: "windows")
+test "remove sees children of the disk and takes checkpoint disks with it" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        let checkpoint = in_vm(l, "disk_0A1B.avhdx")
+        std.sys.write_text(checkpoint, "written after a checkpoint")?
+        FakeHost.put_parent(checkpoint, in_vm(l, DISK_FILE))
+        // Another VM boots from a child of a child of this disk.
+        let middle = "${temp.path()}\\middle.avhdx"
+        let leaf = "${temp.path()}\\leaf.vhdx"
+        std.sys.write_text(middle, "x")?
+        std.sys.write_text(leaf, "x")?
+        FakeHost.put_parent(leaf, middle)
+        FakeHost.put_parent(middle, in_vm(l, DISK_FILE))
+        FakeHost.put(off(OTHER, ""))
+        FakeHost.put_disk(HvDisk { machine: OTHER, path: leaf })
+        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert there(in_vm(l, DISK_FILE)) && there(checkpoint) && phase_of(l)? == PHASE_READY
+        FakeHost.forget(OTHER)
+        remove(l.store, ID)?
+        assert !there(checkpoint) && !there("${l.store.root}\\$ID")
+    } }
+}
+
+@target(os: "windows")
+test "reconcile reports a copy that carries a known marker" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        FakeHost.put(off(OTHER, marker(ID)))
+        assert reconcile(l.store)? == [Finding.Copy { id: ID, hyperv_id: OTHER, name: "Work" }]
+        assert !contains(FakeHost.calls(), "destroy_machine")
+    } }
+}
+
+@target(os: "windows")
+@timeout(ms: 60000)
+test "remove does not follow a junction" {
+    provide { std.sys.Host } { provide { HyperV.Fake } {
+        let temp = std.r#test.TempDir.with_prefix("vms")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        ready(l)?
+        let folder = "${l.store.root}\\$ID"
+        let elsewhere = "${temp.path()}\\elsewhere"
+        std.sys.Fs.rename(folder, elsewhere)?
+        let cancel = std.sync.Shared.new_atomic<bool>(false)
+        let cmd = "${std.sys.Env.var("SystemRoot") ?? "C:\\Windows"}\\System32\\cmd.exe"
+        let said = omcore.run_until([cmd, "/d", "/c", "mklink", "/J", folder.clone(), elsewhere.clone()], 20_000_000_000u64, cancel, "late")
+        std.sync.Shared.release_atomic(move cancel)
+        assert said == ""
+        // The link is not a folder to lstat, though it leads to one.
+        assert std.sys.Fs.lstat(folder)?.kind == std.sys.FileKind.Symlink
+        assert (try remove(l.store, ID)) is .Err(.Refused { .. })
+        assert reconcile(l.store)? == [Finding.Orphan { hyperv_id: GUID, name: "Work" }]
+        assert there("$elsewhere\\$DISK_FILE") && there("$elsewhere\\$RECORD_FILE")
+        assert !contains(FakeHost.calls(), "destroy_machine")
+        // Only the link goes, so that the cleanup cannot follow it either.
+        std.sys.Fs.remove(folder)?
+        assert there("$elsewhere\\$DISK_FILE")
     } }
 }

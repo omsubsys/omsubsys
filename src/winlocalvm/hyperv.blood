@@ -4,10 +4,15 @@ namespace winlocalvm
 
 pub service HyperV {
     fn host() -> HvHost fails { HyperVError };
+    /// Whether this account may manage VMs. Without that, an empty or short
+    /// answer from `machines` and `attached_disks` proves nothing.
+    fn may_manage() -> bool fails { HyperVError };
     /// Every VM on the host, ours or not.
     fn machines() -> Vec<HvMachine> fails { HyperVError };
     /// What every VM and checkpoint has attached.
     fn attached_disks() -> Vec<HvDisk> fails { HyperVError };
+    /// The disk a differencing disk was made from, or "".
+    fn disk_parent(path: str) -> str fails { HyperVError };
     fn guest(machine: str) -> HvGuest fails { HyperVError };
     fn create_differencing_disk(child: str, parent: str) fails { HyperVError };
     /// A generation-2 UEFI VM with no devices yet. Returns its id.

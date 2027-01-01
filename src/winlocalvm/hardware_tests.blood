@@ -1,4 +1,4 @@
-/// Real Hyper-V. Skipped unless `OMSUBSYS_HYPERV_TESTS=1`; they make and remove
+/// Real Hyper-V. Skips unless `OMSUBSYS_HYPERV_TESTS=1`; it makes and removes
 /// one VM named `omsubsys-hardware-test` in a scratch folder. See
 /// docs/windows-testing.md.
 namespace winlocalvm
@@ -19,60 +19,61 @@ priv fn abandon(store: VmStore, id: str) needs { HyperV, std.sys.Fs } {
 test "hardware: create, start, stop, reconcile and remove a real VM" {
     provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, FileAttributeApi } {
         if setting("OMSUBSYS_HYPERV_TESTS") != "1" {
-            let _ = dbg("skipped: set OMSUBSYS_HYPERV_TESTS=1")
-        } else {
-            // A bootable generation-2 VHDX, copied into a scratch cache.
-            let image = setting("OMSUBSYS_HYPERV_TEST_IMAGE")
-            assert !image.is_empty()
-            provide { HyperV.Wmi } {
-                let root = scratch_root()
-                let cancel = std.sync.Shared.new_atomic<bool>(false)
-                defer std.sync.Shared.release_atomic(move cancel)
-                let cache = winvm.BaseImageCache.open("$root\\images")?
-                let digest = winvm.sha256_file(image, cancel)?
-                let base_path = cache.base_path(digest)?
-                if !std.sys.Fs.exists(base_path)? { std.sys.Fs.copy_file(image, base_path)? }
-                let size = std.sys.Fs.lstat(base_path)?.len
-                let base = vmcontract.BaseImageRef {
-                    image_version: "0.0.0", architecture: .X86_64, download_url: "https://images.example/test.vhdx",
-                    size_bytes: size, sha256: digest.clone()
-                }
-                let needs_ = vmcontract.CompatibilityRequirements {
-                    hyperv_generation: 2, min_windows_build: 22000, windows_editions: [.Professional, .Enterprise],
-                    integration_services: true, xwayland: true, software_rendering: true
-                }
-                let store = VmStore.open("$root\\vms")?
-                let id = omcore.token()?
-                let made = try create(store, cache, base, needs_,
-                    CreateRequest { id: id.clone(), name: "omsubsys-hardware-test", cpus: 2, memory_mib: 2048 }, cancel)
-                if made is .Err(e) { let _ = dbg(e.message()) }
-                assert made is .Ok(_)
-                defer abandon(store, id)
-                assert status(store, id) == VmState.Stopped
-                assert reconcile(store)?.is_empty()
-                start(store, id)?
-                let reached = wait_for_tools(store, id, 300_000, cancel)
-                // With an Omarchy image this is `Running`; a blank one never has tools.
-                let _ = dbg("$reached")
-                assert !(reached is .HyperVError { .. }) && !(reached is .Missing) && !(reached is .Stopped)
-                assert (try remove(store, id)) is .Err(.Refused { .. })
-                let user = setting("OMSUBSYS_HYPERV_TEST_USER")
-                if !user.is_empty() {
-                    // Needs the guest to hold this machine's client key and to
-                    // show the host key given here.
-                    pin_guest_key(store, id, setting("OMSUBSYS_HYPERV_TEST_HOST_KEY"))?
-                    let paths = omcore.paths()
-                    restart(store, id, paths, user)?
-                    assert wait_for_tools(store, id, 300_000, cancel) is .Running { .. }
-                    stop_gracefully(store, id, paths, user)?
-                } else {
-                    force_stop(store, id, .DiscardUnsavedGuestData)?
-                }
-                assert status(store, id) == VmState.Stopped
-                remove(store, id)?
-                assert status(store, id) == VmState.Missing
-                assert std.sys.Fs.exists(base_path)?
+            std.test.skip("set OMSUBSYS_HYPERV_TESTS=1")
+            return
+        }
+        // A bootable generation-2 VHDX, copied into a scratch cache.
+        let image = setting("OMSUBSYS_HYPERV_TEST_IMAGE")
+        assert !image.is_empty()
+        provide { HyperV.Wmi } {
+            let root = scratch_root()
+            let cancel = std.sync.Shared.new_atomic<bool>(false)
+            defer std.sync.Shared.release_atomic(move cancel)
+            std.sys.Fs.make_dir_all(root)?
+            let cache = winvm.BaseImageCache.open("$root\\images")?
+            let digest = winvm.sha256_file(image, cancel)?
+            let base_path = cache.base_path(digest)?
+            if !std.sys.Fs.exists(base_path)? { std.sys.Fs.copy_file(image, base_path)? }
+            let size = std.sys.Fs.lstat(base_path)?.len
+            let base = vmcontract.BaseImageRef {
+                image_version: "0.0.0", architecture: .X86_64, download_url: "https://images.example/test.vhdx",
+                size_bytes: size, sha256: digest.clone()
             }
+            let needs_ = vmcontract.CompatibilityRequirements {
+                hyperv_generation: 2, min_windows_build: 22000, windows_editions: [.Professional, .Enterprise],
+                integration_services: true, xwayland: true, software_rendering: true
+            }
+            let store = VmStore.open("$root\\vms")?
+            let id = omcore.token()?
+            let made = try create(store, cache, base, needs_,
+                CreateRequest { id: id.clone(), name: "omsubsys-hardware-test", cpus: 2, memory_mib: 2048 }, cancel)
+            if made is .Err(e) { let _ = dbg(e.message()) }
+            assert made is .Ok(_)
+            defer abandon(store, id)
+            assert status(store, id) == VmState.Stopped
+            assert reconcile(store)?.is_empty()
+            start(store, id)?
+            let reached = wait_for_tools(store, id, 300_000, cancel)
+            // With an Omarchy image this is `Running`; a blank one never has tools.
+            let _ = dbg("$reached")
+            assert !(reached is .HyperVError { .. }) && !(reached is .Missing) && !(reached is .Stopped)
+            assert (try remove(store, id)) is .Err(.Refused { .. })
+            let user = setting("OMSUBSYS_HYPERV_TEST_USER")
+            if !user.is_empty() {
+                // Needs the guest to hold this machine's client key and to
+                // show the host key given here.
+                pin_guest_key(store, id, setting("OMSUBSYS_HYPERV_TEST_HOST_KEY"))?
+                let paths = omcore.paths()
+                restart(store, id, paths, user)?
+                assert wait_for_tools(store, id, 300_000, cancel) is .Running { .. }
+                stop_gracefully(store, id, paths, user)?
+            } else {
+                force_stop(store, id, .DiscardUnsavedGuestData)?
+            }
+            assert status(store, id) == VmState.Stopped
+            remove(store, id)?
+            assert status(store, id) == VmState.Missing
+            assert std.sys.Fs.exists(base_path)?
         }
     } } }
 }

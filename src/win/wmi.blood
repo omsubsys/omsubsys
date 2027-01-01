@@ -383,6 +383,21 @@ priv fn connect_and_get(namespace_: str, path: str, properties: [str]) -> Vec<Wm
     values
 }
 
+/// A string property of an embedded instance that a method returned as text:
+/// `.None` when it has no such property, "" when the property has no value.
+/// `IWbemObjectTextSrc` writes this text but will not read it back.
+pub fn embedded_text(text: str, name: str) -> Option<str> {
+    let after = text.split("<PROPERTY NAME=\"$name\"")
+    if after.len() < 2u64 { return .None }
+    let body = after[1u64].split("</PROPERTY>")[0u64].clone()
+    let values = body.split("<VALUE>")
+    if values.len() < 2u64 { return .Some("") }
+    let value = values[1u64].split("</VALUE>")[0u64].clone()
+    if value.starts_with("<![CDATA[") { return .Some(value.replace("<![CDATA[", "").replace("]]>", "")) }
+    // The ampersand last, so that what it protects is not read twice.
+    .Some(value.replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"").replace("&apos;", "'").replace("&amp;", "&"))
+}
+
 /// The properties of the object at `path`.
 pub fn wmi_get(namespace_: str, path: str, properties: [str]) -> Vec<WmiValue> needs { Wmi } fails { WinError } {
     let init = com_enter()?

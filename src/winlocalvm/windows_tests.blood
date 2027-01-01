@@ -1,24 +1,27 @@
-/// The parts of `HyperV.Wmi` that work on any Windows. Where Hyper-V is present
-/// the first check does not apply; see `hardware_tests`.
+/// The parts of `HyperV.Wmi` that work on any Windows. The first test skips
+/// where Hyper-V is present; see `hardware_tests`.
 namespace winlocalvm
 
 @target(os: "windows")
 test "without Hyper-V every read is a clean error and the state says so" {
     provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, FileAttributeApi } {
         let columns: Vec<str> = ["Name"]
-        let present = (try win.wmi_query("ROOT\\virtualization\\v2", "SELECT * FROM Msvm_VirtualSystemManagementService", columns.view_of())).is_ok()
-        if !present {
-            provide { HyperV.Wmi } {
-                assert (try HyperV.machines()) is .Err(_)
-                assert (try HyperV.attached_disks()) is .Err(_)
-                assert !HyperV.host()?.can_manage
-                let temp = std.r#test.TempDir.with_prefix("vms")?
-                defer std.r#test.TempDir.close_quiet(move temp)
-                let store = VmStore.open("${temp.path()}\\vms")?
-                // No record: missing, without asking Hyper-V anything.
-                assert status(store, "0123456789abcdef0123456789abcdef") == VmState.Missing
-                assert (try reconcile(store)) is .Err(.HyperV { .. })
-            }
+        if (try win.wmi_query("ROOT\\virtualization\\v2", "SELECT * FROM Msvm_VirtualSystemManagementService", columns.view_of())).is_ok() {
+            std.test.skip("Hyper-V is present")
+            return
+        }
+        provide { HyperV.Wmi } {
+            assert (try HyperV.machines()) is .Err(_)
+            assert (try HyperV.attached_disks()) is .Err(_)
+            assert (try HyperV.disk_parent("C:\\no-such.vhdx")) is .Err(_)
+            assert !HyperV.host()?.can_manage
+            let temp = std.r#test.TempDir.with_prefix("vms")?
+            defer std.r#test.TempDir.close_quiet(move temp)
+            let store = VmStore.open("${temp.path()}\\vms")?
+            // No record: missing, without asking Hyper-V anything.
+            assert status(store, "0123456789abcdef0123456789abcdef") == VmState.Missing
+            // By the token where the account has no rights, by WMI otherwise.
+            assert (try reconcile(store)) is .Err(_)
         }
     } } }
 }
@@ -34,8 +37,8 @@ test "a guest command's failure is reported, and success is silence" {
     } } }
 }
 
-/// Runs the real `ssh.exe` through `run_ssh`, which has it log to a file: with
-/// its errors on a pipe it hangs here. It never gets as far as logging in: nothing is
+/// Runs the real `ssh.exe` through `run_ssh`, which has it log to a file: these
+/// tests may run over SSH, where an error on a piped stderr hangs it. It never gets as far as logging in: nothing is
 /// pinned, so a server that answers is refused.
 @target(os: "windows")
 @timeout(ms: 90000)
