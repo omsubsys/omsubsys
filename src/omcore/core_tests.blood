@@ -126,6 +126,10 @@ test "the lab transport replaces ssh and needs a scratch target" {
 test "watch lines are windows of either kind, or what to do about them" {
     assert parse_watch_line("42")? is .Window("42")
     assert parse_watch_line("wl:4294967295")? is .Window("wl:4294967295")
+    assert parse_watch_line("popup wl:7 wl:3")? is .Popup { id: "wl:7", opener: "wl:3" }
+    assert parse_watch_line("popup wl:7")? is .Popup { id: "wl:7", opener: "" }
+    for bad in ["popup wl:7 3", "popup wl:7 wl:3 wl:1", "popup wl:0"] { assert (try parse_watch_line(bad)).is_err() }
+    assert agent_command(false, "", ["open", "token"]).contains("export X11_BRIDGE_POPUPS=1\n")
     assert parse_watch_line("dock-new")? is .DockNew
     assert parse_watch_line("choose")? is .Choose
     assert parse_watch_line("agent\tclaude")? is .Agent("claude")
@@ -141,4 +145,23 @@ test "only the commands that open windows ask for Wayland ones" {
     }
     assert !agent_command(false, "", ["list"]).contains("WAYLAND")
     assert !agent_command(false, "", ["launch", "token", "a.desktop"]).contains("WAYLAND")
+}
+
+/// Real time: the command is a process of its own.
+priv fn detached_pause() needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(2000)) }
+
+test "a detached command is not waited for, and still runs" {
+    provide { std.sys.SystemProcess, std.sys.SystemFs, std.sys.Clock.Live } {
+    let file = "/tmp/omsubsys-detached-${std.sys.Clock.now()}"
+    let argv = detached(["/bin/sh", "-c", "sleep 1; echo ran > \"$$1\"", "sh", file.clone()])
+    let began = std.sys.Clock.now()
+    let command = std.sys.argv_command(argv)
+    std.sys.timeout(mut command, 5_000_000_000)
+    let _ = std.sys.run_bytes(command, 4096)?
+    assert std.sys.Clock.now() - began < 800_000_000
+    assert !(std.sys.Fs.exists(file) ?? false)
+    detached_pause()
+    assert std.sys.Fs.exists(file) ?? false
+    std.sys.Fs.remove(file)?
+    }
 }

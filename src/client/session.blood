@@ -24,6 +24,8 @@ pub shareable extern service SessionWidgets {
 pub enum Watched {
     /// A window id, as `attach-app` takes it.
     Window(str)
+    /// The window about to be named is a popup.
+    Popup { id: str, opener: str }
     DockNew
     Choose
     Agent(str)
@@ -39,6 +41,8 @@ pub struct WatchArgs {
 }
 
 priv const WINDOW_LIMIT: u64 = 32
+/// Popups remembered, most of them long gone.
+priv const POPUP_LIMIT: u64 = 256
 /// Omarchy has 23. The list shows no more than this many, each once.
 priv const AGENT_LIMIT: u64 = 100
 /// `agent`, a tab and the longest agent ID.
@@ -114,6 +118,7 @@ priv fn read_ids(mut child: std.sys.IoChild, found: std.sync.Sink<Watched>, stop
             let line = std.text.from_utf8_slice(input.view_of()[0..end]) ?? ""
             let _ = found.send(match omcore.parse_watch_line(line)? {
                 .Window(id) => Watched.Window(id.clone())
+                .Popup { id, opener } => Watched.Popup { id: id.clone(), opener: opener.clone() }
                 .DockNew => Watched.DockNew
                 .Choose => Watched.Choose
                 .Agent(id) => Watched.Agent(id.clone())
@@ -300,10 +305,14 @@ pub linear struct Session {
     priv token: str
     priv helper: str
     priv watch: Vec<Watch>
-    /// Requests to close popups in the guest that have not ended.
-    priv closing: Vec<Job>
     priv guest: Vec<Guest>
     pub viewers: Vec<Viewer>
+    /// The popups announced: each one's id and its opener's, or "".
+    priv popups: Vec<(str, str)>
+    /// Commands the last tick wants started, and the windows to hand the
+    /// keyboard to, best first.
+    priv run: Vec<Vec<str>>
+    priv focus: Vec<appkit.Obj>
     priv opened: bool
     /// The guest said that opening this app again means another window.
     priv again: bool
@@ -402,9 +411,11 @@ pub fn start_session_in(paths: omcore.Paths, move host: omcore.Host, move app: o
         token: token
         helper: ""
         watch: Vec.new_linear<Watch>()
-        closing: Vec.new_linear<Job>()
         guest: Vec.new_linear<Guest>()
         viewers: Vec.new_linear<Viewer>()
+        popups: Vec.new<(str, str)>()
+        run: Vec.new<Vec<str>>()
+        focus: Vec.new<appkit.Obj>()
         opened: false
         again: false
         agents: Vec.new<str>()
@@ -536,6 +547,7 @@ pub fn Session.tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
 {
     let said = Vec.new<Command>()
     let keep = tick_session(mut s, paths, delegate, events, mut said)
+    start_asked(mut s)
     for command in said {
         // Alerts get the short form of what SSH and the guest said, the log all.
         if command is .Report { message } {
@@ -564,10 +576,11 @@ priv fn tick_session(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, 
         s.guest.push_linear(guest)
         return keep
     }
-    direct_tick(mut s, paths, delegate, events, mut out)
+    let active = appkit.App.is_active(appkit.application()) != 0
+    direct_tick(mut s, paths, delegate, events, active, mut out)
 }
 
-priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, events: [appkit.Event], mut out: Vec<Command>) -> bool
+priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, events: [appkit.Event], active: bool, mut out: Vec<Command>) -> bool
     needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock }
 {
     let done: bool = false
@@ -589,6 +602,10 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
                     } else {
                         out.push(.Report { message: "Cannot open another window." })
                     }
+                }
+                .Popup { id, opener } => {
+                    if s.popups.len() >= POPUP_LIMIT { s.popups.clear() }
+                    s.popups.push((id.clone(), opener.clone()))
                 }
                 .DockNew => s.again = true
                 // The agents arrive on the lines that follow.
@@ -616,8 +633,8 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
     while s.viewers.len() > 0 {
         held.push_linear(s.viewers.pop_linear() catch { std.NotFound { .. } => break })
     }
-    // A window that had the keyboard has gone.
-    let orphaned = false
+    // The opener, or "", of a window that had the keyboard and has gone.
+    let orphaned: Option<str> = .None
     while held.len() > 0 {
         let viewer = held.pop_linear() catch { std.NotFound { .. } => break }
         for event in events { viewer.handle(event) }
@@ -626,62 +643,67 @@ priv fn direct_tick(mut s: Session, paths: omcore.Paths, delegate: appkit.Obj, e
         if alive && !dismissed {
             s.viewers.push_linear(viewer)
         } else {
-            if dismissed { close_popup(mut s, paths, viewer.remote.clone()) }
-            if appkit.Window.is_key(viewer.window) != 0 { orphaned = true }
+            let opener = popup_opener(s.popups, viewer.remote)
+            if dismissed && opener is .Some(_) {
+                // Closing its window only ends the stream, which leaves a popup
+                // open in the guest.
+                let args: Vec<str> = ["close", s.token.clone(), viewer.remote.clone()]
+                s.run.push(agent_argv(paths, s.host, s.helper, args.view_of(), .None))
+            }
+            let had = appkit.Window.is_key(viewer.window) != 0 ||
+                (viewer.lost_keys_at != 0 && std.sys.Clock.now() - viewer.lost_keys_at < LOST_KEYS_NS)
+            if had { orphaned = .Some(opener ?? "") }
             viewer.close()
         }
     }
     held.drain_with({ move v => v.close() })
-    if orphaned { focus_remaining(s) }
-    end_closed(mut s)
-    // The requests are waited for here, so that closing never blocks on one.
-    s.viewers.len() > 0 || s.closing.len() > 0 || (!s.opened && (s.watch.len() > 0 || !s.agents.is_empty()))
-}
-
-/// What to ask the agent when the user closes the window it calls `remote`.
-/// Closing a window only ends its stream, which leaves a popup open in the
-/// guest, so the agent is asked to close it if it is one. An agent from before
-/// this refuses the request, and nothing changes.
-pub fn popup_close_args(token: str, remote: str) -> Option<Vec<str>> {
-    // Only Wayland windows are announced as popups.
-    if !remote.starts_with("wl:") { return .None }
-    let args: Vec<str> = ["close", token.clone(), remote.clone()]
-    .Some(args)
-}
-
-priv const POPUP_CLOSE_NS: u64 = 5_000_000_000
-
-priv fn close_popup(mut s: Session, paths: omcore.Paths, remote: str) needs { std.sys.Process, std.sys.Threads } {
-    let .Some(args) = popup_close_args(s.token, remote) else { return }
-    let argv = agent_argv(paths, s.host, s.helper, args.view_of(), .None)
-    if start_job(move argv, POPUP_CLOSE_NS, 4096) is .Some(job) { s.closing.push_linear(job) }
-}
-
-priv fn end_closed(mut s: Session) {
-    let waiting = Vec.new_linear<Job>()
-    while s.closing.len() > 0 {
-        let job = s.closing.pop_linear() catch { std.NotFound { .. } => break }
-        if job.done() {
-            let _ = job.take()
-        } else {
-            waiting.push_linear(job)
-        }
+    // Never while another Mac app is in front: what is typed there stays there.
+    if active && orphaned is .Some(opener) {
+        let shown = Vec.new<(str, bool)>()
+        for i in 0..s.viewers.len() { shown.push((s.viewers[i].remote.clone(), s.viewers[i].hidden)) }
+        s.focus.clear()
+        for i in focus_order(shown, opener) { s.focus.push(s.viewers[i].window) }
     }
-    while waiting.len() > 0 {
-        s.closing.push_linear(waiting.pop_linear() catch { std.NotFound { .. } => break })
-    }
-    waiting.drain_with({ move j => let _ = j.take() })
+    s.viewers.len() > 0 || (!s.opened && (s.watch.len() > 0 || !s.agents.is_empty()))
 }
 
-/// Give the keyboard to the latest of the windows still on screen. AppKit has
-/// been seen to leave it with none when a popup closes itself.
-priv fn focus_remaining(s: Session) needs { appkit.Ui } {
-    let count = s.viewers.len()
-    for i in 0..count {
-        let window = s.viewers[count - 1 - i].window
+/// How long after hiding took the keyboard a window's going still counts as the
+/// window with the keyboard going.
+priv const LOST_KEYS_NS: u64 = 2_000_000_000
+
+/// The opener of `remote` if it is a popup, "" when that is not known.
+priv fn popup_opener(popups: [(str, str)], remote: str) -> Option<str> {
+    for (id, opener) in popups {
+        if id == remote { return .Some(opener.clone()) }
+    }
+    .None
+}
+
+/// Which of the remaining windows, each with whether it is hidden, should have
+/// the keyboard, best first: the `opener`, then the newest.
+pub fn focus_order(windows: [(str, bool)], opener: str) -> Vec<u64> {
+    let out = Vec.new<u64>()
+    for i in 0..windows.len() {
+        if !windows[i].1 && !opener.is_empty() && windows[i].0 == opener { out.push(i) }
+    }
+    for i in 0..windows.len() {
+        let at = windows.len() - 1 - i
+        if !windows[at].1 && !out.contains(at) { out.push(at) }
+    }
+    out
+}
+
+/// Do what the tick asked for.
+priv fn start_asked(mut s: Session) needs { appkit.Ui, std.sys.Process } {
+    for argv in std.mem.replace(mut s.run, Vec.new<Vec<str>>()) {
+        // Nothing waits for it: the session may end, and the app be opened
+        // again, before the guest has answered.
+        let _ = run_job(JobArgs { argv: omcore.detached(argv.view_of()), timeout_ns: 5_000_000_000, limit: 4096 })
+    }
+    for window in std.mem.replace(mut s.focus, Vec.new<appkit.Obj>()) {
         if appkit.Window.is_visible(window) != 0 {
             appkit.Window.show(window, 0)
-            return
+            break
         }
     }
 }
@@ -844,9 +866,8 @@ pub fn Session.reopen(s: Session) needs { appkit.Ui, SessionWidgets } {
 
 /// Closes every window and ends every connection.
 pub fn Session.close(move s: Session) needs { appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
-    let Session { watch, closing, guest, viewers, .. } = s
+    let Session { watch, guest, viewers, .. } = s
     watch.drain_with({ move w => w.end() })
-    closing.drain_with({ move j => let _ = j.take() })
     guest.drain_with({ move g => g.end() })
     viewers.drain_with({ move v => v.close() })
 }

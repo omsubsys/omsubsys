@@ -321,10 +321,3 @@ test "a window that ends without the keyboard leaves the pasteboard alone" {
         assert unfocused == "mine" && focused == "theirs"
     }
 }
-
-test "closing a Wayland window asks the agent to close it if it is a popup" {
-    assert popup_close_args("t0k", "wl:7") == .Some(["close", "t0k", "wl:7"])
-    // X11 windows are never announced as popups, and a guest server window has no id.
-    assert popup_close_args("t0k", "4194310") == .None
-    assert popup_close_args("t0k", "") == .None
-}

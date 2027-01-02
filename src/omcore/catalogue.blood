@@ -89,6 +89,10 @@ pub fn agent_command_sized(vm: bool, helper: str, args: [str], display: Option<(
     if args.len() > 0 && (args[0] == "open" || args[0] == "attach-app" || args[0] == "open-agent" || args[0] == "close") {
         remote.push("export X11_BRIDGE_WAYLAND=1\n")
     }
+    // Ask which windows are popups, where windows are listed.
+    if args.len() > 0 && (args[0] == "open" || args[0] == "open-agent") {
+        remote.push("export X11_BRIDGE_POPUPS=1\n")
+    }
     let wrapped = vm && !helper.is_empty() && args.len() > 0 && (args[0] == "open" || args[0] == "attach-app")
     if wrapped {
         remote.push("exec /usr/bin/python3 -c")
@@ -122,6 +126,9 @@ pub enum WatchLine {
     /// An X11 window id, or `wl:N` for a Wayland window. `attach-app` takes it
     /// as printed.
     Window(str)
+    /// Ahead of a `Window` line: it is a popup, opened from the window
+    /// `opener`, or "" if that is not known.
+    Popup { id: str, opener: str }
     /// Opening this app again means another window.
     DockNew
     /// Omarchy has no default agent; `Agent` lines follow.
@@ -136,6 +143,18 @@ pub fn parse_watch_line(line: str) -> WatchLine fails { Invalid } {
         let id: str = line[6..line.len()].clone()
         if !is_agent_id(id) { fail Invalid { message: "Invalid agent ID from agent." } }
         return .Agent(id)
+    }
+    if line.starts_with("popup wl:") {
+        let rest: str = line[6..line.len()].clone()
+        let words = Vec.new<str>()
+        for word in rest.split(" ") { words.push(word.clone()) }
+        if words.len() > 2 { fail Invalid { message: "Invalid popup line from agent." } }
+        for word in words {
+            if !word.starts_with("wl:") { fail Invalid { message: "Invalid popup line from agent." } }
+            let _ = parse_window_id(word[3..word.len()].clone())?
+        }
+        let opener: str = if words.len() == 2 { words[1].clone() } else { "" }
+        return .Popup { id: words[0].clone(), opener: opener }
     }
     let number: str = if line.starts_with("wl:") { line[3..line.len()].clone() } else { line.clone() }
     let _ = parse_window_id(number)?
@@ -158,4 +177,12 @@ pub fn last_line(text: str) -> str {
         if !line.trim().is_empty() { found = line.trim().clone() }
     }
     found
+}
+
+/// `argv` started and left to itself: the command returned ends at once and
+/// nothing has to wait for what it started.
+pub fn detached(argv: [str]) -> Vec<str> {
+    let out: Vec<str> = ["/bin/sh", "-c", "\"$$@\" </dev/null >/dev/null 2>&1 &", "sh"]
+    for word in argv { out.push(word.clone()) }
+    out
 }
