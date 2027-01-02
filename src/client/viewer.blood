@@ -24,6 +24,10 @@ pub linear struct Viewer {
     pub frame_width: u32
     pub frame_height: u32
     pub title: str
+    /// The guest's id for the window as `attach-app` was given it, or "".
+    pub remote: str
+    /// When hiding the window took the keyboard from it, or 0.
+    pub lost_keys_at: u64
     /// Frames received: what tests observe.
     pub frames: u64
     priv hidden: bool
@@ -139,6 +143,8 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 frame_width: 0
                 frame_height: 0
                 title: ""
+                remote: ""
+                lost_keys_at: 0
                 frames: 0
                 hidden: !shown
                 quiet: quiet
@@ -198,6 +204,8 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
             discard(image)
             image = appkit.nil()
             v.hidden = true
+            // A window that closes itself is hidden before it is gone.
+            if appkit.Window.is_key(v.window) != 0 { v.lost_keys_at = std.sys.Clock.now() }
             appkit.Window.hide(v.window, 0)
             appkit.present(v.layer, appkit.nil())
         }
@@ -231,6 +239,7 @@ pub fn Viewer.tick(mut v: Viewer, mut out: Vec<Command>) -> bool
             }
             v.activated = true
             v.hidden = false
+            v.lost_keys_at = 0
         }
         v.quiet = false
     }

@@ -2,22 +2,28 @@ namespace client
 
 priv fn no_stream(move code: u8) -> u8 { code }
 
+/// A window that has drawn, sending to `controls`.
+priv fn quiet_viewer(controls: std.sync.Channel<Control>) -> Viewer needs { std.sys.Threads } {
+    match std.sys.Thread.spawn(0u8, std.sys.Thread.Options {}, no_stream) {
+        .Ok(thread) => Viewer {
+            window: appkit.nil(), view: appkit.nil(), layer: appkit.nil()
+            updates: std.sync.Channel.new<Update>(1), delivery: new_delivery(controls.sink()), thread: thread
+            frame_width: 1, frame_height: 1, title: "", remote: "", lost_keys_at: 0, frames: 1, hidden: false, quiet: false, modifiers: 0
+            keys: Vec.new<u32>(), watch: TrackingWatch {}, activated: true, clipboard: ClipboardSync {}
+            focused: true, asked: 0
+        }
+        .Err(_) => assert false
+    }
+}
+
 /// A session with one window that has drawn, sending to `controls`.
 priv fn session_with(agents: Vec<str>, controls: std.sync.Channel<Control>) -> Session needs { std.sys.Threads } {
     let viewers = Vec.new_linear<Viewer>()
-    match std.sys.Thread.spawn(0u8, std.sys.Thread.Options {}, no_stream) {
-        .Ok(thread) => viewers.push_linear(Viewer {
-            window: appkit.nil(), view: appkit.nil(), layer: appkit.nil()
-            updates: std.sync.Channel.new<Update>(1), delivery: new_delivery(controls.sink()), thread: thread
-            frame_width: 1, frame_height: 1, title: "", frames: 1, hidden: false, quiet: false, modifiers: 0
-            keys: Vec.new<u32>(), watch: TrackingWatch {}, activated: true, clipboard: ClipboardSync {}
-            focused: true, asked: 0
-        })
-        .Err(_) => assert false
-    }
+    viewers.push_linear(quiet_viewer(controls))
     Session {
         app: omcore.App { id: "a.desktop", name: "Agent" }, host: .Ssh("studio"), token: "", helper: ""
         watch: Vec.new_linear<Watch>(), guest: Vec.new_linear<Guest>(), viewers: viewers
+        popups: Vec.new<(str, str)>(), run: Vec.new<Vec<str>>(), focus: Vec.new<appkit.Obj>()
         opened: true, again: true, agents: agents.clone(), healthy_ns: 0, attempt_limit: 0, started: 0, failure: ""
     }
 }
@@ -169,4 +175,95 @@ test "word of a copy not passed on is a notification, not an alert, and the wind
         // Every window's agent hears of a copy; only the one in use speaks.
         assert turned("over the limit", false)? == ("", 0, true)
     }
+}
+
+/// A session whose windows are the guest's `remotes`, oldest first.
+priv fn session_of(move remotes: Vec<str>, controls: std.sync.Channel<Control>) -> Session needs { std.sys.Threads, appkit.Pasteboard, appkit.Ui, appkit.Graphics } {
+    let session = session_with(Vec.new<str>(), controls)
+    session.viewers[0].remote = remotes[0].clone()
+    for i in 1..remotes.len() {
+        let viewer = quiet_viewer(controls)
+        viewer.remote = remotes[i].clone()
+        session.viewers.push_linear(move viewer)
+    }
+    session
+}
+
+test "the red button on a popup asks the guest to close it, and on no other window" {
+    provide { Services, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemStdio, std.tasks.PoolTasks } {
+        let root = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/omsubsys-popup-${omcore.token()?}"
+        std.sys.Fs.create_dir_mode(root, 0o700)?
+        // In place of SSH: what it is asked to run.
+        std.sys.Fs.write("$root/ssh", std.bytes.of_str("printf '%s\\n' \"$$1\" >> '$root/asked'\n"))?
+        let paths = omcore.Paths { target: "$root/target", directory: root.clone(), vm_ssh: "$root/keys", fixture_ssh_config: .Some("transport:$root/ssh"), host_dir: .None }
+        let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+        let pressed: [appkit.Event] = [.WindowClosed { window: appkit.nil() }]
+
+        // An application's own window: closing it only stops showing it.
+        let main = session_of(["wl:3"], controls)
+        let out = Vec.new<Command>()
+        assert !main.tick(paths, appkit.nil(), pressed, mut out)
+        main.close()
+
+        let popup = session_of(["wl:7"], controls)
+        popup.popups.push(("wl:7", "wl:3"))
+        // The session does not wait for the guest's answer.
+        assert !popup.tick(paths, appkit.nil(), pressed, mut out)
+        popup.close()
+
+        let deadline = std.sys.Clock.now() + 10_000_000_000
+        while !(std.sys.Fs.read_text("$root/asked") ?? "").contains("wl:7") && std.sys.Clock.now() < deadline {
+            popup_pause(10)
+        }
+        popup_pause(200)
+        let asked: str = std.sys.Fs.read_text("$root/asked") ?? ""
+        let _ = try std.sys.Fs.remove_tree(root)
+        std.sync.Channel.release(move controls)
+        assert asked.contains("close") && asked.contains("wl:7")
+        assert !asked.contains("wl:3")
+    }
+}
+
+/// Real time: this waits on a process.
+priv fn popup_pause(millis: i64) needs { std.sys.Clock } { std.sys.Clock.sleep(std.time.millis(millis)) }
+
+/// What a tick leaves to be given the keyboard after the popup "wl:7" goes,
+/// its opener "wl:3" being the oldest of three windows.
+priv fn focus_after_popup_goes(opener: str, paused_first: bool, active: bool) -> u64
+    needs { appkit.Ui, appkit.Graphics, appkit.Pasteboard, std.sys.Process, std.sys.Threads, std.sys.Clock }
+{
+    let controls = std.sync.Channel.new<Control>(CONTROL_QUEUE)
+    let session = session_of(["wl:3", "wl:5", "wl:7"], controls)
+    session.popups.push(("wl:7", opener.clone()))
+    // Hidden by a pause while it had the keyboard, before it was destroyed.
+    if paused_first { session.viewers[2].lost_keys_at = std.sys.Clock.now() }
+    let sink = session.viewers[2].updates.sink()
+    assert sink.try_send(Update { destroyed: true }).is_ok()
+    let out = Vec.new<Command>()
+    let paths = omcore.Paths { target: "/t/target.local", directory: "/t", vm_ssh: "/h", fixture_ssh_config: .None, host_dir: .None }
+    assert direct_tick(mut session, paths, appkit.nil(), [], active, mut out)
+    assert session.viewers.len() == 2
+    // It closed itself: the guest is not asked to close anything.
+    assert session.run.is_empty()
+    let wanted = session.focus.len()
+    std.sync.Sink.release(move sink)
+    end_session(session)
+    std.sync.Channel.release(move controls)
+    wanted
+}
+
+test "a popup that closes itself hands the keyboard on, but not from another app" {
+    provide { std.sys.SystemProcess, std.sys.Threads.Live, std.sys.Clock.Live, appkit.Ui, appkit.Pasteboard, appkit.Graphics } {
+        assert focus_after_popup_goes("wl:3", true, true) == 2
+        assert focus_after_popup_goes("wl:3", true, false) == 0
+        // A window that did not have the keyboard takes none with it.
+        assert focus_after_popup_goes("wl:3", false, true) == 0
+    }
+}
+
+test "the keyboard goes to the opener, and otherwise to the newest window" {
+    assert focus_order([("wl:3", false), ("wl:5", false)], "wl:3") == [0, 1]
+    assert focus_order([("wl:3", false), ("wl:5", false)], "") == [1, 0]
+    assert focus_order([("wl:3", true), ("wl:5", false)], "wl:3") == [1]
+    assert focus_order([("wl:3", false), ("wl:5", false)], "wl:9") == [1, 0]
 }

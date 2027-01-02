@@ -327,6 +327,8 @@ fn Server.seen(mut s: Server, move seen: omcore.Watched, now: u64) needs { std.s
                 s.attach(id)
             }
             .Choose => s.errors.push("Choose a default agent on the Linux host, then open this app again.")
+            // Closing a popup from here is not done yet.
+            .Popup { .. } => ()
             .DockNew => s.dock_new = true
             _ => {}
         }
