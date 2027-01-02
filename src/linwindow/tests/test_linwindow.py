@@ -5,7 +5,7 @@ its standard input, the keyboard and mouse with xdotool."""
 import os, queue, re, signal, struct, subprocess, sys, threading, time, unittest
 import Xlib.ext
 from Xlib import X, Xatom, display as xdisplay
-from Xlib.protocol import event as xevent
+from Xlib.protocol import event as xevent, request as xrequest
 
 # python-xlib's support for these breaks a process's second connection.
 Xlib.ext.__extensions__[:] = [e for e in Xlib.ext.__extensions__ if e[0] not in ("XFIXES", "RANDR")]
@@ -1107,6 +1107,132 @@ class Clipboard(Case):
             self.assertIsNone(self.read(p))
         # Two forms are tried each time, and 16 windows at most are kept.
         self.assertLessEqual(self.windows(), before + 16)
+
+    # Other programs reading from the viewer.
+
+    def requestor(self):
+        return self.root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+
+    def ask(self, w, target="UTF8_STRING"):
+        """Asks for the clipboard on w's property; the property of the answer."""
+        w.convert_selection(self.atom("CLIPBOARD"), self.atom(target), self.atom("T"), X.CurrentTime)
+        self.x.flush()
+
+        def answered():
+            while self.x.pending_events():
+                e = self.x.next_event()
+                if e.type == X.SelectionNotify and e.requestor.id == w.id:
+                    return [e.property]
+
+        return self.until(answered, "an answer")[0]
+
+    def destroy(self, w):
+        # Not w.destroy(), which gives the next window the same id.
+        xrequest.DestroyWindow(display=self.x.display, window=w.id)
+        self.x.sync()
+
+    def held(self, w):
+        found = w.get_full_property(self.atom("T"), X.AnyPropertyType, sizehint=1 << 20)
+        return None if found is None else (found.property_type, found.value)
+
+    def delete(self, w):
+        w.delete_property(self.atom("T"))
+        self.x.sync()
+
+    def part(self, w):
+        """Deletes the property, which asks for the next part, and takes it."""
+        self.delete(w)
+        return bytes(self.until(lambda: self.held(w), "a part")[1])
+
+    def rest(self, w):
+        parts = []
+        while True:
+            parts.append(self.part(w))
+            if not parts[-1]:
+                self.delete(w)
+                return b"".join(parts)
+
+    def start_large(self, w):
+        self.assertNotEqual(self.ask(w), X.NONE)
+        self.assertEqual(self.held(w)[0], self.atom("INCR"))
+
+    def nothing_more(self, w):
+        """The property, deleted as any reader does, must stay empty."""
+        self.delete(w)
+        time.sleep(0.3)
+        self.assertIsNone(self.held(w) and (len(self.held(w)[1]), bytes(self.held(w)[1][:8])))
+
+    OLD = b"old " * (1 << 18)
+
+    def offering(self):
+        p = self.probe()
+        p.open(100, 100)
+        self.assertTrue(self.write(p, self.OLD))
+        return p
+
+    def test_a_short_value_ends_an_abandoned_send(self):
+        p = self.offering()
+        for parts in [0, 1]:
+            with self.subTest(parts=parts):
+                self.assertTrue(self.write(p, self.OLD))
+                w = self.requestor()
+                self.start_large(w)
+                for _ in range(parts):
+                    self.part(w)
+                self.assertTrue(self.write(p, b"new"))
+                self.assertNotEqual(self.ask(w), X.NONE)
+                self.assertEqual(bytes(self.held(w)[1]), b"new")
+                self.nothing_more(w)
+
+    def test_a_refused_request_ends_an_abandoned_send(self):
+        self.offering()
+        w = self.requestor()
+        self.start_large(w)
+        self.assertEqual(self.ask(w, "image/png"), X.NONE)
+        self.nothing_more(w)
+
+    def test_a_second_large_request_replaces_an_abandoned_send(self):
+        p = self.offering()
+        w = self.requestor()
+        self.start_large(w)
+        self.part(w)
+        new = b"new " * 50000
+        self.assertTrue(self.write(p, new))
+        self.start_large(w)
+        self.assertEqual(self.rest(w), new)
+        self.nothing_more(w)
+
+    def test_one_requestor_giving_up_does_not_disturb_another(self):
+        p = self.offering()
+        one, two = self.requestor(), self.requestor()
+        self.start_large(one)
+        self.start_large(two)
+        first = self.part(two)
+        self.part(one)
+        self.assertTrue(self.write(p, b"new"))
+        self.assertNotEqual(self.ask(one), X.NONE)
+        self.assertEqual(bytes(self.held(one)[1]), b"new")
+        self.nothing_more(one)
+        # What was being sent to the other is still the text it asked for.
+        self.assertEqual(first + self.rest(two), self.OLD)
+
+    def test_a_destroyed_requestor_is_forgotten(self):
+        p = self.offering()
+        # More than can be sent to at once.
+        for _ in range(20):
+            w = self.requestor()
+            self.start_large(w)
+            self.destroy(w)
+        # One that has gone before the viewer answers it.
+        w = self.requestor()
+        w.convert_selection(self.atom("CLIPBOARD"), self.atom("UTF8_STRING"), self.atom("T"), X.CurrentTime)
+        self.destroy(w)
+        w = self.requestor()
+        self.start_large(w)
+        self.assertEqual(self.rest(w), self.OLD)
+        # The viewer still answers.
+        self.assertTrue(self.write(p, b"after"))
+        self.assertEqual(self.paste(), b"after")
 
     def test_changes_are_counted_once(self):
         p = self.probe()

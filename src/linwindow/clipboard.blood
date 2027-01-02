@@ -248,6 +248,9 @@ fn Backend.selection_asked(mut b: Backend, event: [u8]) needs { std.os.Libc, std
     let target = event.load_u32_le(20)
     // Obsolete requestors pass no property and expect the target's name.
     let property = if event.load_u32_le(24) == 0 { target } else { event.load_u32_le(24) }
+    // A new request for a property gives up what was being sent to it, however
+    // this one is answered.
+    b.clip.sending.retain({ t => t.requestor != requestor || t.property != property })
     let stored = event.load_u32_le(8) == b.helper && selection == b.atoms.clipboard && b.answer(requestor, target, property)?
     x11.notify_selection(mut b.d, requestor, selection, target, if stored { property } else { 0 }, time)?
 }
@@ -286,12 +289,11 @@ fn Backend.answer(mut b: Backend, requestor: u32, target: u32, property: u32) ->
         return x11.set_property(mut b.d, requestor, property, typ, 8, data.view_of())?
     }
     if b.clip.sending.len() >= MAX_TRANSFERS { return false }
-    // Hear the requestor delete the property; our own window already does.
-    if requestor != b.helper { x11.set_event_mask(mut b.d, requestor, PROPERTY_CHANGE_MASK)? }
+    // Hear the requestor delete the property, or go; our own window already does.
+    if requestor != b.helper { x11.set_event_mask(mut b.d, requestor, PROPERTY_CHANGE_MASK | STRUCTURE_NOTIFY_MASK)? }
     let size = std.bytes.Bytes.new()
     size.push_u32_le(data.len().to_u32())
     if !x11.set_property(mut b.d, requestor, property, b.atoms.incr, 32, size.view_of())? { return false }
-    b.clip.sending.retain({ t => t.requestor != requestor || t.property != property })
     b.clip.sending.push(Outgoing {
         requestor: requestor, property: property, target: typ, data: data, at: 0
         until: std.sys.Clock.now() + IDLE_MS * MILLISECOND
