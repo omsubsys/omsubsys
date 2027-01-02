@@ -2,7 +2,7 @@
 
 Everything is written in Blood and lives in the workspace under `src/`
 (`src/workspace.blood`); see the
-[README](../README.md#build-from-source).
+[development guide](development.md#build-from-source).
 
 | Package | Owns | Used by |
 | --- | --- | --- |

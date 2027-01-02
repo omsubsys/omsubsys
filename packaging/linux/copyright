@@ -30,12 +30,24 @@ This package holds, besides omsubsys itself:
 
 The notice files are beside this one, in /usr/share/doc/omsubsys.
 
-omsubsys is under the MIT License
----------------------------------
+omsubsys is under the Apache License 2.0
+----------------------------------------
+
+omsubsys (Omarchy Subsystem)
+Copyright 2026 Scott Murray and omsubsys contributors
+
+This product includes software developed by Scott Murray
+(https://github.com/omsubsys/omsubsys).
+
+Licensed under the Apache License, Version 2.0. The full text is in
+/usr/share/common-licenses/Apache-2.0.
+
+The Linux agents are under the MIT License
+------------------------------------------
 
 MIT License
 
-Copyright (c) 2026 Scott Murray and omsubsys contributors
+Copyright (c) 2026 Scott Murray
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

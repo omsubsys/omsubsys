@@ -44,7 +44,7 @@ name=$(plutil -extract VolumeName raw "$work/info.plist")
 icon=$(plutil -extract CFBundleIconFile raw "$app/Contents/Info.plist") ||
     fail 'the app names no icon.'
 [ -s "$app/Contents/Resources/${icon%.icns}.icns" ] || fail 'the app icon is missing.'
-for notice in LICENSE blood-LICENSE.txt blood-THIRD-PARTY-NOTICES.md blood-UNICODE-LICENSE.txt; do
+for notice in LICENSE NOTICE blood-LICENSE.txt blood-THIRD-PARTY-NOTICES.md blood-UNICODE-LICENSE.txt; do
     [ -s "$app/Contents/Resources/licenses/$notice" ] || fail "the notice $notice is missing."
 done
 codesign --verify --strict "$app" || fail 'the app signature does not verify.'

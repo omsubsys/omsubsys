@@ -21,6 +21,6 @@ cp src/remote/vm_apps.py "$app/Contents/Resources/vm_apps.py"
 cp .github/guest-server-rev "$app/Contents/Resources/guest-server-rev"
 # Notices for the app and for the Blood runtime linked into it.
 mkdir "$app/Contents/Resources/licenses"
-cp LICENSE packaging/linux/licenses/blood-* "$app/Contents/Resources/licenses/"
+cp LICENSE NOTICE packaging/linux/licenses/blood-* "$app/Contents/Resources/licenses/"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"

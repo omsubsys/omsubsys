@@ -23,7 +23,7 @@ for image do
     packages=$found
 done
 
-docker run --rm -i -v "$PWD/LICENSE:/license:ro" -v "$out:/out" -e "ARCH=$arch" "$1" sh -eu <<'IMAGE'
+docker run --rm -i -v "$PWD/packaging/linux/agents-LICENSE.txt:/license:ro" -v "$out:/out" -e "ARCH=$arch" "$1" sh -eu <<'IMAGE'
 glibc=$(dpkg-query -W -f '${source:Version}' libc6-dev)
 gcc=$(dpkg-query -W -f '${source:Version}' libgcc-12-dev)
 notices=/out/linux-agents-NOTICES-$ARCH.txt
