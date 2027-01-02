@@ -9,7 +9,7 @@ priv fn session_with(agents: Vec<str>, controls: std.sync.Channel<Control>) -> S
         .Ok(thread) => viewers.push_linear(Viewer {
             window: appkit.nil(), view: appkit.nil(), layer: appkit.nil()
             updates: std.sync.Channel.new<Update>(1), delivery: new_delivery(controls.sink()), thread: thread
-            frame_width: 1, frame_height: 1, title: "", frames: 1, hidden: false, quiet: false, modifiers: 0
+            frame_width: 1, frame_height: 1, title: "", remote: "", frames: 1, hidden: false, quiet: false, modifiers: 0
             keys: Vec.new<u32>(), watch: TrackingWatch {}, activated: true, clipboard: ClipboardSync {}
             focused: true, asked: 0
         })
@@ -17,7 +17,7 @@ priv fn session_with(agents: Vec<str>, controls: std.sync.Channel<Control>) -> S
     }
     Session {
         app: omcore.App { id: "a.desktop", name: "Agent" }, host: .Ssh("studio"), token: "", helper: ""
-        watch: Vec.new_linear<Watch>(), guest: Vec.new_linear<Guest>(), viewers: viewers
+        watch: Vec.new_linear<Watch>(), closing: Vec.new_linear<Job>(), guest: Vec.new_linear<Guest>(), viewers: viewers
         opened: true, again: true, agents: agents.clone(), healthy_ns: 0, attempt_limit: 0, started: 0, failure: ""
     }
 }

@@ -24,6 +24,8 @@ pub linear struct Viewer {
     pub frame_width: u32
     pub frame_height: u32
     pub title: str
+    /// The guest's id for the window as `attach-app` was given it, or "".
+    pub remote: str
     /// Frames received: what tests observe.
     pub frames: u64
     priv hidden: bool
@@ -139,6 +141,7 @@ priv fn start_viewer(move argv: Vec<str>, kept: Option<(Shell, bool)>, delegate:
                 frame_width: 0
                 frame_height: 0
                 title: ""
+                remote: ""
                 frames: 0
                 hidden: !shown
                 quiet: quiet

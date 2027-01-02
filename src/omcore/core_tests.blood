@@ -135,7 +135,7 @@ test "watch lines are windows of either kind, or what to do about them" {
 }
 
 test "only the commands that open windows ask for Wayland ones" {
-    for verb in ["open", "attach-app", "open-agent"] {
+    for verb in ["open", "attach-app", "open-agent", "close"] {
         assert agent_command(false, "", [verb.clone(), "token"]).contains("export X11_BRIDGE_WAYLAND=1\n")
         assert agent_command(true, "helper", [verb.clone(), "token"]).contains("export X11_BRIDGE_WAYLAND=1\n")
     }

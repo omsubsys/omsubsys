@@ -46,7 +46,7 @@ Choose **Set up Omarchy** on first launch. Start Docker Desktop and review the s
 
 If you already have an Omarchy machine, choose **Use SSH…**. Enter an SSH alias or `user@host` that works with key-based login in Terminal, then save it and choose **Connect**. To add another machine or start a saved VM, open **Manage Machines**.
 
-X11 and Xwayland apps open in individual macOS windows. omsubsys gives Google Chrome and Omarchy web apps that use Chrome separate X11 profiles. Omarchy Terminal opens the guest shell in macOS Terminal over SSH. Apps that require native Wayland still need Wayland window streaming.
+X11 and Xwayland apps open in individual macOS windows. omsubsys gives Google Chrome and Omarchy web apps that use Chrome separate X11 profiles. Omarchy Terminal opens the guest shell in macOS Terminal over SSH. Apps that require native Wayland still need Wayland window streaming. The red button on a popup, such as a sign-in window, also closes it in the guest, once the guest's x11-bridge agent is current. Closing any other window only stops showing it.
 
 On a connected VM, choose **Install apps…** to open Omarchy Terminal. After installing an app with a desktop launcher, return to omsubsys and choose **Refresh**.
 
