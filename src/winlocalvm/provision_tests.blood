@@ -9,6 +9,8 @@ namespace winlocalvm
 priv shareable service FakeGuest {
     /// `reached(step)` fails from now on; "" ends that.
     fn crash_at(step: str);
+    /// The VM turns off as `reached(step)` is called; "" ends that.
+    fn off_at(step: str);
     /// How the next first boot and connections go: "" well; "interrupted" stops
     /// part way; "fails" gives up for good; "powers-off" turns the VM off part
     /// way; "silent", "wrong-key", "stale" and "no-bridge" are about ssh.
@@ -26,6 +28,7 @@ priv shareable service FakeGuest {
 
 priv struct GuestState {
     crash: str = ""
+    off: str = ""
     mode: str = ""
     words: Vec<str>
     seeds: Vec<str>
@@ -183,6 +186,9 @@ priv layer GuestLink.Scripted: GuestLink, FakeGuest needs { HyperV, FakeHost, st
         GuestReply { code: 0, out: "", err: "" }
     }
     fn reached(step: str) fails { VmError } {
+        if std.sync.Shared.with_mutex<GuestState, bool>(state, { (mut s: GuestState) -> bool => s.off == step }) {
+            FakeHost.put(off_machine())
+        }
         let crash = std.sync.Shared.with_mutex<GuestState, bool>(state, { (mut s: GuestState) -> bool =>
             s.steps.push(step.clone())
             s.crash == step
@@ -191,6 +197,9 @@ priv layer GuestLink.Scripted: GuestLink, FakeGuest needs { HyperV, FakeHost, st
     }
     fn crash_at(step: str) {
         std.sync.Shared.with_mutex<GuestState, ()>(state, { (mut s: GuestState) -> () => s.crash = step.clone() })
+    }
+    fn off_at(step: str) {
+        std.sync.Shared.with_mutex<GuestState, ()>(state, { (mut s: GuestState) -> () => s.off = step.clone() })
     }
     fn behave(mode: str) {
         std.sync.Shared.with_mutex<GuestState, ()>(state, { (mut s: GuestState) -> () => s.mode = mode.clone() })
@@ -404,6 +413,21 @@ test "an interrupted first boot resumes after a confirmed power off" {
 
 @target(os: "windows")
 @timeout(ms: 300000)
+test "a power cut before the VM has an address says it turned off" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
+        let temp = std.r#test.TempDir.with_prefix("seed")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let s = setup(temp.path())?
+        FakeGuest.off_at("started")
+        let cut = run(s)
+        assert cut.outcome.stage == ProvisionStage.WaitingForBoot
+        assert cut.outcome.error == "The VM turned off before setup finished. Retry setup."
+        assert clean(s)?
+    } } } } }
+}
+
+@target(os: "windows")
+@timeout(ms: 300000)
 test "a seed disk does not outlive a VM that is off" {
     provide { std.sys.Host } { provide { std.Unsafe } { provide { win.Secure } { provide { HyperV.Fake } { provide { GuestLink.Scripted } {
         let temp = std.r#test.TempDir.with_prefix("seed")?
@@ -412,7 +436,7 @@ test "a seed disk does not outlive a VM that is off" {
         // The guest turns off part way: the run ends and takes the seed with it.
         FakeGuest.behave("powers-off")
         let stopped = run(s)
-        assert stopped.outcome.error.contains("stopped before first boot finished")
+        assert stopped.outcome.error == "The VM turned off before setup finished. Retry setup."
         assert stopped.outcome.seed_media == "" && clean(s)?
         let id = saved(s)?.provisioning_id
         // Each later way of turning it off removes the seed a timeout left.

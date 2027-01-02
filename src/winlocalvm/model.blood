@@ -95,6 +95,8 @@ pub struct HyperVError {
     pub message: str
     /// What was asked may still happen: a job outlived the wait for it.
     pub unfinished: bool = false
+    /// Windows refused to say anything about a file.
+    pub denied: bool = false
 }
 
 /// The structured state of one VM.
@@ -134,6 +136,22 @@ pub enum VmError {
     NotReady { state: str }
     TimedOut { what: str }
     Storage { message: str }
+}
+
+/// What to tell a person, as in "The VM is not ready: it is paused."
+pub fn VmState.describe(s: VmState) -> str {
+    match s {
+        .Missing => "Hyper-V no longer has it"
+        .Stopped => "it is off"
+        .Saved => "it is saved"
+        .Paused => "it is paused"
+        .Starting => "it is still starting"
+        .Running { .. } => "it is running"
+        .ToolsUnavailable => "its integration services are not answering yet"
+        .AddressUnavailable => "it has no network address yet"
+        .PermissionDenied { why } => why.clone()
+        .HyperVError { message } => message.clone()
+    }
 }
 
 pub fn VmError.message(e: VmError) -> str {

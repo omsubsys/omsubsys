@@ -203,6 +203,22 @@ test "a job makes a VM from a verified image, retries, and removes it in two ste
     } } } } }
 }
 
+@target(os: "windows")
+@timeout(ms: 300000)
+test "an account that may not use Hyper-V is told before the image is copied" {
+    provide { std.sys.Host } { provide { std.Unsafe } { provide { std.tasks.PoolTasks, win.Secure, win.HttpApi, winvm.DiskApi, win.ComApi, win.VariantApi, win.WbemApi, winhyperv.HostApi, winhyperv.TokenApi } {
+    provide { winlocalvm.HyperV.Fake } { provide { winlocalvm.GuestLink.Ssh } {
+        let temp = std.r#test.TempDir.with_prefix("winclient-vm")?
+        defer std.r#test.TempDir.close_quiet(move temp)
+        let l = lab(temp.path())?
+        winlocalvm.FakeHost.restrict(false, true)
+        winlocalvm.FakeHost.set_host(winlocalvm.HvHost { can_manage: false, reason: "Not allowed here.", windows_build: 26100, edition: "professional" })
+        assert built_error(carry(l, build(), l.digest, false)) == "Not allowed here."
+        assert (try std.sys.Fs.exists("${l.paths.directory}\\images")) is .Ok(false)
+        l.close()
+    } } } } }
+}
+
 priv struct Blocked { cancel: std.sync.Shared<std.sync.Atomic<bool>>, program: str }
 
 /// An SSH run that neither reads its input nor ends, as a stalled install is.

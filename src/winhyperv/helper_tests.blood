@@ -146,3 +146,37 @@ test "the launch is runas with one fixed flag on a local exe" {
         assert (try build_uac_launch(path, .Setup)).is_err()
     }
 }
+
+test "helper: DISM's bare restart code is a restart, not a failure" {
+    assert dism_wants_restart(3010)
+    assert dism_wants_restart(-2147021886)
+    assert !dism_wants_restart(0) && !dism_wants_restart(5)
+}
+
+/// A DISM session whose features are off until the enable, which returns `code`;
+/// every later read says installed, so only the code can ask for a restart.
+priv layer Servicing.Answers(move code: i32): Servicing {
+    let enabled: std.cell.Cell<bool> = std.cell.Cell.new(false)
+    fn state_of(dism: Dism, session: u32, name: str) -> i32 fails { HelperError } {
+        if enabled.get() { DISM_STATE_INSTALLED } else { 0 }
+    }
+    fn enable(dism: Dism, session: u32, name: str) -> i32 {
+        enabled.set(true)
+        code
+    }
+    fn start_hyperv_services() fails { HelperError } {}
+}
+
+priv fn enable_answering(code: i32) -> Result<EnableOutcome, HelperError> {
+    let dism = Dism { initialize: 0, shutdown: 0, open_session: 0, close_session: 0, feature_info: 0, enable_feature: 0, delete: 0 }
+    provide { Servicing = Servicing.Answers(code) } { try enable_in(dism, 1u32) }
+}
+
+test "helper: enabling takes DISM's restart codes as a restart to come" {
+    let wanted = EnableOutcome { already_enabled: false, reboot_required: true }
+    assert enable_answering(3010) is .Ok(bare) && bare == wanted
+    assert enable_answering(-2147021886) is .Ok(wrapped) && wrapped == wanted
+    assert enable_answering(0) is .Ok(done) && done == EnableOutcome { already_enabled: false, reboot_required: false }
+    assert enable_answering(5) is .Err(.EnableFailed { .. })
+}
+
