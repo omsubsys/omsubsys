@@ -11,6 +11,8 @@ priv const IDLE_MS: u64 = 10000
 /// Larger values go by INCR, this much at a time.
 priv const PIECE: u64 = 65536
 priv const MAX_TRANSFERS: u64 = 16
+/// Windows of transfers given up on that are kept.
+priv const MAX_ABANDONED: u64 = 16
 
 /// Text on its way to a requestor, a piece per deletion of the property.
 struct Outgoing {
@@ -30,10 +32,12 @@ struct Clip {
     since: u32 = 0
     changes: i64 = 0
     sending: Vec<Outgoing>
+    /// Windows of transfers given up on, oldest first.
+    abandoned: Vec<u32>
 }
 
 fn Clip.new() -> Clip {
-    Clip { sending: Vec.new<Outgoing>() }
+    Clip { sending: Vec.new<Outgoing>(), abandoned: Vec.new<u32>() }
 }
 
 fn Backend.start_clipboard(mut b: Backend) needs { std.os.Libc } fails { x11.Unavailable } {
@@ -136,48 +140,73 @@ enum Fetched {
     Failed
 }
 
+/// One transfer, into a window of its own: an owner given up on can still have
+/// a piece to send, which must not land where a later answer is read.
 fn Backend.fetch(mut b: Backend, target: u32, until: u64) -> Fetched needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable } {
-    let helper = b.helper
+    let window = x11.create_hidden_window(mut b.d)?
+    x11.set_event_mask(mut b.d, window, PROPERTY_CHANGE_MASK)?
+    let fetched = b.transfer_into(window, target, until)?
+    if fetched is .Value(_) {
+        b.destroy_transfer(window)?
+    } else {
+        // Kept for now: a late piece for a window that is gone is a BadWindow
+        // error, which ends some owners (xclip).
+        b.clip.abandoned.push(window)
+        if b.clip.abandoned.len() > MAX_ABANDONED {
+            let oldest = b.clip.abandoned[0]
+            b.destroy_transfer(oldest)?
+            b.clip.abandoned.retain({ w => w != oldest })
+        }
+    }
+    fetched
+}
+
+fn Backend.destroy_transfer(mut b: Backend, window: u32) needs { std.os.Libc } fails { x11.Unavailable } {
+    // DestroyWindow.
+    b.send(x11.request(4, 0, [window]))?
+}
+
+fn Backend.transfer_into(mut b: Backend, window: u32, target: u32, until: u64) -> Fetched
+    needs { System, std.os.Libc, std.sys.Clock } fails { x11.Unavailable }
+{
     let property = b.atoms.transfer
     let selection = b.atoms.clipboard
-    // DeleteProperty: nothing of an earlier transfer is left.
-    b.send(x11.request(19, 0, [helper, property]))?
     let time = b.server_time()?
-    x11.convert_selection(mut b.d, helper, selection, target, property, time)?
+    x11.convert_selection(mut b.d, window, selection, target, property, time)?
     let answered = b.await_event(b.step(until), { event =>
-        x11.event_kind(event) == 31 && event.load_u32_le(8) == helper && event.load_u32_le(12) == selection &&
+        x11.event_kind(event) == 31 && event.load_u32_le(8) == window && event.load_u32_le(12) == selection &&
             event.load_u32_le(16) == target && event.load_u32_le(4) == time
     })?
     let .Some(answer) = answered else { return .Failed }
     if answer.view_of().load_u32_le(20) == 0 { return .Refused }
     let words = (protocol.MAX_CLIPBOARD / 4 + 1).to_u32()
-    let .Some(first) = x11.get_property(mut b.d, helper, property, 0, words, false)? else { return .Failed }
+    let .Some(first) = x11.get_property(mut b.d, window, property, 0, words, false)? else { return .Failed }
     if first.typ != b.atoms.incr {
         if first.typ != target && first.typ != 0 {
-            b.send(x11.request(19, 0, [helper, property]))?
+            b.send(x11.request(19, 0, [window, property]))?
             return .Refused
         }
         // Deleted here rather than by the read, which keeps a value too long.
-        b.send(x11.request(19, 0, [helper, property]))?
+        b.send(x11.request(19, 0, [window, property]))?
         if first.bytes_after != 0 || first.format != 8 || first.value.len() > protocol.MAX_CLIPBOARD { return .Failed }
         return .Value(first.value.clone())
     }
     // INCR: deleting the property asks for each piece; an empty one ends it.
-    b.send(x11.request(19, 0, [helper, property]))?
+    b.send(x11.request(19, 0, [window, property]))?
     let all = std.bytes.Bytes.new()
     loop {
         let piece = b.await_event(b.step(until), { event =>
-            x11.event_kind(event) == 28 && event.load_u32_le(4) == helper && event.load_u32_le(8) == property && event[16] == 0
+            x11.event_kind(event) == 28 && event.load_u32_le(4) == window && event.load_u32_le(8) == property && event[16] == 0
         })?
         if piece.is_none() { return .Failed }
-        let .Some(next) = x11.get_property(mut b.d, helper, property, 0, words, true)? else { return .Failed }
+        let .Some(next) = x11.get_property(mut b.d, window, property, 0, words, true)? else { return .Failed }
         if next.typ == 0 { continue }
         if next.typ != target {
-            b.send(x11.request(19, 0, [helper, property]))?
+            b.send(x11.request(19, 0, [window, property]))?
             return .Refused
         }
         if next.bytes_after != 0 || next.format != 8 || all.len() + next.value.len() > protocol.MAX_CLIPBOARD {
-            b.send(x11.request(19, 0, [helper, property]))?
+            b.send(x11.request(19, 0, [window, property]))?
             return .Failed
         }
         if next.value.is_empty() { return .Value(all) }

@@ -916,6 +916,64 @@ while True:
 '''
 
 
+# An owner whose first transfer the viewer gives up on, and which still has a
+# piece of it to send. The piece goes out while the next transfer is being
+# answered, after the new value is written and before the viewer is told of it:
+# the worst place for it, every time.
+LATE_OWNER = r'''
+import sys
+from Xlib import X, display, error
+from Xlib.protocol import event
+d = display.Display()
+w = d.screen().root.create_window(0, 0, 1, 1, 0, X.CopyFromParent)
+w.set_selection_owner(d.intern_atom("CLIPBOARD"), X.CurrentTime)
+INCR, INTEGER = d.intern_atom("INCR"), d.intern_atom("INTEGER")
+print("owning", flush=True)
+mode = sys.argv[1]
+gone = error.CatchError(error.BadWindow)
+first, sent = None, 0
+
+def notify(e):
+    e.requestor.send_event(event.SelectionNotify(time=e.time, requestor=e.requestor,
+        selection=e.selection, target=e.target, property=e.property))
+    d.flush()
+
+def piece(typ, form, data):
+    first.requestor.change_property(first.property, typ, form, data, onerror=gone)
+    d.flush()
+
+while True:
+    e = d.next_event()
+    if e.type == X.SelectionRequest and first is None:
+        first = e
+        if mode == "silent":
+            continue
+        e.requestor.change_attributes(event_mask=X.PropertyChangeMask)
+        e.requestor.change_property(e.property, INCR, 32, [100])
+        notify(e)
+    elif e.type == X.SelectionRequest:
+        e.requestor.change_property(e.property, e.target, 8, b"fresh")
+        piece(first.target, 8, b"stale")
+        d.sync()
+        # The late piece must not be an error: it would end an owner like xclip.
+        if gone.get_error():
+            e.requestor.change_property(e.property, e.target, 8, b"BadWindow")
+        notify(e)
+    elif (e.type == X.PropertyNotify and first is not None and e.state == X.PropertyDelete
+            and e.window.id == first.requestor.id and e.atom == first.property):
+        # Each deletion asks for a piece, until one that ends the transfer.
+        if mode == "too_much" and sent <= 1 << 20:
+            piece(first.target, 8, b"x" * 200000)
+            sent += 200000
+        elif mode == "wrong_type" and not sent:
+            piece(INTEGER, 8, b"x")
+            sent = 1
+        elif mode == "wrong_format" and not sent:
+            piece(first.target, 16, [0])
+            sent = 1
+'''
+
+
 class Clipboard(Case):
     def read(self, p):
         said = p.value("getclip /tmp/got", timeout=20)
@@ -992,6 +1050,63 @@ class Clipboard(Case):
             owner.wait()
         self.copy(b"fine again")
         self.assertEqual(self.read(p), b"fine again")
+
+    def test_an_abandoned_transfer_cannot_answer_the_next(self):
+        p = self.probe()
+        p.open(100, 100)
+        for mode in ["too_much", "wrong_type", "wrong_format", "stall", "silent"]:
+            with self.subTest(mode=mode):
+                owner = subprocess.Popen([sys.executable, "-c", LATE_OWNER, mode], stdout=subprocess.PIPE)
+                try:
+                    self.assertEqual(owner.stdout.readline(), b"owning\n")
+                    # Another form is tried at once after a wrong type.
+                    if mode != "wrong_type":
+                        self.assertIsNone(self.read(p))
+                    self.assertEqual(self.read(p), b"fresh")
+                finally:
+                    owner.kill()
+                    owner.wait()
+                    owner.stdout.close()
+
+    def windows(self):
+        # The root's children only: a walk fails if an old xclip leaves during it.
+        return len(self.root.query_tree().children)
+
+    def test_giving_up_does_not_end_the_owner(self):
+        p = self.probe()
+        p.open(100, 100)
+        owner = subprocess.Popen(["xclip", "-quiet", "-selection", "clipboard", "-i"],
+                                 stdin=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            owner.stdin.write(b"x" * (6 << 20))
+            owner.stdin.close()
+            self.until(lambda: self.x.get_selection_owner(self.atom("CLIPBOARD")) != X.NONE, "xclip")
+            self.assertIsNone(self.read(p))
+            time.sleep(0.5)
+            self.assertIsNone(owner.poll())
+        finally:
+            owner.kill()
+            owner.wait()
+
+    def test_transfer_windows_do_not_pile_up(self):
+        # Without the window manager, which is still adding windows of its own.
+        self.wm.terminate()
+        self.wm.wait(10)
+        p = self.probe()
+        self.copy(b"x" * (1 << 20))
+        self.assertIsNotNone(self.read(p))
+        before = self.windows()
+        for _ in range(20):
+            self.assertIsNotNone(self.read(p))
+        self.assertEqual(self.windows(), before)
+        self.copy(b"\x89PNG", "-t", "image/png")
+        # xclip can return before it owns the clipboard, and has a window.
+        self.until(lambda: self.read(p) is None, "the new owner")
+        before = self.windows()
+        for _ in range(20):
+            self.assertIsNone(self.read(p))
+        # Two forms are tried each time, and 16 windows at most are kept.
+        self.assertLessEqual(self.windows(), before + 16)
 
     def test_changes_are_counted_once(self):
         p = self.probe()
