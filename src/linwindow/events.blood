@@ -221,6 +221,8 @@ fn Backend.focus_event(mut b: Backend, event: [u8], focused: bool) {
 /// DestroyNotify.
 fn Backend.destroyed(mut b: Backend, window: u32) needs { std.os.Libc } fails { x11.Unavailable } {
     if window == b.settings_owner { b.read_scale()? }
+    // Nothing more can be sent to a requestor that has gone.
+    b.clip.sending.retain({ t => t.requestor != window })
     // Someone else destroyed one of ours; the viewer is to `close` it.
     if b.find_x(window) is .Some(i) { b.out.push(.CloseRequested { window: b.windows[i].id }) }
 }
